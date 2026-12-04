@@ -135,10 +135,12 @@ lint: toolchain
 	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-idb-persist --lib -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings \
-	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-host -- -D warnings)
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-host -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol -- -D warnings)
 
-# The worker host is wasm32-only, so the native clippy sees an empty crate: this
-# lane is what denies `await_holding_refcell_ref` there (a `state.borrow()` held
+# The worker host and proxy are wasm32-only, so the native clippy sees an empty
+# crate: this lane is the only lint they get, and what denies
+# `await_holding_refcell_ref` in the host (a `state.borrow()` held
 # across an await panicked the worker on a concurrent `borrow_mut`). ⚠ The lint
 # does not see an explicit `drop(st)`: scope the borrow in a block that yields
 # the owning future, and await outside it.

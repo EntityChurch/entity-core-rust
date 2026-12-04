@@ -318,9 +318,9 @@ so the native clippy compiles an empty crate, and `make lint`'s wasm lane linted
 **Rule:** a wasm32-only crate is in a wasm clippy lane by name, or its lints are unenforced (`make lint` now lints
 `entity-wasm-worker-host`). ⚠ **`await_holding_refcell_ref` does not recognise an explicit `drop(st)` before the
 await** (the four handlers that already dropped it were flagged too): scope the borrow in a block that YIELDS the
-owning future, and await outside it. **Enforcement:** the `make lint` lane. ⚠ Not yet in a lane: the worker proxy and
-protocol crates, which fail wasm clippy today on two `entity-sdk` warnings they pull in (`lib.rs`'s needless `mut`,
-`follow.rs`'s never-built `Continuation` variant) — a cleanup, owed.
+owning future, and await outside it. **Enforcement:** the `make lint` lane, which names the worker host, proxy and protocol crates (proxy and protocol
+joined 2026-12-04, once the two `entity-sdk` warnings that kept them out were fixed in a build without
+`continuation`).
 
 ## os error 13 from ANOTHER PROJECT: a container mounting the parent directory (2026-11-19)
 
@@ -386,3 +386,13 @@ as a 500-commit revert attempt, not a fix.
 ⚠ **Same build: parallel podman runs sharing the cargo REGISTRY** (`~/.cache/cargo-entity-core-rust`, `:Z`) hit
 `os error 13` repeatedly, and once had source files vanish mid-build, as each container relabelled the shared
 mount. A private `TARGET_CACHE` is not enough; one agent copied the registry too. Expect re-runs; it is not code.
+
+## Our target cache grows without bound and filled the host disk (2026-12-04)
+
+**Symptom:** podman fails at the image commit with `database or disk is full`, and every seat's build on the host
+stops. **Cause:** `~/.cache/cargo-target-entity-core-rust` (the Makefile's `TARGET_CACHE`, also written by
+meta's oracle runs) had reached **194 GB**: cargo never evicts, and every feature set, profile and target
+accumulates. Cleared with nothing running, a cold `make lint` took 91 s and left 2.6 GB. **Rule:** it is a cache
+we create. When the disk is tight, check its size first (`du -sh`), and delete it if no `cargo`/`rustc` is
+running. Do not hand that to the operator. A cache per checkout multiplies the problem: another checkout passes
+its own `TARGET_CACHE` and deletes it after.

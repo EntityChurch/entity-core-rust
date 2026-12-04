@@ -237,25 +237,31 @@ fn post_inbound(port: &MessagePort, frame: &JsValue, dc: &RtcDataChannel) {
 
 /// Is this `RTCPeerConnection` state terminal for the transport riding on it?
 ///
-/// **`Disconnected` is deliberately NOT terminal**, and that is the whole
-/// subtlety. The WebRTC spec makes `disconnected` *transient*: ICE may still
-/// recover the same connection, and a peer behind a flaky link passes through it
-/// routinely. Tearing the byte stream down there would destroy connections that
-/// were about to come back — the same mistake as evicting on wake instead of
-/// probing. A `disconnected` that does not recover escalates to `failed` on its
-/// own via ICE consent freshness (RFC 7675), so nothing is lost by waiting for
-/// the state that actually means it.
+/// **`Disconnected` IS terminal** (`entity-browser-rust` `B-277`, 2026-12-04).
+/// It used to be deliberately not, on the WebRTC spec's reading that
+/// `disconnected` is transient and ICE may recover the same connection. Measured
+/// on a phone back from the background, that wait was the defect: ICE consent
+/// freshness (RFC 7675) reports `disconnected` within seconds of the far side
+/// going silent, but escalates to `failed` only after ~30 s — and for all of
+/// that time the byte stream stayed up, the kernel said `Connected`, nothing
+/// re-dialed, and the app showed *connected* over a dead link.
+///
+/// The trade, stated: a `disconnected` that ICE would have recovered now costs a
+/// fresh §6.5 negotiation instead (~1–2 s on a LAN, while both sides are at the
+/// rendezvous). A wrong *connected* for up to 30 s is the worse failure, and it
+/// is the one a person sees.
 ///
 /// `New`/`Connecting` are pre-open and never reach here (the port pair is only
 /// wired after the channel opens); they are listed rather than defaulted so a
 /// future state has to be classified deliberately.
 fn terminal_for_transport(state: RtcPeerConnectionState) -> bool {
     match state {
-        RtcPeerConnectionState::Failed | RtcPeerConnectionState::Closed => true,
+        RtcPeerConnectionState::Failed
+        | RtcPeerConnectionState::Closed
+        | RtcPeerConnectionState::Disconnected => true,
         RtcPeerConnectionState::New
         | RtcPeerConnectionState::Connecting
-        | RtcPeerConnectionState::Connected
-        | RtcPeerConnectionState::Disconnected => false,
+        | RtcPeerConnectionState::Connected => false,
         // MUST-ignore-unknown: a state this web-sys does not model is not
         // grounds for killing a working connection.
         _ => false,
@@ -362,6 +368,21 @@ pub(crate) struct WebRtcSession {
     /// holds an `Rc<PortPump>`, so a closure stored inside the pump would be a
     /// reference cycle that survives the session.
     channel_hooks: ChannelHooks,
+    /// Called once when the FAR side ends the transport (the channel's `close`,
+    /// or a terminal `connectionState`), after the EOF is posted. See
+    /// [`Self::set_on_over`].
+    on_over: OnOver,
+}
+
+/// A once-callback slot shared with the `wait_open` listeners.
+type OnOver = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Run and clear the callback — once per session, whichever listener fires first.
+fn fire_on_over(slot: &OnOver) {
+    let f = slot.borrow_mut().take();
+    if let Some(f) = f {
+        f();
+    }
 }
 
 impl WebRtcSession {
@@ -445,6 +466,7 @@ impl WebRtcSession {
             inbox,
             kept_ports: RefCell::new(Vec::new()),
             channel_hooks: RefCell::new(Vec::new()),
+            on_over: Rc::new(RefCell::new(None)),
         }))
     }
 
@@ -721,12 +743,14 @@ impl WebRtcSession {
         // teardown added tomorrow inherits it without knowing it exists.
         let dc_for_close = dc.clone();
         let ours_for_close = ours.clone();
+        let over_for_close = self.on_over.clone();
         let on_close = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
             let buffered = dc_for_close.buffered_amount();
             web_sys::console::log_1(&JsValue::from_str(&format!(
                 "webrtc: data channel closed (buffered {buffered} still unsent)"
             )));
             signal_transport_eof(&ours_for_close, "data channel closed");
+            fire_on_over(&over_for_close);
         });
         dc.add_event_listener_with_callback("close", on_close.as_ref().unchecked_ref())
             .map_err(|e| format!("close listener: {e:?}"))?;
@@ -736,17 +760,20 @@ impl WebRtcSession {
         // connection without anybody closing the channel and without any send
         // being attempted — so the data channel can sit in `open` over a
         // transport that is gone. ICE consent freshness (RFC 7675) is what
-        // notices, and it surfaces here as `failed`.
+        // notices: `disconnected` within seconds, `failed` ~30 s later — and
+        // the first is what ends the transport (`terminal_for_transport`).
         //
         // Both this and the `close` handler fire for a single death in the
         // ordinary case; `signal_transport_eof` is idempotent precisely so
         // neither has to know about the other.
         let pc_for_state = self.pc.clone();
         let ours_for_state = ours.clone();
+        let over_for_state = self.on_over.clone();
         let on_conn_state = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
             let state = pc_for_state.connection_state();
             if terminal_for_transport(state) {
                 signal_transport_eof(&ours_for_state, &format!("peer connection is {state:?}"));
+                fire_on_over(&over_for_state);
             }
         });
         self.pc
@@ -769,6 +796,33 @@ impl WebRtcSession {
     }
 
     pub(crate) fn close(&self) {
+        self.pc.close();
+    }
+
+    /// Install the callback [`fire_on_over`] runs when the far side ends this
+    /// transport. **Why it exists:** the EOF ends this side's connection, but
+    /// the kernel writes no liveness for it — an idle peer goes on reading
+    /// *connected* until its next dispatch fails. The callback lets the owner
+    /// send that dispatch now. Not run for [`Self::end`] (this side's own close).
+    pub(crate) fn set_on_over(&self, f: Rc<dyn Fn()>) {
+        *self.on_over.borrow_mut() = Some(f);
+    }
+
+    /// End an OPEN session from this side: tell our own kernel the byte stream
+    /// is over, then close the `RTCPeerConnection` so the far side learns it too.
+    ///
+    /// The EOF goes first and explicitly because a local `pc.close()` is no
+    /// signal here: the session is dropped right after, which detaches the
+    /// `close` / `connectionstatechange` handlers that would have posted it, so
+    /// this side's read loop (an acceptor's `handle_connection`) would otherwise
+    /// wait on a port nobody writes to again. The far side gets the close as
+    /// SCTP/DTLS teardown — its channel's `close` — or, if that is lost, as ICE
+    /// consent failure (`disconnected`), both terminal for its transport.
+    pub(crate) fn end(&self, why: &str) {
+        self.on_over.borrow_mut().take();
+        for port in self.kept_ports.borrow().iter() {
+            signal_transport_eof(port, why);
+        }
         self.pc.close();
     }
 }

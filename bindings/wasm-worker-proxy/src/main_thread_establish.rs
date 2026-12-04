@@ -229,6 +229,13 @@ impl WebRtcIo for MainThreadWebRtcIo {
     }
 }
 
+/// Open sessions by negotiation id: the remote peer, and when it opened (ms
+/// since the epoch).
+type OpenTo = Rc<RefCell<HashMap<u64, (String, f64)>>>;
+
+/// Told the remote peer id when the far side ends an open link.
+pub type TransportOver = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The §6.5 negotiation behind the §10.3 `establish_live` seam, for a peer
 /// hosted on the **main thread** (the Direct/IDB arm).
 ///
@@ -253,6 +260,14 @@ pub struct MainThreadWebRtcEstablisher {
     /// negotiation returns depends on its session's pumps and `kept_ports`
     /// staying alive, and only this map keeps them so.
     sessions: SendWrapper<Sessions>,
+    /// The sessions whose negotiation SUCCEEDED: the peer each is to, and when it
+    /// opened (ms since the epoch) — what [`Self::close_peer_opened_before`]
+    /// closes. A negotiation still running is not here, so closing a dead link
+    /// never kills the re-dial that replaces it.
+    open_to: SendWrapper<OpenTo>,
+    /// Told the remote peer id when the FAR side ends an open link — see
+    /// [`Self::with_transport_over`].
+    transport_over: Option<TransportOver>,
     /// Local negotiation-id source. The Worker arm draws these from the control
     /// port; on this arm they are only map keys, so a plain counter suffices.
     next_negotiation_id: AtomicU64,
@@ -287,6 +302,8 @@ impl MainThreadWebRtcEstablisher {
             trust,
             ice_servers,
             sessions: SendWrapper(Rc::new(RefCell::new(HashMap::new()))),
+            open_to: SendWrapper(Rc::new(RefCell::new(HashMap::new()))),
+            transport_over: None,
             next_negotiation_id: AtomicU64::new(1),
             ice_observer: None,
         }
@@ -303,6 +320,17 @@ impl MainThreadWebRtcEstablisher {
     /// exactly.
     pub fn with_ice_observer(mut self, observer: Arc<dyn IceObserver>) -> Self {
         self.ice_observer = Some(observer);
+        self
+    }
+
+    /// Install a callback told the remote peer id when the FAR side ends an open
+    /// link (its close reached us as the channel's `close` or a terminal
+    /// `connectionState`). The kernel gets the EOF but writes no liveness for
+    /// it, so an idle peer would read *connected* until its next dispatch; the
+    /// callback is the owner's cue to dispatch now (`entity-browser-rust`
+    /// `B-277`). Additive, like [`Self::with_ice_observer`].
+    pub fn with_transport_over(mut self, f: TransportOver) -> Self {
+        self.transport_over = Some(f);
         self
     }
 
@@ -349,9 +377,60 @@ impl MainThreadWebRtcEstablisher {
     /// [`WebRtcSession`] has no `Drop` that closes the `pc`, so a leaked
     /// negotiation would otherwise keep an `RTCPeerConnection` alive forever.
     fn discard_session(&self, negotiation_id: u64) {
+        self.open_to.0.borrow_mut().remove(&negotiation_id);
         if let Some(s) = self.sessions.0.borrow_mut().remove(&negotiation_id) {
             s.close();
         }
+    }
+
+    /// **Close every open link to `peer_id`, on both sides** — for a caller that
+    /// has stopped using it. Returns how many were closed.
+    ///
+    /// The kernel can drop its route to a peer (a request timeout, missed
+    /// keepalives) while the `RTCPeerConnection` under it stays open, and on
+    /// this arm nothing else closes it: a successful session is retained for
+    /// the page's life. The far side then holds a channel that still works —
+    /// the dropping side's acceptor loop even keeps answering its pings — so it
+    /// believes it is connected and never re-dials; if it is the pair's §6.5
+    /// offerer, nobody can (`entity-browser-rust` `B-277`, measured on a phone
+    /// and in its rig, 2026-12-04). Closing is what tells it.
+    ///
+    /// Each closed session posts its EOF to this side's kernel first
+    /// ([`WebRtcSession::end`]), so this side's connection ends now as well.
+    /// A negotiation still in progress to `peer_id` is left alone.
+    pub fn close_peer(&self, peer_id: &str) -> usize {
+        self.close_peer_opened_before(peer_id, None)
+    }
+
+    /// [`Self::close_peer`], limited to links that opened at or before
+    /// `before_ms` (ms since the epoch) when it is given. **For a caller acting
+    /// on a failure that began at a known time** — the kernel's `failing_since`:
+    /// a link that opened after it is the re-dial that replaces the dead one,
+    /// and closing it would cost a second reconnect.
+    pub fn close_peer_opened_before(&self, peer_id: &str, before_ms: Option<f64>) -> usize {
+        let ids: Vec<u64> = self
+            .open_to
+            .0
+            .borrow()
+            .iter()
+            .filter(|(_, (p, opened))| {
+                p.as_str() == peer_id && before_ms.is_none_or(|b| *opened <= b)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.open_to.0.borrow_mut().remove(id);
+            if let Some(s) = self.sessions.0.borrow_mut().remove(id) {
+                s.end("this side stopped using the link — closing it so the other side knows");
+            }
+        }
+        if !ids.is_empty() {
+            web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+                "§6.5 (direct): closed {} open link(s) to '{peer_id}' — this side stopped using it",
+                ids.len()
+            )));
+        }
+        ids.len()
     }
 }
 
@@ -487,6 +566,14 @@ impl LiveEstablish for MainThreadWebRtcEstablisher {
             }
         };
 
+        self.open_to
+            .0
+            .borrow_mut()
+            .insert(negotiation_id, (peer_id.to_string(), js_sys::Date::now()));
+        if let Some(f) = &self.transport_over {
+            let (f, peer) = (f.clone(), peer_id.to_string());
+            io.session.set_on_over(Rc::new(move || f(&peer)));
+        }
         // Success: the session STAYS in `self.sessions`. The `Connection` below
         // is a `MessagePort` whose far end the session pumps against the open
         // `RTCDataChannel`; dropping the session now would tear that pump down

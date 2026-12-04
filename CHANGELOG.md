@@ -1447,6 +1447,11 @@ handler or installing a subgraph admits no node by itself.
   `value_to_u64` are re-exported at the crate root.
 - The worker protocol is version 16: `ContentGet`, `ContentHas`, `ContentPut`, `MemoryStats` and
   `RenewPeer` requests.
+- **A browser WebRTC link ends when the browser calls it `disconnected`**, not ~30 s later at `failed`, so
+  a peer no longer reads connected over a dead link; a `disconnected` that ICE would have recovered now
+  costs one fresh negotiation. `MainThreadWebRtcEstablisher` gains `close_peer` and
+  `close_peer_opened_before` (close a link this side stopped using, on both sides, sparing a re-dial
+  that opened after the failure) and `with_transport_over` (told when the far side ends an open link).
 - **Composing an extension through the SDK.** `PeerContextBuilder` and `EntitySDKBuilder` gain
   `handler()` (an extension's own `dyn Handler`, which has no `HandlerSpec`/`HandlerBody` form) and
   `with_seed_policy()` (its admission grant; accumulates across calls). `EntitySDKBuilder::sqlite()` makes
