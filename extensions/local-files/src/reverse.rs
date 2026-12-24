@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,9 +34,9 @@ use entity_content::{
 use entity_entity::EntityUri;
 use entity_hash::Hash;
 use entity_store::{ChangeType, TreeChangeEvent};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
-use crate::config::{RootMapping, TRASH_DIR};
+use crate::config::{RootMapping, RECOVERY_DIR};
 use crate::handler::LocalFilesHandler;
 use crate::types::BundleEntry;
 
@@ -45,40 +46,207 @@ use crate::entry::STREAMING_THRESHOLD;
 /// How long a trashed file is kept by default (§5.4: bounded, the owner's to configure).
 pub const DEFAULT_TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// Wire the reverse-write loop. Subscribes to `events`, filters down to
-/// changes inside configured root prefixes owned by this peer, and
-/// writes the corresponding file to disk.
+/// How many tree changes wait for the reverse write while it writes. A14-2's SHOULD: sized so an
+/// ordinary pull does not drop (a pull binds about two per file). A mitigation only — a drop is
+/// detected and reconciled from state, and correctness never rests on this number.
+pub const REVERSE_WRITE_QUEUE: usize = 16_384;
+
+/// ⭐ **A14-2's sink: the reverse write's own queue, filled where the tree change is emitted.** A
+/// pull binds hundreds of paths in one burst, synchronously, so a subscriber TASK reading the
+/// peer's broadcast is outrun however deep its own queue is (go `61a2b5ad`; ours lost 237 of a
+/// 300-file pull through a 256-slot broadcast). The emit path calls [`ReverseWriteSink::deliver`]
+/// for each change, which never blocks: a full queue is flagged and reconciled from state. Inert
+/// until [`start_reverse_write_on`] starts the loop, as a subscription taken there would be.
+#[derive(Clone, Default)]
+pub struct ReverseWriteSink(Arc<SinkInner>);
+
+#[derive(Default)]
+struct SinkInner {
+    queue: std::sync::OnceLock<mpsc::Sender<TreeChangeEvent>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl ReverseWriteSink {
+    /// One tree change, in emit order. Never blocks; a change that does not fit is a drop.
+    pub fn deliver(&self, evt: &TreeChangeEvent) {
+        if let Some(queue) = self.0.queue.get() {
+            if queue.try_send(evt.clone()).is_err() {
+                self.note_dropped();
+            }
+        }
+    }
+
+    fn note_dropped(&self) {
+        self.0.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for ReverseWriteSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReverseWriteSink").finish_non_exhaustive()
+    }
+}
+
+/// Start the reverse-write loop over `sink`: from here, what the emit path delivers is written
+/// to the disk. A second start over the same sink does nothing.
+pub fn start_reverse_write_on(handler: Arc<LocalFilesHandler>, sink: &ReverseWriteSink) {
+    let (queue, queued) = mpsc::channel(REVERSE_WRITE_QUEUE);
+    if sink.0.queue.set(queue).is_err() {
+        return;
+    }
+    let dropped = sink.0.dropped.clone();
+    let tracker = Arc::new(ReverseTracker::default());
+    tokio::spawn(async move {
+        reverse_write_loop(handler, queued, dropped, tracker).await;
+    });
+}
+
+/// Wire the reverse-write loop over a broadcast of tree changes: [`start_reverse_write_on`],
+/// fed by a task reading `events`. A lag is a drop. ⚠ A burst larger than the broadcast outruns
+/// that task: a peer wires [`ReverseWriteSink::deliver`] into its emit path instead.
 pub fn start_reverse_write(
     handler: Arc<LocalFilesHandler>,
     events: broadcast::Receiver<TreeChangeEvent>,
 ) {
-    let tracker = Arc::new(ReverseTracker::default());
-    tokio::spawn(async move {
-        reverse_write_loop(handler, events, tracker).await;
-    });
+    let sink = ReverseWriteSink::default();
+    start_reverse_write_on(handler, &sink);
+    tokio::spawn(forward(events, sink));
+}
+
+/// The broadcast into the sink. ⛔ **A change lost on the way is flagged, never skipped
+/// silently** (A14-2): the loop reconciles from state.
+async fn forward(mut events: broadcast::Receiver<TreeChangeEvent>, sink: ReverseWriteSink) {
+    loop {
+        match events.recv().await {
+            Ok(evt) => sink.deliver(&evt),
+            Err(broadcast::error::RecvError::Lagged(_)) => sink.note_dropped(),
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
 }
 
 async fn reverse_write_loop(
     handler: Arc<LocalFilesHandler>,
-    mut events: broadcast::Receiver<TreeChangeEvent>,
+    mut queued: mpsc::Receiver<TreeChangeEvent>,
+    dropped: Arc<AtomicBool>,
     tracker: Arc<ReverseTracker>,
 ) {
     loop {
         tokio::select! {
-            received = events.recv() => match received {
-                Ok(evt) => {
+            received = queued.recv() => match received {
+                Some(evt) => {
                     if let Err(e) = process_event(&handler, &evt, &tracker).await {
                         tracing::trace!(error = %e, path = %evt.path, "reverse write skipped");
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                None => break,
             },
             _ = handler.disks.arrival() => {}
         }
         // Here, between events, so a write an arrival runs is ordered with the tree's changes.
         run_arrived(&handler).await;
+        // A14-2: once what was delivered is written, what was not is found from state. A drop
+        // always leaves a later change queued (the one the broadcast skipped to, or the full
+        // queue's), so this is reached after it.
+        if queued.is_empty() && dropped.swap(false, Ordering::SeqCst) {
+            tracing::warn!(
+                "reverse write: tree changes were lost on the way; reconciling every root from state (A14-2)"
+            );
+            reconcile_from_state(&handler).await;
+        }
     }
+}
+
+/// ⛔ **A14-2: a lost tree change is reconciled from state, and the write it finds is admitted
+/// for nobody.** Per writable root, each binding is compared with what this peer last saw on its
+/// disk ([`crate::diskstate`]'s evidence):
+///
+/// - the disk already holds the binding: seen, nothing to write;
+/// - the tree changed and the disk holds what was last seen there, or nothing: **a missed
+///   incoming write**, pending with no writer (§5.6), so no rescan indexes the old file over it.
+///   It lands when the path is written again. ⛔ Never under the owner's authority;
+/// - both changed: a conflict, both kept;
+/// - a path never seen, with a file there: the watcher's, as before.
+///
+/// A path seen and no longer bound is a missed deletion, and runs §5.4's reverse delete, which
+/// moves a file only when the disk holds what was seen.
+pub(crate) async fn reconcile_from_state(handler: &LocalFilesHandler) {
+    let roots: Vec<RootMapping> = handler.roots.read().unwrap().values().cloned().collect();
+    for root in roots.iter().filter(|r| !r.read_only) {
+        if let Err(e) = reconcile_root(handler, root).await {
+            tracing::warn!(root = %root.name, error = %e, "reverse write: the root was not reconciled after a lost tree change (A14-2)");
+        }
+    }
+}
+
+async fn reconcile_root(handler: &LocalFilesHandler, root: &RootMapping) -> Result<(), String> {
+    root.disk.load().await?;
+    let qualified = handler.qualified(&root.prefix);
+    let bound: HashMap<String, Hash> =
+        entity_store::scan_all(handler.location_index.as_ref(), &qualified)
+            .await
+            .map_err(|e| format!("list the root's bindings: {e}"))?
+            .into_iter()
+            .map(|e| (EntityUri::strip_peer_prefix(&e.path).to_string(), e.hash))
+            .filter(|(bare, _)| !crate::entry::is_reserved(bare))
+            .collect();
+    let mut missed = 0usize;
+    for (bare, entity) in &bound {
+        let seen = root.disk.seen_as(bare);
+        if seen == Some(*entity)
+            || root
+                .disk
+                .pending_for(bare)
+                .is_some_and(|p| p.entity == *entity)
+        {
+            continue;
+        }
+        let Some(rel) = bare.strip_prefix(&root.prefix) else {
+            continue;
+        };
+        let Ok(fs_path) = crate::config::resolve_fs_path_relative_to_leaf(root, rel) else {
+            continue;
+        };
+        let on_disk = std::fs::symlink_metadata(&fs_path).ok();
+        if let Some(md) = &on_disk {
+            if disk_holds(handler, &fs_path, md, *entity).await {
+                root.disk.saw(bare, *entity);
+                continue;
+            }
+        }
+        let unchanged = match (seen, &on_disk) {
+            (_, None) => true,
+            (Some(s), Some(md)) => disk_holds(handler, &fs_path, md, s).await,
+            (None, Some(_)) => continue,
+        };
+        if !unchanged {
+            if root.disk.record_conflict(bare).await.is_err() {
+                record_full(handler, root).await;
+                return Ok(());
+            }
+            continue;
+        }
+        let disk = crate::watcher::disk_blob(&fs_path);
+        if root
+            .disk
+            .record_pending(bare, *entity, disk, None)
+            .await
+            .is_err()
+        {
+            record_full(handler, root).await;
+            return Ok(());
+        }
+        missed += 1;
+    }
+    for (bare, s) in root.disk.seen_under(&root.prefix) {
+        if !bound.contains_key(&bare) {
+            reverse_delete(handler, root, &bare, Some(s)).await?;
+        }
+    }
+    if missed > 0 {
+        tracing::warn!(root = %root.name, missed, "reverse write: incoming writes were missed; each is pending with no writer and lands when its path is written again (A14-2)");
+    }
+    Ok(())
 }
 
 /// §5.3: each arrived hash, judged for the writer of every pending write waiting for it; a write
@@ -189,6 +357,19 @@ async fn reverse_write_one(
     writer: Option<entity_handler::WriterSnapshot>,
     tracker: &ReverseTracker,
 ) -> Result<(), String> {
+    reverse_write_attempt(handler, root, bare, entity, writer, tracker, true).await
+}
+
+/// [`reverse_write_one`]; `again` allows the one immediate re-run [`await_bytes`] can ask for.
+async fn reverse_write_attempt(
+    handler: &LocalFilesHandler,
+    root: &RootMapping,
+    bare: &str,
+    entity: Hash,
+    writer: Option<entity_handler::WriterSnapshot>,
+    tracker: &ReverseTracker,
+    again: bool,
+) -> Result<(), String> {
     let relative = bare
         .strip_prefix(&root.prefix)
         .ok_or_else(|| "prefix mismatch".to_string())?;
@@ -268,7 +449,20 @@ async fn reverse_write_one(
             {
                 record_full(handler, root).await;
             } else if let Some(blob) = content {
-                await_bytes(handler, root, bare, entity, &writer, blob).await;
+                if await_bytes(handler, root, bare, entity, &writer, blob).await && again {
+                    // Everything it waited for arrived while it was judged: no arrival is left
+                    // to run it, so it runs now, once.
+                    return Box::pin(reverse_write_attempt(
+                        handler,
+                        root,
+                        bare,
+                        entity,
+                        Some(writer),
+                        tracker,
+                        false,
+                    ))
+                    .await;
+                }
             }
         }
         Wrote::Refused(code, why) => {
@@ -304,6 +498,12 @@ fn content_leaf_hash(hex: &str) -> Option<Hash> {
 
 /// §5.3: what `bare`'s pending write waits for, so its arrival runs it. A hash that arrived while
 /// this was being read has already signalled, so each one held now is looked at again.
+///
+/// ⛔ **`true`: nothing is missing any more, and the blob is admitted for the writer now** — every
+/// hash arrived between the admission that refused and this registration, so no arrival is left
+/// to run the write (a lost wakeup: one file in fifty stayed pending in go's bulk case, at rust).
+/// The caller runs it again. A write still refused here (a blob that lists nothing readable)
+/// waits for its path to be written again.
 async fn await_bytes(
     handler: &LocalFilesHandler,
     root: &RootMapping,
@@ -311,14 +511,24 @@ async fn await_bytes(
     entity: Hash,
     writer: &entity_handler::WriterSnapshot,
     blob: Hash,
-) {
+) -> bool {
     let waits = crate::operations::awaited_by_write(handler, writer, blob).await;
     root.disk.await_hashes(bare, entity, &waits);
+    if waits.is_empty() {
+        return crate::operations::admit_content_blob(
+            handler,
+            crate::operations::Admitted::Writer(writer),
+            blob,
+        )
+        .await
+        .is_ok();
+    }
     for h in waits {
         if handler.content_store.has(&h) {
             handler.disks.note_arrived(h);
         }
     }
+    false
 }
 
 /// A link or directory write's result, as a [`Wrote`].
@@ -446,6 +656,7 @@ async fn reverse_delete(
         Ok(()) => {
             handler.stat_cache.forget(&fs_path);
             root.disk.forget(bare);
+            remove_emptied_parents(handler, root, &fs_path).await;
             Ok(())
         }
         Err(e) => {
@@ -453,6 +664,44 @@ async fn reverse_delete(
             root.disk.record_refusal(bare, code).await;
             Err(format!("move to trash: {e}"))
         }
+    }
+}
+
+/// §5.4: the directories a deletion from elsewhere emptied go with it, up to the root — each only
+/// while it is empty on the disk and the tree holds nothing at or under it. Left behind, the
+/// watcher binds each as an empty directory the sender never had, and sends it back (go
+/// `de5bb9ae`). A directory the tree still holds, or one with anything left in it, stays.
+async fn remove_emptied_parents(handler: &LocalFilesHandler, root: &RootMapping, fs_path: &Path) {
+    let mut dir = fs_path.parent();
+    while let Some(d) = dir {
+        if d == root.fs_root || !d.starts_with(&root.fs_root) {
+            return;
+        }
+        let Some(rel) = d
+            .strip_prefix(&root.fs_root)
+            .ok()
+            .and_then(|r| r.to_str())
+            .map(|r| r.replace(std::path::MAIN_SEPARATOR, "/"))
+        else {
+            return;
+        };
+        let qualified = handler.qualified(&format!("{}{rel}", root.prefix));
+        let held = match handler.location_index.lookup(&qualified).await {
+            Ok(None) => handler
+                .location_index
+                .scan(&format!("{qualified}/"), None, 1)
+                .await
+                .map(|page| !page.entries.is_empty())
+                .unwrap_or(true),
+            _ => true,
+        };
+        if held || std::fs::read_dir(d).map_or(true, |mut e| e.next().is_some()) {
+            return;
+        }
+        if std::fs::remove_dir(d).is_err() {
+            return;
+        }
+        dir = d.parent();
     }
 }
 
@@ -495,7 +744,7 @@ fn move_to_trash(
     relative: &str,
     retention: Duration,
 ) -> std::io::Result<()> {
-    let trash = root.fs_root.join(TRASH_DIR);
+    let trash = root.fs_root.join(RECOVERY_DIR);
     std::fs::create_dir_all(&trash)?;
     prune_trash(&trash, retention);
     let millis = SystemTime::now()

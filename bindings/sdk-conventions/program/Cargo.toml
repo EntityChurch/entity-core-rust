@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-program"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — the compute-program convention's host half: descriptor, shapes, input, controls, the bundle format"

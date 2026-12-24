@@ -435,7 +435,11 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     let exclude = root.exclude.clone();
     let include = root.include.clone();
     let own_state = root.own_state.clone();
-    let at_root = relative.is_empty();
+    // The listed directory, disk-relative: what A14-1's pair is read against.
+    let dir_rel = fs_path
+        .strip_prefix(&root.fs_root)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let listing =
         tokio::task::spawn_blocking(move || -> Result<Vec<DirectoryEntryData>, FsRefusal> {
             let read_dir = std::fs::read_dir(&fs_path_for_blocking)
@@ -449,8 +453,8 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
             let mut seen_names = std::collections::BTreeSet::new();
             for entry in listed {
                 let raw = entry.file_name();
-                // §5.4/§8.4: the root's trash is this peer's own state, never listed.
-                if at_root && raw == crate::config::TRASH_DIR {
+                // A14-1/§8.4: the root's own state, at any depth, is never listed.
+                if crate::config::is_own_state_entry(&dir_rel, &raw) {
                     continue;
                 }
                 let Some(name) = crate::names::bound_component(&raw) else {

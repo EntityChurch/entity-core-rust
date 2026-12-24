@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-site"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — the content-site convention's records: the site format, a location in a site, a name resolved to a verified page"

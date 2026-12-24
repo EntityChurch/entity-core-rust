@@ -625,3 +625,24 @@ Windows behaviour (the `taskkill` tree end, `windows_holds`, `host_fs`'s modes) 
 on Windows. Where a unix call goes, write its Windows arm in the same edit. The pattern is a small platform module
 with both arms (`workload/src/host_fs.rs`, `process/src/pty_none.rs`), never a gated module that leaves a
 consumer's call dangling: browser-rust calls these crates unconditionally.
+
+## ⚠ Release readiness: what the guide's checks cannot see here (2026-12-21, the 0.12.0 prep)
+
+*Candidate (bit once each); no check yet.* The release checks read **absences** (a version line, a verdict, a
+declaration), so each of these passes them:
+
+- **`docs/STATUS.md` goes stale below a current version line.** The check reads the version; our Backlog /
+  Waiting on / Done recently / Next had last been swept 2026-08 and shipped that way in 0.11.0 (Done recently opened
+  with *v0.8.0*). Re-read the whole file as a stranger at every prep; archive what is history.
+- **A sibling's release item can land in OUR tree.** browser-rust's BLD-2 is a change to
+  `entity-sdk-builds-handler` (its lane, our workspace), and both its domain peer and its AppImage build read it from
+  our tag. So our cut commit FOLLOWS it. Before naming a cut commit, grep every sibling's release items for a crate
+  path in our workspace.
+- **A changelog *Added* entry can name items removed later in the same cycle** (`ProcessStarted`, 2026-12-14). The
+  `!`-commit audit finds it: for each breaking commit that did not touch `CHANGELOG.md`, grep the section for what it
+  removed.
+- **The full harness can be red on our default build and green on a feature build** — go scores rows of a folded
+  extension version (REVISION 4.0) against every target, while ours is behind `perfile`. Before writing a cause,
+  probe the feature image: `ENTITY_RUST_FEATURES=perfile peer-manager start --type rust --debug` +
+  `validate-peer -category revision` (132 P / 0 F on 2026-12-21). State the default-build version in the
+  CHANGELOG preamble.

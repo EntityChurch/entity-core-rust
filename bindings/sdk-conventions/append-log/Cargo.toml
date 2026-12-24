@@ -4,7 +4,7 @@
 # `host/workload`'s live log — so the nine rules are kept in one place, never twice.
 [package]
 name = "entity-sdk-append-log"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — the append log: one writer, pages written once and dense from 0, a cut, a retain bound and an end"

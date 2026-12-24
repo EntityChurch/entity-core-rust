@@ -3,7 +3,7 @@
 # the app library (`PLAN-2026-11-20-a` P8). Written against `entity_sdk::PeerContext` and nothing of the app's.
 [package]
 name = "entity-sdk-files-handler"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — the person's files serve their own bytes (app/files:get-request), on either arm"

@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-feed"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — reading a feed (APP-CONVENTION-FEED): its records, the reader, the live, published and mirror legs; for the page and for B"

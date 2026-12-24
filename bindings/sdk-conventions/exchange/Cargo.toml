@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-exchange"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — what this peer keeps current, and the duty that keeps it (DX §6.0), for the page and for B"

@@ -101,3 +101,23 @@ extensions/durability/
 # to `sqlite`. Existing journal files are not read by any store in this release.
 # This is called a breaking change in the changelog entry for this release.
 core/store/src/persist.rs
+
+# ── 0.12.0: two test files whose rule the protocol reversed ───────────────────
+# Both were integration tests, not library code; no API went with them. Each
+# asserted a behaviour the protocol has since reversed, so the file was replaced
+# by one asserting the new rule rather than edited in place under a name that
+# would now say the opposite of what it tests.
+#
+# `core/peer/tests/a_token_a_new_mint_replaces_is_revoked.rs` asserted that
+# minting a new handshake token revoked the one it replaced. The protocol now
+# says a mint revokes nothing, and that a withdrawal names every root the
+# withdrawn authority rests on. Its rows were inverted, not dropped, and live in
+# `core/peer/tests/a_mint_revokes_nothing_and_a_withdrawal_names_every_root.rs`.
+core/peer/tests/a_token_a_new_mint_replaces_is_revoked.rs
+#
+# `extensions/local-files/tests/the_bound_record_is_app_files_file.rs` asserted
+# that a file bound from disk is recorded as an `app/files/file` entity. A bound
+# file is now a file-bundle entry with its declaration beside it, and nothing
+# writes `app/files/file`. The replacement is
+# `extensions/local-files/tests/a14_the_disk_binds_bundle_entries.rs`.
+extensions/local-files/tests/the_bound_record_is_app_files_file.rs

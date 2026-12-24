@@ -3,7 +3,7 @@
 # only its own §4.4 step 1, *which record at this path names this blob*. Light on purpose: the Worker links it.
 [package]
 name = "entity-sdk-content-handler"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — CONTENT §4.2 get-request: serve an admitted blob and its chunks within the frame budget"

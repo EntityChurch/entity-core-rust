@@ -1,13 +1,14 @@
 # Entity Core Rust
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.17. Clean rewrite
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.18. Clean rewrite
 replacing `entity-core-rs`.
 
 It is one of three independent reference implementations (alongside the
 Go oracle and the Python reference) and is the upstream the entity-browser and
 Godot apps depend on. See `docs/ARCHITECTURE.md` for the crate DAG and
 design decisions, and `docs/CLI.md` for the command-line tools. The
-normative protocol spec lives in the `entity-system-architecture` repo.
+normative core protocol spec lives in the `entity-core-protocol` repo; the
+extensions are specified in the `entity-system-architecture` repo.
 
 ---
 
@@ -28,7 +29,10 @@ extensions, language bindings, and command-line tools.
   (opaque-envelope transport), `route` (routing table).
 - Data & versioning: `revision` (version control + merge), `history` (audit
   trail), `query` (find/count, optional SQLite index), `content`,
-  `local-files`, `storage-substitute-{sources,http}`.
+  `local-files` (folders on disk, kept in step between peers),
+  `storage-substitute-{sources,http}`.
+- Network: `network` (keeps connections to named peers alive), `signaling` (rendezvous and
+  NAT traversal for peers that cannot dial each other directly).
 - Identity & trust: `attestation` (signed claims), `quorum` (K-of-N consensus),
   `role` (grant bundles), `identity`, `registry` (name→peer), `discovery`
   (mDNS find-and-prompt), `capability` (request/delegate/revoke handler).
@@ -37,8 +41,11 @@ extensions, language bindings, and command-line tools.
   (group/self AEAD modes), `conformance`.
 
 **Bindings** — `ffi` (C cdylib + header), `godot` (GDExtension), `sdk`
-(higher-level peer API), `shell` (cross-frontend verb dispatcher), and the
-`wasm-worker-*` stack (browser peer-in-a-Web-Worker).
+(higher-level peer API), `shell` and `shell-port` (`entity shell`: every
+operation as a line of text, with or without a window), `sdk-conventions/*`
+(application conventions over the SDK: files, feeds, chat, programs and
+terminals, workloads, and more), and the `wasm-worker-*` stack (browser
+peer-in-a-Web-Worker).
 
 **Tools** — see [Tools](#tools) below and `docs/CLI.md`.
 
@@ -54,7 +61,8 @@ required to build:
 ```
 entity-systems/
 ├── entity-core-rust/             ← this repo
-├── entity-system-architecture/   ← protocol spec (recommended for contributors)
+├── entity-core-protocol/         ← core protocol spec (recommended for contributors)
+├── entity-system-architecture/   ← extension specs
 ├── entity-core-go/               ← reference implementation (interop testing)
 └── entity-core-rs/               ← old implementation (reference only)
 ```
@@ -95,20 +103,21 @@ make build      # build the release runtime image (entity binary)
 make test       # cargo test --release in the toolchain container
 make lint       # cargo clippy -D warnings + cargo fmt --check (read-only)
 make fmt        # cargo fmt (writes — autoformat)
-make check      # lint + test + godot (the green gate)
-make clean      # remove the build + toolchain images
+make check      # lint + test + godot + test-browser (all but wasm and windows)
+make clean      # remove the images, this checkout's target caches and target/
 make clippy     # cargo clippy --all-targets -- -D warnings
 make wasm       # wasm32-unknown-unknown cross-compile check
+make windows    # clippy for x86_64-pc-windows-gnu over every native crate
 make godot      # the GDExtension lane — see below
-make features   # the 27-configuration cargo-feature matrix
+make features   # the cargo-feature matrix over entity-peer
 ```
 
 `make test`, `make lint` and `make fmt` run over the workspace's
 **`default-members`**, which is deliberately not every member: `bindings/godot`
 has its own lane (`make godot`) because its `codegen-full` build peaks around
 4.4 GiB on its own, and the four `bindings/wasm-worker-*` crates are wasm32-only
-and covered by `make wasm`. **So the full gate is four commands — `make test`,
-`make lint`, `make godot`, `make wasm`** — plus `make features` whenever a change
+and covered by `make wasm`. **So the full gate is five commands — `make test`,
+`make lint`, `make godot`, `make wasm`, `make windows`** — plus `make features` whenever a change
 adds or moves a `#[cfg(feature = …)]` guard. Each exclusion names its covering
 lane at the `default-members` list itself.
 
@@ -149,10 +158,12 @@ artifacts, built on demand by their consumers:
 base images are multi-arch manifests, so podman pulls the host's architecture
 (x86_64, arm64, …) and the image matches the build host. There is no
 cross-platform image orchestration; to produce a different arch, build on that
-arch (or run podman with `--platform` under emulation). The only non-host build
-target is **`wasm32-unknown-unknown`** (toolchain target pinned in
+arch (or run podman with `--platform` under emulation). The non-host build
+targets are **`wasm32-unknown-unknown`** (toolchain target pinned in
 `rust-toolchain.toml`; the worker peer's wasm stack-size is set in
-`.cargo/config.toml`).
+`.cargo/config.toml`) and **`x86_64-pc-windows-gnu`**, which `make windows`
+compiles and lints for every native crate. Nothing in this repo runs on Windows
+yet: the Windows build is checked, not tested.
 
 **Crypto agility** is a runtime/connection property, not a build flag: a single
 binary supports Ed25519 + Ed448 identities and SHA-256 + SHA-384 content hashes,
@@ -170,7 +181,8 @@ and `docs/CLI.md`):
   identity keypairs (`entity identity …`) and run/inspect peers
   (`entity peer init|start|show|…`), including the transports, storage backend,
   hash format, served namespaces, and the `issue-binding` registry operator
-  tool. This is the binary shipped in the release image.
+  tool, and `entity shell`, every peer operation as a line of text. This is the
+  binary shipped in the release image.
 - **`wire-conformance`** (`cmd/wire-conformance`) — ECF wire-format conformance
   harness. `wire-conformance emit-canonical` reads a conformance-vector corpus
   and produces a canonical-ECF emission file, which is diffed against the Go and

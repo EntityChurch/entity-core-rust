@@ -77,7 +77,9 @@ pub use modes::ModeProbe;
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_state::{Declared, KeepOutPatternError, OwnState};
 #[cfg(not(target_arch = "wasm32"))]
-pub use reverse::start_reverse_write;
+pub use reverse::{
+    start_reverse_write, start_reverse_write_on, ReverseWriteSink, REVERSE_WRITE_QUEUE,
+};
 pub use types::{
     declared_prefix, decode_hash_record, entry_floor_key, floor_hex, folder_of, is_folder_reserved,
     lowest_declaration, value_to_u64, BundleEntry, DeclarationData, DeletedData, DirectoryData,

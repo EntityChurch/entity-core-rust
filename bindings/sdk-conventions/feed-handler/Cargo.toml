@@ -3,7 +3,7 @@
 # body without linking the feed's reader and writer.
 [package]
 name = "entity-sdk-feed-handler"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — a feed post's body bytes, served on the post's own path (app/feed:get-request), on either arm"

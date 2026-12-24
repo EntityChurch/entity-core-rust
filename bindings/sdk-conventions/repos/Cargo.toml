@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-repos"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — a repository (APP-CONVENTION-REPOS): its records, the keys they live at, attributing a commit, judging an offered head, and creating and committing to one; for the page and for B"

@@ -38,7 +38,7 @@ use notify::{
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::config::{file_skipped, matches_exclude, RootMapping, TRASH_DIR};
+use crate::config::{file_skipped, is_own_state, is_own_state_entry, matches_exclude, RootMapping};
 
 /// Why a watcher did not start (§4.5): each is written to the watcher state as `"error"`.
 #[derive(Debug, Error)]
@@ -217,7 +217,8 @@ impl Watcher {
 
         // The seed: everything the walk found, flushed on the caller's road, then reconciled.
         seed(&pending, &walk, FsEvent::Created);
-        flush_pending_async(&root, &pending, &bridge).await;
+        // The reconciliation below is the enumeration a directory that left would ask for.
+        let _ = flush_pending_async(&root, &pending, &bridge).await;
         reconcile(&root, &bridge, &walk).await;
 
         let root_for_task = root.clone();
@@ -241,7 +242,8 @@ impl Watcher {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.recv() => {
-                        flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
+                        // Stopping: what a directory that left asks for is the next start's walk.
+                        let _ = flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         break;
                     }
                     nudge = nudge_rx.recv() => match nudge {
@@ -261,7 +263,7 @@ impl Watcher {
                                 // and reconciled both ways (§6.4).
                                 if evt.need_rescan() {
                                     tracing::warn!(root = ?root_for_task.fs_root, "watcher overflow detected — rescanning root (§10.2)");
-                                    flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
+                                    let _ = flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                                     rescan(&root_for_task, &pending_for_task, &bridge_for_task).await;
                                 } else {
                                     handle_notify_event(
@@ -280,8 +282,12 @@ impl Watcher {
                         }
                     }
                     _ = tokio::time::sleep(sleep_for), if flush_timer.is_some() => {
-                        flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
+                        let DirectoryLeft(left) =
+                            flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         flush_timer = None;
+                        if left {
+                            rescan(&root_for_task, &pending_for_task, &bridge_for_task).await;
+                        }
                     }
                 }
             }
@@ -345,12 +351,14 @@ fn walk_and_watch(
     Ok(())
 }
 
-/// A name no scan indexes: a probe file's, an excluded one, and the root's trash.
+/// A name no scan indexes: a probe file's, an excluded one, and the root's own state (A14-1).
 fn skipped_entry(root: &RootMapping, dir: &Path, name: &std::ffi::OsStr) -> bool {
     let lossy = name.to_string_lossy();
     is_probe_name(&lossy)
         || matches_exclude(&lossy, &root.exclude)
-        || (dir == root.fs_root && name == TRASH_DIR)
+        || dir
+            .strip_prefix(&root.fs_root)
+            .is_ok_and(|rel| is_own_state_entry(&rel.to_string_lossy(), name))
 }
 
 /// One enumeration (§6.4): every entry this root indexes at and below `from`, read off the disk.
@@ -479,7 +487,8 @@ async fn rescan(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
     }
     let w = walk(root, &root.fs_root);
     seed(pending, &w, FsEvent::Updated);
-    flush_scoped(root, pending, bridge).await;
+    // A rescan is already the enumeration a directory that left asks for.
+    let _ = flush_scoped(root, pending, bridge).await;
     match &w.complete {
         Ok(()) => reconcile(root, bridge, &w).await,
         Err((why, _)) => {
@@ -739,7 +748,9 @@ fn handle_notify_event(
         };
         if skipped_entry(root, dir, name)
             || root.own_state.contains(&path)
-            || path.starts_with(root.fs_root.join(TRASH_DIR))
+            || path
+                .strip_prefix(&root.fs_root)
+                .is_ok_and(|rel| is_own_state(&rel.to_string_lossy()))
         {
             continue;
         }
@@ -804,12 +815,19 @@ fn coalesce(prev: Option<FsEvent>, next: FsEvent) -> Option<FsEvent> {
 /// unscoped a flush is visible before it is kept, one commit per binding on a
 /// deferred store (`PLAN-2026-11-18-a` step 1). The seed flush in
 /// [`Watcher::start_writes`] runs on its caller's road and joins that road's scope.
-async fn flush_scoped(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
-    let ((), kept) = entity_store::scope::run(flush_pending_async(root, pending, bridge)).await;
+async fn flush_scoped(root: &RootMapping, pending: &Pending, bridge: &Bridge) -> DirectoryLeft {
+    let (left, kept) = entity_store::scope::run(flush_pending_async(root, pending, bridge)).await;
     if let Err(e) = kept {
         tracing::warn!(root = ?root.fs_root, error = %e, "host-filesystem watcher: flush not kept");
     }
+    left
 }
+
+/// A14-3: a flush unbound a path with bindings beneath it — a directory left the root or moved
+/// within it. Its one event names none of its files, so the root is reconciled as an enumeration
+/// would (18.1's identity check, 18.2's hold), never by unbinding the files one at a time.
+#[must_use]
+struct DirectoryLeft(bool);
 
 /// What one flush does to the tree, decided once: the drained events, read off the disk.
 enum FlushAction {
@@ -1130,8 +1148,13 @@ pub(crate) fn disk_blob(fs_path: &Path) -> Option<Hash> {
 /// a re-ingest, so recording a bind the tree never took would make the file
 /// invisible to every later flush. It is logged and left for the next event
 /// to retry.
-async fn flush_pending_async(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
+async fn flush_pending_async(
+    root: &RootMapping,
+    pending: &Pending,
+    bridge: &Bridge,
+) -> DirectoryLeft {
     let writes = &bridge.writes;
+    let mut directory_left = false;
     let cs = bridge.content_store.as_ref();
     let pid = bridge.local_peer_id.as_str();
     let mut full = false;
@@ -1149,6 +1172,15 @@ async fn flush_pending_async(root: &RootMapping, pending: &Pending, bridge: &Bri
                     qualified,
                     fs_path,
                 } => {
+                    // A14-3: bindings beneath the path — it was a directory.
+                    if writes
+                        .pipeline
+                        .scan(&format!("{qualified}/"), None, 1)
+                        .await
+                        .is_ok_and(|page| !page.entries.is_empty())
+                    {
+                        directory_left = true;
+                    }
                     // Nothing bound, nothing to unbind (a directory that was never
                     // empty, a file the include patterns passed over).
                     if let Ok(None) = writes.pipeline.lookup(&qualified).await {
@@ -1325,6 +1357,7 @@ async fn flush_pending_async(root: &RootMapping, pending: &Pending, bridge: &Bri
             })
             .await;
     }
+    DirectoryLeft(directory_left)
 }
 
 /// What the disk says about `path` under `root`, with positive evidence only
@@ -1472,7 +1505,7 @@ mod tests {
             )])));
             let cold = Arc::new(crate::stat_cache::StatCache::new());
             let b = bridge(cs.clone(), pipeline.clone(), pid, cold);
-            flush_pending_async(&mapping, &pending, &b).await;
+            let _ = flush_pending_async(&mapping, &pending, &b).await;
             li.get(&qualified).expect("the flush bound the file")
         };
         let set_mtime = |secs: u64| {
@@ -1555,7 +1588,7 @@ mod tests {
                 FsEvent::Deleted,
             )])));
             let b = bridge(cs.clone(), pipeline.clone(), pid, stat.clone());
-            flush_pending_async(&mapping, &pending, &b).await;
+            let _ = flush_pending_async(&mapping, &pending, &b).await;
             li.get(&qualified).is_some()
         };
         assert!(

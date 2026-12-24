@@ -3,7 +3,7 @@
 # package of its own so `host/workload`'s supervisor stays core-rust's, and so a page links the reader's half.
 [package]
 name = "entity-sdk-builds-handler"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — a build's log and output files, served through the run that names them (app/builds:get-request)"

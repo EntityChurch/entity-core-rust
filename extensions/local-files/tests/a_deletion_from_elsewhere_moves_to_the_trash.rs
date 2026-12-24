@@ -19,7 +19,7 @@ use entity_store::{
 };
 
 const PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
-const TRASH: &str = ".host-filesystem-trash";
+const TRASH: &str = ".entity/host-filesystem/recovery";
 
 struct Rig {
     h: Arc<LocalFilesHandler>,
@@ -153,6 +153,30 @@ async fn hfs_18_a_remote_deletion_moves_the_file_to_the_trash() {
             .await
             .contains(&"host/filesystem/r/g".to_string()),
         "and it is reported as a conflict"
+    );
+}
+
+/// ⛔ §5.4: the directories a deletion from elsewhere emptied go with it, up to the root, while the
+/// tree holds nothing under them (go `-20-j` §2, `de5bb9ae`: left behind, the watcher binds each as
+/// an empty directory the sender never had). *Control:* a directory still holding a bound file
+/// stays, and so does the root.
+///
+/// Falsified: `remove_emptied_parents` not called → RED (`a/b` left on the disk).
+#[tokio::test]
+async fn a_remote_deletion_removes_the_directories_it_emptied() {
+    let rig = Rig::new().await;
+    std::fs::create_dir_all(rig.root.join("a/b")).unwrap();
+    std::fs::write(rig.root.join("a/b/f"), b"f").unwrap();
+    std::fs::write(rig.root.join("a/kept"), b"kept").unwrap();
+    rig.li.set(&rig.path("a/kept"), rig.entry_of(b"kept"));
+    rig.unbind_arrives("a/b/f", rig.entry_of(b"f")).await;
+    assert!(
+        !rig.root.join("a/b").exists(),
+        "⛔ §5.4: the directory the deletion emptied was left on the disk"
+    );
+    assert!(
+        rig.root.join("a/kept").exists() && rig.root.exists(),
+        "control: a directory holding a bound file stays, and the root"
     );
 }
 

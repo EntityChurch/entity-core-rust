@@ -17,13 +17,17 @@ For the authoritative, always-current flag reference, run any command with
 | Target | What it does |
 |---|---|
 | `make build` | Compile the release `entity` binary and produce the runtime image. |
-| `make test` | `cargo test --release` across the workspace, in the toolchain container. |
+| `make test` | `cargo test --release` across the workspace, in the toolchain container, then one row unoptimized on a 2 MiB stack. |
 | `make lint` | `cargo clippy --all-targets -- -D warnings` + `cargo fmt --check` (read-only static checks). |
 | `make fmt` | `cargo fmt` — autoformat (writes). |
-| `make check` | `lint` + `test` (the green gate). |
-| `make clean` | Remove the build + toolchain images. |
+| `make check` | `lint` + `test` + `godot` + `test-browser`. The full gate adds `wasm` and `windows`. |
+| `make clean` | Remove the images, this checkout's target caches and `target/`. |
 | `make clippy` | `cargo clippy --all-targets -- -D warnings`. |
 | `make wasm` | `wasm32-unknown-unknown` cross-compile check (canonical feature set). |
+| `make windows` | Clippy for `x86_64-pc-windows-gnu` over every native crate (a compile check; nothing runs on Windows). |
+| `make godot` | Clippy and tests for the Godot GDExtension, which is outside the default members. |
+| `make test-browser` | The store's browser-only tests in headless Firefox. |
+| `make features` | Clippy over `entity-peer`'s cargo-feature matrix. |
 | `make toolchain` | Build the toolchain-only image (no source) used by the above. |
 
 A fresh clone with no siblings present must pass `make build` and `make test`
@@ -41,6 +45,7 @@ The `entity` binary manages identities and runs peers. Top-level commands:
 ```
 entity identity <create|list|show> ...
 entity peer <init|start|list|show|issue-binding> ...
+entity shell [--identity <name>] [-c <line>]...
 ```
 
 ### `entity identity`
@@ -93,6 +98,15 @@ Manage and run peers. Global flags before the subcommand: `--verbose`,
   [--transport tcp://host:port]... [--ttl-ms <ms>] [--storage sqlite]
   [--hash-type ...]` — operator tool to sign and publish a peer-issued registry
   binding (`name → target_peer_id`) for serving as a coral-reef.
+
+### `entity shell`
+
+Run the shell's verbs (`ls`, `cat`, `put`, `exec`, `process`, …) as lines of
+text over a peer held in this process, with no window: each `-c <line>` in
+order, or one line per line of stdin. `connect` reaches a running peer.
+`--identity <name>` signs as a keypair from `entity identity create`, so a
+running peer's grants can name the shell; without it the shell uses a fresh
+key. Exits 1 when any line failed.
 
 Cross-impl note: the HTTP / hash-type / files flags mirror the Go reference
 peer's equivalents (`-http-addr`, `--hash-type`, `--files`, …) for interop.

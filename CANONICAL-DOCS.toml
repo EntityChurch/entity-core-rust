@@ -5,7 +5,7 @@ repo   = "entity-core-rust"
 github = "https://github.com/EntityChurch/entity-core-rust"
 intro  = """
 Entity Core Rust is a reference implementation of the Entity Core Protocol
-(v7.9) — one of three independent implementations alongside the Go (oracle) and
+(0.8.4.18) — one of three independent implementations alongside the Go (oracle) and
 Python references. It is a standalone Cargo workspace: a strict crate DAG (ECF
 encoding → hashing → entities → crypto/store/types → capability/wire/handler →
 protocol/tree/peer) with the protocol extensions (inbox, revision, identity,

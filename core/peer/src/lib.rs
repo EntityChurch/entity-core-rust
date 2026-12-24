@@ -594,6 +594,10 @@ pub struct Peer {
     /// root mappings.
     #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
     local_files_handler: Arc<entity_local_files::LocalFilesHandler>,
+    /// The reverse write's own queue, filled by the emit path beside the broadcast (HOST-FILESYSTEM
+    /// A14-2): a pull's burst outruns any task reading a 256-slot broadcast.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    reverse_write_sink: entity_local_files::ReverseWriteSink,
     /// Observe-only dispatch hooks registered via `PeerBuilder::with_dispatch_hook`.
     /// Cloned into every `PeerShared` snapshot via `shared()` so dispatch tasks
     /// can fire them at the dispatcher↔handler-body boundary.
@@ -1006,10 +1010,10 @@ impl Peer {
         // the global-event-stream + handler-filter shape is conformant
         // per §5.1's flexibility note.
         #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
-        {
-            let events = self.event_tx.subscribe();
-            entity_local_files::start_reverse_write(self.local_files_handler.clone(), events);
-        }
+        entity_local_files::start_reverse_write_on(
+            self.local_files_handler.clone(),
+            &self.reverse_write_sink,
+        );
 
         // EXTENSION-NETWORK rung 3: inject the imperative `PeerLink` seam
         // (connect-if-needed / evict / self-execute / deliver-token mint /
@@ -1967,9 +1971,16 @@ impl PeerBuilder {
         // Hooks registered after engine construction via emit_dispatcher.register_hook().
         let (event_tx, _) = broadcast::channel::<TreeChangeEvent>(256);
         let event_tx_clone = event_tx.clone();
+        #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+        let reverse_write_sink = entity_local_files::ReverseWriteSink::default();
+        #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+        let reverse_sink = reverse_write_sink.clone();
         let emit_dispatcher = Arc::new(NotifyingLocationIndex::new(
             base_location_index,
             Arc::new(move |evt| {
+                // A14-2: the reverse write's queue, in emit order, before the broadcast.
+                #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+                reverse_sink.deliver(&evt);
                 let _ = event_tx_clone.send(evt); // Phase 2: async broadcast
             }),
         ));
@@ -3917,6 +3928,8 @@ impl PeerBuilder {
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
+            #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+            reverse_write_sink,
             dispatch_hooks: self.dispatch_hooks,
             wire_hooks: self.wire_hooks,
             last_marker_collect_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),

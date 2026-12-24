@@ -9201,3 +9201,15 @@ alternative, `provenance` moving under the group too, also closes it, but it mov
 its locale*) and lets each host name them, with Windows's `SYSTEMROOT` listed as a host's own requirement; 15.6 names
 `os_refused` for *"a terminal on a host that has none"*; §8.5a's reading 2 says *"a name the disk rewrites, or holds as
 a device"*. None of these moves anything on a unix host.
+
+## `HFS-A14-2-DELETION` — HOST-FILESYSTEM Am. 14 A14-2: a missed DELETION, found by reconciliation
+
+**OPEN, interim built 2026-12-21; stated to arch as a reading (`-21-b` §3), not asked.** A14-2 rules what reconciliation
+does with *"an incoming write this peer missed"*: pending with no writer. It does not say what it does with a path this
+peer saw on its disk that the tree no longer binds, which is a missed unbind. Left alone, the next rescan binds the disk
+file again and sends it on: the rollback A14-2 exists to prevent, in the other direction.
+
+**Interim:** reconciliation runs §5.4's reverse delete for it. The file moves to recovery only when the disk holds what
+this peer saw there, and otherwise it is a conflict and the watcher binds it again, as a live delete with a changed disk
+does. A reverse delete writes no bytes and admits nothing, so the owner's authority is not applied to anything.
+(`reverse::reconcile_root`.) A missed create, with nothing on the disk, is recorded pending as a missed write is.

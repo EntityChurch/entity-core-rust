@@ -144,7 +144,7 @@ fn disk_relative(root: &RootMapping, relative: &str) -> Result<String, PathRefus
             crate::names::NameRefusal::NotNfc => PathRefusal::NotNfc,
             crate::names::NameRefusal::Collision(n) => PathRefusal::Collision(n),
         })?;
-    if on_disk.split('/').next() == Some(TRASH_DIR) {
+    if is_own_state(&on_disk) {
         return Err(PathRefusal::Escape(format!(
             "path traversal rejected: {relative}"
         )));
@@ -152,10 +152,59 @@ fn disk_relative(root: &RootMapping, relative: &str) -> Result<String, PathRefus
     Ok(on_disk)
 }
 
-/// §5.4: where a deletion that arrived from elsewhere puts the file, at the top of the root. The
-/// peer's own state: refused like a path outside the root (§8.4), never listed, watched or
-/// written by the reverse write.
-pub(crate) const TRASH_DIR: &str = ".host-filesystem-trash";
+/// A14-1: where a deletion that arrived from elsewhere is kept for recovery (§5.4), under the
+/// root's top. The peer's own state: refused like a path outside the root (§8.4), never listed,
+/// watched or written by the reverse write.
+pub(crate) const RECOVERY_DIR: &str = ".entity/host-filesystem/recovery";
+
+/// What a build before A14-1 kept its trash in, at the root's top: still refused, and moved into
+/// [`RECOVERY_DIR`] when the root is configured ([`adopt_old_trash`]).
+pub(crate) const OLD_TRASH_DIR: &str = ".host-filesystem-trash";
+
+/// ⛔ **A14-1: the reserved unit is the PAIR** — a disk-relative path in which a segment `.entity`
+/// is immediately followed by a segment `host-filesystem`, at any depth, is the root's own state
+/// (§8.4 with A13-1's consequences); so is [`OLD_TRASH_DIR`] at the top. **`.entity` alone is not**:
+/// a repository's `.entity/build.toml` is its own content and syncs. By NAME, never by whether
+/// this handler wrote the directory (A13-1's third bullet).
+pub(crate) fn is_own_state(on_disk: &str) -> bool {
+    let segments: Vec<&str> = on_disk.trim_matches('/').split('/').collect();
+    segments.first() == Some(&OLD_TRASH_DIR)
+        || segments
+            .windows(2)
+            .any(|w| w[0] == ".entity" && w[1] == "host-filesystem")
+}
+
+/// [`is_own_state`] for the entry `name` read in the directory `dir_rel` (disk-relative, `""` at
+/// the root's top): what a walk and a listing pass over.
+pub(crate) fn is_own_state_entry(dir_rel: &str, name: &std::ffi::OsStr) -> bool {
+    (dir_rel.is_empty() && name == OLD_TRASH_DIR)
+        || (name == "host-filesystem" && dir_rel.rsplit('/').next() == Some(".entity"))
+}
+
+/// A13-1's old locations are the host's to move (A14-1): what a build before A14-1 kept in
+/// [`OLD_TRASH_DIR`] moves into [`RECOVERY_DIR`], each entry under its own name, and the old
+/// directory goes once empty. A move that fails leaves the entry where it was, still refused.
+pub(crate) fn adopt_old_trash(fs_root: &Path) {
+    let old = fs_root.join(OLD_TRASH_DIR);
+    let Ok(entries) = std::fs::read_dir(&old) else {
+        return;
+    };
+    let recovery = fs_root.join(RECOVERY_DIR);
+    if let Err(e) = std::fs::create_dir_all(&recovery) {
+        tracing::warn!(root = %fs_root.display(), error = %e, "host-filesystem: the old trash was not moved (A14-1)");
+        return;
+    }
+    for e in entries.flatten() {
+        let to = recovery.join(e.file_name());
+        if to.exists() {
+            continue;
+        }
+        if let Err(err) = std::fs::rename(e.path(), &to) {
+            tracing::warn!(path = %e.path().display(), error = %err, "host-filesystem: an entry of the old trash was not moved (A14-1)");
+        }
+    }
+    let _ = std::fs::remove_dir(&old);
+}
 
 /// Why a tree path does not resolve to a filesystem path under its root.
 #[derive(Debug)]
@@ -229,7 +278,7 @@ pub(crate) fn resolve_disk_path_to_leaf(
     root: &RootMapping,
     on_disk: &str,
 ) -> Result<PathBuf, PathRefusal> {
-    if !is_safe_relative(on_disk) || on_disk.split('/').next() == Some(TRASH_DIR) {
+    if !is_safe_relative(on_disk) || is_own_state(on_disk) {
         return Err(PathRefusal::Escape(format!(
             "path traversal rejected: {on_disk}"
         )));

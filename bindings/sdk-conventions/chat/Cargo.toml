@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-chat"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — keeping a conversation current (APP-CONVENTION-CHAT): the kind, its declarations and its pass; for the page and for B"

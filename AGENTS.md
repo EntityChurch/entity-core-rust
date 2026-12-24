@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.17, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.18, replacing `entity-core-rs`. It
 **implements** the spec. Three roles from one codebase: data toolkit,
 embedded peer, standalone server. Crate DAG: `docs/ARCHITECTURE.md`; WASM and the worker stack:
 `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.

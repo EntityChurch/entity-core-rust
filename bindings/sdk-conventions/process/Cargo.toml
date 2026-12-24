@@ -4,7 +4,7 @@
 # `host/workload`'s live log). First build: `run`. Native only — it starts host processes.
 [package]
 name = "entity-sdk-process"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — host/process: a host's processes reached by a literal grant, recorded, with their output an append log"

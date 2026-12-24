@@ -444,6 +444,18 @@ impl RootDisk {
         self.state.lock().unwrap().evidence.get(bare).copied()
     }
 
+    /// Every path under `prefix` this peer saw on its disk, with the entity it saw (A14-2).
+    pub(crate) fn seen_under(&self, prefix: &str) -> Vec<(String, Hash)> {
+        self.state
+            .lock()
+            .unwrap()
+            .evidence
+            .iter()
+            .filter(|(bare, _)| bare.starts_with(prefix))
+            .map(|(bare, h)| (bare.clone(), *h))
+            .collect()
+    }
+
     // --- pending writes (§5.3, §5.6) ---
 
     pub(crate) fn pending_for(&self, bare: &str) -> Option<PendingWrite> {

@@ -260,6 +260,36 @@ impl RoleHandler {
         }
     }
 
+    /// ROLE R2 step 5a: `parent` and every link above it, `[parent, …, root]`, by `parent` — the
+    /// walk §5.5 makes at use (`minted_under` is no chain link, B C-10). `Ok(None)` when a link is
+    /// not held, does not decode, or the walk cycles or runs past the bound: a chain that does not
+    /// resolve is refused at use, so it is refused at issue. `Err` is a link this peer could not
+    /// read.
+    async fn parent_chain(
+        &self,
+        parent: CapabilityToken,
+    ) -> Result<Option<Vec<CapabilityToken>>, StoreError> {
+        const MAX_CHAIN: usize = 64;
+        let mut seen: Vec<Hash> = Vec::new();
+        let mut next = parent.parent;
+        let mut chain = vec![parent];
+        while let Some(h) = next {
+            if seen.contains(&h) || chain.len() > MAX_CHAIN {
+                return Ok(None);
+            }
+            seen.push(h);
+            let Some(entity) = self.content_store.load(&h).await? else {
+                return Ok(None);
+            };
+            let Ok(link) = CapabilityToken::from_entity(&entity) else {
+                return Ok(None);
+            };
+            next = link.parent;
+            chain.push(link);
+        }
+        Ok(Some(chain))
+    }
+
     /// [`Self::role_mint_carry`] for a cascade, read on ONE clock.
     async fn cascade_mint(
         &self,
@@ -1735,11 +1765,29 @@ impl RoleHandler {
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let delegation_expires_at = effective_expires_at(
-            parent_token.expires_at,
-            None,       // no role TTL — delegation isn't role-derived from a fresh role def
-            expires_at, // request-supplied cap (acts as caller's cap bound here)
+        // ROLE R2 step 5a: the chain the child joins — the parent and every
+        // link above it, by `parent` as §5.5's walk reads it at use.
+        let joined = match self.parent_chain(parent_token.clone()).await {
+            Ok(chain) => chain,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the chain the delegation joins",
+                ))
+            }
+        };
+        let carry = match &joined {
+            Some(chain) => entity_capability::mint_caveats(chain, now_ms),
+            None => Err(entity_capability::MintCarry::default()),
+        };
+        let delegation_expires_at = carry.unwrap_or_else(|c| c).clamp_expiry(
             now_ms,
+            effective_expires_at(
+                parent_token.expires_at,
+                None,       // no role TTL — delegation isn't role-derived from a fresh role def
+                expires_at, // request-supplied cap (acts as caller's cap bound here)
+                now_ms,
+            ),
         );
         let hypothetical = build_hypothetical_token(
             scope.clone(),
@@ -1752,6 +1800,29 @@ impl RoleHandler {
                 STATUS_FORBIDDEN,
                 "scope_exceeds_delegator_authority",
                 "delegated scope is not an attenuation of the delegator's role-derived cap",
+            ));
+        }
+        // ⛔ **ROLE R2 step 5a: the child is judged where it will stand** —
+        // what the chain walk would refuse at C's every use is refused to B at
+        // issue, before anything is written: a caveat that denies the child
+        // (or a chain that does not resolve) is `403 capability_denied`; a
+        // child the ttl clamp leaves no lifetime is `403 capability_expired`
+        // (core §6.2 rule 2).
+        if carry.is_err() {
+            return Ok(error(
+                STATUS_FORBIDDEN,
+                "capability_denied",
+                "role:delegate: a delegation caveat of the chain the delegation joins forbids \
+                 it — no_delegation, an exhausted max_delegation_depth, or a caveat this peer \
+                 cannot read (ROLE §5.6 step 5a; core §5.7)",
+            ));
+        }
+        if delegation_expires_at.is_some_and(|end| end <= now_ms) {
+            return Ok(error(
+                STATUS_FORBIDDEN,
+                "capability_expired",
+                "role:delegate: the chain's max_delegation_ttl leaves the delegation no \
+                 lifetime (ROLE §5.6 step 5a; core §6.2 rule 2)",
             ));
         }
 

@@ -2,7 +2,7 @@
 # `app/keep` `keep`/`drop`, and read by every kind as the population it keeps (browser-rust B-408).
 [package]
 name = "entity-sdk-keep"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — the one keep declaration (app/keep/declaration) and the app/keep handler that writes it"

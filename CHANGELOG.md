@@ -13,21 +13,31 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+## [0.12.0] — 2026-12-21
+
+This section is the change from `0.11.0` to `0.12.0`. The protocol text this release implements is
+`ENTITY-CORE-PROTOCOL` 0.8.4.18 (`specs/ENTITY-CORE-PROTOCOL.md`, sha256
+`968d25c567ac1678facc657031c5e717407d0a5534a27803a2c4d727b3c96cb2`). Whether a `0.11.0` peer and a `0.12.0` peer
+interoperate has not been measured; treat them as not interoperating, and upgrade every peer you connect together.
+
+**Revision:** this release's default build implements `EXTENSION-REVISION` 3.21. The per-file merge that `EXTENSION-REVISION` 4.0 makes the only one is built with the `perfile` feature of `entity-revision` (`make build FEATURES=perfile` for the `entity` binary); it becomes the default in a later release. Entries below marked *per-file* apply only to that build.
+
 The round below implements core `-F`, `-G`, `-H`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
 reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
 content-store allowance is `true`, and `install` admits what it allows*, which have since folded as
 `ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41, and core
 `-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14, and core `-P`
-(*a grant grants what each of its entries grants*, below), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.16.
-This tree is pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.17, whose changes since 0.8.4.16 are wording (how a key pair names
-its key type, and whose view the peer-namespacing example shows); 0.8.4.15 removed core `-I` (*a dispatch marked
+(*a grant grants what each of its entries grants*, below), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.16,
+and core `-N` (*a mint at a caller's request passes on no more than the capability could*), which has since folded as
+`ENTITY-CORE-PROTOCOL` 0.8.4.18. This tree is pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.18; 0.8.4.17's changes are
+wording (how a key pair names its key type, and whose view the peer-namespacing example shows); 0.8.4.15 removed core `-I` (*a dispatch marked
 `open_connection_only`*) from the protocol and from `EXTENSION-NETWORK` (1.26); the mode itself is kept, as the `SDK-OPERATIONS` draft *an open-only
 `execute` begins no session for anything it causes* (§4.1.4, §12.6), below. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
 Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-M` DRAFT 1 and Amendment 1 (*what a reader verifies with travels to
-it, and two results are named*), core `-N` DRAFT 1 (*a mint at a caller's request passes on no more than the capability
-could*), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
+it, and two results are named*), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
 rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes*, the
-`EXTENSION-CONTINUATION` draft *a resume is judged before it consumes*, and `EXTENSION-CONTENT` v3.9 (*the blob carries
+`EXTENSION-CONTINUATION` draft *a resume is judged before it consumes*, R2 of the `EXTENSION-ROLE` draft *ROLE
+mints only under a caller's capability* (*`delegate` refuses at issue what C could never use*), and `EXTENSION-CONTENT` v3.9 (*the blob carries
 its chunk sizes*; *one chunker for all content*; *a trie key is routed by its own bytes*; *a chunk size is the sender's
 claim*).
 
@@ -115,8 +125,10 @@ rescan unbinds what is gone**, only a path whose entity this peer saw on its own
 disk still matches; one that would unbind every file, or more than `max_unbind_fraction` (default 0.5) of them,
 holds instead (`"held"`, `held_unbinds`, `hold`) until the owner writes `confirm_hold` equal to `hold`. A rescan can
 be asked for with `LocalFilesHandler::rescan_root`. **A deletion that arrives from elsewhere never unlinks**: the file
-moves to the root's trash (`.host-filesystem-trash`, never served, listed or watched; `with_trash_retention`, default
-30 days) only when the disk holds what the tree deleted, and otherwise stays as a recorded conflict and is bound
+is kept for recovery in `.entity/host-filesystem/recovery/` (`with_trash_retention`, default 30 days; a path in which a
+segment `.entity` is followed by a segment `host-filesystem`, at any depth, is the root's own state and is never served,
+listed, watched or written, while the rest of a `.entity/` directory syncs as any file does; a trash an earlier build kept
+at `.host-filesystem-trash` is moved there when the root is configured) only when the disk holds what the tree deleted, and otherwise stays as a recorded conflict and is bound
 again. **A reverse write that cannot land is pending**: one waiting for its bytes runs when they arrive, that is
 when the last of its blob and chunks has entered the peer's content store and is bound at `system/content/{hex}` where
 the write's writer may read it (a hash that is held but not readable by the writer does not count). It also runs at
@@ -1164,9 +1176,9 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 - **`process`: the `host/process` shell verb, so a terminal is reachable by a line of text** (`GUIDE-SHELL-FRAMING`
   §4.2, Tier E). `process spawn <prefix/> <program> [args…]`, `input <path> [-n] <text…>`, `resize`, `signal`
   (`interrupt`, `terminate`, `hangup`, `kill`), and the reads `show` and `output`. Every sub-op names the process by
-  path, so the host is the path's peer and `cd`, relative paths and `@alias` work as for any verb. `entity-shell`
-  gains `PeerData::process_*` (each defaulting to *not supported*) and the result types `ProcessStarted` and
-  `ProcessOutput`; `entity-shell-port`'s `ShellBinding` implements them once over `entity_sdk_process::client`, so
+  path, so the host is the path's peer and `cd`, relative paths and `@alias` work as for any verb. The verb calls
+  `entity_sdk_process::client` directly, over the `DispatchHandle` that `entity-shell`'s new
+  `PeerSession::dispatch_handle` supplies (`entity-shell-port`'s `ShellBinding` supplies it from the host's port), so
   Godot, a page and a command line over a `DirectPeer` run one code. The client gains what a one-shot caller needs:
   `spawn_terminal_at` (a start under a named prefix, with arguments, per process Am. 7 §18.2), `send_input_once`
   (learns its `seq` as 15.4 says), `host_of`, `output_log`, `fresh_key` and `IDLE_HANGUP_MS`.
@@ -1610,6 +1622,37 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+- **`entity-local-files`: a tree change the reverse write never received is found from state, and is written for
+  nobody** (`EXTENSION-HOST-FILESYSTEM` Amendment 14, A14-2). The reverse write read the peer's tree-change broadcast
+  (256 changes) and skipped past a lag silently, so a pull of a few hundred files wrote only some of them, and a later
+  rescan that re-read the disk could index a missed file's old bytes over the new binding and send the old version on.
+  It now has its own queue (`REVERSE_WRITE_QUEUE`, 16,384 changes), which the peer fills where each tree change is
+  emitted (`ReverseWriteSink`, `start_reverse_write_on`), so a pull's burst no longer outruns a task reading the
+  broadcast. A change lost on the way, from a full queue or a lagging broadcast where `start_reverse_write` still reads
+  one, is detected; once the queue drains, each writable root is compared with what this peer last saw on its disk. A path the tree changed while the disk still holds what was last seen there is recorded pending with no
+  writer, so no rescan indexes the old file over it, and it lands when the path is written again. A path where both
+  changed is a conflict. A path seen and no longer bound runs the reverse delete. The owner's authority is never used
+  to write a found change. A change lost across a restart is not yet found this way: what this peer saw on its disk
+  is kept in memory only.
+- **`entity-local-files`: a directory renamed out of a root, or within it, reconciles the root** (`EXTENSION-HOST-FILESYSTEM`
+  Amendment 14, A14-3). Its one event names none of its files, and the watcher unbound only the directory's own path,
+  where nothing was bound, so every file under it stayed bound. A deletion event for a path with bindings beneath it
+  now rescans the root, under the identity check and the `max_unbind_fraction` hold.
+- **`entity-local-files`: a reverse write whose bytes all arrive while it is being judged still runs** (§5.3). The
+  admission refused because the blob was not yet bound; by the time the pending write registered what it waited for,
+  everything had arrived, so it waited for nothing and no arrival was left to run it. It stayed pending until its path
+  was written again (about one file in fifty in a run of edit rounds). It now runs again at once when nothing is missing
+  and the blob is admitted.
+- **`entity-local-files`: a deletion that arrives from elsewhere removes the directories it emptied** (§5.4), up to the
+  root, each only while it is empty on the disk and the tree holds nothing at or under it. Left behind, the watcher bound
+  each as an empty directory the sender never had, and sent it back.
+- **`entity-role`: `delegate` refuses at issue a delegation its chain forbids** (the `EXTENSION-ROLE` draft's R2, step
+  5a). It issued the child under the delegator's role capability without reading that capability's delegation
+  caveats, so a delegator whose role capability carried `max_delegation_depth: 0` was answered `200` for a child that
+  is refused at every use. The child is now judged where it will stand: a caveat that denies it is `403
+  capability_denied`, its `expires_at` is clamped to the chain's least `max_delegation_ttl`, and a child that clamp
+  leaves no lifetime is `403 capability_expired`. Nothing is written in either case.
 
 - **`entity-revision` (per-file): a peer's own resolution tries its configuration in §5.1's order until an entry
   decides** (`EXTENSION-REVISION` 4.1 §5.1, *Which configuration*). A per-type entry whose handler answered none, or was

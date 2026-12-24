@@ -709,3 +709,36 @@ queued with it. **To row it, force both ready at one poll:** on the single-threa
 ⚠ **A failure in a crate your diff does not touch is still not "pre-existing" until bisected.** Here the parent arm
 went 0 of 120 and HEAD 3 of 141 with identical watcher code. The parent was the lucky arm, and only a probe on each
 unbind road named the cause.
+
+## ⚠ A subscriber TASK reading a broadcast cannot keep up with a synchronous burst, however deep its own queue (2026-12-21, G-20j-3)
+
+**Symptom:** a consumer of tree changes misses a large share of a big operation (a pull of 300 files wrote 81), and
+nothing logs it, or a `Lagged` you now flag fires on every large pull even after you gave the consumer a deep queue.
+
+**What happened** (`local-files` `reverse.rs`). The reverse write read the peer's 256-slot `broadcast` of tree changes
+and `continue`d past `RecvError::Lagged`. The first fix, a task that forwarded the broadcast into a 16,384 `mpsc`,
+**did not hold**: a pull binds every path in one synchronous burst on the writer's task, so the broadcast's 256 slots
+are overwritten before any other task is polled. The depth that matters is at the SEND, not at the reader.
+
+**Rule.** A consumer that must not lose a change takes it where it is emitted: a non-blocking `try_send` into its own
+bounded queue, called by the emit path beside the broadcast (`ReverseWriteSink::deliver` in `core/peer`'s
+`NotifyingLocationIndex` callback). A full queue is a detected drop, never a silent one, and the consumer then recovers
+from state (HOST-FILESYSTEM A14-2), because no queue survives a restart. **Grep:** `RecvError::Lagged(_) => continue`.
+**Row:** `hfs_26_a_lost_tree_change_is_pending_for_nobody_and_never_rolled_back` forces the drop through an 8-slot
+broadcast, and only go's bulk harness against the image measures the burst
+(`BULK=1 PAIRS=rust:rust ./scripts/test-disk-sync.sh` in go's tree).
+
+## ⚠ *Refuse, then register what is missing, then wait* loses the wakeup when everything arrives in between (2026-12-21)
+
+**Symptom:** a pending operation that waits on arrivals stays pending forever about once in fifty, though everything
+it needs is held, and runs only when something unrelated touches it again.
+
+**What happened** (`reverse.rs` `await_bytes`). The admission refused because a blob was not yet bound. The ingest
+finished before the pending write registered what it waited for, so `awaited_by_write` found **nothing missing**, the
+write registered no waits, and the arrivals it needed had already fired and been consumed with nothing waiting on them.
+
+**Rule.** After registering, check again. If nothing is missing, that does not mean *wait*: it means *run now*. Run the
+operation once more, bounded to one re-run so a write refused for another reason cannot loop. **Row:** an index that
+binds the awaited leaf as the refusing check reads it, announcing nothing
+(`a_write_whose_bytes_arrive_while_it_is_judged_runs.rs`). That forces the window deterministically, where a timing row
+would pass forty-nine times in fifty.

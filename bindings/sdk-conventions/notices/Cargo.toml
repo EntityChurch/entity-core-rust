@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-notices"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — a person's notifications as records in their tree: raise one, see, dismiss and delete them; for any front end and for B"

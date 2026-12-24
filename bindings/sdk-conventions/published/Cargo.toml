@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-published"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — reading another peer's published tree: the two-hop fetch, the signed root, the layout; for the page and for B"

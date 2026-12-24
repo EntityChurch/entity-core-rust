@@ -299,11 +299,12 @@ impl LocalFilesHandler {
         if persisted.is_ok() {
             // ⛔ §2.5: writing a root's configuration records the root's identity — anew, which
             // is also what ends a halt for a changed one (§6.4).
+            let mapping = RootMapping::from_config(name.into(), &cfg, &self.own_state)?;
             let disk = self.disk_of(name);
-            disk.record_identity(
-                &RootMapping::from_config(name.into(), &cfg, &self.own_state)?.fs_root,
-            )
-            .await;
+            disk.record_identity(&mapping.fs_root).await;
+            if !mapping.read_only {
+                crate::config::adopt_old_trash(&mapping.fs_root);
+            }
         }
         if persisted.is_err() {
             // The tree does not hold this config: the roots go back to what

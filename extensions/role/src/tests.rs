@@ -1481,6 +1481,93 @@ async fn delegate_issues_subset_cap_rooted_at_local_peer() {
     );
 }
 
+/// ⛔ **`CAVEAT-MINT-11`** (ROLE R2; arch `-21-c` A-21c-2/-3): the delegator's role capability
+/// was minted from a leaf carrying `{max_delegation_depth: 1}`, so it carries
+/// `max_delegation_depth: 0`; its holder's `delegate` of that role is **`403
+/// capability_denied`**, and nothing is written at the delegate's role-derived path.
+/// *Control:* the assignment presenting a leaf with no caveats → `delegate` `200`.
+#[tokio::test]
+async fn caveat_mint_11_a_role_capability_at_depth_0_delegates_nothing() {
+    let run = |caveated: bool| async move {
+        let (handler, cs, li, pid, identity_hash) = fixture();
+        put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+        let local_seg = peer_segment_from_hash(&identity_hash);
+        let assignment = format!(
+            "/{}/{}",
+            pid,
+            path_role_assignment("g", &local_seg, "member")
+        );
+        let leaf = caveated_cap(
+            identity_hash,
+            caveated.then(|| caveats(None, Some(1), None)),
+        );
+        let r = handler
+            .handle(&build_ctx(
+                "assign",
+                &assignment,
+                assign_params("member"),
+                Some(leaf),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status,
+            STATUS_OK,
+            "fixture: assigned {:?}",
+            status_and_code(&r)
+        );
+        let (_, role_cap) = linked_cap(&cs, &li, &pid, "g", &local_seg, "member")
+            .await
+            .unwrap();
+        assert_eq!(
+            role_cap
+                .delegation_caveats
+                .and_then(|c| c.max_delegation_depth),
+            caveated.then_some(0),
+            "fixture: the role capability stands one hop below the leaf"
+        );
+        let (carol, carol_seg) = make_assignee(&cs, 0xC1);
+        let scope = vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec!["shared/g/*".into()]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }];
+        let r = handler
+            .handle(&build_ctx(
+                "delegate",
+                "ignored",
+                delegate_params(carol, "g", "member", &scope, None),
+                Some(wildcard_cap(identity_hash)),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+        let written = count_caps(
+            &li,
+            &cs,
+            &format!("/{}/{}", pid, prefix_role_derived_peer("g", &carol_seg)),
+        );
+        (status_and_code(&r), written)
+    };
+    assert_eq!(
+        run(true).await,
+        ((STATUS_FORBIDDEN, Some("capability_denied".into())), 0),
+        "⛔ CAVEAT-MINT-11: a role capability carrying depth 0 delegated"
+    );
+    assert_eq!(
+        run(false).await,
+        ((STATUS_OK, None), 1),
+        "control: a role capability with no caveats delegates"
+    );
+}
+
 #[tokio::test]
 async fn delegate_locality_invariant_rejects_remote_caller() {
     let (handler, cs, li, pid, identity_hash) = fixture();

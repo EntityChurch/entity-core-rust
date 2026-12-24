@@ -1,6 +1,6 @@
 [package]
 name = "entity-sdk-port"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "entity-core app SDK — what a package needs from the peer it runs on: the port, the spawner, the byte source; the page and B each implement it once"
