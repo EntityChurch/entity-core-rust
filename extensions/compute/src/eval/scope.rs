@@ -56,7 +56,15 @@ use super::EvalContext;
 /// for same-evaluation resolvability (§1572). For cross-peer transfer (N7) the
 /// scope subtree would arrive via the envelope `included` map; same-peer is
 /// the path provided today.
-pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<Hash> {
+///
+/// ⛔ **Also returns the environment IN FLIGHT** (§4.8, road-and-memo DRAFT 1
+/// R1 *the road is kept*): what `load_scope` restores for a closure over it
+/// within this evaluation. An entity-kind binding is the value that was bound
+/// — a closure with its road and its own environment, data as data; a
+/// value-kind binding is its stored encoding decoded, which carries no road
+/// and is what it always restored as. Two captures with one hash are one
+/// stored entity and two environments in flight.
+pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<(Hash, Scope)> {
     if scope.bindings.is_empty() {
         return None;
     }
@@ -83,12 +91,28 @@ pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<
     let data_bytes = entity_ecf::to_ecf(&data);
     let entity = Entity::new(TYPE_SCOPE, data_bytes).expect("scope entity");
     let hash = entity.content_hash;
+    let mut in_flight = Scope::new();
+    if let Some(Value::Map(stored)) = decode_data(&entity)
+        .as_ref()
+        .and_then(|d| d.get("bindings"))
+    {
+        for (k, binding) in stored {
+            let Value::Text(name) = k else { continue };
+            let value = match binding.get("kind").and_then(|v| v.as_text()) {
+                Some("value") => binding.get("value").cloned().map(ComputeValue::Primitive),
+                _ => scope.bindings.get(name).cloned(),
+            };
+            if let Some(value) = value {
+                in_flight.set(name.clone(), value);
+            }
+        }
+    }
     ctx.encountered.insert(hash, entity.clone());
     // N4 holds for this scope within this evaluation (`load_scope`), as the
     // kind of frame that captured it allows (§4.2).
     ctx.record_created_scope(hash);
     let _ = ctx.content_store.put(entity);
-    Some(hash)
+    Some((hash, in_flight))
 }
 
 /// Encode a single value as a kind-tagged map (v3.19b §2.3 N1 + v3.19c A.4).
@@ -157,13 +181,20 @@ fn kind_value_binding(value: Value) -> Value {
 /// with `Err(ComputeError::ScopeUnreachable(_))`. Callers propagate the error
 /// as a value at status 200 (F10).
 ///
-/// ⛔ **N4 holds only for a scope THIS evaluation captured**
+/// ⛔ **An environment this evaluation captured IN FLIGHT is restored as it
+/// was bound, roads included, and never decoded again from the stored scope**
+/// (§4.8, road-and-memo DRAFT 1 R1 *the road is kept*): a closure bound in it
+/// keeps the road it had, so a closure read from the tree and captured stays
+/// data however it is reloaded (row CX-14). Its bindings ride the closure in
+/// any frame (N4).
+///
+/// ⛔ **Otherwise N4 holds only for a scope THIS evaluation captured**
 /// (`EvalContext::created_scopes`; core `-L`, A-67 DRAFT 3 §12.3 and
 /// Amendment 2 §14.1) — **and in a frame without authority only for one such
-/// a frame captured, or the environment of a closure in the authorized set**
-/// (COMPUTE 3.41 §4.2, §4.8; [`EvalContext::scope_created_for`]). Such a closure is an entity the peer computed from
-/// values this evaluation admitted, so its environment and its bindings
-/// resolve content-store-direct (N6). **Any other environment was reached by
+/// a frame captured** (COMPUTE 3.41 §4.2, §4.8;
+/// [`EvalContext::scope_created`]). Such an environment's bindings resolve
+/// content-store-direct (N6). A closure restored from a stored environment
+/// takes the road of the closure whose environment it is. **Any other environment was reached by
 /// a hash the request names** (a pre-computed closure as an argument, SA-1),
 /// and it and each of its `kind:"entity"` bindings is admitted by *supplied*
 /// or *readable* only ([`admit_scope_entity`]) — that the store holds it
@@ -178,12 +209,15 @@ pub(crate) fn load_scope(
     closure: &ClosureValue,
     ctx: &mut EvalContext<'_>,
 ) -> Result<Scope, ComputeError> {
+    if let Some(env) = &closure.flight.env {
+        return Ok(Scope::clone(env));
+    }
     let hash = match &closure.env {
         Some(h) => h,
         None => return Ok(Scope::new()),
     };
 
-    let created = ctx.scope_created_for(&closure.to_entity().content_hash, hash);
+    let created = ctx.scope_created(hash);
     let reached = if created {
         resolve_scope_entity(hash, ctx)
     } else {
@@ -210,7 +244,7 @@ pub(crate) fn load_scope(
     if let Some(Value::Map(entries)) = data.get("bindings") {
         for (k, binding) in entries {
             if let Value::Text(name) = k {
-                let value = decode_scope_binding(binding, created, ctx)?;
+                let value = decode_scope_binding(binding, created, closure.has_road(), ctx)?;
                 scope.set(name.clone(), value);
             }
         }
@@ -262,10 +296,12 @@ fn admit_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
 
 /// Decode a single kind-tagged binding. **Eager:** an unresolvable entity
 /// hash (or any malformed shape) returns `Err(ScopeUnreachable)`, aborting
-/// the entire `load_scope` per the v3.19b close-out empirical pin.
+/// the entire `load_scope` per the v3.19b close-out empirical pin. A closure
+/// binding takes `road`, the road of the closure whose environment this is.
 fn decode_scope_binding(
     binding: &Value,
     created: bool,
+    road: bool,
     ctx: &mut EvalContext<'_>,
 ) -> Result<ComputeValue, ComputeError> {
     let kind = binding
@@ -310,7 +346,8 @@ fn decode_scope_binding(
             // Closure entity → reconstruct the in-memory variant so existing
             // closure-apply consumers see Closure, not Entity.
             if resolved.entity_type == TYPE_CLOSURE {
-                if let Some(closure) = parse_closure_entity(&resolved) {
+                if let Some(mut closure) = parse_closure_entity(&resolved) {
+                    closure.flight.road = road;
                     return Ok(ComputeValue::Closure(closure));
                 }
             }
@@ -335,13 +372,14 @@ fn decode_scope_binding(
 // Misc
 // ---------------------------------------------------------------------------
 
-/// Parse a `compute/closure` entity back into a `ClosureValue`.
-pub(super) fn parse_closure_entity(entity: &Entity) -> Option<ClosureValue> {
+/// Parse a `compute/closure` entity back into a `ClosureValue` — with no
+/// road, as data (§4.8 rule 3): a road is given only where one is earned.
+pub(crate) fn parse_closure_entity(entity: &Entity) -> Option<ClosureValue> {
     let data = decode_data(entity)?;
     let params = data_str_array(&data, "params")?;
     let body = data_hash(&data, "body")?;
     let env = data_hash(&data, "env");
-    Some(ClosureValue { params, body, env })
+    Some(ClosureValue::new(params, body, env))
 }
 
 // (Withdrawn with the v3.19c α revision.) The `try_unwrap_kind_tagged`

@@ -28,6 +28,9 @@ pub use response_budget::{
     HASH_LIST_ENTRY_COST,
 };
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
+/// Core `-N` rule 4's `chain_of(presented)` — see [`mint_chain::mint_chain_of`].
+pub mod mint_chain;
+pub use mint_chain::{mint_caveat_refusal, mint_caveats_for, mint_chain_of};
 pub mod revoke_marker;
 pub use revoke_marker::{load_earliest_chain_expiry, write_revocation_marker_async};
 pub mod issuance_record;
@@ -192,6 +195,27 @@ pub struct ExecuteOptions {
     /// the wire**: an inbound EXECUTE starts a context without it, so the
     /// sessions a remote peer opens to serve the request are its own.
     pub open_connection_only: bool,
+    /// ⛔ **Where to reach this dispatch's REMOTE target when no session with
+    /// it is open, for this one dispatch** (core `PROPOSAL-POST-0.8.4-D`
+    /// Amendment 4 §9.3, the `dispatch-outbound` contract). Input, never state:
+    /// the dispatcher, and anything it calls, **writes nothing from it** — no
+    /// transport profile, peer record or status — so no later dispatch finds
+    /// it. A session already open with the target, in either direction,
+    /// carries the dispatch first; under [`Self::open_connection_only`] it is
+    /// never dialed; a local target ignores it; no sub-dispatch inherits it.
+    pub dial_address: Option<DialAddress>,
+}
+
+/// One address for a remote peer, in the fields `ENTITY-CORE-PROTOCOL`
+/// §3.13's `system/transport` names: `protocol` as its `protocol`, `address`
+/// as one entry of its `addresses`, `channel` as its `channel` (absent = the
+/// floor, `ecs`; a present `""` names no binding and is not dialed, §4.0a).
+/// See [`ExecuteOptions::dial_address`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialAddress {
+    pub protocol: String,
+    pub address: String,
+    pub channel: Option<String>,
 }
 
 /// Delivery specification (target URI + operation for forwarding results).
@@ -621,16 +645,25 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 pub struct HandlerContext {
     /// The handler's own capability grant.
     pub handler_grant: Option<CapabilityToken>,
-    /// The caller's verified capability token.
+    /// The capability this dispatch RUNS UNDER: the caller's verified
+    /// capability at the inbound wire seam; at an in-process sub-dispatch, the
+    /// sub-dispatch's authority — the capability the dispatching handler armed
+    /// it with, else that handler's own grant (§5.2 state (b)); at a peer-root
+    /// dispatch, what its starter declared.
     ///
-    /// ⚠ **This field is ATTRIBUTION on every dispatch but the inbound wire
-    /// one, and §6.8 row 1 does not read it** — use [`Self::principal_capability`].
-    /// `make_execute_fn` propagates this value *unchanged* down a whole
-    /// sub-dispatch chain so history transitions record the original external
-    /// caller; measured in this tree as an inbox deliver token
-    /// (`handlers:[system/inbox]`, `operations:[receive]`) arriving at
-    /// `system/tree:put` four hops after the delivery that minted it. §6.8:
-    /// *"the principal's capability … never a propagated one."*
+    /// ⛔ **Never the propagated chain initiator's** (`-C` Amendment 6 row
+    /// 64). It was: `make_execute_fn` passed this value *unchanged* down a
+    /// whole sub-dispatch chain (measured as an inbox deliver token arriving at
+    /// `system/tree:put` four hops after the delivery that minted it), and
+    /// every reader that took it as authority — compute's `eval`/`install`/
+    /// `apply`, content's substitute consult, the registry's pin gate — acted
+    /// with the caller's authority on paths the deputy's grant does not cover.
+    /// The builder sets it now, so no reader can get the propagated value.
+    ///
+    /// ⚠ **§6.8 row 1 still reads [`Self::principal_capability`]**, which is
+    /// `None` at an unarmed sub-dispatch (row 2, the handler's own grant); and
+    /// attribution (history's `caller_capability`) is
+    /// [`Self::capability_hash`].
     pub caller_capability: Option<CapabilityToken>,
     /// §6.8 **row 1's principal** — the authority an access *exercises* when it
     /// serves a principal's request (0.8.3.1).

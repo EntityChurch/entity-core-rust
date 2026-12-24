@@ -3042,9 +3042,12 @@ async fn f2_configure_is_authorized_on_the_entry_it_writes() {
 /// handler's sub-dispatch (`DispatchCeiling::Handler`) carries.
 ///
 /// Rows: a dispatch with no principal that is not the peer's own act is `403
-/// capability_denied` at both, and writes nothing. `revoke` reads no own-act
-/// state at all, so it denies a null even then. **Control:** `configure` as
-/// the peer's own act (`peer_root`) writes its entry.
+/// capability_denied` at both, and writes nothing. ⛔ **Re-taken under `-C`
+/// Amendment 6 row 63** (2026-12-09): the peer's own act is *"not a null
+/// capability, and passes this check"* at `revoke` as at `configure` — this
+/// row asserted `revoke` refused it (F13's reading), and now asserts the
+/// marker is written. **Controls:** both operations as the peer's own act
+/// (`peer_root`) write.
 #[tokio::test]
 async fn f13_a_null_capability_is_no_authority_at_revoke_or_configure() {
     let (handler, kp, _identity_hash, pid, _store) = make_handler();
@@ -3069,21 +3072,34 @@ async fn f13_a_null_capability_is_no_authority_at_revoke_or_configure() {
     };
     let target = Hash::compute("system/capability/token", b"F335");
     let marker = format!("/{pid}/system/capability/revocations/{}", hex_of(&target));
-    for own_act in [false, true] {
-        let res = handler
-            .handle(&no_principal("revoke", revocation_params(target), own_act))
-            .await
-            .unwrap();
-        assert_eq!(
-            (res.status, result_code(&res).as_str()),
-            (403, "capability_denied"),
-            "F13: `revoke` with a null capability is denied (own-act state {own_act})"
-        );
-        assert!(
-            handler.location_index.get(&marker).is_none(),
-            "and no marker is written"
-        );
-    }
+    let res = handler
+        .handle(&no_principal("revoke", revocation_params(target), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "F13: `revoke` with a null capability, not the peer's own act, is denied"
+    );
+    assert!(
+        handler.location_index.get(&marker).is_none(),
+        "and no marker is written"
+    );
+    let res = handler
+        .handle(&no_principal("revoke", revocation_params(target), true))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status,
+        STATUS_OK,
+        "-C Am. 6 row 63: the peer's own `revoke` is not a null capability and passes \
+         the path check: {:?}",
+        result_code(&res)
+    );
+    assert!(
+        handler.location_index.get(&marker).is_some(),
+        "and its marker is written"
+    );
 
     let x = "00".to_string() + &"ef".repeat(32);
     let at = format!("/{pid}/system/capability/policy/{x}");
@@ -4461,4 +4477,179 @@ async fn step4_a_configure_whose_entry_does_not_bind_is_a_storage_error() {
     assert!(medium
         .get(&format!("/{pid}/system/capability/policy/{peer_hex}"))
         .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Core `-N` rule 4: a mint at a caller's request is judged as a delegation
+// from the presented leaf (post-0.8.4 `-N` DRAFT 1; go's CAVEAT-MINT rows).
+// ---------------------------------------------------------------------------
+
+fn caveats(
+    no_delegation: Option<bool>,
+    depth: Option<u64>,
+    ttl: Option<u64>,
+) -> Option<entity_capability::DelegationCaveats> {
+    Some(entity_capability::DelegationCaveats {
+        no_delegation,
+        max_delegation_depth: depth,
+        max_delegation_ttl: ttl,
+        unknown_keys: Vec::new(),
+    })
+}
+
+fn n_ask(pid: &str) -> Vec<GrantEntry> {
+    vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/foo", pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }]
+}
+
+/// CAVEAT-MINT-1, -3, -4 in process: `no_delegation` on the presented leaf
+/// refuses `403 capability_denied` and mints nothing; `max_delegation_depth:
+/// 2` mints a token carrying `1`; `max_delegation_ttl` clamps the lifetime to
+/// exactly `created_at + ttl` and is not carried. CONTROL: no caveats — the
+/// token carries none.
+#[tokio::test]
+async fn n_rule4_request_is_judged_as_a_delegation_from_the_leaf() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let run = |cav| {
+        let mut caller = caller_cap_tree_get_all(&pid, identity_hash);
+        caller.delegation_caveats = cav;
+        let ctx = make_ctx(
+            "request",
+            request_params_ttl(&n_ask(&pid), 3_600_000),
+            Some(caller),
+            caller_author_hash(),
+            None,
+        );
+        let handler = &handler;
+        async move { handler.handle(&ctx).await.unwrap() }
+    };
+
+    let res = run(caveats(Some(true), None, None)).await;
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "CAVEAT-MINT-1: a leaf carrying no_delegation mints nothing"
+    );
+    assert!(res.included.is_empty(), "and no token leaves");
+
+    let res = run(caveats(None, Some(2), None)).await;
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(
+        minted_token(&res)
+            .delegation_caveats
+            .and_then(|c| c.max_delegation_depth),
+        Some(1),
+        "CAVEAT-MINT-3: D − (j + 1) = 2 − 1"
+    );
+
+    let res = run(caveats(None, None, Some(60_000))).await;
+    assert_eq!(
+        res.status, STATUS_OK,
+        "CAVEAT-MINT-4: clamped, never refused"
+    );
+    let t = minted_token(&res);
+    assert_eq!(t.expires_at, Some(t.created_at + 60_000));
+    assert_eq!(
+        t.delegation_caveats, None,
+        "the ttl is a clamp, not a carry"
+    );
+
+    let res = run(None).await;
+    assert_eq!(res.status, STATUS_OK);
+    let t = minted_token(&res);
+    assert_eq!(
+        t.delegation_caveats, None,
+        "CONTROL: nothing in force, nothing carried"
+    );
+    assert_eq!(t.expires_at, Some(t.created_at + 3_600_000));
+}
+
+/// CAVEAT-MINT-5 in process, through `mint_chain_of`'s walk of `included`: an
+/// ancestor ONE hop above the leaf at `max_delegation_depth: 2` gives `0`; at
+/// `1` the presented chain is admitted (the leaf is one hop down) and the mint
+/// is refused.
+#[tokio::test]
+async fn n_rule4_request_reads_an_ancestors_depth_through_the_chain() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let run = |ancestor_depth| {
+        let mut ancestor = caller_cap_tree_get_all(&pid, identity_hash);
+        ancestor.delegation_caveats = caveats(None, Some(ancestor_depth), None);
+        let ancestor_entity = ancestor.to_entity().unwrap();
+        let mut leaf = caller_cap_tree_get_all(&pid, identity_hash);
+        leaf.parent = Some(ancestor_entity.content_hash);
+        let mut ctx = make_ctx(
+            "request",
+            request_params(&n_ask(&pid)),
+            Some(leaf),
+            caller_author_hash(),
+            None,
+        );
+        ctx.included
+            .insert(ancestor_entity.content_hash, ancestor_entity);
+        let handler = &handler;
+        async move { handler.handle(&ctx).await.unwrap() }
+    };
+    let res = run(2).await;
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(
+        minted_token(&res)
+            .delegation_caveats
+            .and_then(|c| c.max_delegation_depth),
+        Some(0),
+        "CAVEAT-MINT-5: 2 − (1 + 1)"
+    );
+    let res = run(1).await;
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "CAVEAT-MINT-5's control: the minted authority would stand where the \
+         ancestor's grandchild stands"
+    );
+}
+
+/// CAVEAT-MINT-2 and -6's control in process: `configure` under a leaf
+/// carrying `no_delegation` is `403 capability_denied` and writes nothing —
+/// after the path check, before rule 1 — and the withdrawal form (`grants:
+/// []`) passes nothing on, so it is written.
+#[tokio::test]
+async fn n_rule4_configure_refuses_under_no_delegation_and_admits_the_withdrawal() {
+    let (handler, kp, identity_hash, pid, _store) = make_handler();
+    let x = "00".to_string() + &"cd".repeat(32);
+    let at = format!("/{pid}/system/capability/policy/{x}");
+    let mut caller = plus_configure(caller_cap_tree_get_all(&pid, identity_hash), &pid);
+    caller.delegation_caveats = caveats(Some(true), None, None);
+    let cfg = |grants: Vec<GrantEntry>| {
+        as_configurer(
+            make_ctx(
+                "configure",
+                policy_entry_params(&x, &grants),
+                Some(caller.clone()),
+                caller_author_hash(),
+                None,
+            ),
+            &pid,
+            &kp,
+        )
+    };
+    let res = handler.handle(&cfg(n_ask(&pid))).await.unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "CAVEAT-MINT-2: an entry is a mint every handshake repeats"
+    );
+    assert!(handler.location_index.get(&at).is_none(), "nothing written");
+
+    let res = handler.handle(&cfg(Vec::new())).await.unwrap();
+    assert_eq!(
+        res.status, STATUS_OK,
+        "N-e: the withdrawal form is never refused"
+    );
+    assert!(handler.location_index.get(&at).is_some());
 }

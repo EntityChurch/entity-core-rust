@@ -807,11 +807,52 @@ impl IdentityHandler {
         author: Option<Hash>,
         expires_at: Option<u64>,
         link: Option<Hash>,
+        carried: &HashMap<Hash, Entity>,
     ) -> Result<Hash, IssueFailure> {
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        // ⛔ **Core `-N` rule 4: a controller cap is a token this peer mints on
+        // the caller's behalf, through the record, so it carries what the
+        // chain the record's link names gives it** — the depth that remains,
+        // and a lifetime within the least `max_delegation_ttl` — read on the
+        // mint's own clock (`now_ms`, the cap's `created_at`). `configure`
+        // already refused a record whose chain denies a child (unless its
+        // grants are empty); a chain that denies or no longer resolves here
+        // carries `max_delegation_depth: 0`, never nothing. The peer's own
+        // record (no link) imposes none. `carried` is the request's view at
+        // `configure` (the link is kept only after the caps are issued);
+        // empty at the cascade, which reads durable state.
+        let carry = match link {
+            None => entity_capability::MintCarry::default(),
+            Some(h) => {
+                let under = match carried.get(&h).filter(|e| e.content_hash == h) {
+                    Some(e) => Some(e.clone()),
+                    None => self
+                        .content_store
+                        .load(&h)
+                        .await
+                        .map_err(IssueFailure::Store)?,
+                };
+                match under.and_then(|e| CapabilityToken::from_entity(&e).ok()) {
+                    None => entity_capability::MintCarry::default().fail_closed(),
+                    Some(t) => match entity_handler::mint_caveats_for(
+                        &t,
+                        carried,
+                        self.content_store.as_ref(),
+                        now_ms,
+                    )
+                    .await
+                    .map_err(IssueFailure::Store)?
+                    {
+                        Ok(c) => c,
+                        Err(c) => c.fail_closed(),
+                    },
+                }
+            }
+        };
+        let expires_at = carry.clamp_expiry(now_ms, expires_at);
         // ⛔ **No seam strip (revision 11 withdrew the rule).** This was the
         // fifth door — a root whose grants arrive as a **params field**
         // (`controller_grants`), which go turned out to have as well.
@@ -832,7 +873,7 @@ impl IdentityHandler {
             created_at: now_ms,
             expires_at,
             not_before: None,
-            delegation_caveats: None,
+            delegation_caveats: carry.caveats(),
             // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
             nonce: Some(entity_capability::Nonce::fresh()),
         };

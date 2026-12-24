@@ -289,6 +289,7 @@ impl Handler for LocalFilesHandler {
             "list" => Ok(handle_list(self, ctx).await),
             "delete" => Ok(handle_delete(self, ctx).await),
             "watch" => Ok(handle_watch(self, ctx).await),
+            "get-request" => Ok(crate::get_request::handle_get_request(self, ctx).await),
             other => Ok(unsupported_operation(&format!(
                 "local/files does not support {other}"
             ))),
@@ -304,7 +305,7 @@ impl Handler for LocalFilesHandler {
     }
 
     fn operations(&self) -> &[&str] {
-        &["read", "write", "list", "delete", "watch"]
+        &["read", "write", "list", "delete", "watch", "get-request"]
     }
 
     fn internal_scope(&self) -> Option<Vec<GrantEntry>> {

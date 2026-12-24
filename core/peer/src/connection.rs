@@ -2366,6 +2366,11 @@ pub(crate) struct InboundGrant {
     pub(crate) grants: Vec<entity_capability::GrantEntry>,
     /// The `expires_at` to stamp, or `None` for *no `expires_at` on the wire*.
     pub(crate) expires_at: Option<u64>,
+    /// ⛔ **Core `-N` §4.4: what the token carries from the chain its live
+    /// policy entry was minted under** — the `max_delegation_depth` that
+    /// remains, or `None` (an entry the peer wrote itself, or no entry). The
+    /// floor rides in the same token and is restricted with it.
+    pub(crate) delegation_caveats: Option<entity_capability::DelegationCaveats>,
 }
 
 /// ⛔ `Err` when the policy entry could not be READ — never the floor alone,
@@ -2428,6 +2433,7 @@ pub(crate) async fn assemble_inbound_grants(
     // py (go R-30q-1). What bounds the records a stranger can cause is §5.1's
     // record drop, not this lifetime.
     let mut expires_at = None;
+    let mut delegation_caveats = None;
     if shared
         .handler_registry
         .get(&format!("/{}/system/capability", shared.peer_id))
@@ -2437,6 +2443,21 @@ pub(crate) async fn assemble_inbound_grants(
             lookup_capability_policy(shared, grantee_hash, remote_peer_id.as_str()).await?
         {
             expires_at = handshake_mint_expiry(now_ms, &matched);
+            // ⛔ **Core `-N` §4.4: a handshake mint is bounded by the caveats of
+            // the chain its LIVE entry was minted under `[MUST]`**, `renew`
+            // and the dialer's reciprocal grant included (one assembly): the
+            // token carries the depth §5.7's `mint_caveats` gives that chain
+            // with the entry as its child, and lives within its least
+            // `max_delegation_ttl` — on `now_ms`, the clock the mint stamps
+            // `created_at` with (go's trap: a lifetime read on an earlier
+            // clock than the mint's outlives its bound). An entry with no
+            // `minted_under` (the peer's own) imposes none; a dead entry
+            // bounds nothing it no longer grants.
+            if let (true, Some(under)) = (matched.live, matched.minted_under) {
+                let carry = handshake_carry(shared, &under, now_ms).await?;
+                expires_at = carry.clamp_expiry(now_ms, expires_at);
+                delegation_caveats = carry.caveats();
+            }
             // ⛔ **No seam strip and no `exact` branch here any more** —
             // revision 11 withdrew the rule that made a `default`-matched
             // entry's grants different from an exact-matched entry's. An entry
@@ -2461,7 +2482,11 @@ pub(crate) async fn assemble_inbound_grants(
     // already says "never use in production" does not get a second, subtler
     // production-only guarantee layered under it.
     if shared.config.debug_open_grants {
-        return Ok(InboundGrant { grants, expires_at });
+        return Ok(InboundGrant {
+            grants,
+            expires_at,
+            delegation_caveats,
+        });
     }
     let advertised = advertised_served_scope(shared);
     // ⚠ **A dropped entry is a grant the operator wrote and the counterpart
@@ -2486,7 +2511,47 @@ pub(crate) async fn assemble_inbound_grants(
         }
         covered
     });
-    Ok(InboundGrant { grants, expires_at })
+    Ok(InboundGrant {
+        grants,
+        expires_at,
+        delegation_caveats,
+    })
+}
+
+/// ⛔ **Core `-N` §4.4's carry for a handshake under a live entry**: §5.7's
+/// `mint_caveats` over the chain the entry's `minted_under` names, read from
+/// DURABLE state (the chain `configure` kept), with the entry as its child.
+///
+/// Where that chain DENIES a child — reachable for an entry written with empty
+/// grants, which `configure` admits under any caveat (N-e) — or no longer
+/// decodes, the token carries `max_delegation_depth: 0`: usable, never
+/// delegated. The draft does not say which; this is the reading that neither
+/// breaks the §4.4 floor nor passes authority on (go's, routed with its
+/// build). A link this peer could not READ is `Err` (`500 storage_error`).
+async fn handshake_carry(
+    shared: &Arc<PeerShared>,
+    under: &entity_hash::Hash,
+    now_ms: u64,
+) -> Result<entity_capability::MintCarry, entity_store::StoreError> {
+    let Some(entity) = shared.content_store.load(under).await? else {
+        return Ok(entity_capability::MintCarry::default().fail_closed());
+    };
+    let Ok(token) = entity_capability::CapabilityToken::from_entity(&entity) else {
+        return Ok(entity_capability::MintCarry::default().fail_closed());
+    };
+    Ok(
+        match entity_handler::mint_caveats_for(
+            &token,
+            &HashMap::new(),
+            shared.content_store.as_ref(),
+            now_ms,
+        )
+        .await?
+        {
+            Ok(carry) => carry,
+            Err(carry) => carry.fail_closed(),
+        },
+    )
 }
 
 /// ⛔ **THE HANDSHAKE MINT'S LIFETIME, from the entry that matched `[MUST]`**
@@ -2695,8 +2760,10 @@ pub(crate) struct AuthenticatedSession {
     /// `expires_at` over a secure binding and MUST carry one otherwise.
     pub(crate) channel: String,
     /// What a `connect:renew` on this session counts against under §4.10(h):
-    /// the accepted transport's source (`preauth::source_key`). Empty on a
-    /// dialed session, which observed no source; the total still applies.
+    /// the accepted transport's source (`preauth::source_key`); on a session
+    /// this peer DIALED, the session's peer (`preauth::peer_source_key`, `-M`
+    /// Am. 1 §9.4). Empty only where no source was observed on an accepted
+    /// road; the total still applies.
     pub(crate) handshake_source: String,
 }
 
@@ -2825,6 +2892,7 @@ pub(crate) async fn mint_or_reuse_handshake_token(
     let InboundGrant {
         grants,
         expires_at: policy_expiry,
+        delegation_caveats,
     } = inbound;
     // §4.5a item 1a: the granter is the identity, authored at the floor.
     let local_identity = shared
@@ -2975,6 +3043,17 @@ pub(crate) async fn mint_or_reuse_handshake_token(
             );
             return None;
         }
+        // ⛔ **…and the CARRY (core `-N` §4.4): a token reused under changed
+        // `delegation_caveats` never takes the change** — an entry re-written
+        // under a narrower leaf would keep handing back the deeper token.
+        if cached_token.delegation_caveats != delegation_caveats {
+            tracing::debug!(
+                path = %session_path,
+                "the minted token's delegation_caveats are not the ones its entry's chain \
+                 gives now (-N §4.4); minting fresh"
+            );
+            return None;
+        }
         tracing::debug!(
             grantee = %remote_peer_id,
             token = %cap_entity.content_hash,
@@ -3003,7 +3082,8 @@ pub(crate) async fn mint_or_reuse_handshake_token(
             created_at: now_ms,
             expires_at: policy_expiry,
             not_before: None,
-            delegation_caveats: None,
+            // Core `-N` §4.4: the depth the entry's chain leaves.
+            delegation_caveats: delegation_caveats.clone(),
             // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
             nonce: Some(entity_capability::Nonce::fresh()),
         };
@@ -3208,10 +3288,7 @@ pub(crate) async fn build_connection_grant_response(
     // reciprocal mint (see `assemble_inbound_grants`), which also answers what
     // lifetime the matched policy gives them (S-7 rev 10). **Assembled after
     // `now_ms`**, because the lifetime is a function of it.
-    let InboundGrant {
-        grants,
-        expires_at: policy_expiry,
-    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms).await?;
+    let assembled = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms).await?;
 
     // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
     //
@@ -3239,10 +3316,7 @@ pub(crate) async fn build_connection_grant_response(
         remote_peer_id.as_str(),
         remote_public_key.clone(),
         active_format,
-        InboundGrant {
-            grants,
-            expires_at: policy_expiry,
-        },
+        assembled,
         now_ms,
     )
     .await?;
@@ -6168,6 +6242,85 @@ fn delivery_leg(
     (delivery_auth, delivery_execute_fn)
 }
 
+/// ⛔ **The result `deliver_token` a dispatch carrying `deliver_to` mints, on
+/// every road it takes** (CONTINUATION §3.6 step 4, §3.6a, §8.1: *"when
+/// `deliver_to` is set, the dispatched EXECUTE MUST carry a `deliver_token`"*;
+/// resume draft R4). Self-rooted here, granted to `servicing` — the peer that
+/// runs the dispatch and so performs the delivery: the remote on the remote
+/// road, this peer on the local one (§8.4 leaves a same-peer token's
+/// generation to us; this is it).
+///
+/// Only the local road skipped it: its delivery ran under the target
+/// handler's own grant (D1), which covers no inbox, so a `resume` or an
+/// `advance` dispatching locally with `deliver_to` answered `202` and
+/// delivered nothing (go `RESUME-DELIVER-1`). A local arrival presents its
+/// token (DRAFT 2 §2.4), and this is the token it presents.
+///
+/// ⛔ The token lives no longer than the dispatch window — the earliest
+/// `expires_at` on the chain of the capability this dispatch runs under — and
+/// an ended window mints nothing (§3.6a; go 11-06-b §3 row 4). A link that
+/// cannot be READ is the storage pair (`Err`): read as absent it would be a
+/// token with NO end. ⛔ -K §5.1: the token is a root this peer signs and is
+/// presented back here, so it is recorded before it leaves; a mint or record
+/// that does not land is `Ok(None)`, and the caller delivers without one.
+///
+/// The bound on WHAT may be asked for is the requester's, judged before
+/// anything is consumed (`install` and `resume` in `system/continuation`,
+/// `bound_deliver_to`); this mints what was already bounded.
+#[allow(clippy::result_large_err)]
+async fn mint_result_deliver_token(
+    shared: &Arc<PeerShared>,
+    servicing: entity_hash::Hash,
+    dt: &entity_handler::DeliverySpec,
+    capability: Option<&entity_entity::Entity>,
+    road: &str,
+) -> Result<Option<crate::remote::DeliverToParams>, entity_handler::HandlerResult> {
+    let window_end = match capability {
+        Some(cap) => entity_handler::load_earliest_chain_expiry(
+            &cap.content_hash,
+            shared.content_store.as_ref(),
+        )
+        .await
+        .map_err(|e| {
+            entity_handler::store_refusal_result(
+                &e,
+                &format!("{road}: the dispatch window's chain"),
+            )
+        })?,
+        None => None,
+    };
+    let minted = match crate::remote::generate_result_deliver_token(
+        &shared.keypair,
+        servicing,
+        &dt.uri,
+        &dt.operation,
+        window_end,
+    ) {
+        Ok(p) => entity_handler::record_issuance_async(
+            shared.peer_id.as_str(),
+            &p.deliver_token,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .map(|()| p)
+        .map_err(PeerError::from),
+        Err(e) => Err(e),
+    };
+    match minted {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => {
+            tracing::warn!(
+                road = %road,
+                deliver_uri = %dt.uri,
+                error = %e,
+                "dispatch: no deliver_token minted for deliver_to; delivering without one"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// ⛔ **A refusal of a carried request is a RESPONSE `[MUST]`** (`EXTENSION-
 /// INBOX` §3.2a step 5, v5.13): a step of `verify_request` that refuses the
 /// EXECUTE is delivered **once**, by its `deliver_to`, as a
@@ -7506,9 +7659,9 @@ fn make_execute_fn_marked(
                     .entry(ent.content_hash)
                     .or_insert_with(|| ent.clone());
             }
-            // V7 §6.8 / proposal §6.2: caller_capability propagates unchanged through
-            // sub-dispatch chains so history transitions record the original external
-            // caller, not the intermediate handler.
+            // What a PEER-ROOT dispatch declared (its starter's capability):
+            // the only child that reads it is that root's. A handler's
+            // sub-dispatch never sees it (`-C` Am. 6 row 64, at the builder).
             let parent_caller_capability = parent_caller_capability.clone();
             let ceiling = ceiling.clone();
             Box::pin(async move {
@@ -7753,6 +7906,42 @@ fn make_execute_fn_marked(
                                     ))
                                 }
                             }
+                        } else if let Some(dial) = opts.dial_address.as_ref() {
+                            // ⛔ **`-D` Am. 4 §9.3: a session already open with
+                            // the target, in either direction, carries it; with
+                            // none, one is begun AT THE ADDRESS GIVEN, and
+                            // nothing is written from it.** `connect_and_pool`
+                            // writes no transport profile (only the session's
+                            // own records) and pools under the identity the
+                            // handshake proved, never the one asked for.
+                            match shared.remote.open_session(&remote_peer_id) {
+                                Some(open) => open,
+                                None => {
+                                    let url = crate::remote::dial_address_url(dial).map_err(
+                                        |e| {
+                                            HandlerError::Internal(format!(
+                                                "dial_address for {remote_peer_id}: {e}"
+                                            ))
+                                        },
+                                    )?;
+                                    // The address must answer as the target:
+                                    // judged in the handshake (§4.7), so a
+                                    // listener answering as someone else learns
+                                    // nothing and receives no dispatch.
+                                    crate::remote::connect_and_pool_to(
+                                        &shared,
+                                        &url,
+                                        &remote_peer_id,
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        HandlerError::Internal(format!(
+                                            "remote connection to {} at {}: {}",
+                                            remote_peer_id, url, e
+                                        ))
+                                    })?
+                                }
+                            }
                         } else {
                         crate::remote::get_or_connect(
                             &shared.remote,
@@ -7785,70 +7974,22 @@ fn make_execute_fn_marked(
                     // Per CONTINUATION §3.5 step 4 + INBOX §4.5: if deliver_to is set,
                     // include it on the wire EXECUTE so the remote peer handles delivery
                     // asynchronously (returns 202, delivers result to inbox directly).
-                    // generate_internal_deliver_token is implementation-defined (§8.4).
-                    // We generate a scoped token after handshake since INBOX §5.1
-                    // requires grantee = remote peer identity.
-                    // ⛔ CONTINUATION §3.6a `[MUST]`: the token lives no
-                    // longer than the dispatch window — the earliest
-                    // `expires_at` on the chain of the capability this
-                    // dispatch runs under — and an ended window mints
-                    // nothing (go 11-06-b §3 row 4).
-                    let deliver_to_params = if let Some(ref dt) = opts.deliver_to {
-                        // ⛔ A link that cannot be READ is `500 storage_error`:
-                        // read as absent it answered `None`, which here is a
-                        // token with NO end — the opposite of the window.
-                        let window_end = match opts.capability.as_ref() {
-                            Some(cap) => match entity_handler::load_earliest_chain_expiry(
-                                &cap.content_hash,
-                                shared.content_store.as_ref(),
-                            )
-                            .await
-                            {
-                                Ok(end) => end,
-                                Err(e) => {
-                                    return Ok(entity_handler::store_refusal_result(
-                                        &e,
-                                        "remote dispatch: the dispatch window's chain",
-                                    ))
-                                }
-                            },
-                            None => None,
-                        };
-                        // ⛔ -K §5.1: the deliver token is a root this peer
-                        // signs and the remote presents back here, so it is
-                        // recorded before it leaves; a record that does not
-                        // land delivers no token (the sync fallback below).
-                        let minted = match crate::remote::generate_result_deliver_token(
-                            &shared.keypair,
+                    // The token is granted to the remote — the servicing peer — so it
+                    // is minted after the handshake names it (INBOX §5.1).
+                    let deliver_to_params = match opts.deliver_to {
+                        Some(ref dt) => match mint_result_deliver_token(
+                            &shared,
                             conn.remote_identity_hash(),
-                            &dt.uri,
-                            &dt.operation,
-                            window_end,
-                        ) {
-                            Ok(p) => entity_handler::record_issuance_async(
-                                shared.peer_id.as_str(),
-                                &p.deliver_token,
-                                shared.content_store.as_ref(),
-                                shared.pipeline.as_ref(),
-                            )
-                            .await
-                            .map(|()| p)
-                            .map_err(PeerError::from),
-                            Err(e) => Err(e),
-                        };
-                        match minted {
-                            Ok(p) => Some(p),
-                            Err(e) => {
-                                tracing::warn!(
-                                    deliver_uri = %dt.uri,
-                                    error = %e,
-                                    "internal dispatch: failed to generate deliver_token, falling back to sync"
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
+                            dt,
+                            opts.capability.as_ref(),
+                            "remote dispatch",
+                        )
+                        .await
+                        {
+                            Ok(minted) => minted,
+                            Err(refused) => return Ok(refused),
+                        },
+                        None => None,
                     };
 
                     // V7 §3.3 v7.51: request-side envelope-`included` preservation.
@@ -8396,9 +8537,8 @@ fn make_execute_fn_marked(
 
                 let log_name = resolved_handler_name(&resolved).to_string();
 
-                // V7 §6.8 / proposal §6.2: caller_capability propagates from the
-                // outer dispatch context so history records the original external
-                // caller. Internal dispatch — matching_grant intentionally absent
+                // `caller_capability` is the sub-dispatch's authority (`-C` Am. 6
+                // row 64, set at the builder below). Internal dispatch — matching_grant intentionally absent
                 // (no capability constraints). `capability_hash` names the
                 // principal this dispatch was ARMED with, and only that: a
                 // child armed with none has none (B-466, below).
@@ -8571,7 +8711,38 @@ fn make_execute_fn_marked(
                     );
                     builder = builder.handler_grant(g);
                 }
-                if let Some(c) = parent_caller_capability.clone() {
+                // ⛔ **A SUB-DISPATCH RUNS UNDER ITS OWN AUTHORITY, NEVER THE
+                // PROPAGATED CALLER CAPABILITY** (`-C` Amendment 6 row 64; §5.2
+                // state (b); §6.8: *"An implementation MUST NOT fall back to the
+                // propagated caller capability to authorize a sub-dispatch that
+                // the executing handler's own grant does not permit"*). This
+                // set the child's `caller_capability` to the chain INITIATOR's,
+                // unchanged down every hop, and every reader that took it as
+                // the capability the access runs under — compute's `eval`
+                // authority, `install`'s installation grant and `apply`'s
+                // dispatch capability, content's substitute consult, the
+                // registry's pin gate — acted with the caller's authority on
+                // paths the deputy's own grant does not cover: the
+                // confused-deputy door, *"wire-invisible"*. Fixed HERE, where
+                // the child is built, so no reader can get it back: the child's
+                // `caller_capability` is the sub-dispatch's authority — the
+                // capability the dispatching handler armed it with, else that
+                // handler's own grant (the ceiling §5.2's check just ran
+                // against). Only a peer-root dispatch keeps what its starter
+                // declared (§6.2 *"bounded by what they declare"*;
+                // `attenuation_floor`), and it is a root: nothing propagated
+                // reaches it. Attribution is `capability_hash` (history, the
+                // emit context), per dispatch, and never read this field. Gate:
+                // `core/peer/tests/a_sub_dispatch_runs_under_its_own_authority_never_the_propagated_capability.rs`.
+                let child_caller_capability = match &ceiling {
+                    DispatchCeiling::PeerRoot => principal_token
+                        .clone()
+                        .or_else(|| parent_caller_capability.clone()),
+                    DispatchCeiling::Handler(grant) => principal_token
+                        .clone()
+                        .or_else(|| grant.as_deref().cloned()),
+                };
+                if let Some(c) = child_caller_capability {
                     builder = builder.caller_capability(c);
                 }
                 if let Some(t) = principal_token {
@@ -8627,13 +8798,48 @@ fn make_execute_fn_marked(
                 // deliver_to into the wire EXECUTE; the wire-entry path on the
                 // far side spawns async. The local-local case is what this
                 // branch handles.
-                if let Some(ref dt) = opts.deliver_to {
+                if let Some(ref requested) = opts.deliver_to {
+                    // ⛔ **A local dispatch carrying `deliver_to` mints its
+                    // `deliver_token` too, granted to this peer** — the
+                    // servicing peer here — and the delivery presents it as a
+                    // local arrival (`mint_result_deliver_token`; §3.6 step 4,
+                    // §8.1, DRAFT 2 §2.4). Before the spawn, so a chain this
+                    // peer cannot read is this dispatch's answer. A `deliver_to`
+                    // on another peer gets none: a token rooted here is not
+                    // that peer's to honor (§3.6a's premise), so it is
+                    // delivered as before and refused there.
+                    let delivery_auth = if crate::remote::is_remote_uri(
+                        &requested.uri,
+                        local_pid.as_str(),
+                    ) {
+                        None
+                    } else {
+                        match mint_result_deliver_token(
+                            &shared,
+                            shared.identity_hash,
+                            requested,
+                            opts.capability.as_ref(),
+                            "internal dispatch",
+                        )
+                        .await
+                        {
+                            Ok(Some(p)) => {
+                                let mut bundle = HashMap::new();
+                                for e in [p.deliver_token_sig, p.local_identity] {
+                                    bundle.insert(e.content_hash, e);
+                                }
+                                Some((p.deliver_token, bundle))
+                            }
+                            Ok(None) => None,
+                            Err(refused) => return Ok(refused),
+                        }
+                    };
                     // ExecuteOptions carries entity_handler::DeliverySpec;
                     // process_async_delivery expects connection::DeliverySpec.
                     // Same shape, distinct types — bridge by field-wise copy.
                     let dt = DeliverySpec {
-                        uri: dt.uri.clone(),
-                        operation: dt.operation.clone(),
+                        uri: requested.uri.clone(),
+                        operation: requested.operation.clone(),
                     };
                     let request_id_for_delivery = request_id.clone();
                     let log_name_for_delivery = log_name.clone();
@@ -8680,17 +8886,12 @@ fn make_execute_fn_marked(
                             &request_id_for_delivery,
                             &log_name_for_delivery,
                             shared_for_delivery,
-                            // No row-2 token to pass: a handler-initiated
-                            // `deliver_to` (D1) carries no `deliver_token` —
-                            // `ExecuteOptions` has no field for one — so this
-                            // branch dispatches exactly as it did before. Local
-                            // delivery is unaffected (no wire authority is
-                            // involved); a D1 delivery whose target is REMOTE
-                            // still has no row-2 authority and fails closed at
-                            // the far side, unchanged. Threading the token
-                            // through `ExecuteOptions` is the fix, and it is a
-                            // handler-API change, not this one.
-                            None,
+                            // The token minted above: a local delivery
+                            // presents it (`deliver_result`'s local arm). `None`
+                            // only for a `deliver_to` on another peer, or a
+                            // mint that did not land — delivered under the
+                            // deputy's grant as before, and refused there.
+                            delivery_auth,
                         )
                         .await;
                     });
@@ -9346,6 +9547,11 @@ pub(crate) struct MatchedPolicy {
     pub(crate) expires_at: Option<u64>,
     /// `true` for the hex or Base58 form — an entry that names this key.
     pub(crate) exact: bool,
+    /// The chain the entry was minted under (S-15 rule 3, B C-10), when the
+    /// entry decodes — core `-N` §4.4 reads its caveats for the handshake
+    /// token's carry. `None` for the peer's own entry and for one that does
+    /// not decode or is not held (dead, imposes nothing it no longer grants).
+    pub(crate) minted_under: Option<entity_hash::Hash>,
     /// ⛔ **B C-9 / revision 15 ruling 1 (F98): a DEAD entry still MATCHES.**
     /// Expired, or its `parent` expired or revoked. It contributes no grants and
     /// its `expires_at` stops bounding the mint, but it is still an entry — so
@@ -9446,6 +9652,7 @@ async fn decode_policy_grants_at(
             ttl_ms: None,
             expires_at: None,
             exact: true,
+            minted_under: None,
             live: false,
         }));
     };
@@ -9481,6 +9688,7 @@ async fn decode_policy_entry(
                 ttl_ms,
                 expires_at: None,
                 exact: true,
+                minted_under: None,
                 live: false,
             }));
         }
@@ -9562,6 +9770,7 @@ async fn decode_policy_entry(
         ttl_ms,
         expires_at,
         exact: true,
+        minted_under,
         live,
     }))
 }
@@ -9690,6 +9899,7 @@ mod reentry_grant_tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .unwrap()
@@ -11335,6 +11545,7 @@ mod revision_15_and_b_c9_tests {
             ttl_ms,
             expires_at,
             exact,
+            minted_under: None,
             live,
         }
     }

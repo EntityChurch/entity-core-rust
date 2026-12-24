@@ -136,7 +136,8 @@ lint: toolchain
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-idb-persist --lib -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-host -- -D warnings \
-	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol -- -D warnings)
+	  && cargo clippy --target wasm32-unknown-unknown -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown $(WASM_SDK_CLIPPY) -- -D warnings)
 
 # The worker host and proxy are wasm32-only, so the native clippy sees an empty
 # crate: this lane is the only lint they get, and what denies
@@ -152,9 +153,18 @@ lint: toolchain
 # store's feature is also linted ALONE: the lane above unifies all three, so a
 # helper gated for one store (`js_error`) that the other does not build would
 # pass it and fail a consumer that enables only one.
+#
+# Every SDK convention crate that carries a `cfg(target_arch = "wasm32")` arm is
+# linted natively without that arm, so this lane is the only lint the arm gets.
+# Nothing read it until 2026-12-09, when the Worker dispatch arm already failed
+# `unnecessary_fallible_conversions` twice (entity-browser-rust B-348). A new sdk-conventions crate with a wasm32 arm
+# joins this list (`grep -rl 'target_arch = "wasm32"' bindings/sdk-conventions/*/src`).
+WASM_SDK_CLIPPY := -p entity-sdk-dispatch -p entity-sdk-feed -p entity-sdk-files -p entity-sdk-port \
+                   -p entity-sdk-program -p entity-sdk-published -p entity-sdk-records -p entity-sdk-site
 WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
 clippy-wasm: toolchain
-	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)
+	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \
+	  && cargo clippy --target wasm32-unknown-unknown $(WASM_SDK_CLIPPY) -- -D warnings)
 
 # Tier-1 fmt = autoformat (writes). Was `cargo fmt --check` (read-only) before
 # ADR-0019 split the write-verb from the check; the --check now lives in lint.

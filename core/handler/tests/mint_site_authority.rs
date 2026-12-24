@@ -109,6 +109,14 @@ const SITES: &[(&str, usize, At, &str)] = &[
          bytes and mints nothing.",
     ),
     (
+        "core/capability/src/mint_caveats.rs",
+        1,
+        At::NotAMint,
+        "`mint_caveats`' CHILD as core `-N` rule 4 reads it — a probe handed to \
+         `check_delegation_caveats`, never signed, stored or returned. What the mint sites \
+         build from it is the carry (`MintCarry`), not this token.",
+    ),
+    (
         "core/capability/src/mint.rs",
         1,
         At::NotAMint,
@@ -314,6 +322,12 @@ const NONCE_EXEMPT: &[(&str, usize, &str)] = &[
         1,
         "`from_entity`, the decoder: it carries the nonce the bytes carry (`nonce,`) and mints \
          nothing",
+    ),
+    (
+        "core/capability/src/mint_caveats.rs",
+        1,
+        "`mint_caveats`' child: a probe for `check_delegation_caveats` (core `-N` rule 4), \
+         never signed",
     ),
     (
         "core/peer/src/lib.rs",

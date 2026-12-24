@@ -344,6 +344,7 @@ impl IdentityHandler {
                             // §7.10 amended: no later than the road, nor the record.
                             holders.cap_expiry(&att.attested, pc.expires_at),
                             pc.minted_under,
+                            &std::collections::HashMap::new(),
                         )
                         .await
                     {

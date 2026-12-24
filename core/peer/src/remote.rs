@@ -1565,7 +1565,22 @@ pub async fn connect_and_pool(
     shared: &Arc<crate::PeerShared>,
     addr: &str,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
-    let (dialed, kept) = entity_store::scope::run(connect_and_pool_unscoped(shared, addr)).await;
+    let (dialed, kept) =
+        entity_store::scope::run(connect_and_pool_unscoped(shared, addr, None)).await;
+    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+}
+
+/// [`connect_and_pool`] at an address that must answer as `peer_id`: §4.7's
+/// *"the proof's `peer_id` is the peer it dialed"*, judged in the handshake,
+/// so a listener answering as anyone else ends the session before this peer
+/// identifies itself, and nothing is written or pooled for it.
+pub async fn connect_and_pool_to(
+    shared: &Arc<crate::PeerShared>,
+    addr: &str,
+    peer_id: &str,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let (dialed, kept) =
+        entity_store::scope::run(connect_and_pool_unscoped(shared, addr, Some(peer_id))).await;
     dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
 }
 
@@ -1573,6 +1588,7 @@ pub async fn connect_and_pool(
 async fn connect_and_pool_unscoped(
     shared: &Arc<crate::PeerShared>,
     addr: &str,
+    expected_peer_id: Option<&str>,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
     // §4.0a: the address names its binding, and the transport beneath it is
     // what the connector dials. `ecs` for an address that names none.
@@ -1605,6 +1621,7 @@ async fn connect_and_pool_unscoped(
         false,
         channel,
         deadline,
+        expected_peer_id,
     )
     .await?;
     let remote_peer_id = remote.remote_peer_id.clone();
@@ -1660,6 +1677,53 @@ async fn connect_and_pool_unscoped(
         crate::keepalive::Role::Dialed,
     );
     Ok(endpoint)
+}
+
+/// ⛔ **A `dial_address` as the one address string every dial road reads**
+/// (core `PROPOSAL-POST-0.8.4-D` Amendment 4 §9.3: `protocol` and `channel`
+/// mean what §3.13's `system/transport` fields of those names mean, `address`
+/// is one entry of its `addresses`). `tcp`: `host:port` (a `tcp://` prefix is
+/// read as the same), its binding named by `channel` exactly as a profile's is
+/// at [`resolve_transport_address`] (absent or `ecs` = the floor; an
+/// unregistered name, or a present `""`, names no binding). `websocket`: a
+/// `ws://` / `wss://` URL, on `ecs`. Anything else is a transport this peer
+/// does not dial from an address. `Err` is **not dialed**, and nothing falls
+/// back to a profile: the address was the one the caller gave.
+pub(crate) fn dial_address_url(da: &entity_handler::DialAddress) -> Result<String, String> {
+    match da.protocol.as_str() {
+        "tcp" => {
+            let host = da.address.strip_prefix("tcp://").unwrap_or(&da.address);
+            if host.is_empty() || host.contains("://") {
+                return Err(format!("tcp address {:?} is not host:port", da.address));
+            }
+            match da.channel.as_deref() {
+                None | Some(entity_protocol::channel::CHANNEL_ECS) => Ok(format!("tcp://{host}")),
+                Some(named) if entity_protocol::channel::is_registered(named) => {
+                    Ok(format!("{named}://{host}"))
+                }
+                Some(named) => Err(format!(
+                    "channel {named:?} names no §4.0a binding this peer speaks"
+                )),
+            }
+        }
+        "websocket" => {
+            if !(da.address.starts_with("ws://") || da.address.starts_with("wss://")) {
+                return Err(format!(
+                    "websocket address {:?} is not a ws:// or wss:// URL",
+                    da.address
+                ));
+            }
+            match da.channel.as_deref() {
+                None | Some(entity_protocol::channel::CHANNEL_ECS) => Ok(da.address.clone()),
+                Some(named) => Err(format!(
+                    "channel {named:?} over websocket: §4.0a's bindings compose with tcp only"
+                )),
+            }
+        }
+        other => Err(format!(
+            "transport {other:?} is not one this peer dials from an address"
+        )),
+    }
 }
 
 /// Get or create a pooled connection to a remote peer.
@@ -2095,6 +2159,8 @@ async fn adopt_transport_connection(
         established_via_rendezvous_key,
         channel,
         deadline,
+        // This road dials a NAMED peer and pools under that name (§4.7).
+        Some(peer_id),
     )
     .await
     .map_err(|e| PeerError::ConnectionError(format!("handshake with {}: {}", peer_id, e)))?;
@@ -3274,6 +3340,8 @@ pub async fn perform_connect_with_dispatch(
         established_via_rendezvous_key,
         channel,
         web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT,
+        // A bare handshake by address: a discovery dial (§4.7).
+        None,
     )
     .await
 }
@@ -3298,6 +3366,7 @@ async fn perform_connect_granting(
     established_via_rendezvous_key: bool,
     channel: &str,
     deadline: web_time::Instant,
+    expected_peer_id: Option<&str>,
 ) -> Result<RemoteConnection, PeerError> {
     until_deadline(
         deadline,
@@ -3309,6 +3378,7 @@ async fn perform_connect_granting(
             grant_from,
             established_via_rendezvous_key,
             channel,
+            expected_peer_id,
         ),
     )
     .await
@@ -3322,6 +3392,7 @@ async fn perform_connect_granting(
 }
 
 /// [`perform_connect_granting`]'s body, with no deadline of its own.
+#[allow(clippy::too_many_arguments)]
 async fn perform_connect_granting_unbounded(
     conn: crate::transport::Connection,
     keypair: &IdentityKeypair,
@@ -3330,6 +3401,7 @@ async fn perform_connect_granting_unbounded(
     grant_from: Option<Arc<crate::PeerShared>>,
     established_via_rendezvous_key: bool,
     channel: &str,
+    expected_peer_id: Option<&str>,
 ) -> Result<RemoteConnection, PeerError> {
     // ── §4.0: the key exchange, before anything is a frame ─────────────────
     //
@@ -3394,14 +3466,16 @@ async fn perform_connect_granting_unbounded(
     let first_frame = decode_envelope(&first_frame_bytes).map_err(|e| {
         PeerError::ConnectionError(format!("decode the responder's first frame: {}", e))
     })?;
-    // ⚠ **`None` is a DISCOVERY dial and does not relax the check** (§4.7): it
-    // defers *which peer* to the caller, who reads `session.remote_peer_id`
-    // and accepts it (trust on first use). This entry point is reached both
-    // ways — `perform_connect` by address, and the pooled dialers by peer-id —
-    // so the expectation travels with the call rather than being inferred here;
-    // `R-DIAL-1` is the item for threading the caller's choice through.
+    // ⛔ **§4.7: "the proof's `peer_id` is the peer it dialed"** — checked HERE,
+    // before `authenticate` leaves, so a listener answering as another peer
+    // learns nothing of who dialed it. A dial that NAMES a peer (the pooled
+    // dialers, `connect_and_pool_to`, a `dial_address`) passes it; `None` is a
+    // DISCOVERY dial (`perform_connect`, `connect_and_pool` by address), whose
+    // caller accepts the `peer_id` it received. Until 2026-12-09 every dial
+    // passed `None` (the comment named an untracked item, `R-DIAL-1`), and the
+    // pooled dialers pooled under the peer they ASKED for, whoever answered.
     let remote_hello = session
-        .verify_responder_first_frame(&first_frame, None)
+        .verify_responder_first_frame(&first_frame, expected_peer_id)
         .map_err(|e| PeerError::ConnectionError(e.to_string()))?;
 
     let active_format = session.active_hash_format;
@@ -3587,11 +3661,17 @@ async fn perform_connect_granting_unbounded(
         let remote_public_key = auth_included
             .get(&remote_identity_hash)
             .and_then(extract_pubkey_from_peer_entity);
+        // ⛔ **ONE clock reading for the lifetime and the mint** (go's trap at
+        // `-09-g`: a lifetime computed before the mint read its clock let the
+        // token outlive its entry). The assembly's `expires_at` — the entry's
+        // `ttl_ms`, its own `expires_at` and core `-N`'s ttl clamp — is a
+        // function of `now_ms`, and so is the token's `created_at`.
+        let now_ms = entity_capability::wall_clock_ms();
         let minted = match crate::connection::assemble_inbound_grants(
             shared,
             &remote_identity_hash,
             &entity_crypto::PeerId::from(remote_peer_id.as_str()),
-            entity_capability::wall_clock_ms(),
+            now_ms,
         )
         .await
         .map_err(PeerError::Storage)
@@ -3604,7 +3684,7 @@ async fn perform_connect_granting_unbounded(
                     remote_public_key,
                     active_format,
                     assembled,
-                    entity_capability::wall_clock_ms(),
+                    now_ms,
                 )
                 .await
             }
@@ -3716,8 +3796,9 @@ async fn perform_connect_granting_unbounded(
             // carried the home on a connection that negotiated down (G-22d-1).
             active_hash_format: session.active_hash_format,
             channel: session.channel.clone(),
-            // A dialed session observed no source; (h)'s total still applies.
-            handshake_source: String::new(),
+            // §4.10(h) at the dialing end: the per-source limb counts the
+            // session's peer (-M Am. 1 §9.4), never one shared address.
+            handshake_source: crate::preauth::peer_source_key(&remote_peer_id),
         }),
         // ⛔ **§3a: the identity of the peer we asked.** It is the `system/peer`
         // the handshake verified, taken from `auth_included` by the hash we
@@ -3774,11 +3855,14 @@ async fn authenticate_grant_for(
     active_format: u8,
 ) -> Option<entity_protocol::AuthenticateGrant> {
     let minted = async {
+        // One clock reading for the lifetime and the mint (see the dialing
+        // end's reciprocal grant above).
+        let now_ms = entity_capability::wall_clock_ms();
         let assembled = crate::connection::assemble_inbound_grants(
             shared,
             &remote_identity_hash,
             &entity_crypto::PeerId::from(remote_peer_id),
-            entity_capability::wall_clock_ms(),
+            now_ms,
         )
         .await
         .map_err(PeerError::Storage)?;
@@ -3792,7 +3876,7 @@ async fn authenticate_grant_for(
             remote_identity.and_then(extract_pubkey_from_peer_entity),
             active_format,
             assembled,
-            entity_capability::wall_clock_ms(),
+            now_ms,
         )
         .await?;
         let signature = cap_signature_entity(keypair, &token, active_format)?;
@@ -5316,7 +5400,11 @@ pub(crate) mod tests {
         active_format: u8,
         assembled: crate::connection::InboundGrant,
     ) -> Result<Envelope, PeerError> {
-        let crate::connection::InboundGrant { grants, expires_at } = assembled;
+        let crate::connection::InboundGrant {
+            grants,
+            expires_at,
+            delegation_caveats,
+        } = assembled;
         // `F`, through the declared seam, because that is the clock this token's
         // validity is judged on (S-8; go's trap T-1).
         let now_ms = entity_capability::wall_clock_ms();
@@ -5344,7 +5432,7 @@ pub(crate) mod tests {
             // not: the same key, two lifetimes, depending on who dialled.
             expires_at,
             not_before: None,
-            delegation_caveats: None,
+            delegation_caveats,
             // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
             nonce: Some(entity_capability::Nonce::fresh()),
         };

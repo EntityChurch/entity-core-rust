@@ -279,7 +279,10 @@ pub fn judge_bounds(v: &ciborium::Value) -> Result<(), String> {
 }
 
 /// `system/delivery-spec` — `uri` required, `operation` optional (§3.11).
-fn judge_deliver_to(v: &ciborium::Value) -> Result<(), String> {
+/// Public for the reason [`judge_bounds`] is: `system/continuation:resume`'s
+/// `resume-request.deliver_to` is judged outside the receive boundary, by this
+/// one statement of the rule.
+pub fn judge_deliver_to(v: &ciborium::Value) -> Result<(), String> {
     let map = map_of(v, "deliver_to")?;
     match get(map, "uri") {
         Some(u) if is_text(u) => {}

@@ -26,10 +26,10 @@ use crate::types::file_record_content;
 /// How a blob was chunked: `(chunking, chunk_size)`.
 pub(crate) type Chunking = (u64, u64);
 
-/// The chunking this peer builds at (`DEFAULT_CHUNK_SIZE`, FastCDC).
+/// The chunking every producer builds at (CONTENT v3.9 OC1: FastCDC, 1 MiB).
 pub(crate) const LOCAL_DEFAULT: Chunking = (
     CONTENT_CHUNKING_FASTCDC,
-    crate::operations::DEFAULT_CHUNK_SIZE as u64,
+    entity_content::CANONICAL_CHUNK_SIZE as u64,
 );
 
 /// The chunking `blob` declares, or [`LOCAL_DEFAULT`] where this peer does

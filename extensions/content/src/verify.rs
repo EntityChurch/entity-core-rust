@@ -1,9 +1,17 @@
 //! Content verification + reassembly (EXTENSION-CONTENT §3.3 + §3.4).
 //!
 //! `verify_content_async` checks blob completeness — every chunk present,
-//! non-empty, and total size matches the blob's declaration. Each
-//! chunk's entity hash is already verified at receive time per entity
-//! fidelity (V7 §1.8), so this is the post-receipt invariant check.
+//! non-empty, each the length the blob's `sizes` names, and total size
+//! matches the blob's declaration. Each chunk's entity hash is already
+//! verified at receive time per entity fidelity (V7 §1.8), so this is the
+//! post-receipt invariant check.
+//!
+//! ⛔ **A malformed blob is never used** (CONTENT v3.9 §2.1, R1): every decode
+//! here — the reassemblers, [`blob_chunk_hashes_async`],
+//! [`blob_entity_chunk_hashes`], [`chunks_covering`] — refuses a blob whose
+//! `sizes` is absent, not one per chunk, holds a zero, or does not sum to
+//! `total_size` ([`VerifyError::MalformedBlob`]), so no consumer selects or
+//! reassembles chunks through one.
 //!
 //! `reassemble_async` concatenates the chunk payloads in blob-declared
 //! order. The fast path is `Vec<u8>`; callers streaming to a sink can
@@ -16,7 +24,7 @@ use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::ContentStore;
-use entity_types::TYPE_CONTENT_BLOB;
+use entity_types::{CONTENT_CHUNKING_FIXED, TYPE_CONTENT_BLOB};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -33,6 +41,25 @@ pub enum VerifyError {
     EmptyChunk(Hash),
     #[error("total size mismatch — blob declares {declared}, actual {actual}")]
     SizeMismatch { declared: u64, actual: u64 },
+    /// CONTENT v3.9 §2.1 (R1): the blob is not well-formed — `sizes` absent,
+    /// not one per chunk, a size of 0, a sum other than `total_size`, or a
+    /// fixed-size blob whose non-final size is not its `chunk_size`. §3.8's
+    /// internal predicate `malformed_blob`, never a wire code: a consumer MUST
+    /// NOT use the blob for chunk selection or reassembly.
+    #[error("malformed blob: {0}")]
+    MalformedBlob(String),
+    /// CONTENT v3.9 §3.3 (R1): a chunk whose payload is not the length the
+    /// blob's `sizes[index]` names — §3.3's `size_mismatch`, per chunk, an
+    /// internal predicate.
+    #[error(
+        "chunk {index} ({chunk}) holds {actual} bytes, the blob's sizes[{index}] is {declared}"
+    )]
+    ChunkSizeMismatch {
+        index: usize,
+        chunk: Hash,
+        declared: u64,
+        actual: u64,
+    },
     /// ⛔ K-41: the store HOLDS this hash and could not produce it — a read
     /// that failed, or bytes that do not re-hash (quarantined). Not
     /// `ChunkMissing`/`BlobMissing`: an incomplete upload is fetched again, an
@@ -65,13 +92,13 @@ pub async fn verify_content_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
 ) -> Result<(), VerifyError> {
-    let (declared, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
-    let mut verdict = Completeness::of(declared);
-    for ch in &chunk_hashes {
+    let manifest = decode_blob_async(store, blob_hash).await?;
+    let mut verdict = Completeness::of(&manifest);
+    for (i, ch) in manifest.chunks.iter().enumerate() {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload_len = chunk_payload_len(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        verdict.chunk(ch, payload_len)?;
+        verdict.chunk(i, ch, payload_len)?;
     }
     verdict.end()
 }
@@ -83,23 +110,36 @@ pub async fn verify_content_async(
 /// reassemblers. The reassemblers did not, so a blob whose `total_size`
 /// disagreed with its chunks, or one with an empty chunk, was materialized
 /// here while a peer that verifies refused it (arch `-08-k` §4, a reading).
-struct Completeness {
+/// v3.9 R1 adds the per-chunk check `length(payload) == sizes[i]`.
+struct Completeness<'a> {
+    sizes: &'a [u64],
     declared: u64,
     actual: u64,
 }
 
-impl Completeness {
-    fn of(declared: u64) -> Self {
+impl<'a> Completeness<'a> {
+    fn of(manifest: &'a Manifest) -> Self {
         Self {
-            declared,
+            sizes: &manifest.sizes,
+            declared: manifest.total_size,
             actual: 0,
         }
     }
 
-    /// One chunk's payload, in order: an empty one is not complete.
-    fn chunk(&mut self, hash: &Hash, payload_len: usize) -> Result<(), VerifyError> {
+    /// Chunk `index`'s payload, in order: an empty one is not complete, and
+    /// one of another length than `sizes[index]` places bytes wrongly (R1).
+    fn chunk(&mut self, index: usize, hash: &Hash, payload_len: usize) -> Result<(), VerifyError> {
         if payload_len == 0 {
             return Err(VerifyError::EmptyChunk(*hash));
+        }
+        let declared = self.sizes.get(index).copied().unwrap_or(0);
+        if payload_len as u64 != declared {
+            return Err(VerifyError::ChunkSizeMismatch {
+                index,
+                chunk: *hash,
+                declared,
+                actual: payload_len as u64,
+            });
         }
         self.actual = self.actual.saturating_add(payload_len as u64);
         Ok(())
@@ -138,14 +178,14 @@ pub async fn reassemble_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
 ) -> Result<Vec<u8>, VerifyError> {
-    let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
-    let mut verdict = Completeness::of(total_size);
-    let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
-    for ch in &chunk_hashes {
+    let manifest = decode_blob_async(store, blob_hash).await?;
+    let mut verdict = Completeness::of(&manifest);
+    let mut out: Vec<u8> = Vec::with_capacity(manifest.total_size as usize);
+    for (i, ch) in manifest.chunks.iter().enumerate() {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        verdict.chunk(ch, payload.len())?;
+        verdict.chunk(i, ch, payload.len())?;
         out.extend_from_slice(&payload);
     }
     verdict.end()?;
@@ -169,14 +209,14 @@ pub async fn reassemble_stream_async<W: std::io::Write>(
     blob_hash: &Hash,
     mut writer: W,
 ) -> Result<u64, VerifyError> {
-    let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
-    let mut verdict = Completeness::of(total_size);
+    let manifest = decode_blob_async(store, blob_hash).await?;
+    let mut verdict = Completeness::of(&manifest);
     let mut written: u64 = 0;
-    for ch in &chunk_hashes {
+    for (i, ch) in manifest.chunks.iter().enumerate() {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        verdict.chunk(ch, payload.len())?;
+        verdict.chunk(i, ch, payload.len())?;
         writer
             .write_all(&payload)
             .map_err(|e| VerifyError::BadBlob(format!("write: {e}")))?;
@@ -200,14 +240,55 @@ pub async fn blob_chunk_hashes_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
 ) -> Result<(u64, Vec<Hash>), VerifyError> {
-    decode_blob_async(store, blob_hash).await
+    decode_blob_async(store, blob_hash)
+        .await
+        .map(|m| (m.total_size, m.chunks))
 }
 
 /// [`blob_chunk_hashes_async`] over a blob entity already in hand (one a
 /// request supplied, say) — `(total_size, chunk_hashes_in_order)`, with no
 /// store read. A non-blob is [`VerifyError::NotABlob`].
 pub fn blob_entity_chunk_hashes(blob: &Entity) -> Result<(u64, Vec<Hash>), VerifyError> {
-    decode_blob_entity(blob)
+    decode_blob_entity(blob).map(|m| (m.total_size, m.chunks))
+}
+
+/// A blob's chunk hashes with each one's size (v3.9 R1), in order — what a
+/// reader needs to place a chunk's bytes or check a chunk it was sent
+/// (`length(payload) == sizes[i]`). A malformed blob is refused.
+pub fn blob_entity_chunk_sizes(blob: &Entity) -> Result<Vec<(Hash, u64)>, VerifyError> {
+    decode_blob_entity(blob).map(|m| m.chunks.into_iter().zip(m.sizes).collect())
+}
+
+/// **§3.8 `chunks_covering`** (CONTENT v3.9, Reference; R1 DRAFT 2 §1.4): every
+/// chunk that overlaps `[offset, min(offset + length, total_size))`, as
+/// `(index, start)` in order. A zero `length`, or an `offset` at or past the
+/// end, selects none; a range past the end is clamped. A malformed blob is
+/// refused ([`VerifyError::MalformedBlob`]): an offset is trusted only from a
+/// size list the blob hash covers. The reader checks every chunk it then
+/// receives against `sizes[index]`.
+pub fn chunks_covering(
+    blob: &Entity,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<(usize, u64)>, VerifyError> {
+    let m = decode_blob_entity(blob)?;
+    let mut out = Vec::new();
+    if length == 0 || offset >= m.total_size {
+        return Ok(out);
+    }
+    let stop = offset.saturating_add(length).min(m.total_size);
+    let mut start = 0u64;
+    for (i, size) in m.sizes.iter().enumerate() {
+        if start >= stop {
+            break;
+        }
+        let end = start + size;
+        if end > offset {
+            out.push((i, start));
+        }
+        start = end;
+    }
+    Ok(out)
 }
 
 /// Read the `chunk_size` field off a `system/content/blob` entity
@@ -243,17 +324,29 @@ pub fn blob_chunking(blob_entity: &Entity) -> Result<u64, VerifyError> {
         .ok_or_else(|| VerifyError::BadBlob("missing chunking".into()))
 }
 
-/// Decode a blob entity to `(total_size, chunk_hashes_in_order)`, reading the
-/// blob entity with `load`.
+/// A decoded, **well-formed** `system/content/blob` (v3.9 §2.1).
+struct Manifest {
+    total_size: u64,
+    chunks: Vec<Hash>,
+    sizes: Vec<u64>,
+}
+
+/// Decode a blob entity, reading it with `load`; a malformed one is refused.
 async fn decode_blob_async(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
-) -> Result<(u64, Vec<Hash>), VerifyError> {
+) -> Result<Manifest, VerifyError> {
     let blob = load_or(store, blob_hash, VerifyError::BlobMissing(*blob_hash)).await?;
     decode_blob_entity(&blob)
 }
 
-fn decode_blob_entity(blob: &Entity) -> Result<(u64, Vec<Hash>), VerifyError> {
+/// ⛔ **The one decode of the blob wire shape, and it refuses a malformed blob**
+/// (CONTENT v3.9 §2.1, R1 DRAFT 2 §1.2): `sizes` present, one per chunk, each at
+/// least 1, summing to `total_size`; a fixed-size blob (`chunking: 0`) also has
+/// every non-final size equal to its `chunk_size`. Nothing else about the
+/// declared pair is judged: a reader accepts any pair (one-chunker OC3, the
+/// chunk-size proposal's C2).
+fn decode_blob_entity(blob: &Entity) -> Result<Manifest, VerifyError> {
     if blob.entity_type != TYPE_CONTENT_BLOB {
         return Err(VerifyError::NotABlob);
     }
@@ -271,7 +364,50 @@ fn decode_blob_entity(blob: &Entity) -> Result<(u64, Vec<Hash>), VerifyError> {
     for entry in &chunks_arr {
         hashes.push(decode_hash_record(entry)?);
     }
-    Ok((total_size, hashes))
+    let malformed = |why: String| VerifyError::MalformedBlob(why);
+    let sizes_arr = v
+        .get("sizes")
+        .and_then(|v| v.as_array().cloned())
+        .ok_or_else(|| malformed("no sizes (not a v3.9 blob)".into()))?;
+    let mut sizes: Vec<u64> = Vec::with_capacity(sizes_arr.len());
+    for entry in &sizes_arr {
+        sizes.push(value_to_u64(entry).ok_or_else(|| malformed("a size is not a uint".into()))?);
+    }
+    if sizes.len() != hashes.len() {
+        return Err(malformed(format!(
+            "{} sizes for {} chunks",
+            sizes.len(),
+            hashes.len()
+        )));
+    }
+    // Read only for the fixed-size rule; absent is judged elsewhere (BadBlob
+    // at the accessors), never here.
+    let fixed = v.get("chunking").and_then(value_to_u64) == Some(CONTENT_CHUNKING_FIXED);
+    let chunk_size = v.get("chunk_size").and_then(value_to_u64);
+    let mut sum: u64 = 0;
+    for (i, &size) in sizes.iter().enumerate() {
+        if size == 0 {
+            return Err(malformed(format!("sizes[{i}] is 0")));
+        }
+        if fixed && i + 1 < sizes.len() && Some(size) != chunk_size {
+            return Err(malformed(format!(
+                "a fixed-size blob's non-final sizes[{i}] is {size}, its chunk_size {chunk_size:?}"
+            )));
+        }
+        sum = sum
+            .checked_add(size)
+            .ok_or_else(|| malformed(format!("sizes overflow at {i}")))?;
+    }
+    if sum != total_size {
+        return Err(malformed(format!(
+            "sizes sum to {sum}, total_size is {total_size}"
+        )));
+    }
+    Ok(Manifest {
+        total_size,
+        chunks: hashes,
+        sizes,
+    })
 }
 
 /// Decode a 33-byte `system/hash` bstr (algorithm || digest) per
@@ -281,6 +417,19 @@ fn decode_hash_record(value: &Value) -> Result<Hash, VerifyError> {
         .as_bytes()
         .ok_or_else(|| VerifyError::BadBlob("hash entry not a bstr".into()))?;
     Hash::from_bytes(bytes).map_err(|e| VerifyError::BadBlob(e.to_string()))
+}
+
+/// The byte length of a `system/content/chunk`'s payload, or `None` when the
+/// entity is not one — what a reader holding a chunk checks against the blob's
+/// `sizes[i]` (v3.9 R1) before using it.
+pub fn chunk_payload_size(chunk: &Entity) -> Option<u64> {
+    if chunk.entity_type != entity_types::TYPE_CONTENT_CHUNK {
+        return None;
+    }
+    let v: Value = ciborium::from_reader(chunk.data.as_slice()).ok()?;
+    v.get("payload")
+        .and_then(|v| v.as_bytes())
+        .map(|b| b.len() as u64)
 }
 
 fn chunk_payload_len(chunk: &Entity) -> Result<usize, String> {
@@ -377,12 +526,14 @@ mod tests {
     }
 
     /// ⛔ **§3.3's completeness verdict is one verdict across every walk**
-    /// (`EXTENSION-CONTENT` §3.7, Conformance; arch `-08-k` §4). A blob whose
-    /// declared `total_size` disagrees with its chunks, and one carrying an
-    /// empty chunk, are refused alike by `verify_content_async`,
-    /// `reassemble_async` and `reassemble_stream_async`. The two reassemblers
-    /// returned the bytes, so a blob another peer calls incomplete was
-    /// materialized here. **Control:** the honest blob passes all three.
+    /// (`EXTENSION-CONTENT` §3.7, Conformance; arch `-08-k` §4), and **v3.9's
+    /// well-formedness is checked by every walk too** (R1 §1.2: *"a consumer
+    /// MUST NOT use a malformed blob for chunk selection or reassembly"*). A
+    /// blob whose `total_size` disagrees with its `sizes`, one with no `sizes`,
+    /// a fixed-size one whose non-final size is not its `chunk_size`, one
+    /// carrying an empty chunk, and one whose chunk is not the length its size
+    /// names are refused alike by `verify_content_async`, `reassemble_async` and
+    /// `reassemble_stream_async`. **Control:** the honest blob passes all three.
     #[tokio::test]
     async fn every_walk_over_a_blob_reaches_one_completeness_verdict() {
         let s = store();
@@ -406,7 +557,11 @@ mod tests {
                 }
             }
         };
+        let uints =
+            |xs: &[u64]| Value::Array(xs.iter().map(|x| Value::Integer((*x).into())).collect());
         let lying = rewrite(&|f| set(f, "total_size", Value::Integer(8191.into())));
+        let no_sizes = rewrite(&|f| f.retain(|(k, _)| k.as_text() != Some("sizes")));
+        let fixed_rule = rewrite(&|f| set(f, "sizes", uints(&[4095, 4097])));
         let (_, chunks) = blob_chunk_hashes_async(&s, &honest).await.unwrap();
         let chunk = s.load(&chunks[0]).await.unwrap().unwrap();
         let Value::Map(mut cf) = ciborium::from_reader(chunk.data.as_slice()).unwrap() else {
@@ -425,10 +580,18 @@ mod tests {
                     Value::Bytes(chunks[1].to_bytes().to_vec()),
                 ]),
             );
-            set(f, "total_size", Value::Integer(4096.into()));
+            set(f, "chunking", Value::Integer(1.into()));
+            set(f, "sizes", uints(&[1, 4096]));
+            set(f, "total_size", Value::Integer(4097.into()));
+        });
+        // The sum is right and each size is at least 1; chunk 0 is 4096 bytes,
+        // not 4095. Declared FastCDC so the fixed-size rule is not what refuses.
+        let wrong_size = rewrite(&|f| {
+            set(f, "chunking", Value::Integer(1.into()));
+            set(f, "sizes", uints(&[4095, 4097]));
         });
 
-        for h in [honest, lying, with_empty] {
+        for h in [honest, lying, no_sizes, fixed_rule, with_empty, wrong_size] {
             let verified = verify_content_async(&s, &h).await;
             let whole = reassemble_async(&s, &h).await;
             let mut sink = Vec::new();
@@ -440,8 +603,14 @@ mod tests {
                 continue;
             }
             let expect = |r: &Result<(), VerifyError>| match r {
-                Err(VerifyError::SizeMismatch { .. }) => h == lying,
+                Err(VerifyError::MalformedBlob(_)) => [lying, no_sizes, fixed_rule].contains(&h),
                 Err(VerifyError::EmptyChunk(c)) => h == with_empty && *c == empty,
+                Err(VerifyError::ChunkSizeMismatch {
+                    index: 0,
+                    declared: 4095,
+                    actual: 4096,
+                    ..
+                }) => h == wrong_size,
                 _ => false,
             };
             assert!(expect(&verified), "verify: {verified:?}");
@@ -454,6 +623,68 @@ mod tests {
                 "⛔ reassemble_stream_async wrote an incomplete blob and reported success"
             );
         }
+    }
+
+    /// ⛔ **The chunk list of a malformed blob is not used for selection
+    /// either** (R1 §1.2): the hash enumerations a closure fetch and a
+    /// local-files admission read refuse it, as `chunks_covering` does.
+    #[tokio::test]
+    async fn a_malformed_blob_is_refused_for_selection() {
+        let s = store();
+        let h = create_blob_fixed(&s, &[1u8; 300], 100).unwrap();
+        let blob = s.load(&h).await.unwrap().unwrap();
+        let Value::Map(mut fields) = ciborium::from_reader(blob.data.as_slice()).unwrap() else {
+            unreachable!()
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("sizes"));
+        let bad = Entity::new(&blob.entity_type, entity_ecf::to_ecf(&Value::Map(fields))).unwrap();
+        assert!(blob_entity_chunk_hashes(&blob).is_ok(), "CONTROL");
+        assert!(matches!(
+            blob_entity_chunk_hashes(&bad),
+            Err(VerifyError::MalformedBlob(_))
+        ));
+        assert!(matches!(
+            chunks_covering(&bad, 0, 1),
+            Err(VerifyError::MalformedBlob(_))
+        ));
+        let bad_hash = s.put(bad).unwrap();
+        assert!(matches!(
+            blob_chunk_hashes_async(&s, &bad_hash).await,
+            Err(VerifyError::MalformedBlob(_))
+        ));
+    }
+
+    /// **§3.8 `chunks_covering`** (CT-RANGE's edges): a range on a boundary, one
+    /// spanning several chunks, zero length (none), at the end (none), and past
+    /// the end (clamped). Sizes `[100, 100, 100]`.
+    #[tokio::test]
+    async fn chunks_covering_selects_by_the_blobs_own_sizes() {
+        let s = store();
+        let h = create_blob_fixed(&s, &[7u8; 300], 100).unwrap();
+        let blob = s.load(&h).await.unwrap().unwrap();
+        let sel = |o, l| chunks_covering(&blob, o, l).unwrap();
+        assert_eq!(sel(0, 1), vec![(0, 0)]);
+        assert_eq!(sel(99, 2), vec![(0, 0), (1, 100)]);
+        assert_eq!(
+            sel(100, 100),
+            vec![(1, 100)],
+            "starts and ends on a boundary"
+        );
+        assert_eq!(
+            sel(150, 1000),
+            vec![(1, 100), (2, 200)],
+            "clamped past the end"
+        );
+        assert_eq!(sel(10, 0), Vec::<(usize, u64)>::new(), "zero length");
+        assert_eq!(sel(300, 5), Vec::<(usize, u64)>::new(), "at the end");
+        assert_eq!(
+            blob_entity_chunk_sizes(&blob)
+                .unwrap()
+                .iter()
+                .map(|(_, n)| *n)
+                .collect::<Vec<_>>(),
+            vec![100, 100, 100]
+        );
     }
 
     /// ⛔ K-41 for the waiting form: a chunk that is held and cannot be read is

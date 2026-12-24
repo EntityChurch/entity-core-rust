@@ -2994,12 +2994,7 @@ fn test_sa1_eval_value_type_entity_returns_as_is() {
     // Build a closure entity directly (not via compute/lambda — we're testing
     // the value-type pass-through, not lambda evaluation).
     let body_h = cs.put(make_literal_int(42)).unwrap();
-    let closure_entity = ClosureValue {
-        params: vec!["x".into()],
-        body: body_h,
-        env: None,
-    }
-    .to_entity();
+    let closure_entity = ClosureValue::new(vec!["x".into()], body_h, None).to_entity();
     assert_eq!(closure_entity.entity_type, TYPE_CLOSURE);
 
     let mut budget = Budget::default_budget();
@@ -4116,8 +4111,9 @@ fn n4_holds_within_the_evaluation_that_created_the_closure_only() {
     );
 }
 
-/// ⛔ **COMPUTE 3.41 §4.8: the bindings of a closure in the authorized set
-/// ride it into a frame without authority** (N4), **and any other closure's
+/// ⛔ **COMPUTE 3.41 §4.8: the bindings of a closure that came by a road with
+/// authority ride it into a frame without authority** (N4; restored in
+/// flight, road-and-memo DRAFT 1 R1), **and any other closure's
 /// environment a frame with authority captured is `scope_unreachable` there**
 /// (§4.2: in a frame without authority `created_by_evaluation` holds only for
 /// what such a frame put). Loaded in the evaluation that built the closure,
@@ -4147,15 +4143,11 @@ fn an_authorized_closures_bindings_ride_it_into_a_frame_without_authority() {
         other => panic!("an authorized closure's binding rides it, got {other:?}"),
     }
 
-    let other = ClosureValue {
-        params: vec![],
-        body: seven_h,
-        env: f.env,
-    };
+    let other = ClosureValue::new(vec![], seven_h, f.env);
     let got = ctx.in_frame(false, |ctx| load_scope_kind_tagged(&other, ctx));
     assert!(
         matches!(got, Err(ComputeError::ScopeUnreachable(_))),
-        "a closure outside the authorized set loads, in a frame without authority, no \
+        "a closure with no road loads, in a frame without authority, no \
          environment a frame with authority captured, got {got:?}"
     );
 }

@@ -94,6 +94,24 @@ use entity_core::{Entity, Hash, Peer, PeerBuilder, Handler, ContentStore};
 use entity_handler::{Handler, HandlerContext, Request, Response};
 ```
 
+### 3.4 The SDKs above the kernel
+
+Two layers sit above `core/*` and `extensions/*`, under `bindings/`:
+
+- **`bindings/sdk` (`entity-sdk`)** wraps the kernel for an application: peer construction, the dispatched read and
+  write roads, subscriptions, the keep loop (`entity_sdk::keep`). It names no application convention.
+- **`bindings/sdk-conventions/*` (`entity-sdk-*`)** are the application conventions built on it: the tree addresses
+  (`convention`), the arm-agnostic dispatch handle (`dispatch`), the host port every host implements (`port`), and the
+  kinds a host keeps current (`exchange`, `files`, `published`, `feed`, `chat`, `duties`, plus `records`, `program`,
+  `site`, `files-handler`). Each is its own crate, so a consumer links only what it uses and cargo enforces the
+  layering: `convention` → `dispatch` → `port` → `exchange` → `files` → `published` → `feed`/`chat` → `duties`.
+
+Everything in both layers runs on a native host (a desktop peer, a headless server, a CLI) and in a browser. The
+browser's parts are `cfg(target_arch = "wasm32")` arms (the page's spawner, the Worker dispatch arm, the wall clock),
+each beside a native one. The records these conventions write live under one namespace segment,
+`convention::app_paths::CONVENTION_NS`; it is a wire fact another peer reads at, not the name of the host that links
+it, and a gate (`the_convention_sdk_names_no_app.rs`) keeps any other application name out of the layer.
+
 ## 4. Core Type Design
 
 ### 4.1 Entity

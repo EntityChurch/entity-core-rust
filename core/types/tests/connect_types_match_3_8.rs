@@ -291,3 +291,22 @@ fn four_floor_types_are_exactly_their_core_blocks() {
     );
     assert_eq!(find("system/handler/manifest").unwrap().extends, None);
 }
+
+/// ⛔ **`system/content/blob` carries a REQUIRED `sizes`** (EXTENSION-CONTENT
+/// v3.9 R1, `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` DRAFT 2 §1.2: *"a blob
+/// without `sizes` is not a v3.9 blob"*). The chunker writes it; this is the
+/// descriptor a peer fetches to learn the shape, and go's
+/// `type_system_*_match` reads it against its reflected struct.
+#[test]
+fn the_content_blob_declares_exactly_its_v3_9_members() {
+    expect(
+        "system/content/blob",
+        &[
+            ("total_size", false),
+            ("chunk_size", false),
+            ("chunking", false),
+            ("chunks", false),
+            ("sizes", false),
+        ],
+    );
+}

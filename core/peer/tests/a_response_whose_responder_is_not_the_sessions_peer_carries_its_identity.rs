@@ -328,6 +328,127 @@ async fn resp_ident_1_a_second_authors_answer_carries_the_responders_identity() 
     }
 }
 
+/// ⛔ **RESP-IDENT-2 — a REFUSAL to a second author carries the responder's
+/// identity too** (`-M` Amendment 1 §9.2: *"the `202`, and every refusal from
+/// member types on"*, §5.2). Two arms, each a refusal at a different step, and
+/// both asserted on the bytes the responder SENT: **(a)** the carried
+/// request's chain fails (its link's signature tampered) → `403
+/// capability_denied`; **(b)** a member mistyped (`params` a text string, not
+/// an entity) → `400 invalid_request`, §5.2's first step. Each answer carries
+/// `request`, holds the identity entity whose derived `peer_id` is `audience`
+/// and whose hash is the signature's `signer`, and verifies under it. Control:
+/// RESP-IDENT-1's (the unaltered request is admitted).
+///
+/// ⭐ **Why arm (b) is the one that bites:** a responder that decides M2 from a
+/// DECODED request has no `author` to read when the decode is what failed.
+/// `responder_identity_for` reads the root's raw `author` member, which is why
+/// both arms hold here; this row is what says so.
+#[tokio::test]
+async fn resp_ident_2_a_refusal_to_a_second_author_carries_the_responders_identity() {
+    let link = linked(
+        IdentityKeypair::Ed25519(Keypair::from_seed([0x91; 32])),
+        0x92,
+    )
+    .await;
+    let stranger = IdentityKeypair::Ed25519(Keypair::from_seed([0x93; 32]));
+
+    // Control: the unaltered request by the second author is admitted.
+    let control = request_by(&link, &stranger, "ri2-ctl");
+    assert_eq!(
+        send(&link, "ri2-ctl", &control).await.status,
+        200,
+        "control"
+    );
+
+    // Arm (a): the delegated link's signature, one byte flipped. It still names
+    // the link and its signer, and verifies under nothing.
+    let mut arm_a = request_by(&link, &stranger, "ri2-a");
+    let sig_of_link = arm_a
+        .included
+        .values()
+        .filter(|e| e.entity_type == entity_types::TYPE_SIGNATURE)
+        .filter_map(|e| {
+            entity_types::SignatureData::from_entity(e)
+                .ok()
+                .map(|d| (e.clone(), d))
+        })
+        .find(|(_, d)| d.signer == link.client.peer_entity().unwrap().content_hash)
+        .expect("the link's signature, by the session's peer, travels");
+    let mut tampered = sig_of_link.1.clone();
+    tampered.signature[0] ^= 0xff;
+    let tampered = tampered.to_entity_with_format(FLOOR).unwrap();
+    arm_a.included.remove(&sig_of_link.0.content_hash);
+    arm_a.include(tampered);
+
+    // Arm (b): `params` a text string — no entity — and the root re-signed by
+    // its author, so the refusal is member types' and nothing earlier's.
+    let mut arm_b = request_by(&link, &stranger, "ri2-b");
+    let old_root = arm_b.root.content_hash;
+    let mut data: entity_ecf::Value = ciborium::from_reader(arm_b.root.data.as_slice()).unwrap();
+    if let entity_ecf::Value::Map(m) = &mut data {
+        for (k, v) in m.iter_mut() {
+            if k.as_text() == Some("params") {
+                *v = entity_ecf::text("x");
+            }
+        }
+    }
+    arm_b.root =
+        Entity::new_with_format(entity_types::TYPE_EXECUTE, entity_ecf::to_ecf(&data), FLOOR)
+            .unwrap();
+    let authors_sig = arm_b
+        .included
+        .iter()
+        .find(|(_, e)| {
+            entity_types::SignatureData::from_entity(e).is_ok_and(|d| d.target == old_root)
+        })
+        .map(|(h, _)| *h)
+        .expect("the author's signature over the root");
+    arm_b.included.remove(&authors_sig);
+    arm_b.include(
+        entity_types::SignatureData {
+            target: arm_b.root.content_hash,
+            signer: stranger.peer_entity().unwrap().content_hash,
+            signature: stranger.sign(&arm_b.root.content_hash.to_bytes()),
+        }
+        .to_entity_with_format(FLOOR)
+        .unwrap(),
+    );
+
+    for (rid, env, want) in [
+        ("ri2-a", &arm_a, (403, "capability_denied")),
+        ("ri2-b", &arm_b, (400, "invalid_request")),
+    ] {
+        let resp = send(&link, rid, env).await;
+        let code = entity_handler::decode_error_entity(&resp.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        assert_eq!(
+            (resp.status, code.as_str()),
+            want,
+            "{rid}: the refusal the arm drives — assert the PAIR"
+        );
+        let answer = sent_answer(&link.sent, rid);
+        let ids = identities_deriving_to(&included_map(&answer), &link.server_pid);
+        assert!(
+            ids.iter()
+                .any(|e| e.content_hash == link.server_identity.content_hash),
+            "{rid}: ⛔ -M Am. 1 §9.2 — a refusal to a request whose author is not the \
+             session's peer carries the responder's identity entity in `included`"
+        );
+        assert_eq!(
+            entity_protocol::verify_response_for_audience(
+                &answer,
+                &link.client.peer_entity().unwrap(),
+                link.client.peer_id().as_str(),
+                Some(&link.server_pid),
+                entity_wire::envelope_name(env),
+            ),
+            Ok(()),
+            "{rid}: the refusal carries `request` and verifies under the carried identity"
+        );
+    }
+}
+
 /// ⛔ **The other clause: `deliver_to` present**, authored by the session's
 /// own peer. Its answer on the session is the `202`; the result goes to the
 /// delivery target, whose reader may never have met this responder.

@@ -257,3 +257,84 @@ async fn renew_dialer_1_the_dialer_renews_the_grant_its_authenticate_carried() {
         "§4.10(h): the dialer's `renew` counts against ITS handshake-rate bound"
     );
 }
+
+/// ⛔ **RENEW-DIALER-1's control at the PER-SOURCE limb: at the dialing end the
+/// source is the session's peer** (`-M` Amendment 1 §9.4: *"at the dialing
+/// end, the per-source limb's source is the session's peer"*). A dials B and
+/// C. B's bucket is drained in one second, and B's `renew` is `429
+/// rate_limited` while C's, on A's other dialed session in that same second,
+/// is still served: one bucket per peer, not one for every session A dialed.
+///
+/// Red before: a dialed session was keyed `""` (*"observed no source"*), so
+/// only the total applied, B's drained bucket was never read, and go's
+/// `renew_served_by_the_dialing_end` read 1500 renews in 3 s with no `429`
+/// (WARN, inconclusive) at `9036ea41`.
+#[tokio::test]
+async fn renew_dialer_1_the_per_source_limb_at_the_dialing_end_counts_the_sessions_peer() {
+    // A dials B and C: two sessions A opened, to two peers, on one registry.
+    let registry = MemoryTransportRegistry::new();
+    let mk = |s: u8| {
+        PeerBuilder::new()
+            .identity_keypair(IdentityKeypair::Ed25519(Keypair::from_seed([s; 32])))
+            .connector(Arc::new(MemoryConnector::new(registry.clone())))
+            .build()
+            .unwrap()
+    };
+    let (a, b, c) = (mk(0xd1), mk(0xd2), mk(0xd3));
+    for peer in [&a, &b, &c] {
+        let shared = peer.shared();
+        peer.start_engines(&shared);
+        let listener = MemoryListener::bind(peer.peer_id().to_string(), registry.clone()).unwrap();
+        tokio::spawn(async move {
+            let _ = server::run(listener, shared).await;
+        });
+    }
+    tokio::task::yield_now().await;
+    let a_pid = a.peer_id().to_string();
+    let a_shared = a.shared();
+    let mut eps = Vec::new();
+    for far in [&b, &c] {
+        remote::connect_and_pool(&a_shared, &format!("memory://{}", far.peer_id()))
+            .await
+            .expect("A dials");
+        let mut ep = None;
+        for _ in 0..100 {
+            ep = far.shared().remote.open_session(&a_pid);
+            if ep.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eps.push(ep.expect("the far end holds the session A opened"));
+    }
+    let (b_ep, c_ep) = (eps[0].clone(), eps[1].clone());
+
+    let b_pid = b.peer_id().to_string();
+    let rate = a_shared.handshake_rate.clone();
+    let mut n = 0;
+    let (b_answer, c_answer) = loop {
+        n += 1;
+        let second = entity_peer::preauth::HandshakeRate::now_second();
+        let b_key = entity_peer::preauth::peer_source_key(&b_pid);
+        while rate.admit_at(second, &b_key) {}
+        let rid = format!("rn-src-b-{n}");
+        let b_answer = ask(&b_ep, &rid, renew_frame(&rid)).await;
+        let rid = format!("rn-src-c-{n}");
+        let c_answer = ask(&c_ep, &rid, renew_frame(&rid)).await;
+        if entity_peer::preauth::HandshakeRate::now_second() == second {
+            break (b_answer, c_answer);
+        }
+    };
+    assert_eq!(
+        status_code(&b_answer),
+        (429, Some("rate_limited".to_string())),
+        "⛔ §9.4: B's renews counted against B — the session's peer — and its bucket is \
+         spent this second"
+    );
+    assert_eq!(
+        status_code(&c_answer),
+        (200, None),
+        "…and C's, on A's other dialed session in the same second, is served: the limb \
+         is per peer, not one bucket for every session A dialed"
+    );
+}

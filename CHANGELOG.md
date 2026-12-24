@@ -16,10 +16,16 @@ Development lands on `dev`; `master` carries the last release.
 The round below implements core `-F`, `-G`, `-H`, `-I`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
 reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
 content-store allowance is `true`, and `install` admits what it allows*, which have since folded as
-`ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41. It also
-implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by Amendment 2), `-A` R4 and R8,
-`-38-D` D1–D3, core `-L` DRAFT 1 (*the code names what the peer cannot do*), core `-M` DRAFT 1 (*what a reader verifies
-with travels to it, and two results are named*), and `-C` Amendment 5 rows 57, 59 and 60.
+`ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41, and core
+`-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14, the version
+this tree is pinned to. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
+Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-M` DRAFT 1 and Amendment 1 (*what a reader verifies with travels to
+it, and two results are named*), core `-N` DRAFT 1 (*a mint at a caller's request passes on no more than the capability
+could*), core `-D` Amendment 4 (`dispatch-outbound`'s dial address), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
+rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes*, the
+`EXTENSION-CONTINUATION` draft *a resume is judged before it consumes*, and `EXTENSION-CONTENT` v3.9 (*the blob carries
+its chunk sizes*; *one chunker for all content*; *a trie key is routed by its own bytes*; *a chunk size is the sender's
+claim*).
 
 ### Changed in ways that can break an existing caller
 
@@ -38,6 +44,19 @@ gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `enti
 (`audience`). `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
 so entities it called valid can now be invalid.
+
+**Content v3.9 changes every blob hash once.** `system/content/blob` gains a required `sizes`, and every producer
+writes FastCDC at 1 MiB, so every blob hash, and every hash built over a blob (a file tree, a site root), changes; a
+blob without `sizes` is refused for reassembly and chunk selection. `entity_content::VerifyError` gained two variants
+(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_handler::ExecuteOptions` gained
+`dial_address`. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
+and no longer with a struct literal. `HandlerContext::caller_capability` changed its documented meaning at a
+sub-dispatch: it is the sub-dispatch's own authority, no longer the chain initiator's. Several refusals changed their
+code: a chain link, leaf token or granter identity that does not decode is `403 capability_denied` (it was
+`400 verification_failed`); a `local/files` path with no root mapping is `404 root_mapping_not_found` (it was
+`no_root_mapping`); a `resume` at a path holding nothing is `404 not_found` (it was `500 internal_error`). In
+`entity-sdk-files`, `file_offer::ChunkLengths` is removed and `file_offer::read_range_in` and
+`person_files::read_range` no longer take one: a blob's `sizes` say which chunks a range covers.
 
 - **`system/tree:put` answers the hash now bound at the path.** A successful `put` answers `200` with a `system/hash`
   entity whose data is that hash as a byte string: the written entity's content hash, or the zero hash after a removal.
@@ -262,10 +281,31 @@ so entities it called valid can now be invalid.
 
 ### Added
 
+- **`DispatchHandle` is the one transport switch for a write engine and an awaited read (`entity-sdk-dispatch`):**
+  `put_over` and `remove_over` (a write bound to what was read, answering `Over::Bound` or `Over::Moved`), `load_at`
+  and `bound_paths_under` (a cold body read with an await; every binding under a prefix), and the content forms
+  (`content_put_kept`, `content_get`, `content_load`, `content_has`, `content_held`, `content_remove`,
+  `answers_content_sync`), on both arms and through `OpenOnly`. Every one returns or is a future: a fire-and-forget
+  write needs a spawner and stays with the host. `entity-sdk-files::closure` reads a blob's closure over it
+  (`load_closure`, `closure_held`, `closure_held_awaited`, `ClosureLoad`). Additive; the first step of `-09-h`
+  step 1 (entity-browser-rust `B-345`).
+- **`entity-sdk-port::write`, the one write engine:** `rewrite_awaited`, `rewrite_over`, `change_from`,
+  `change_over`, `remove_when`, `poll_or_spawn`, `Rewrite`, `Change` and `REWRITE_ATTEMPTS` (a write bound to what was
+  read, re-read and re-derived on a conflict, at most three times), the detached writes `put_detached`,
+  `remove_detached` and `content_remove_detached`, `spawn_tracked`, and `PortWrite` (`seed_write`, `rewrite`,
+  `rewrite_act`, `rewrite_then`, `remove_if`, `content_by_hash` for every `HostPeer`). Over `DispatchHandle`, on the
+  host's installed spawner; the `race` seam a host's rows drive it through is behind the new `test-rig` feature. With
+  it, `DispatchHandle::put_without_mirror_wait`: the put a detached or an ordering write wants, answered once the
+  store took it (the Worker arm's mirror wait matches its own hash, so a second write to the path times it out).
 - **`entity_sdk::keep`, DX §6.6's keep loop in the SDK:** `KeptCurrent`, `KeptKind`,
   `KeepHost` and their companions keep a declared set of subjects current, one pass at a time, on start-up, a changed
   declaration, a kept peer's link opening and a self-spaced timer. The `entity-sdk-*` convention crates under
   `bindings/sdk-conventions/` build on it.
+- **`HostPeer::read_for_write` and `WriteBase` (`entity-sdk-port`), and `StoreAccess::bound_hash`:** what a
+  read-modify-write may build on, `Here`, `Absent` or `NotYet`, a required method with no default derived from
+  `read`. A native peer answers `Absent` only when nothing is bound at the path: a binding whose body the store does
+  not hold is `NotYet`, so nothing is written over a record that was never read. `bound_hash` is the hash bound at
+  a path whether or not its body is held, which `hash_at`, `has` and `read` cannot tell apart from no binding.
 - **API for the checks this round adds:** `entity_protocol::member_types::{member_types_verdict, MemberTypesRefusal}`
   (the member-types verdict with its code) and `judge_bounds`, `entity_protocol::verify_response_for_audience`,
   `entity_crypto::key_type_code_of_label` (every label in core §1.5's table), `entity_handler::Bounds::from_wire` (the
@@ -305,10 +345,71 @@ so entities it called valid can now be invalid.
   a timer opens no connection. A version-19 worker would drop the mark and dial, hence the protocol bump.
 - **`HandlerContext::check_act_path`**: a path check whose authority is the one the act runs under (a caller's
   capability, the dispatching handler's grant for an act on its own behalf, none for the peer's own act).
+- **Content v3.9 producers and readers:** `entity_content::{create_blob, create_blob_stream, CANONICAL_CHUNK_SIZE}`
+  and `FastCdcChunker::canonical` (the one chunking every producer uses), `chunks_covering` (the chunks a byte range
+  needs, from `sizes`), `blob_entity_chunk_sizes`, `chunk_payload_size`, and `content_response`.
+- **`local/files:get-request`** (`DOMAIN-LOCAL-FILES` v1.6): serves the content the handler's own record holds at the
+  request's path, and only that; a blob hash the path does not hold is `409 hash_mismatch`. `GetRequestData`,
+  `TYPE_GET_REQUEST` and the `local/files/get-request` type.
+- **`dispatch-outbound` takes `dial_address`** (core `-D` Amendment 4): `{protocol, address, channel?}` reaches a third
+  peer for one invocation and writes nothing (no transport profile, no status); under `open_connection_only` it is
+  never dialed, and an open session in either direction is used first. A `target` naming this peer is a local
+  sub-dispatch. At a peer with `EXTENSION-NETWORK`, `maintain-peer` joins its declared operation set.
+  `entity_handler::DialAddress`, `DispatchOutboundHandler::with_network_maintain_peer`.
+- **API for core `-N`:** `entity_capability::{mint_caveats, MintCarry}` and
+  `entity_handler::{mint_chain_of, mint_caveats_for, mint_caveat_refusal}`; `entity_peer::preauth::peer_source_key`;
+  `entity_protocol::member_types::judge_deliver_to` is public.
+- **Deprecated: `entity_compute::memo::MemoTable`.** It keys by expression and scope alone, which would serve one
+  authority's result to another; the evaluator consults no memo.
 
 ### Fixed
 
-- **Security: code read through `compute/lookup/tree` no longer resolves, by hash, what a frame with authority
+- **The file walks in `entity-sdk-files` check each chunk against the blob's `sizes`** (CONTENT v3.9 R1). The
+  whole-file read, the streamed read, keeping a file from another peer and the ranged read kept a running total, so a
+  blob whose sizes added up but put a byte in the wrong chunk was read in full and accepted. A chunk whose payload is
+  not the length `sizes[i]` names is now refused before any of it is used, with
+  `VerifyError::ChunkSizeMismatch`'s message. A ranged read reads only the chunks `chunks_covering` names, on the
+  first read of a file as on later ones.
+- **Security: a closure runs with authority only if it came by a road with authority**, never because its bytes match
+  one the evaluation built. A closure read from the tree that reproduced the caller's own closure ran with the
+  caller's authority, so an answer confirmed a guessed environment. The road now travels on the in-flight value; a
+  captured environment is restored as it was bound within an evaluation; a closure reached by hash in a frame with
+  authority keeps its road. Two closures compare equal by content hash whatever their road, and an entity-native
+  expression ending in a closure answers `400 invalid_expression`.
+- **Security: a sub-dispatch runs under its own authority, never the propagated caller capability** (core §6.8; `-C`
+  Amendment 6 row 64). Five checks read the chain initiator's capability at a sub-dispatch: compute's `eval` authority,
+  the capability compute's `apply` presents, the grant compute's `install` stores, the storage-substitute consult, and
+  the resolver's `pin-bindings` gate. A child now receives the capability its dispatching handler armed it with, or
+  that handler's own grant. The peer's own `revoke` passes the path check (row 63).
+- **Security: a mint at a caller's request passes on no more than the presented capability could** (core `-N`).
+  `request`, capability `configure`, `register`, the grant a handshake or `renew` delivers (and a dialer's reciprocal
+  grant), and IDENTITY `configure` judge the mint as a delegation from the presented leaf: one its delegation caveats
+  deny is `403 capability_denied`, and a minted token carries the depth that remains and a lifetime clamped within the
+  least `max_delegation_ttl`. A mint whose `grants` is empty is never refused. A handshake token is reused only when
+  its delegation caveats match too.
+- **`system/continuation:resume` is judged before it consumes, keeps its chain, and delivers.** The request is judged
+  after the path and before the entry is read: a malformed `bounds`, `deliver_to` or `resolution` is
+  `400 invalid_params` and nothing is consumed. The dispatched `chain_id` is the suspended entry's, an absent `ttl`
+  takes the chain default, a non-map `resolution` or suspended `params` is `400 invalid_params`, and a `deliver_to` on
+  another peer is `400 missing_deliver_token` before the delete. A local dispatch that carries `deliver_to` now mints
+  its result's `deliver_token` and delivers through it, where it answered `202` and delivered nothing.
+- **An unbind ends a binding, never the bytes.** `resume`, `abandon` and a join's last round removed the suspended body
+  from the content store, so the same body bound at a second path answered `404` there.
+- **Content v3.9:** a blob whose `sizes` is absent, not one per chunk, zero, or not summing to `total_size` is refused,
+  and each chunk's length is checked against its size on every walk; a content-mode `local/files:write` refuses a
+  malformed blob or a mis-sized chunk `400 invalid_params` before anything is kept. A remote write of bytes the file
+  already holds under fixed chunking is skipped, as it should have been.
+- **`system/type:validate`:** a fieldless named type's slot must hold a map, and a narrowing violation names `fields`
+  (`-M` Amendment 1 §9.5).
+- **`connect:renew` on a session this peer dialed counts against that peer's own per-source limit** (`-M` Amendment 1
+  §9.4); every dialed session shared one bucket, so only the total limit applied.
+- **Security: the dialer's reciprocal grant reads the clock once**, so its `created_at` and lifetime are one instant.
+- **Security: a dial that names a peer refuses a listener answering as another, before it identifies itself** (core
+  §4.7: *"the proof's `peer_id` is the peer it dialed"*). Every dial ran the handshake as a discovery dial and the
+  pooled dialers then pooled the connection under the peer they had asked for, so a transport profile for one peer
+  naming another's listener sent this peer's `authenticate`, and every later dispatch to the first peer, to the
+  second. A dial by profile, by traversal or by `dial_address` now ends at the responder's first frame when it is not
+  the peer named. `remote::connect_and_pool_to` dials an address that must answer as a given peer. no longer resolves, by hash, what a frame with authority
   produced** — a scope it captured, a construct it materialized, a closure it built, a value a `store` it ran wrote. A
   guessed hash could confirm a value the code had no authority to read; it now answers `compute/error{not_found}`, and
   a closure read from the tree whose environment was captured with authority answers `scope_unreachable`

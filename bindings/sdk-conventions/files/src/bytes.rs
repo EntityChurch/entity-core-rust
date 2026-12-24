@@ -27,7 +27,7 @@
 /// every road that chunks uses, so identical bytes are identical chunks
 /// (`DOMAIN-LOCAL-FILES` §6, `B-60`). The app's `site_format` re-exports it and
 /// carries the conformance rationale.
-pub const CANONICAL_CHUNK_SIZE: usize = 1024 * 1024;
+pub const CANONICAL_CHUNK_SIZE: usize = entity_content::CANONICAL_CHUNK_SIZE;
 
 pub const MAX_OFFER_BYTES: u64 = 16 * 1024 * 1024;
 

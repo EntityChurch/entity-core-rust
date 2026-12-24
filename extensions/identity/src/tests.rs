@@ -5877,7 +5877,14 @@ async fn s76_revoking_the_records_link_revokes_the_controller_caps_minted_from_i
     // A cap the record did not mint, at the same prefix (other grants).
     let other = h.peer("agent");
     handler
-        .issue_peer_to_controller_cap_on(&other, &wildcard_handler_grant(), None, None, None)
+        .issue_peer_to_controller_cap_on(
+            &other,
+            &wildcard_handler_grant(),
+            None,
+            None,
+            None,
+            &std::collections::HashMap::new(),
+        )
         .await
         .unwrap();
     assert!(h.cap_live_for(other));
@@ -8937,4 +8944,123 @@ async fn d1_a_local_create_over_an_unreadable_chain_is_a_storage_error_not_unver
              that does not verify"
         );
     }
+}
+
+/// ⛔ **Core `-N` rule 4 at IDENTITY `configure`**: every controller cap is a
+/// token this peer mints on the configurer's behalf, so the record is judged
+/// as a delegation from the presented leaf before rule 1. Under
+/// `no_delegation` → `403 capability_denied`; under `max_delegation_depth: 2`
+/// → `200` and the controller's cap carries `1` (the cap sits where a child
+/// of the leaf sits, through the record's link).
+#[tokio::test]
+async fn n_rule4_identity_configure_is_judged_as_a_delegation_and_its_caps_carry_the_depth() {
+    let run = |caveats: entity_capability::DelegationCaveats| async move {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        h.add_peer("k3", 12);
+        h.add_peer("ctrl", 20);
+        let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+        h.identity_hashes.insert("quorum".into(), q_hash);
+        h.keypairs
+            .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+        h.add_identity_cert(
+            "quorum",
+            "ctrl",
+            "controller",
+            "public",
+            &["k1", "k2"],
+            None,
+        );
+        let handler = h.handler();
+        let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+        let narrow_grant = Value::Map(vec![
+            (
+                text("handlers"),
+                Value::Map(vec![(
+                    text("include"),
+                    Value::Array(vec![text("system/tree")]),
+                )]),
+            ),
+            (
+                text("operations"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("get")]))]),
+            ),
+            (
+                text("resources"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("/*/*")]))]),
+            ),
+        ]);
+        let params = to_ecf(&Value::Map(vec![
+            (text("bindings"), Value::Array(vec![])),
+            (text("controller_grants"), Value::Array(vec![narrow_grant])),
+            (
+                text("trusts_quorum"),
+                Value::Bytes(q_hash.to_bytes().to_vec()),
+            ),
+        ]));
+        let mut ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+        let leaf = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(h.local_identity_hash),
+            grantee: h.local_identity_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: Some(caveats),
+            nonce: None,
+        };
+        arm_principal(&h, &mut ctx, &leaf);
+        let result = handler.handle(&ctx).await.expect("handle ok");
+        let data: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let field = |name: &str| {
+            data.as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some(name)))
+                .map(|(_, v)| v.clone())
+        };
+        let code = field("code").and_then(|v| v.as_text().map(str::to_string));
+        let mut depths = Vec::new();
+        if let Some(caps) =
+            field("local_peer_to_controller_caps").and_then(|v| v.as_array().cloned())
+        {
+            for c in caps {
+                let h_cap = Hash::from_bytes(c.as_bytes().unwrap()).unwrap();
+                let e = h.content_store.load(&h_cap).await.unwrap().unwrap();
+                depths.push(
+                    entity_capability::CapabilityToken::from_entity(&e)
+                        .unwrap()
+                        .delegation_caveats
+                        .and_then(|c| c.max_delegation_depth),
+                );
+            }
+        }
+        (result.status, code, depths)
+    };
+    let (status, code, _) = run(entity_capability::DelegationCaveats {
+        no_delegation: Some(true),
+        max_delegation_depth: None,
+        max_delegation_ttl: None,
+        unknown_keys: Vec::new(),
+    })
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (403, Some("capability_denied")),
+        "-N rule 4: a leaf carrying no_delegation passes nothing to a controller"
+    );
+    let (status, _, depths) = run(entity_capability::DelegationCaveats {
+        no_delegation: None,
+        max_delegation_depth: Some(2),
+        max_delegation_ttl: None,
+        unknown_keys: Vec::new(),
+    })
+    .await;
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(
+        depths,
+        vec![Some(1)],
+        "-N rule 4: the controller's cap carries the depth that remains, 2 − 1"
+    );
 }

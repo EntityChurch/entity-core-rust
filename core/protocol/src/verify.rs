@@ -520,9 +520,16 @@ pub fn verify_request_judging(
     // does not decode (pass 4's `403`) — as `400 invalid`, ahead of the chain
     // step that owes them. Before the chain it is read for nothing:
     // `leaf_grantee_verdict` has shown its grantee is `author`.
+    //
+    // ⛔ **A leaf that does not decode as a token after the chain step is `403
+    // capability_denied`** (§3.3, R-18-2): this is an authorization path, and
+    // `Invalid` reached the wire as the undefined `400 verification_failed`.
     let decode_token = || {
-        CapabilityToken::from_entity(cap_entity)
-            .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))
+        CapabilityToken::from_entity(cap_entity).map_err(|e| {
+            ProtocolError::CapabilityInvalid(format!(
+                "the presented capability does not decode as a token: {e}"
+            ))
+        })
     };
 
     // ⛔ **THE LEAF'S GRANTEE IS MATCHED BEFORE IT IS RESOLVED `[MUST]`**
@@ -2038,8 +2045,14 @@ fn chain_structure(
                 let granter_entity = included
                     .get(granter_id)
                     .ok_or(ProtocolError::MissingEntity("granter identity"))?;
-                let granter_identity = PeerData::from_entity(granter_entity)
-                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+                // ⛔ An entity there that is no `system/peer` names no granter:
+                // `403`, never `Invalid`'s undefined `400 verification_failed`
+                // (§3.3, R-18-2).
+                let granter_identity = PeerData::from_entity(granter_entity).map_err(|e| {
+                    ProtocolError::CapabilityInvalid(format!(
+                        "a chain link's granter is not a `system/peer`: {e}"
+                    ))
+                })?;
 
                 // ⛔ **ANY signature over this link BY ITS GRANTER that
                 // verifies suffices `[MUST]`** (§5.5 single-sig path, F159,
@@ -2199,10 +2212,17 @@ fn chain_structure(
             if parent_fields.deferred.grantee || parent_fields.grantee != *granter_id {
                 return Err(ProtocolError::GranteeMismatch);
             }
-            let child_token = CapabilityToken::from_entity(entity)
-                .map_err(|e| ProtocolError::Invalid(format!("child cap decode: {e}")))?;
-            let parent_token = CapabilityToken::from_entity(parent_entity)
-                .map_err(|e| ProtocolError::Invalid(format!("parent cap decode: {e}")))?;
+            // ⛔ A link that does not decode as a token authorizes nothing:
+            // `403`, never `Invalid`'s undefined `400 verification_failed`
+            // (§3.3, R-18-2).
+            let child_token = CapabilityToken::from_entity(entity).map_err(|e| {
+                ProtocolError::CapabilityInvalid(format!("a chain link does not decode: {e}"))
+            })?;
+            let parent_token = CapabilityToken::from_entity(parent_entity).map_err(|e| {
+                ProtocolError::CapabilityInvalid(format!(
+                    "a chain link's parent does not decode: {e}"
+                ))
+            })?;
 
             // V7 §5.5a / §PR-8 (chain-walk surface): each link's resource
             // patterns canonicalize against ITS OWN granter's peer_id, not the
@@ -2226,13 +2246,22 @@ fn chain_structure(
             // parent's signature is verified at the NEXT iteration, not this
             // one**, so S-14's `ed25519-next` arriving in `KeyType` but not in
             // `PeerData::canonical_peer_id` would open it silently.
+            //
+            // ⛔ **The refusal is `403`, or the key type's own `400`** (§3.3,
+            // R-18-2): `Invalid` put the undefined `400 verification_failed` on
+            // this authorization path. A key type this peer does not verify is
+            // `400 unsupported_key_type`, as the signature step answers it one
+            // iteration later (`-L` L2); any other underivable granter
+            // authorizes nothing.
             let frame_of = |id: &PeerData| -> Result<String, ProtocolError> {
-                id.canonical_peer_id().ok_or(ProtocolError::Invalid(
-                    "a chain link's granter `system/peer` does not derive a canonical \
+                refuse_unverifiable_key_type(id)?;
+                id.canonical_peer_id()
+                    .ok_or(ProtocolError::CapabilityInvalid(
+                        "a chain link's granter `system/peer` does not derive a canonical \
                      peer_id, so its resource patterns have no frame — refusing rather \
                      than framing a foreign grant at the verifier (§5.5a / §PR-8)"
-                        .into(),
-                ))
+                            .into(),
+                    ))
             };
             let child_granter_peer_id = frame_of(granter_identity)?;
             let parent_granter_peer_id = match &parent_fields.granter {
@@ -2240,10 +2269,11 @@ fn chain_structure(
                     let pe = included
                         .get(parent_granter_id)
                         .ok_or(ProtocolError::MissingEntity("parent granter identity"))?;
-                    frame_of(
-                        &PeerData::from_entity(pe)
-                            .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
-                    )?
+                    frame_of(&PeerData::from_entity(pe).map_err(|e| {
+                        ProtocolError::CapabilityInvalid(format!(
+                            "a chain link's parent granter is not a `system/peer`: {e}"
+                        ))
+                    })?)?
                 }
                 // A multi-granter is root-only (M3) and valid only where M6
                 // (pass 3) found the local peer among its signers, so the

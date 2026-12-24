@@ -424,3 +424,32 @@ rustls::crypto::ring::default_provider`, and this checkout lints `rc 0` on the s
 `#[allow(deprecated)]`, because it replaces the one part the note is about (`kx_groups`). To reproduce a fresh-resolve
 red: a scratch worktree, copy the lock, `cargo update --offline -p <crate> --precise <ver>`, then `cargo clippy
 -D warnings`. ⚠ No gate resolves fresh; the next upstream deprecation will reach a new clone first.
+
+## Parallel build agents: the worktree base, and a warm target per worktree (2026-12-09)
+
+**Symptom.** A spawned agent reads code weeks old, or each agent spends 25–50 minutes cold-building the workspace.
+
+- ⛔ **The Agent tool's `isolation: "worktree"` cuts from the DEFAULT branch (`origin/HEAD` → `master`), not `dev`.** On
+  2026-12-09 five agents started on `master` (the 0.11.0 release era, 70 commits behind). Create the worktrees yourself
+  (`git worktree add -b <branch> ~/.cache/scratch/<run>/wt-<name> <dev sha>`), have each brief state the path and the
+  expected `git log -1`, and tell agents to work only there.
+- ⭐ **A warm target per worktree costs five seconds:** `~` is btrfs, so `cp -a --reflink=always target
+  ~/.cache/scratch/<run>/target-<name>` shares every block until written. Native builds embed the worktree path, so
+  workspace crates rebuild once and third-party deps do not. Each agent's first `entity` build took ~35 s, against 25–53
+  minutes cold the round before. Never share one target dir between worktrees (the entry above).
+- Name `scripts/mutate.sh` in the brief (`TESTING-AND-EVIDENCE.md`).
+
+## Where the gate spends its time (measured 2026-12-09)
+
+`make check` + `wasm` + `features` at `CAP_CPUS=16 CAP_MEM=8g`, incremental on the container cache after a five-slice
+merge: **lint 49 s · test 192 s · godot 45 s · test-browser 116 s · wasm 11 s · features 117 s, about 8m50s**. The
+previous round's `make check` alone was 12m45s at the default `CAP_CPUS=4` (not a controlled A/B: different deltas).
+Inside `make test`, the release compile is 2m27s and running 4486 tests is under a minute; one binary,
+`a_dial_into_a_silent_counterpart_ends` (20 s, it waits out a real establishment deadline), is a third of the run.
+`CAP_CPUS ?= 4` is a fleet guard on a shared host, so raise it per run or in `caps.local.mk`, not in the default.
+
+## `make lint` runs wasm clippy over the SDK convention crates (2026-12-09)
+
+`WASM_SDK_CLIPPY` names every `bindings/sdk-conventions/*` crate with a `cfg(target_arch = "wasm32")` arm. The native
+clippy never compiles those arms; before the lane, the Worker dispatch arm failed `unnecessary_fallible_conversions`
+twice with every gate green (entity-browser-rust B-348). A new convention crate with a wasm32 arm joins the list.

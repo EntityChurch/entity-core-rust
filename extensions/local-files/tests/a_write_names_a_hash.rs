@@ -424,6 +424,8 @@ async fn a_supplied_entity_of_the_wrong_type_is_invalid_params_and_nothing_persi
         entity_ecf::to_ecf(&cbor_map! {
             "chunk_size" => Value::Integer(CONTENT_MIN_CHUNK_SIZE.into()),
             "chunks" => Value::Array(vec![Value::Bytes(fake_chunk.content_hash.to_bytes())]),
+            // Well-formed (v3.9 R1), so the refusal under test is the chunk's type.
+            "sizes" => Value::Array(vec![Value::Integer((fake_chunk.data.len() as u64).into())]),
             "total_size" => Value::Integer((fake_chunk.data.len() as u64).into())
         }),
     )

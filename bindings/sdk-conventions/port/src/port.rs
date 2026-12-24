@@ -101,6 +101,46 @@ pub trait HostPeer {
     /// held copy's witness (an app bundle is far over the large-body line, and reading it to learn its
     /// hash answered *nothing held*, `B-153`).
     fn hash_at(&self, path: &str) -> Option<entity_hash::Hash>;
+    /// ⭐ **What a read-modify-write may build on** (`B-161`) — ask this, never [`read`](Self::read),
+    /// before writing anything derived from what is at `path`. [`WriteBase::NotYet`] means **write
+    /// nothing**.
+    ///
+    /// ⛔ **Not derivable from `read`, and so not defaulted.** A read may answer *nothing held* for a
+    /// path it cannot vouch for: the page's Worker arm reads a path no subscription covers as
+    /// [`HeldRead::NotHeld`], which a writer would take for *absent* and write a default over a record
+    /// it never saw (`D27`). A host whose `read` is its store's own four answers (B) answers
+    /// [`WriteBase::of_held`] of it; a host with a mirror answers from the mirror's own record.
+    fn read_for_write(&self, path: &str) -> WriteBase;
+}
+
+/// [`HostPeer::read_for_write`]'s answer: what a write derived from a read may build on.
+#[derive(Debug)]
+pub enum WriteBase {
+    /// It is here, read.
+    Here(entity_entity::Entity),
+    /// Nothing is bound there: a default or a create is the right write.
+    Absent,
+    /// ⛔ Held, and not read yet (or unreadable). **Write nothing.**
+    NotYet,
+}
+
+impl WriteBase {
+    /// A store's own read as a write reads it: only *not held* is absent; *loading* and *unreadable*
+    /// are held and not read, so nothing is written over them.
+    pub fn of_held(read: HeldRead, path: &str) -> WriteBase {
+        match read {
+            HeldRead::Ready(e) => WriteBase::Here(e),
+            HeldRead::NotHeld => WriteBase::Absent,
+            held @ (HeldRead::Loading | HeldRead::Unreadable) => {
+                tracing::debug!(
+                    path,
+                    unreadable = matches!(held, HeldRead::Unreadable),
+                    "read for write: held and not read yet; nothing is written over it"
+                );
+                WriteBase::NotYet
+            }
+        }
+    }
 }
 
 /// ⭐ **A host's port that fetches through another byte source**: a test's fixture origin, or a probe's
@@ -153,6 +193,9 @@ impl HostPeer for WithBytes<'_> {
     }
     fn hash_at(&self, path: &str) -> Option<entity_hash::Hash> {
         self.inner.hash_at(path)
+    }
+    fn read_for_write(&self, path: &str) -> WriteBase {
+        self.inner.read_for_write(path)
     }
 }
 
@@ -310,5 +353,24 @@ impl HostPeer for DirectPeer {
 
     fn hash_at(&self, path: &str) -> Option<entity_hash::Hash> {
         self.ctx.store().hash_at(path)
+    }
+
+    /// The store's own read, with one answer split: its *not held* is absent only when **nothing
+    /// is bound** at `path`. ⛔ A path bound to a hash whose body this store does not hold (a body
+    /// another unbind took, a binding ahead of its fetch) is *not held* to `read` as well, and a
+    /// write over it would be built on a record nobody read: [`WriteBase::NotYet`].
+    /// `StoreAccess::hash_at` cannot tell the two apart (it is `None` for both); `bound_hash` can.
+    fn read_for_write(&self, path: &str) -> WriteBase {
+        let store = self.ctx.store();
+        let Some(hash) = store.bound_hash(path) else {
+            return WriteBase::Absent;
+        };
+        match store.read(path) {
+            HeldRead::NotHeld => {
+                tracing::debug!(path, %hash, "read for write: bound, body not held; nothing is written over it");
+                WriteBase::NotYet
+            }
+            held => WriteBase::of_held(held, path),
+        }
     }
 }

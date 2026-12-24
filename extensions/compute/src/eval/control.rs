@@ -186,15 +186,17 @@ pub(super) fn eval_lambda(
         }
     };
 
-    let env = capture_scope(scope, ctx);
+    let captured = capture_scope(scope, ctx);
 
-    let closure = ClosureValue { params, body, env };
-    // ⛔ §4.8 rule 3: a closure built in a frame with authority is supplied
-    // code, and joins the evaluation's authorized set by its content hash.
-    // §4.2: and a closure this evaluation built is one it created, with the
-    // kind of the frame that built it.
-    let closure_hash = closure.to_entity().content_hash;
-    ctx.authorize_closure(&closure_hash);
-    ctx.record_created(closure_hash);
+    let mut closure = ClosureValue::new(params, body, captured.as_ref().map(|(h, _)| *h));
+    // ⛔ §4.8 rule 3 (road-and-memo DRAFT 1 R1): a closure built in a frame
+    // with authority comes by a road with authority, kept on the value with
+    // the environment it captured, values and roads — never in a set of
+    // hashes, which a byte-identical closure read from the tree would match.
+    closure.flight.road = ctx.authority;
+    closure.flight.env = captured.map(|(_, in_flight)| std::sync::Arc::new(in_flight));
+    // §4.2: a closure this evaluation built is one it created, with the kind
+    // of the frame that built it.
+    ctx.record_created(closure.to_entity().content_hash);
     ComputeValue::Closure(closure)
 }

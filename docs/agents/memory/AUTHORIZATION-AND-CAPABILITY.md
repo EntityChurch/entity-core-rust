@@ -2434,9 +2434,11 @@ which reaches the wire through the 400 catch-all. **Rule:** where passes are ord
 (`decode_chain_fields_deferring`, `LinkDefects`) and let each pass judge its own; keep the strict decoder for readers
 that only ask yes/no. Gate: `core/peer/tests/l_the_code_names_what_the_peer_cannot_do.rs` (each row fails two steps).
 
-⚠ **Owed:** `ProtocolError::Invalid` still reaches the wire as `400 verification_failed` from `decode_token` after the
-chain step, the pass-4 delegation decodes, `frame_of`, and the granter's `PeerData::from_entity`. A grant decode on an
-authorization path owes `403` (§3.3); sweep these four.
+**Swept (2026-12-09):** `decode_token` after the chain step, the pass-4 delegation decodes, `frame_of` and the
+granter's `PeerData::from_entity` now answer `ProtocolError::CapabilityInvalid` (`403 capability_denied`); `frame_of`
+asks `refuse_unverifiable_key_type` first, so an ML-DSA parent granter is `400 unsupported_key_type`. Rows VF-1…VF-4p
+drive each through the real entry point. ⚠ **Not yet checked:** `representable_ms` and the strict chain-field decoder
+in `core/protocol/src/verify.rs` still map to `Invalid`; whether either reaches the wire is unmeasured.
 
 ## Compute's created-set is per frame kind, and the error CODE can be the oracle (2026-12-09)
 
@@ -2451,3 +2453,36 @@ environment captured with authority loaded it and failed later with `not_found` 
 request bindings in scope, so a captured scope's hash differs on that road**: a row reusing explicit eval's hash there
 passed without the fix. Every road's row needs a control that proves the hash. Gates: `cx_10_*` in
 `extensions/compute/tests/code_that_arrives_as_data_runs_with_no_authority.rs`.
+
+⛔ **Superseded in part (2026-12-09): a SET OF HASHES CANNOT HOLD AN AUTHORITY DECISION.** The created-set above still
+governs what a frame may *resolve*, but closures went further: 3.41's `authorized_closures` let a closure read from the
+tree that reproduced the caller's own `f` byte for byte run with the caller's authority, so the answer (`7`) confirmed a
+guessed environment (go's CX-13/CX-14, red here). A writer can always reproduce bytes. The road now rides on the
+in-flight value (`ClosureValue.flight`), the captured environment with it, and anything decoded again from the store
+has lost its road. The old `cx_10_a_tree_read_closure_…` fixture used an `x + 0` body *to dodge the hash set*: the
+defect was written into a fixture's comment. Gates: `cx_13_*`, `cx_14_*` (two arms compared to each other); `MemoTable`
+is `#[deprecated]` so a memo keyed by expression and scope cannot be wired in silently, and `cx_15_*`/`cx_16_*` go red
+under a process-wide `lookup/hash` memo (the mutation recipe).
+
+## ⛔ A field documented as ATTRIBUTION had five readers using it as AUTHORITY (`-C` Am. 6 row 64, 2026-12-09)
+
+**Symptom.** A sub-dispatched handler acts with the chain initiator's authority on a path its own grant does not
+cover. Wire-invisible (§6.8 says so), so no cross-impl row sees it.
+
+**Mechanism.** `make_execute_fn_marked` handed `HandlerContext.caller_capability` to every child unchanged. It was
+documented as attribution, and five checks read it as authority: compute's `eval` and `apply`, compute's `install`
+(which stored it as the installation grant), the storage-substitute consult, and the resolver's `pin-bindings` gate.
+Fixing each check would leave the sixth. **Fix the PRODUCER**: a child receives the capability its dispatching handler
+armed it with, else that handler's own grant; the peer-root road keeps what its starter declared. Gate
+`core/peer/tests/a_sub_dispatch_runs_under_its_own_authority_never_the_propagated_capability.rs`.
+
+## Two clock reads for one mint is the expiry trap's shape (core `-N`, 2026-12-09)
+
+**Symptom.** A minted token outlives its policy entry by a millisecond (go, 2 passes in 4), or `created_at + ttl`
+misses `-N`'s bound by one tick; a multi-link test fixture fails 10 times in 15.
+
+**Mechanism.** The lifetime was computed from one `wall_clock_ms()` and `created_at` from another, with work (now
+`-N`'s chain resolution) between them. Ours sat at the dialer's two reciprocal-grant sites in
+`core/peer/src/remote.rs`; our expiry is absolute, so it could not outlive the entry, but the bound was inexact. The
+same shape made VF-2's control flaky: two links minted a millisecond apart, the child outliving its parent. **Read
+`now` once per mint, and once per fixture, and pass it through.**

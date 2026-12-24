@@ -429,7 +429,52 @@ impl HandlersHandler {
         // **Rule 2 — time.** *"It carries `expires_at` no later than the
         // presented capability's; **the peer sets it, the caller does not**. A
         // presented capability with no `expires_at` imposes none."*
-        let grant_expires_at = presented.and_then(|p| p.expires_at);
+        //
+        // ⛔ **Core `-N` rule 4, before rule 1 (`register`'s pseudocode): the
+        // grant is judged as a delegation from the authority `register` runs
+        // under.** A handler's grant is stored authority the handler mints
+        // from on its own behalf, so a grant registered under a leaf carrying
+        // `no_delegation` was a caveat-free root the handler passed on. A
+        // caveat of the chain that forbids a child is `403
+        // capability_denied`, unless the grant scope is empty (it passes
+        // nothing on, N-e). The grant carries no `delegation_caveats` of its
+        // own: a later mint by the handler reads them through its
+        // `minted_under` (`mint_chain_of`), and its lifetime is clamped within
+        // the least `max_delegation_ttl` here (rules 2 and 4).
+        let carry = match presented {
+            Some(p) => match entity_handler::mint_caveats_for(
+                p,
+                &ctx.included,
+                self.content_store.as_ref(),
+                now_ms,
+            )
+            .await
+            {
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/handler:register: the presented capability's chain",
+                    ))
+                }
+                Ok(Err(_)) if !grant_scope.is_empty() => {
+                    return Ok(entity_handler::mint_caveat_refusal("register"))
+                }
+                Ok(Err(carry)) | Ok(Ok(carry)) => carry,
+            },
+            None => entity_capability::MintCarry::default(),
+        };
+        let grant_expires_at = carry.clamp_expiry(now_ms, presented.and_then(|p| p.expires_at));
+        // Rule 2: a grant that would already be empty is never stored.
+        if presented.is_some() && grant_expires_at.is_some_and(|end| end <= now_ms) {
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity(
+                    "capability_expired",
+                    "register: the handler's grant would expire at its own created_at — an \
+                     empty validity interval is never stored (§6.2 rules 2 and 4)",
+                ),
+            ));
+        }
         let grant_token = entity_capability::CapabilityToken {
             grants: grant_scope,
             granter: entity_capability::Granter::Single(self.identity_hash),
@@ -2362,6 +2407,106 @@ mod tests {
         assert!(
             pipeline.get(&format!("/{TEST_PID}/{pattern}")).is_none(),
             "a manifest was published over an unbound interface"
+        );
+    }
+
+    /// ⛔ **Core `-N` rule 4 at `register`, before rule 1**: a grant registered
+    /// under a leaf carrying `no_delegation` is `403 capability_denied` and
+    /// nothing is minted; one with an EMPTY scope passes nothing on and is
+    /// installed (N-e); under `max_delegation_ttl` the grant's `expires_at` is
+    /// clamped within it (rules 2 and 4).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn n_rule4_register_is_judged_as_a_delegation_from_the_presented_leaf() {
+        let caveated = |no_delegation, ttl| {
+            let mut c = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: entity_capability::unrestricted_handler_scope(),
+                granter: entity_capability::Granter::Single(test_identity_hash()),
+                grantee: Hash::compute("test", b"author"),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            };
+            c.delegation_caveats = Some(entity_capability::DelegationCaveats {
+                no_delegation,
+                max_delegation_depth: None,
+                max_delegation_ttl: ttl,
+                unknown_keys: Vec::new(),
+            });
+            c
+        };
+        let grant_path = format!("/{}/system/capability/grants/app/foo", TEST_PID);
+
+        let handler = test_handler();
+        let mut ctx = ctx_with_params(
+            build_register_request("app/foo", true, None),
+            "register",
+            "app/foo",
+        );
+        let leaf = caveated(Some(true), None);
+        ctx.capability_hash = Some(leaf.to_entity().unwrap().content_hash);
+        ctx.principal_capability = Some(leaf.clone());
+        ctx.caller_capability = Some(leaf.clone());
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, 403);
+        assert_eq!(
+            data_str(&decode_data(&result.result).unwrap(), "code"),
+            Some("capability_denied".into()),
+            "rule 4's code is the chain step's, never scope_exceeds_authority"
+        );
+        assert!(
+            handler.location_index.get(&grant_path).is_none(),
+            "nothing minted"
+        );
+
+        // N-e: an empty grant scope passes nothing on.
+        let handler = test_handler();
+        let mut ctx = ctx_with_params(
+            build_register_request("app/foo", false, None),
+            "register",
+            "app/foo",
+        );
+        ctx.capability_hash = Some(leaf.to_entity().unwrap().content_hash);
+        ctx.principal_capability = Some(leaf.clone());
+        ctx.caller_capability = Some(leaf);
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            result.status, 200,
+            "an empty grant is never refused for a caveat"
+        );
+
+        // The ttl clamps the grant's lifetime.
+        let handler = test_handler();
+        let mut ctx = ctx_with_params(
+            build_register_request("app/foo", true, None),
+            "register",
+            "app/foo",
+        );
+        let leaf = caveated(None, Some(60_000));
+        ctx.capability_hash = Some(leaf.to_entity().unwrap().content_hash);
+        ctx.principal_capability = Some(leaf.clone());
+        ctx.caller_capability = Some(leaf);
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, 200, "{:?}", decode_data(&result.result));
+        let h = handler
+            .location_index
+            .get(&grant_path)
+            .expect("the grant is bound");
+        let grant = entity_capability::CapabilityToken::from_entity(
+            &handler.content_store.load(&h).await.unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            grant.expires_at,
+            Some(grant.created_at + 60_000),
+            "rule 4: within the least max_delegation_ttl"
+        );
+        assert_eq!(
+            grant.delegation_caveats, None,
+            "a grant carries no caveat of its own"
         );
     }
 }

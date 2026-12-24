@@ -312,10 +312,9 @@ impl SystemContentHandler {
             }
         }
 
-        let result_data = encode_content_response(&found, &missing, &deferred, &too_large);
-        let result = match Entity::new("system/content/content-response", result_data) {
+        let result = match content_response(&found, &missing, &deferred, &too_large) {
             Ok(e) => e,
-            Err(e) => return bad_request("encode_failed", &e.to_string()),
+            Err(e) => return bad_request("encode_failed", &e),
         };
         HandlerResult::ok_with_included(result, included)
     }
@@ -826,6 +825,22 @@ impl Served {
             Served::Resolved { entity, .. } => Some(included_entry_cost(&Header::of(entity))),
         }
     }
+}
+
+/// A `system/content/content-response` (§6.2) — the one shape every content
+/// get answers with, `system/content:get` and a domain handler's
+/// `get-request` (§4.2) alike.
+pub fn content_response(
+    found: &[Hash],
+    missing: &[Hash],
+    deferred: &[Hash],
+    too_large: &[Hash],
+) -> Result<Entity, String> {
+    Entity::new(
+        entity_types::TYPE_CONTENT_CONTENT_RESPONSE,
+        encode_content_response(found, missing, deferred, too_large),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// `deferred` and `too_large` are optional, and absent when empty (one value,

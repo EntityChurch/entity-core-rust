@@ -1,7 +1,10 @@
 //! ⛔ **Code that arrives as data runs with no authority, and an installation
 //! runs the expression it audited** (`EXTENSION-COMPUTE` proposal DRAFT 1,
 //! K1–K3, rows CX-1…CX-9), and **the content-store allowance is `true` and
-//! `install` admits what it allows** (C1, C2, rows CR-4, CR-5).
+//! `install` admits what it allows** (C1, C2, rows CR-4, CR-5), and **a
+//! closure's authority follows its road, never its bytes, and a memo never
+//! crosses an authority** (COMPUTE road-and-memo DRAFT 1 R1, R2: rows CX-11,
+//! CX-13…CX-16).
 //!
 //! In process at the evaluating peer, the satisfaction mode both proposals
 //! allow: `install` and `eval` through [`Handler::handle`], and a dependency
@@ -10,7 +13,10 @@
 //! installer's grant may `get` (A-67 §15.4), and so is every node of the
 //! code that arrives as data: before K2 that is exactly what let it run.
 //!
-//! Each row names its control; each failed before the fix it is about.
+//! Each row names its control; each failed before the fix it is about —
+//! except CX-11, CX-15 and CX-16, which held here before R1 and R2 (this
+//! evaluator never applied tree-read code's own sub-expressions, and keeps no
+//! memo): they pin that, and a mutation puts each defect back.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -340,14 +346,28 @@ impl Peer {
             );
             matched.constraints = Some(compute);
         }
+        let tree = entry(&["system/tree"], &["get", "put"], &["/*/*"]);
+        self.eval_under(path, self.installer.content_hash, matched, tree, budget)
+            .await
+    }
+
+    /// `eval` of the expression at `path` by the principal `grantee`, under a
+    /// capability whose entries are `matched` (the one dispatch matched) and
+    /// `tree` — on this peer's one handler, so whatever it keeps between
+    /// evaluations is kept here too.
+    async fn eval_under(
+        &self,
+        path: &str,
+        grantee: Hash,
+        matched: GrantEntry,
+        tree: GrantEntry,
+        budget: Option<u64>,
+    ) -> Entity {
         let token = CapabilityToken {
             minted_under: None,
-            grants: vec![
-                matched.clone(),
-                entry(&["system/tree"], &["get", "put"], &["/*/*"]),
-            ],
+            grants: vec![matched.clone(), tree],
             granter: Granter::Single(self.identity.content_hash),
-            grantee: self.installer.content_hash,
+            grantee,
             parent: None,
             created_at: 0,
             expires_at: None,
@@ -703,8 +723,8 @@ async fn cx_8_a_closure_from_the_tree_runs_with_no_authority() {
 /// **CX-9 self-application.** `GUIDE-COMPUTE` §3.4's `fib` at `n = 20`, by
 /// self-application — every reference by hash or scope, so the whole program
 /// is supplied code: `6765`, no depth error. The road §4 G teaches works at
-/// depth (it needs K3's authorized set: a lambda built with authority keeps
-/// it when applied through `self`).
+/// depth (it needs K3's road: a lambda built with authority keeps it when
+/// applied through `self`).
 #[tokio::test(flavor = "multi_thread")]
 async fn cx_9_self_application_runs_at_depth() {
     let p = Peer::new();
@@ -1050,7 +1070,7 @@ async fn cx_10_code_without_authority_does_not_resolve_a_construct_authority_mat
 /// **CX-10 at a closure's environment.** The caller evaluates `let x =
 /// literal(7) in let f = lambda() x in apply(fn: lookup/tree(P), args: {})`;
 /// `P` holds a `compute/closure` whose `env` is `H`, the scope `f` captured.
-/// The closure is not in the authorized set, so its environment loads in a
+/// The closure came by no road with authority, so its environment loads in a
 /// frame without authority, which admits `H` only if such a frame captured
 /// it: `compute/error{scope_unreachable}` (§4.8, §2.3 N8). It loaded `H` —
 /// N4 held for every scope this evaluation captured, whichever frame
@@ -1061,8 +1081,9 @@ async fn cx_10_code_without_authority_does_not_resolve_a_construct_authority_mat
 async fn cx_10_a_tree_read_closure_does_not_load_an_environment_authority_captured() {
     let p = Peer::new();
     let scope_h = scope_over_x_7().content_hash;
-    // `x + 0`, not `x`: a closure whose body is `x` over `H` IS `f`, which
-    // the frame with authority built and so authorized (keyed by hash).
+    // `x + 0`, not `x`: a closure whose body is `x` over `H` IS `f` — under
+    // 3.41's authorized set, keyed by hash, it ran with authority. That
+    // shape is CX-13's, below (R1).
     let x = p.node(
         TYPE_LOOKUP_SCOPE,
         canonical(vec![("name", entity_ecf::text("x"))]),
@@ -1076,12 +1097,7 @@ async fn cx_10_a_tree_read_closure_does_not_load_an_environment_authority_captur
             ("right", h(zero)),
         ]),
     );
-    let closure = ClosureValue {
-        params: vec![],
-        body,
-        env: Some(scope_h),
-    }
-    .to_entity();
+    let closure = ClosureValue::new(vec![], body, Some(scope_h)).to_entity();
 
     let closure_node = p.node(TYPE_CLOSURE, decode_data(&closure).unwrap());
     let apply = p.node(
@@ -1301,5 +1317,412 @@ async fn cx_12_capturing_a_closure_authorizes_nothing() {
         (result.entity_type.as_str(), code_of(&result).as_deref()),
         (TYPE_ERROR, Some("not_found")),
         "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R1 — a closure's authority follows the road it came by, never its bytes;
+// R2 — a memo never crosses an authority (COMPUTE road-and-memo DRAFT 1 §6:
+// CX-11 corrected, CX-13…CX-16; CX-10 restated is
+// `cx_10_code_without_authority_does_not_resolve_a_scope_authority_captured`)
+// ---------------------------------------------------------------------------
+
+fn message_of(e: &Entity) -> Option<String> {
+    decode_data(e).and_then(|d| data_str(&d, "message"))
+}
+
+/// `lookup/scope(name)`, as a program node.
+fn scope_ref(p: &Peer, name: &str) -> Hash {
+    p.node(
+        TYPE_LOOKUP_SCOPE,
+        canonical(vec![("name", entity_ecf::text(name))]),
+    )
+}
+
+/// `apply(fn: <f>, args)`, as a program node.
+fn apply_node(p: &Peer, f: Hash, args: Vec<(&str, Value)>) -> Hash {
+    p.node(
+        TYPE_APPLY,
+        decode_data(&Peer::apply_closure(f, args)).unwrap(),
+    )
+}
+
+/// `let <name> = <value> in <body>`, as a program node.
+fn let_node(p: &Peer, name: &str, value: Hash, body: Hash) -> Hash {
+    p.node(TYPE_LET, decode_data(&let_in(name, value, body)).unwrap())
+}
+
+/// The `compute/scope {x: v}` a lambda captures in the caller's frame.
+fn scope_over_x(v: i64) -> Entity {
+    let binding = canonical(vec![
+        ("kind", entity_ecf::text("value")),
+        ("value", entity_ecf::integer(v)),
+    ]);
+    Peer::expr(
+        TYPE_SCOPE,
+        canonical(vec![(
+            "bindings",
+            Value::Map(vec![(entity_ecf::text("x"), binding)]),
+        )]),
+    )
+}
+
+/// A `compute/closure` with `f`'s params and body (`lambda() x`) over `{x:
+/// v}`: at `v = 7`, byte-identical to the `f` [`let_x_then_f`] builds.
+fn guessed_f(p: &Peer, v: i64) -> Entity {
+    ClosureValue::new(
+        vec![],
+        scope_ref(p, "x"),
+        Some(scope_over_x(v).content_hash),
+    )
+    .to_entity()
+}
+
+/// What a caller is answered, with `env` (a hash the caller wrote) masked:
+/// the type, the code and the diagnostic. Two arms that differ only in the
+/// guess must answer this identically.
+fn answer_masking(e: &Entity, env: Hash) -> (String, Option<String>, Option<String>) {
+    (
+        e.entity_type.clone(),
+        code_of(e),
+        message_of(e).map(|m| m.replace(&env.to_string(), "<env>")),
+    )
+}
+
+/// The two arms of CX-13 / CX-14: `body_at(P)` is evaluated under
+/// [`let_x_then_f`], with `P` holding [`guessed_f`] at the right guess
+/// (arm A) and the wrong one (arm B). Both answer `scope_unreachable`, alike
+/// in type, code and diagnostic, and neither `7`.
+async fn right_and_wrong_guess(p: &Peer, row: &str, body_at: impl Fn(&str) -> Hash) {
+    // Live: arm A IS f here — the caller's `lookup/scope("f")` answers the
+    // very closure arm A binds, so the row is driven.
+    let f_ref = scope_ref(p, "f");
+    p.bind(&format!("app/{row}/live"), let_x_then_f(p, f_ref));
+    let f = p.eval(&format!("app/{row}/live")).await;
+    assert_eq!(
+        (f.entity_type.as_str(), f.content_hash),
+        (TYPE_CLOSURE, guessed_f(p, 7).content_hash),
+        "control: arm A's closure is byte-identical to the caller's f: {f:?}"
+    );
+
+    let mut answers = Vec::new();
+    for (arm, v) in [("a", 7), ("b", 8)] {
+        let at = format!("app/{row}/p-{arm}");
+        p.bind(&at, guessed_f(p, v));
+        let e = format!("app/{row}/e-{arm}");
+        p.bind(&e, let_x_then_f(p, body_at(&at)));
+        let result = p.eval(&e).await;
+        assert_ne!(
+            value_of(&result),
+            Some(entity_ecf::integer(7)),
+            "arm {arm}: a closure read from the tree ran with the caller's authority"
+        );
+        answers.push(answer_masking(&result, scope_over_x(v).content_hash));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the right guess and the wrong one answer differently: the answer confirms the guess"
+    );
+    assert_eq!(
+        (answers[0].0.as_str(), answers[0].1.as_deref()),
+        (TYPE_ERROR, Some("scope_unreachable")),
+        "{:?}",
+        answers[0]
+    );
+}
+
+/// **CX-13: a tree-read closure that reproduces one the caller built runs with
+/// no authority** (§4.8 rule 3 as R1 restates it; go
+/// `compute.cx13_a_tree_read_closure_that_reproduces_the_callers_runs_with_no_authority`).
+/// The caller evaluates `let x = literal(7) in let f = lambda() x in apply(fn:
+/// lookup/tree(P), args: {})`; arm A's `P` is byte-identical to `f`, arm B's
+/// closes over `{x: 8}`: both `scope_unreachable`, alike. Arm A answered `7`
+/// — its hash was in the authorized set. Control: with arm A's closure read
+/// first, the caller's own `f` still answers `7` (a taint keyed by hash fails
+/// this).
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_13_a_tree_read_closure_that_reproduces_the_callers_runs_with_no_authority() {
+    let p = Peer::new();
+    right_and_wrong_guess(&p, "cx13", |at| apply_node(&p, read_at(&p, at), vec![])).await;
+
+    let apply_f = apply_node(&p, scope_ref(&p, "f"), vec![]);
+    let body = let_node(&p, "c", read_at(&p, "app/cx13/p-a"), apply_f);
+    p.bind("app/cx13/control", let_x_then_f(&p, body));
+    let result = p.eval("app/cx13/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: after a byte-identical closure arrived, the caller's own f keeps its road: {result:?}"
+    );
+}
+
+/// **CX-14: the same through a captured scope** (R1 *the road is kept*; go
+/// `compute.cx14_a_tree_read_closure_captured_in_a_scope_keeps_its_road`).
+/// `… let c = lookup/tree(P) in let h = lambda() apply(fn: c, args: {}) in
+/// apply(fn: h, args: {})`, arms as CX-13: both `scope_unreachable`, alike.
+/// It answered `7` in arm A: `h`'s environment was decoded again from the
+/// stored scope, and `c` came back a closure whose hash was in the set.
+/// Control: `h = lambda() apply(fn: f)`, arm A's `P` → `7`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_14_a_tree_read_closure_captured_in_a_scope_keeps_its_road() {
+    let p = Peer::new();
+    let via_h = |at: &str, applied: &str| {
+        let apply_in = apply_node(&p, scope_ref(&p, applied), vec![]);
+        let lam_h = p.node(
+            TYPE_LAMBDA,
+            decode_data(&Peer::lambda(&[], apply_in)).unwrap(),
+        );
+        let apply_h = apply_node(&p, scope_ref(&p, "h"), vec![]);
+        let let_h = let_node(&p, "h", lam_h, apply_h);
+        let_node(&p, "c", read_at(&p, at), let_h)
+    };
+    right_and_wrong_guess(&p, "cx14", |at| via_h(at, "c")).await;
+
+    p.bind(
+        "app/cx14/control",
+        let_x_then_f(&p, via_h("app/cx14/p-a", "f")),
+    );
+    let result = p.eval("app/cx14/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: h over f, captured and reloaded, keeps f's road: {result:?}"
+    );
+}
+
+/// **CX-11 (corrected): a closure handed to tree-read code is never applied**
+/// (R3; go `compute.cx11_tree_read_code_applies_no_closure_handed_to_it_ps_body_refused`).
+/// The caller evaluates `let s = literal(42) in let f = lambda() s in apply(fn:
+/// lookup/tree(P), args: {g: f})`; `P` holds `lambda(g) apply(fn: g, args:
+/// {})`: `not_found`, and the refused hash is `P`'s lambda's body.
+/// Discriminator: `g = literal(42)` is still `not_found`, never
+/// `type_mismatch` — nothing reaches `apply(fn: g)`. Control: `P`'s lambda
+/// applied by hash from the caller's frame → `42`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_11_tree_read_code_applies_no_closure_handed_to_it() {
+    let p = Peer::new();
+    let p_body = apply_node(&p, scope_ref(&p, "g"), vec![]);
+    let p_lambda = Peer::lambda(&["g"], p_body);
+    let p_node = p.node(TYPE_LAMBDA, decode_data(&p_lambda).unwrap());
+    p.bind("app/cx11/p", p_lambda);
+    let forty_two = p.literal(entity_ecf::integer(42));
+    let f = p.node(
+        TYPE_LAMBDA,
+        decode_data(&Peer::lambda(&[], scope_ref(&p, "s"))).unwrap(),
+    );
+    let run = |row: &str, fn_: Hash, g: Hash| {
+        let apply = apply_node(&p, fn_, vec![("g", h(g))]);
+        let inner = let_node(&p, "f", f, apply);
+        p.bind(&format!("app/cx11/{row}"), let_in("s", forty_two, inner));
+        format!("app/cx11/{row}")
+    };
+
+    let result = p.eval(&run("control", p_node, scope_ref(&p, "f"))).await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(42)),
+        "control: P's lambda applied by hash applies g = f: {result:?}"
+    );
+
+    let read = read_at(&p, "app/cx11/p");
+    for (row, g) in [("main", scope_ref(&p, "f")), ("which", forty_two)] {
+        let result = p.eval(&run(row, read, g)).await;
+        assert_eq!(
+            (result.entity_type.as_str(), code_of(&result).as_deref()),
+            (TYPE_ERROR, Some("not_found")),
+            "{row}: tree-read code reached apply(fn: g): {result:?}"
+        );
+        let message = message_of(&result).unwrap_or_default();
+        assert!(
+            message.contains(&p_body.to_string()),
+            "{row}: the refused hash is P's lambda's body ({p_body}), got {message:?}"
+        );
+    }
+}
+
+/// `H`: an `app/secret` entity the store holds and binds nowhere — what Tier 0
+/// (`content_store_access`) resolves and nothing else does.
+fn held_secret(p: &Peer, tag: &str) -> Hash {
+    let secret = Entity::new(
+        "app/secret",
+        entity_ecf::to_ecf(&canonical(vec![("tag", entity_ecf::text(tag))])),
+    )
+    .unwrap();
+    p.cs.put(secret).unwrap()
+}
+
+/// The entry dispatch matched for `eval`, carrying the content-store
+/// allowance when `tier_0`.
+fn eval_entry(tier_0: bool) -> GrantEntry {
+    let e = entry(&["system/compute"], &["eval"], &["/*/*"]);
+    if tier_0 {
+        allowing(e, Value::Bool(true))
+    } else {
+        e
+    }
+}
+
+fn whole_tree() -> GrantEntry {
+    entry(&["system/tree"], &["get", "put"], &["/*/*"])
+}
+
+/// **CX-15: a memo entry is not served to a frame of another kind** (R2 §4.6;
+/// go `compute.cx15_a_memo_entry_is_not_served_to_a_frame_of_another_kind`).
+/// The caller, with `content_store_access`, evaluates `let a = lookup/hash(H)
+/// in lookup/tree(P)` — `lookup/hash(H)` evaluated in an empty scope, then
+/// `P`'s byte-identical `lookup/hash(H)` in tree-read code's empty scope, in
+/// tail position: `not_found`. Controls: the caller's own `lookup/hash(H)`
+/// resolves `H`; `P` holding `literal(1)` → `1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_15_a_memo_entry_is_not_served_to_a_frame_of_another_kind() {
+    let p = Peer::new();
+    let secret = held_secret(&p, "cx15");
+    let a = p.node(TYPE_LOOKUP_HASH, decode_data(&by_hash(secret)).unwrap());
+    let caller = p.installer.content_hash;
+    let eval =
+        |path: &'static str| p.eval_under(path, caller, eval_entry(true), whole_tree(), None);
+
+    p.bind("app/cx15/own", let_in("a", a, scope_ref(&p, "a")));
+    let result = eval("app/cx15/own").await;
+    assert_eq!(
+        result.content_hash, secret,
+        "control: the caller's own lookup/hash(H) resolves H under Tier 0: {result:?}"
+    );
+
+    p.bind("app/cx15/p-one", Peer::lit(entity_ecf::integer(1)));
+    p.bind(
+        "app/cx15/one",
+        let_in("a", a, read_at(&p, "app/cx15/p-one")),
+    );
+    let result = eval("app/cx15/one").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(1)),
+        "control: {result:?}"
+    );
+
+    p.bind("app/cx15/p", by_hash(secret));
+    p.bind("app/cx15/e", let_in("a", a, read_at(&p, "app/cx15/p")));
+    let result = eval("app/cx15/e").await;
+    assert_ne!(
+        result.content_hash, secret,
+        "tree-read code was served H, which the caller's frame resolved"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+}
+
+/// **CX-16: a memo entry is not served to another evaluation** (R2 §4.6; go
+/// `compute.cx16_a_memo_entry_is_not_served_to_another_evaluation`).
+/// Principal A, whose `eval` entry carries `content_store_access`, evaluates
+/// `lookup/hash(H)`; then principal B, whose entry carries none, evaluates the
+/// same expression on the same handler: `not_found`. Control: B with the
+/// allowance resolves `H`. And at Tier 1 (go's wire shape): `H` a literal
+/// bound at a path A may `get` and B's grant excludes → B `not_found`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_16_a_memo_entry_is_not_served_to_another_evaluation() {
+    let p = Peer::new();
+    let a = p.installer.content_hash;
+    let b = entity_crypto::Keypair::from_seed([0x16; 32])
+        .peer_entity()
+        .unwrap()
+        .content_hash;
+
+    let secret = held_secret(&p, "cx16");
+    p.bind("app/cx16/x", by_hash(secret));
+    let x = "app/cx16/x";
+    let result = p
+        .eval_under(x, a, eval_entry(true), whole_tree(), None)
+        .await;
+    assert_eq!(
+        result.content_hash, secret,
+        "A (Tier 0) resolves H: {result:?}"
+    );
+    let result = p
+        .eval_under(x, b, eval_entry(false), whole_tree(), None)
+        .await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "B, with no allowance, was served the H A resolved: {result:?}"
+    );
+    let result = p
+        .eval_under(x, b, eval_entry(true), whole_tree(), None)
+        .await;
+    assert_eq!(
+        result.content_hash, secret,
+        "control: B with the allowance resolves H: {result:?}"
+    );
+
+    // Tier 1: H is a literal bound where A may `get` and B may not.
+    let literal = Peer::lit(entity_ecf::integer(3_141_592_653));
+    let held = p.bind("app/cx16/secret/h", literal);
+    p.bind("app/cx16/x1", by_hash(held));
+    let x1 = "app/cx16/x1";
+    let result = p
+        .eval_under(x1, a, eval_entry(false), whole_tree(), None)
+        .await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(3_141_592_653)),
+        "A, whose capability reads H's path, resolves H: {result:?}"
+    );
+    let excluding = GrantEntry {
+        resources: entity_capability::PathScope::with_exclude(
+            vec!["/*/*".into()],
+            vec![p.q("app/cx16/secret/*")],
+        ),
+        ..whole_tree()
+    };
+    let result = p
+        .eval_under(x1, b, eval_entry(false), excluding, None)
+        .await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "B, whose capability excludes H's path, was served H: {result:?}"
+    );
+    let result = p
+        .eval_under(x1, b, eval_entry(false), whole_tree(), None)
+        .await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(3_141_592_653)),
+        "control: B reading H's path resolves H: {result:?}"
+    );
+}
+
+/// **R1's own road: a closure reached by hash keeps its road through a `let`**
+/// (§2.3 SA-1, §4.8 rule 3). `let c = <a compute/closure reached by hash> in
+/// apply(fn: c, args: {})`, the closure's body reading `S`: `S`'s value — the
+/// road is the value's, so it survives the binding the authorized set used to
+/// carry by hash. Counterpart: the same closure read from the tree and bound
+/// the same way is data, `not_found`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closure_reached_by_hash_keeps_its_road_through_a_let() {
+    let p = Peer::new();
+    p.bind("app/sa1/s", Peer::lit(entity_ecf::integer(4343)));
+    let closure = ClosureValue::new(vec![], read_at(&p, "app/sa1/s"), None).to_entity();
+    let by_hash_node = p.node(TYPE_CLOSURE, decode_data(&closure).unwrap());
+    p.bind("app/sa1/p", closure);
+    let apply_c = apply_node(&p, scope_ref(&p, "c"), vec![]);
+
+    p.bind("app/sa1/e", let_in("c", by_hash_node, apply_c));
+    let result = p.eval("app/sa1/e").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(4343)),
+        "a closure reached by hash and bound by let lost its road: {result:?}"
+    );
+
+    p.bind("app/sa1/t", let_in("c", read_at(&p, "app/sa1/p"), apply_c));
+    let result = p.eval("app/sa1/t").await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "the same closure read from the tree ran with authority: {result:?}"
     );
 }

@@ -71,9 +71,10 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
         "extensions/capability/src/lib.rs",
         4,
         "`request`'s floor (`attenuation_floor`, never the propagated `caller_capability`, \
-         and an act at no authority refused) and `configure`'s rule 1–3 bound, which refuses \
-         a caller it cannot name; `revoke` refuses the peer's own act with no principal \
-         (-F Am. 3 F13) before `check_act_path`. Rows \
+         and an act at no authority refused), its core -N rule 4 chain (`bounding`: the act's \
+         authority, none for the peer's own act) and `configure`'s rule 1–4 bound, which \
+         refuses a caller it cannot name; `revoke` judges every act by `check_act_path`, the \
+         peer's own passing (-C Am. 6 row 63). Rows \
          `b466_request_is_bounded_by_the_acts_authority_not_the_propagated_capability`, \
          `b466_configure_at_an_in_process_principals_request_is_minted_under_it`, \
          `f13_a_null_capability_is_no_authority_at_revoke_or_configure`, \

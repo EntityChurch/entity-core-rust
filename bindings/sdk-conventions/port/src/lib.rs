@@ -15,3 +15,5 @@ pub mod port;
 pub mod spawn;
 /// Who replaced whom: the re-key record, read the same by every host.
 pub mod supersession;
+/// ⭐⭐ The one write engine: a write bound to what was read, the detached writes, and `PortWrite`.
+pub mod write;

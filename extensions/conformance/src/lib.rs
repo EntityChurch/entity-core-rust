@@ -110,20 +110,42 @@ impl Handler for EchoHandler {
 // ---------------------------------------------------------------------------
 
 /// `system/validate/dispatch-outbound` — operation `dispatch` originates
-/// exactly one outbound EXECUTE via `ctx.execute_fn` (the §6.13(b) seam routed
-/// through §6.11 reentry) to `operation@target`. The validator sets `target`
-/// to itself, so the EXECUTE travels back over the same accepted connection
-/// (B-role-same-connection per §7a.2a), where its `system/validate/echo`
-/// serves the reentrant call. The downstream `{status, result}` is returned.
+/// exactly one sub-dispatch of `operation` on `target` via `ctx.execute_fn`
+/// and returns its `{status, result}`. Where `target` names (core
+/// `PROPOSAL-POST-0.8.4-D` Amendment 4 §9.3): **the caller** — the §6.11
+/// reentry sender, back over the same accepted connection (§7a.2a), where its
+/// `system/validate/echo` serves the call; **another peer** — a session
+/// already open with it in either direction, else, unmarked, one begun at
+/// `dial_address`; **this peer** — a local sub-dispatch.
+/// `open_connection_only: true` marks the sub-dispatch (§6.8).
 pub struct DispatchOutboundHandler {
     qualified_pattern: String,
+    network: bool,
 }
+
+/// `system/network`, EXTENSION-NETWORK's handler — its `maintain-peer` is the
+/// one operation besides `echo` the declared set may hold (core `-D` Am. 4).
+pub const PATTERN_NETWORK: &str = "system/network";
+/// EXTENSION-NETWORK §4.1's operation, [`PATTERN_NETWORK`].
+pub const OP_MAINTAIN_PEER: &str = "maintain-peer";
 
 impl DispatchOutboundHandler {
     pub fn new(local_peer_id: &str) -> Self {
         Self {
             qualified_pattern: qualify(local_peer_id, PATTERN_DISPATCH_OUTBOUND),
+            network: false,
         }
+    }
+
+    /// ⛔ **The peer installs EXTENSION-NETWORK: `maintain-peer` on
+    /// `system/network` joins the declared operation set, and nothing else
+    /// does** (core `-D` Amendment 4 §9.3), so a marked `maintain-peer` is
+    /// reachable from the wire (NET-OPEN-ONLY-7). Every other operation stays
+    /// outside the set, so the narrow-grant discriminator
+    /// ([`Handler::internal_scope`] below) keeps its input.
+    pub fn with_network_maintain_peer(mut self) -> Self {
+        self.network = true;
+        self
     }
 
     async fn dispatch(&self, ctx: &HandlerContext) -> HandlerResult {
@@ -172,6 +194,10 @@ impl DispatchOutboundHandler {
         // dispatches). The mark never leaves the peer: the EXECUTE sent below
         // carries nothing of it. Absent is unmarked; anything but a bool is
         // refused rather than read as either.
+        //
+        // ⛔ **Judged on the value, before anything is dispatched** (core `-D`
+        // Am. 4 §9.3): `true` marks, `false` is absent, and anything else —
+        // `null` and `"yes"` included — is `400 invalid_params`.
         let open_connection_only = match data.as_map().and_then(|m| {
             m.iter()
                 .find(|(k, _)| k.as_text() == Some("open_connection_only"))
@@ -182,6 +208,16 @@ impl DispatchOutboundHandler {
                 Some(b) => b,
                 None => return invalid("open_connection_only", "not a bool"),
             },
+        };
+        // ⛔ **`dial_address` (core `-D` Am. 4 §9.3): where to reach a target
+        // that is another peer, for THIS invocation only.** Shape-checked here
+        // (`{protocol: text, address: text, channel?: text}`, else `400
+        // invalid_params`) and handed to the dispatcher in the options, which
+        // reads it only for a remote target with no open session and never
+        // under the mark. Nothing here or below writes anything from it.
+        let dial_address = match dial_address_of(&data) {
+            Ok(d) => d,
+            Err(msg) => return invalid("dial_address", &msg),
         };
 
         // §7a.2a in-band cap-passing: the authority entities and the opaque
@@ -338,6 +374,7 @@ impl DispatchOutboundHandler {
             capability: cap,
             included,
             open_connection_only,
+            dial_address,
             ..Default::default()
         };
         let downstream = match execute_fn(target, operation, outbound_params, opts).await {
@@ -442,22 +479,76 @@ impl Handler for DispatchOutboundHandler {
     /// `{include: [local_peer_id]}`, and Dimension 4 is the one the credential
     /// relaxes. Writing `*` here would make that dimension vacuous and delete
     /// the very check the reentry arm exists to exercise.
+    ///
+    /// At a peer that installs EXTENSION-NETWORK
+    /// ([`Self::with_network_maintain_peer`]) a second entry holds
+    /// `maintain-peer` on `system/network` and nothing else (core `-D` Am. 4
+    /// §9.3); `peers` absent there too, for the same reason.
     fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
-        Some(vec![entity_capability::GrantEntry {
+        let entry = |handler: &str, op: &str| entity_capability::GrantEntry {
             readable: true,
-            handlers: entity_capability::PathScope::new(vec![PATTERN_ECHO.to_string()]),
-            operations: entity_capability::IdScope::new(vec!["echo".to_string()]),
-            resources: entity_capability::PathScope::new(vec![format!("/*/{}", PATTERN_ECHO)]),
+            handlers: entity_capability::PathScope::new(vec![handler.to_string()]),
+            operations: entity_capability::IdScope::new(vec![op.to_string()]),
+            resources: entity_capability::PathScope::new(vec![format!("/*/{handler}")]),
             peers: None,
             constraints: None,
             allowances: None,
-        }])
+        };
+        let mut scope = vec![entry(PATTERN_ECHO, "echo")];
+        if self.network {
+            scope.push(entry(PATTERN_NETWORK, OP_MAINTAIN_PEER));
+        }
+        Some(scope)
     }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// `dial_address`, shape-checked: absent → `None`; a map whose `protocol` and
+/// `address` are text and whose `channel`, if present, is text → `Some`;
+/// anything else → `Err`. Members it does not name are ignored. What the
+/// fields MEAN (a transport this peer dials, a binding it speaks) is the
+/// dispatcher's to judge: a well-formed address it cannot dial is not dialed.
+fn dial_address_of(
+    data: &ciborium::value::Value,
+) -> Result<Option<entity_handler::DialAddress>, String> {
+    let Some(v) = data.as_map().and_then(|m| {
+        m.iter()
+            .find(|(k, _)| k.as_text() == Some("dial_address"))
+            .map(|(_, v)| v)
+    }) else {
+        return Ok(None);
+    };
+    let Some(m) = v.as_map() else {
+        return Err("not a map {protocol, address, channel?}".to_string());
+    };
+    let member = |key: &str| {
+        m.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .map(|(_, v)| v)
+    };
+    let text = |key: &str| -> Result<String, String> {
+        member(key)
+            .and_then(|v| v.as_text())
+            .map(str::to_string)
+            .ok_or_else(|| format!("{key} is absent or not text"))
+    };
+    let channel = match member("channel") {
+        None => None,
+        Some(v) => Some(
+            v.as_text()
+                .map(str::to_string)
+                .ok_or_else(|| "channel is not text".to_string())?,
+        ),
+    };
+    Ok(Some(entity_handler::DialAddress {
+        protocol: text("protocol")?,
+        address: text("address")?,
+        channel,
+    }))
+}
 
 fn field_text(data: &ciborium::value::Value, key: &str) -> String {
     data.as_map()
@@ -894,6 +985,97 @@ mod tests {
                 g.peers.is_none(),
                 "peers absent, not [*] — Dimension 4 is the one a target-minted \
                  credential relaxes, and a wildcard here makes it vacuous"
+            );
+        }
+    }
+
+    /// ⛔ **Core `-D` Am. 4 §9.3: at a NETWORK peer `maintain-peer` on
+    /// `system/network` joins the declared set — and NOTHING ELSE does.** Exactly
+    /// two entries, each one handler and one operation, `peers` absent; the
+    /// default (no NETWORK) is the echo entry alone.
+    #[test]
+    fn at_a_network_peer_maintain_peer_and_nothing_else_joins_the_declared_set() {
+        let scope = DispatchOutboundHandler::new(PID)
+            .with_network_maintain_peer()
+            .internal_scope()
+            .expect("declared");
+        let pairs: Vec<(Vec<String>, Vec<String>, bool)> = scope
+            .iter()
+            .map(|g| {
+                (
+                    g.handlers.include.clone(),
+                    g.operations.include.clone(),
+                    g.peers.is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    vec![PATTERN_ECHO.to_string()],
+                    vec!["echo".to_string()],
+                    true
+                ),
+                (
+                    vec![PATTERN_NETWORK.to_string()],
+                    vec![OP_MAINTAIN_PEER.to_string()],
+                    true
+                ),
+            ]
+        );
+        assert_eq!(
+            DispatchOutboundHandler::new(PID)
+                .internal_scope()
+                .expect("declared")
+                .len(),
+            1,
+            "without NETWORK the set is echo alone"
+        );
+    }
+
+    /// ⛔ **`dial_address`'s shape (core `-D` Am. 4 §9.3)**: absent → none; a
+    /// map with text `protocol` and `address` and an optional text `channel`
+    /// → taken as given; anything else → refused. What it means is the
+    /// dispatcher's to judge.
+    #[test]
+    fn dial_address_is_shape_checked_and_taken_as_given() {
+        use ciborium::value::Value as V;
+        let t = |s: &str| V::Text(s.to_string());
+        let params = |d: Option<V>| {
+            let mut m = vec![(t("target"), t("x"))];
+            if let Some(d) = d {
+                m.push((t("dial_address"), d));
+            }
+            V::Map(m)
+        };
+        assert_eq!(dial_address_of(&params(None)), Ok(None));
+        assert_eq!(
+            dial_address_of(&params(Some(V::Map(vec![
+                (t("address"), t("127.0.0.1:9")),
+                (t("channel"), t("")),
+                (t("protocol"), t("tcp")),
+            ])))),
+            Ok(Some(entity_handler::DialAddress {
+                protocol: "tcp".into(),
+                address: "127.0.0.1:9".into(),
+                channel: Some(String::new()),
+            })),
+            "a present empty channel is well-formed, and kept apart from absent"
+        );
+        for bad in [
+            t("127.0.0.1:9"),
+            V::Map(vec![(t("address"), t("127.0.0.1:9"))]),
+            V::Map(vec![(t("address"), V::Null), (t("protocol"), t("tcp"))]),
+            V::Map(vec![
+                (t("address"), t("a")),
+                (t("channel"), V::Bool(true)),
+                (t("protocol"), t("tcp")),
+            ]),
+        ] {
+            assert!(
+                dial_address_of(&params(Some(bad.clone()))).is_err(),
+                "{bad:?}"
             );
         }
     }

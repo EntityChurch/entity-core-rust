@@ -461,6 +461,14 @@ fn compute_values_equal(a: &ComputeValue, b: &ComputeValue) -> bool {
         (ComputeValue::Closure(ca), ComputeValue::Closure(cb)) => {
             ca.body == cb.body && ca.params == cb.params && ca.env == cb.env
         }
+        // A closure compares as its entity, whatever road it came by: the
+        // road is never materialized (§4.8). One reached by hash in a frame
+        // with authority is a `Closure` in flight (SA-1), one read from the
+        // tree an `Entity`, and the same bytes are one value.
+        (ComputeValue::Closure(c), ComputeValue::Entity(e))
+        | (ComputeValue::Entity(e), ComputeValue::Closure(c)) => {
+            e.entity_type == TYPE_CLOSURE && c.to_entity().content_hash == e.content_hash
+        }
         _ => false,
     }
 }

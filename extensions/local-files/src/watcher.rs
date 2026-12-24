@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use entity_content::create_blob_fastcdc;
+use entity_content::create_blob;
 use entity_store::ContentStore;
 
 use crate::writes::TreeWrites;
@@ -25,8 +25,6 @@ use tokio::sync::mpsc;
 
 use crate::config::{file_skipped, matches_exclude, RootMapping};
 use crate::types::AppFileData;
-
-use crate::operations::DEFAULT_CHUNK_SIZE;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -519,7 +517,7 @@ fn plan_flush(
                 continue;
             }
         };
-        let blob_hash = match create_blob_fastcdc(content_store, &raw, DEFAULT_CHUNK_SIZE) {
+        let blob_hash = match create_blob(content_store, &raw) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(error = %e, "watcher build blob failed");

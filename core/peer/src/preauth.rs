@@ -331,6 +331,17 @@ pub fn source_key(remote_addr: &str) -> String {
     }
 }
 
+/// ⛔ **What a `connect:renew` counts against at the DIALING end: the session's
+/// peer** (`-M` Amendment 1 §9.4: *"at the dialing end, the per-source limb's
+/// source is the session's peer"*). A dialed session observed no source address
+/// — the address is the one this peer dialed, the same for every session to
+/// one listener — so it was keyed `""`, only the total applied, and a
+/// counterpart could renew down our dial at the whole peer's rate. The key is
+/// namespaced so no address [`source_key`] yields can share its bucket.
+pub fn peer_source_key(peer_id: &str) -> String {
+    format!("peer {peer_id}")
+}
+
 /// Run `fut` inside the pre-authentication bounds: until `deadline`, and until
 /// (e) drops the session. Either end is a close with **no byte** — the caller
 /// returns, and nothing is written.

@@ -32,6 +32,9 @@ pub const TYPE_ROOT_CONFIG: &str = "local/files/root-config";
 pub const TYPE_WATCHER_CONFIG: &str = "local/files/watcher-config";
 pub const TYPE_WRITE_REQUEST: &str = "local/files/write-request";
 pub const TYPE_WATCH_REQUEST: &str = "local/files/watch-request";
+/// `get-request`'s input (EXTENSION-CONTENT §4.2's convention; DOMAIN-LOCAL-FILES
+/// v1.6 DRAFT 4 §3.2 item 1). See [`GetRequestData`].
+pub const TYPE_GET_REQUEST: &str = "local/files/get-request";
 
 /// §2.1 — file entity.
 #[derive(Debug, Clone)]
@@ -377,6 +380,50 @@ impl WriteRequestData {
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
         Ok(out)
+    }
+}
+
+/// `get-request` params (EXTENSION-CONTENT §4.2): the blob the caller believes
+/// the path holds, and the chunks of it to return.
+#[derive(Debug, Clone)]
+pub struct GetRequestData {
+    pub blob_hash: Hash,
+    pub hashes: Vec<Hash>,
+}
+
+impl GetRequestData {
+    pub fn from_params(e: &Entity) -> Result<Self, String> {
+        if e.entity_type != TYPE_GET_REQUEST {
+            return Err(format!(
+                "params are a {}, not {TYPE_GET_REQUEST}",
+                e.entity_type
+            ));
+        }
+        let v: Value =
+            ciborium::from_reader(e.data.as_slice()).map_err(|err| format!("cbor: {err}"))?;
+        let blob_hash = decode_hash_record(v.get("blob_hash").ok_or("blob_hash required")?)?;
+        let hashes = v
+            .get("hashes")
+            .and_then(|x| x.as_array())
+            .ok_or("hashes required")?
+            .iter()
+            .map(decode_hash_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { blob_hash, hashes })
+    }
+
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let data = entity_ecf::to_ecf(&Value::Map(vec![
+            (
+                entity_ecf::text("blob_hash"),
+                hash_to_record(&self.blob_hash),
+            ),
+            (
+                entity_ecf::text("hashes"),
+                Value::Array(self.hashes.iter().map(hash_to_record).collect()),
+            ),
+        ]));
+        Entity::new(TYPE_GET_REQUEST, data).map_err(|e| e.to_string())
     }
 }
 

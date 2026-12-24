@@ -17,6 +17,8 @@ pub mod line_diff;
 pub use entity_sdk_port::{port, spawn};
 /// A blob over the content store, answered synchronously when the store can.
 pub mod blob;
+/// A blob's closure read awaited through the dispatch handle, for a synchronous resolver after it.
+pub mod closure;
 
 /// A file's bytes, offered and held (`B-153`).
 pub mod file_offer;

@@ -13,7 +13,9 @@
 //! - H configures another peer's entry → **`403 capability_denied`**;
 //! - H revokes the token whose marker its grant names → **200**, the marker written;
 //! - H revokes another → **`403 capability_denied`**;
-//! - **CONTROL:** the peer's own `revoke` with no principal is still refused (`-F` Am. 3 F13).
+//! - **CONTROL:** the peer's own `revoke` passes the path check and writes its
+//!   marker (`-C` Amendment 6 row 63; this control asserted `-F` Am. 3 F13's
+//!   refusal until row 63 ruled the peer's own act is no null capability).
 //!
 //! Before: both operations ran §6.8 row 1 on every act, so each own-behalf arm
 //! was `403 capability_denied` (`NoPrincipal`)
@@ -204,9 +206,9 @@ async fn an_own_behalf_configure_or_revoke_is_judged_on_the_dispatching_grant() 
         "an own-behalf revoke at a marker H's grant does not name"
     );
 
-    // CONTROL: the peer's own `revoke` with no principal is still refused —
-    // `revoke` reads no own-act state (`-F` Am. 3 F13); only the own-behalf
-    // arm moved.
+    // CONTROL: the peer's own `revoke` passes the path check (§6.8 row 3; `-C`
+    // Am. 6 row 63) — the own-behalf arms above are judged, the peer's own act
+    // is not.
     let own = peer
         .execute_with_options(
             "system/capability",
@@ -221,7 +223,7 @@ async fn an_own_behalf_configure_or_revoke_is_judged_on_the_dispatching_grant() 
         .unwrap_or_default();
     assert_eq!(
         (u64::from(own.status), own_code),
-        denied,
-        "CONTROL (F13): the peer's own revoke presents no authority and is refused"
+        (200, String::new()),
+        "CONTROL (-C Am. 6 row 63): the peer's own revoke is not a null capability"
     );
 }

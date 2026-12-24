@@ -50,6 +50,10 @@ use thiserror::Error;
 mod mint;
 pub use mint::{mint_reattenuated, MintError};
 
+/// Core `-N` rule 4 — see [`mint_caveats::mint_caveats`].
+mod mint_caveats;
+pub use mint_caveats::{mint_caveats, MintCarry};
+
 /// Policy-table fallback segment (V7.62 §6.2 closeout F8 — was `*` in
 /// v7.62; renamed to the literal `default` to remove the glyph collision
 /// with `*`-as-glob everywhere else in V7). Lives in `core/capability`

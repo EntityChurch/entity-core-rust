@@ -2515,7 +2515,13 @@ impl PeerBuilder {
                 &["echo"],
             )
             .await?;
-            let dispatch = Arc::new(entity_conformance::DispatchOutboundHandler::new(&pid));
+            let dispatch = entity_conformance::DispatchOutboundHandler::new(&pid);
+            // ⛔ Core `-D` Am. 4 §9.3: at a peer that installs EXTENSION-NETWORK,
+            // `maintain-peer` joins the declared operation set (and nothing
+            // else does), so NET-OPEN-ONLY-7 has its wire row.
+            #[cfg(feature = "network")]
+            let dispatch = dispatch.with_network_maintain_peer();
+            let dispatch = Arc::new(dispatch);
             handler_registry.register(dispatch);
             bootstrap_handler(
                 &content_store,
@@ -3254,7 +3260,9 @@ impl PeerBuilder {
                 &pid,
                 "local-files",
                 "local/files",
-                &["read", "write", "list", "delete", "watch"],
+                // The manifest names the handler's own operation set, never a
+                // second list of it (one value, every consumer).
+                entity_handler::Handler::operations(h.as_ref()),
             )
             .await?;
             // Domain types (§11) — written into the tree at handler install.
@@ -11446,6 +11454,167 @@ mod tests {
         server_handle.abort();
     }
 
+    /// ⛔ **Core `-N` §4.4 at the DIALING end, and the reuse rule's caveats
+    /// clause.** C's entry for S is minted under a token X carrying
+    /// `max_delegation_depth: 2`, so the §6.5 (b) reciprocal grant carries `1`
+    /// (the entry sits where a child of X sits). C re-writes the entry with the
+    /// SAME grants under a token carrying `3`: the next dial must mint fresh,
+    /// carrying `2` — §4.2's reuse compares `delegation_caveats` too, or a
+    /// changed carry never takes effect (go `-09-g` §1.3).
+    #[tokio::test]
+    async fn n_a_handshake_token_carries_its_entrys_depth_and_a_changed_carry_mints_fresh() {
+        use transport::{MemoryListener, MemoryTransportRegistry};
+
+        let registry = MemoryTransportRegistry::new();
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6c; 32]))
+            .build()
+            .unwrap();
+        let server_pid = server.peer_id().to_string();
+        let server_shared = server.shared();
+        let listener = MemoryListener::bind(server_pid.clone(), registry.clone()).unwrap();
+        server.start_engines(&server_shared);
+        let task_shared = server_shared.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = server::run(listener, task_shared).await;
+        });
+        tokio::task::yield_now().await;
+
+        let mut client = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6d; 32]))
+            .build()
+            .unwrap();
+        client.local_only();
+        client.set_live_establish(std::sync::Arc::new(StubEstablisher::rendezvous(
+            registry.clone(),
+            server_pid.clone(),
+        )));
+        let client_pid = client.peer_id().to_string();
+        let shared = client.shared();
+        client.start_engines(&shared);
+        let server_identity = server_shared.identity_hash;
+        let slot_path = format!(
+            "/{}/{}",
+            client_pid,
+            session_entity::PeerSession::relative_path(&server_identity)
+        );
+        let segment = server_identity.to_hex();
+        let grant = entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["p/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        // The entry C's configurer wrote, minted under a token of depth `d`.
+        let entry_under = |d: u64| {
+            let under = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![grant.clone()],
+                granter: entity_capability::Granter::Single(shared.identity_hash),
+                grantee: shared.identity_hash,
+                parent: None,
+                created_at: 1,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: Some(entity_capability::DelegationCaveats {
+                    no_delegation: None,
+                    max_delegation_depth: Some(d),
+                    max_delegation_ttl: None,
+                    unknown_keys: Vec::new(),
+                }),
+                nonce: Some(entity_capability::Nonce::fresh()),
+            }
+            .to_entity()
+            .unwrap();
+            let under_hash = shared.content_store.put(under).unwrap();
+            let entry = entity_entity::Entity::new(
+                entity_types::TYPE_CAP_POLICY_ENTRY,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("grants"),
+                        entity_ecf::Value::Array(vec![entity_capability::encode_grant_entry(
+                            &grant,
+                        )
+                        .unwrap()]),
+                    ),
+                    (
+                        entity_ecf::text("minted_under"),
+                        entity_ecf::Value::Bytes(under_hash.to_bytes().to_vec()),
+                    ),
+                    (entity_ecf::text("peer_pattern"), entity_ecf::text(&segment)),
+                ])),
+            )
+            .unwrap();
+            let h = shared.content_store.put(entry).unwrap();
+            shared.location_index.set(
+                &format!("/{client_pid}/system/capability/policy/{segment}"),
+                h,
+            );
+        };
+        let dial = || async {
+            shared.remote.remove(&server_pid);
+            remote::get_or_connect(
+                &shared.remote,
+                &server_pid,
+                &shared.keypair,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+                &client_pid,
+                shared.connector.as_ref(),
+                shared.config.home_hash_format,
+                Some(shared.clone()),
+            )
+            .await
+            .expect("the rendezvous seam connects");
+            let h = shared
+                .location_index
+                .get(&slot_path)
+                .expect("C's slot for S");
+            let e = shared.content_store.load(&h).await.unwrap().unwrap();
+            let t = session_entity::PeerSession::from_entity(&e)
+                .unwrap()
+                .minted_capability
+                .expect("the reciprocal grant is named in the slot")
+                .hash;
+            let token = entity_capability::CapabilityToken::from_entity(
+                &shared.content_store.load(&t).await.unwrap().unwrap(),
+            )
+            .unwrap();
+            (
+                t,
+                token
+                    .delegation_caveats
+                    .and_then(|c| c.max_delegation_depth),
+            )
+        };
+
+        entry_under(2);
+        let (t1, d1) = dial().await;
+        assert_eq!(
+            d1,
+            Some(1),
+            "-N §4.4: the token sits where the entry sits, 2 − 1"
+        );
+        let (again, _) = dial().await;
+        assert_eq!(
+            t1, again,
+            "§4.2: an unchanged entry reuses the slot's token"
+        );
+
+        entry_under(3);
+        let (t2, d2) = dial().await;
+        assert_ne!(
+            t1, t2,
+            "-N §4.4: the same grants under a changed carry mint fresh — the reuse rule \
+             compares delegation_caveats"
+        );
+        assert_eq!(d2, Some(2));
+        server_handle.abort();
+    }
+
     async fn s65_acceptor_originates(clear_dialers_ledger: bool) {
         use transport::{MemoryListener, MemoryTransportRegistry};
 
@@ -12103,6 +12272,7 @@ mod tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .expect("the reciprocal grant mints");
@@ -12229,6 +12399,7 @@ mod tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .expect("the third-party grant mints");
@@ -12550,6 +12721,7 @@ mod tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .expect("the grant mints");
@@ -12901,6 +13073,7 @@ mod tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .expect("the grant mints");
@@ -13126,6 +13299,7 @@ mod tests {
                 expires_at: Some(
                     entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
                 ),
+                delegation_caveats: None,
             },
         )
         .expect("the open cap mints");

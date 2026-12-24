@@ -30,6 +30,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | a **build lane** that names the crates it compiles, and a crate whose cross-target half no lane named | `entity-local-files`' vocabulary became wasm32-portable (K-12, 2026-11-05) and `make wasm` never built it: a native import planted in `types.rs` left the old lane green. The lane now names the crate; mutation-checked both ways |
 | the store contract suite **called by name**, case by case, in each backend's own test module | a case added to `test_suite.rs` ran on whichever backends someone remembered, and the browser stores ran **none** of it until step 5 (e) (2026-11-19). Now two closed lists every backend runs (`run_content_cases`, `run_index_cases`) and a gate over the file's own `test_*` names: `every_case_is_in_a_list_every_backend_runs`, mutation-checked |
 | a file's **production part** read as *"everything above its first `#[cfg(test)]`"*, and sixteen files with production code below one (a `mod tests;` line, a test-only `use` or method, an early inline test module) | **every** source-scan gate (thirteen) blind to those regions at once: 1,810 lines of COMPUTE, ATTESTATION's `verify_attestation_signature` calls, STORE's journal, ROLE/QUORUM/IDENTITY's re-exports, the policy entry's `minted_under` encoder. Found writing `stored_minted_under_homes.rs` (core `-G`/`-F` round, 2026-12-07; retired the same day by `-F` F11, when the naming came to read the field rather than a list of homes), whose count came up one short. Items moved to the files' ends; gate `the_production_part_ends_at_the_first_cfg_test.rs` |
+| `local/files`' own helpers `not_found(code, ..)` and `forbidden(code, ..)` | DOMAIN-LOCAL-FILES v1.4 renamed `no_root_mapping` to `root_mapping_not_found`, and four sites kept the withdrawn spelling, defined nowhere, with `status_code_vocabulary.rs` green; three more defined codes were invisible with it. The eighth and ninth carriers, word-bounded so `version_not_found("version")` stays out (CONTENT v3.9 round, 2026-12-09) |
 | a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
@@ -1870,6 +1871,23 @@ against intact source. Prose did not stop it, so it is a tool now: **`scripts/mu
 test args>`** restores and `touch`es on exit, and refuses (exit 2) a mutation whose text does not occur exactly once
 — the other way a mutation reports the wrong thing (*a mutation that does not apply reads as "the row is vacuous"*).
 Use it rather than writing another.
+
+⚠ **Third time, 2026-12-09:** a spawned build agent wrote its own runner, restored with an older mtime, and its first
+round of eleven `-N` mutations ran against stale builds (it caught this itself and re-ran). **A brief for an agent that
+will mutate names `scripts/mutate.sh`**; the tool does nothing for an agent that never hears of it.
+
+## Two more ways a mutation reads wrong: a second guard, and a weak instrument (2026-12-09)
+
+- **Two guards on one rule hide a mutation.** `resume`'s `resolution` map check sat in the request judge *and* in the
+  merge, so deleting either changed nothing. The merge's copy became an unreachable `Internal`, and the judge's deletion
+  now goes red.
+- **A mutation can apply and not move, because the instrument cannot see it.** Gating RESP-IDENT-2's arm b on
+  `decode_execute_fields` moved nothing: that decoder accepts a text `params`; `member_types_refusal` is the one that
+  separates the case. And a *"the wrong peer answered"* row reading only the answer cannot see a misroute, because the
+  wrong peer refuses anyway; count what the wrong peer **received**.
+- **A shape change can move a refusal row onto a different step.** A hand-built blob in the wrong-chunk-type row lacked
+  `sizes` after v3.9, so the malformed-blob check refused it and the row passed for the wrong reason. After a wire
+  shape changes, re-read which step each refusal row's fixture reaches.
 
 ## A deletion takes its doc block with it, and the rationale lived there (2026-11-18, step 5 (d2))
 

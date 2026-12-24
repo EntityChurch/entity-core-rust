@@ -809,3 +809,211 @@ fn a_legacy_type_path_is_not_read_and_the_entity_type_governs() {
     assert_eq!(res.status, STATUS_OK);
     assert_eq!(valid_of(&res), Some(true));
 }
+
+// ── -M Amendment 1 §9.5: `validate` descends, and fails closed ──────────────
+//
+// Rows VIOLATION-FIELD-2…4 and items (d), (e), (f), driven through the
+// handler's `validate`, each with its control. Every failing arm asserts the
+// PAIR the row compares: `valid`, and a `structural` violation's `field`.
+
+/// A handler over a store holding `defs`, each `(name, definition)`.
+fn handler_with(defs: Vec<(&str, Value)>) -> (TypeHandler, entity_handler::ExecuteFn) {
+    let cs = Arc::new(MemoryContentStore::new());
+    let li = Arc::new(MemoryLocationIndex::new());
+    for (name, def) in defs {
+        store_type_def(&cs, &li, name, def);
+    }
+    let exec = build_execute_fn(Arc::new(StandardConstraintHandler::new(
+        PEER_ID.to_string(),
+    )));
+    let handler = TypeHandler::new(
+        PEER_ID.to_string(),
+        cs as Arc<dyn ContentStore>,
+        li as Arc<dyn LocationIndex>,
+    );
+    (handler, exec)
+}
+
+/// `(valid, [(kind, field)])` of a validate of `data` as `type_name`.
+fn verdict(
+    handler: &TypeHandler,
+    exec: &entity_handler::ExecuteFn,
+    type_name: &str,
+    data: Value,
+) -> (Option<bool>, Vec<(String, String)>) {
+    let res = run_validate(handler, validate_request(type_name, data), exec.clone());
+    assert_eq!(res.status, STATUS_OK, "validate answers 200 either way");
+    let v: Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
+    let violations = v
+        .get("violations")
+        .and_then(|x| x.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            let get = |k: &str| {
+                x.get(k)
+                    .and_then(|t| t.as_text())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            (get("kind"), get("field"))
+        })
+        .collect();
+    (v.get("valid").and_then(|x| x.as_bool()), violations)
+}
+
+fn outer_with_m(name: &str, m_type: &str) -> (String, Value) {
+    (
+        name.to_string(),
+        cbor_map! {
+            "name" => text(name),
+            "fields" => Value::Map(vec![(text("m"), cbor_map! { "type_ref" => text(m_type) })])
+        },
+    )
+}
+
+fn structural_on(field: &str) -> Vec<(String, String)> {
+    vec![("structural".to_string(), field.to_string())]
+}
+
+/// ⛔ **VIOLATION-FIELD-2 / §9.5 (b): a member whose type the peer does not
+/// resolve is `valid: false`, `structural`, `field` the member** — never a
+/// `valid: true` for a check nobody ran. Control: a held type, satisfied.
+#[test]
+fn violation_field_2_an_unresolved_member_type_fails_closed_naming_the_member() {
+    let (outer, outer_def) = outer_with_m("app/vf2-outer", "app/vf2-absent");
+    let (control, control_def) = outer_with_m("app/vf2-control", "app/vf2-held");
+    let held = cbor_map! {
+        "name" => text("app/vf2-held"),
+        "fields" => Value::Map(vec![(text("x"), cbor_map! { "type_ref" => text("primitive/uint") })])
+    };
+    let (h, exec) = handler_with(vec![
+        (&outer, outer_def),
+        (&control, control_def),
+        ("app/vf2-held", held),
+    ]);
+    let value = cbor_map! { "m" => cbor_map! { "x" => integer(1) } };
+    assert_eq!(
+        verdict(&h, &exec, &outer, value.clone()),
+        (Some(false), structural_on("m"))
+    );
+    assert_eq!(verdict(&h, &exec, &control, value), (Some(true), vec![]));
+}
+
+/// ⛔ **VIOLATION-FIELD-3 / §9.5 (c): a type that only extends a primitive
+/// validates as that primitive** (NTS §5.5.2), through two levels of
+/// `extends`. Control: an unsigned integer.
+#[test]
+fn violation_field_3_an_extended_primitive_validates_as_the_primitive() {
+    let (outer, outer_def) = outer_with_m("app/vf3-outer", "app/vf3-count");
+    let (h, exec) = handler_with(vec![
+        (&outer, outer_def),
+        (
+            "app/vf3-count",
+            cbor_map! { "name" => text("app/vf3-count"), "extends" => text("app/vf3-base") },
+        ),
+        (
+            "app/vf3-base",
+            cbor_map! { "name" => text("app/vf3-base"), "extends" => text("primitive/uint") },
+        ),
+    ]);
+    assert_eq!(
+        verdict(&h, &exec, &outer, cbor_map! { "m" => text("seven") }),
+        (Some(false), structural_on("m"))
+    );
+    assert_eq!(
+        verdict(&h, &exec, &outer, cbor_map! { "m" => integer(7) }),
+        (Some(true), vec![])
+    );
+}
+
+/// ⛔ **VIOLATION-FIELD-4 / §9.5 (d): a named type with no fields holds a bare
+/// record** (NTS §2.8), so `5` in its slot is not of its declared type. Red
+/// before: a fieldless type was an open slot that checked nothing (go's row
+/// failed here at `9036ea41`). Control: `{}`.
+#[test]
+fn violation_field_4_a_fieldless_named_type_holds_a_bare_record() {
+    let (outer, outer_def) = outer_with_m("app/vf4-outer", "app/vf4-empty");
+    let (h, exec) = handler_with(vec![
+        (&outer, outer_def),
+        (
+            "app/vf4-empty",
+            cbor_map! { "name" => text("app/vf4-empty") },
+        ),
+    ]);
+    assert_eq!(
+        verdict(&h, &exec, &outer, cbor_map! { "m" => integer(5) }),
+        (Some(false), structural_on("m"))
+    );
+    assert_eq!(
+        verdict(&h, &exec, &outer, cbor_map! { "m" => cbor_map! {} }),
+        (Some(true), vec![])
+    );
+}
+
+/// ⛔ **§9.5 (d) at the top level, with (e): an entity of a fieldless type
+/// whose data is not a map is `valid: false`, and no member failed, so
+/// `field` is `""`.** The same slot rule as a member's, one level up. Control:
+/// `{}` data.
+#[test]
+fn a_fieldless_types_data_is_a_map_and_a_failure_in_no_member_names_the_empty_field() {
+    let (h, exec) = handler_with(vec![(
+        "app/vf4-empty",
+        cbor_map! { "name" => text("app/vf4-empty") },
+    )]);
+    assert_eq!(
+        verdict(&h, &exec, "app/vf4-empty", integer(5)),
+        (Some(false), structural_on(""))
+    );
+    assert_eq!(
+        verdict(&h, &exec, "app/vf4-empty", cbor_map! {}),
+        (Some(true), vec![])
+    );
+}
+
+/// ⛔ **§9.5 (f): a narrowing violation on a `system/type` entity names
+/// `fields`**, the top-level member it is inside — never the inner field spec's
+/// name (`age`), which is M3's dotted path one level down. Control: a child
+/// that narrows has no narrowing violation.
+#[test]
+fn a_narrowing_violation_names_the_fields_member() {
+    let min = |n: i64| {
+        cbor_map! {
+            "type_ref" => text("primitive/uint"),
+            "constraints" => entity_ecf::array(vec![build_constraint(
+                "system/type/constraint/min",
+                cbor_map! { "min" => integer(n) },
+            )])
+        }
+    };
+    let (h, exec) = handler_with(vec![
+        (
+            "base/with-min",
+            cbor_map! {
+                "name" => text("base/with-min"),
+                "fields" => Value::Map(vec![(text("age"), min(5))])
+            },
+        ),
+        (
+            "system/type",
+            cbor_map! { "name" => text("system/type"), "fields" => Value::Map(vec![]) },
+        ),
+    ]);
+    let child = |n: i64| {
+        cbor_map! {
+            "name" => text("derived/child"),
+            "extends" => text("base/with-min"),
+            "fields" => Value::Map(vec![(text("age"), min(n))])
+        }
+    };
+    assert_eq!(
+        verdict(&h, &exec, "system/type", child(0)),
+        (Some(false), structural_on("fields")),
+        "a child widening `min` is one narrowing violation, named `fields`"
+    );
+    assert_eq!(
+        verdict(&h, &exec, "system/type", child(9)),
+        (Some(true), vec![]),
+        "control: a child that narrows"
+    );
+}

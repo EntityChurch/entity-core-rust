@@ -120,7 +120,7 @@ async fn a_read_through_the_pipeline_binds_the_file_entity() {
 ///
 /// **Mutation:** drop the roots restore in `add_root_async`; the read then
 /// finds the root (it answers the bind refusal of the unreadable root
-/// instead of `404 no_root_mapping`) and this goes red.
+/// instead of `404 root_mapping_not_found`) and this goes red.
 #[tokio::test]
 async fn a_root_whose_config_binding_is_refused_is_not_added() {
     let tmp = tempfile::tempdir().unwrap();
@@ -139,7 +139,10 @@ async fn a_root_whose_config_binding_is_refused_is_not_added() {
         .handle(&read_ctx("local/files/shared/a.txt"))
         .await
         .unwrap();
-    assert_eq!(pair(&res), (404, Some("no_root_mapping".to_string())));
+    assert_eq!(
+        pair(&res),
+        (404, Some("root_mapping_not_found".to_string()))
+    );
 }
 
 /// ⛔ **A root config that cannot be read is a startup error, not a root

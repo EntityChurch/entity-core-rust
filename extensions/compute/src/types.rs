@@ -364,14 +364,51 @@ fn value_is_truthy(v: &Value) -> bool {
 // ClosureValue (§2.3)
 // ---------------------------------------------------------------------------
 
+/// A `compute/closure` value. `params`, `body` and `env` are the entity; the
+/// rest is in flight only (§2.4) and never reaches the wire or the store.
 #[derive(Debug, Clone)]
 pub struct ClosureValue {
     pub params: Vec<String>,
     pub body: Hash,
     pub env: Option<Hash>,
+    /// ⛔ **§4.8 rule 3 (COMPUTE road-and-memo DRAFT 1 R1): the road this
+    /// closure came by, never its bytes.** Private, so nothing outside the
+    /// evaluator can give a closure a road: [`ClosureValue::new`] builds one
+    /// with none, as data.
+    pub(crate) flight: Flight,
+}
+
+/// What a closure carries in flight (§2.4), never materialized (§4.8).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Flight {
+    /// The closure came by a road with authority: a frame with authority built
+    /// it from a `compute/lambda`, reached it by a hash in the supplied graph
+    /// (§2.3 SA-1), or `load_scope` restored it from a binding that held it so.
+    pub(crate) road: bool,
+    /// The environment this evaluation captured for it, each binding as it was
+    /// bound, roads included (R1, *the road is kept*): what `load_scope`
+    /// restores, never values decoded again from the stored `compute/scope`.
+    /// `None` for a closure whose environment was not captured in flight.
+    pub(crate) env: Option<std::sync::Arc<Scope>>,
 }
 
 impl ClosureValue {
+    /// A closure with no road: data, as one read from the tree is (§4.8 rule
+    /// 3). Its body runs with no authority wherever it is applied.
+    pub fn new(params: Vec<String>, body: Hash, env: Option<Hash>) -> Self {
+        Self {
+            params,
+            body,
+            env,
+            flight: Flight::default(),
+        }
+    }
+
+    /// Whether this closure came by a road with authority (§4.8 rule 3).
+    pub(crate) fn has_road(&self) -> bool {
+        self.flight.road
+    }
+
     pub fn to_entity(&self) -> Entity {
         let mut fields = vec![
             (

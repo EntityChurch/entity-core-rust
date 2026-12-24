@@ -94,6 +94,15 @@ fn write_request() -> TypeDefinition {
         .build()
 }
 
+/// EXTENSION-CONTENT §4.2's `get-request` convention, as DOMAIN-LOCAL-FILES
+/// v1.6 DRAFT 4 §3.2 item 1 adopts it.
+fn get_request() -> TypeDefinition {
+    TypeDefBuilder::new("local/files/get-request")
+        .field("blob_hash", t("system/hash"))
+        .field("hashes", arr(t("system/hash")))
+        .build()
+}
+
 fn watch_request() -> TypeDefinition {
     TypeDefBuilder::new("local/files/watch-request")
         .field("root_name", t("primitive/string"))
@@ -102,8 +111,9 @@ fn watch_request() -> TypeDefinition {
         .build()
 }
 
-/// The 8 domain type definitions (§11) and F-2's `app/files/file`, which the
-/// handler binds — all registered at handler install.
+/// The 8 domain type definitions (§11), F-2's `app/files/file`, which the
+/// handler binds, and v1.6's `get-request` input — all registered at handler
+/// install.
 pub fn all_domain_types() -> Vec<TypeDefinition> {
     vec![
         directory_entry(),
@@ -115,11 +125,6 @@ pub fn all_domain_types() -> Vec<TypeDefinition> {
         watcher_config(),
         write_request(),
         watch_request(),
+        get_request(),
     ]
-}
-
-// Silence unused-arr lint when `arr` isn't reached by the optimizer.
-#[allow(dead_code)]
-fn _silence_unused() {
-    let _ = arr(t("x"));
 }

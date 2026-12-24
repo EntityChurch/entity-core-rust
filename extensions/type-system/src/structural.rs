@@ -96,10 +96,14 @@ enum Shape {
     /// It is (or extends) this primitive, and is checked as it (NTS §5.5.2,
     /// §5.5.3: a structured primitive's fields describe the bytes, not a map).
     Primitive(String),
-    /// A record: its fields, merged through `extends`.
+    /// A record: its fields, merged through `extends` — none, for a named
+    /// type that declares no fields.
+    ///
+    /// ⛔ **A fieldless named type is a bare record, never an open slot**
+    /// (`ENTITY-NATIVE-TYPE-SYSTEM` §2.8; `-M` Amendment 1 §9.5 (d)): its
+    /// slot holds a map, so `5` there is not of its declared type. This was an
+    /// `Open` shape that checked nothing, and answered `valid: true`.
     Record(Vec<(String, Value)>),
-    /// A definition with no fields that extends nothing: nothing to check.
-    Open,
 }
 
 fn shape_of(name: &str, graph: &TypeGraph) -> Result<Shape, String> {
@@ -133,9 +137,6 @@ fn shape_of(name: &str, graph: &TypeGraph) -> Result<Shape, String> {
             None => break,
         }
     }
-    if fields.is_empty() {
-        return Ok(Shape::Open);
-    }
     fields.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Shape::Record(fields))
 }
@@ -146,15 +147,16 @@ pub(crate) fn check_named(value: &Value, name: &str, graph: &TypeGraph) -> Resul
     check_type_ref(value, name, graph, 0)
 }
 
-/// The merged fields of a record type, for the top level's per-member pass;
-/// `Ok(None)` for a type that is a primitive or open (checked whole, or not).
+/// The merged fields of a record type, for the top level's per-member pass
+/// (empty for a fieldless one, whose data is still a map); `Ok(None)` for a
+/// type that is (or extends) a primitive, checked whole.
 pub(crate) fn record_fields(
     name: &str,
     graph: &TypeGraph,
 ) -> Result<Option<Vec<(String, Value)>>, String> {
     match shape_of(name, graph)? {
         Shape::Record(fields) => Ok(Some(fields)),
-        Shape::Primitive(_) | Shape::Open => Ok(None),
+        Shape::Primitive(_) => Ok(None),
     }
 }
 
@@ -233,7 +235,6 @@ fn check_type_ref(
 ) -> Result<(), String> {
     match shape_of(name, graph)? {
         Shape::Primitive(p) => check_primitive(value, &p),
-        Shape::Open => Ok(()),
         Shape::Record(fields) => {
             let Value::Map(entries) = value else {
                 return Err(format!(

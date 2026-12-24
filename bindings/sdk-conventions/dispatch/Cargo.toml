@@ -32,6 +32,10 @@ entity-capability = { path = "../../../core/capability" }
 entity-ecf = { path = "../../../core/ecf" }
 entity-entity = { path = "../../../core/entity" }
 entity-handler = { path = "../../../core/handler" }
+# The forms a write engine and a cold read need (`put_over`, `load_at`, the content forms): the
+# store's load answer and a content hash.
+entity-hash = { path = "../../../core/hash" }
+entity-store = { path = "../../../core/store" }
 tracing = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -50,3 +54,6 @@ web-sys = { version = "0.3", features = ["Window"] }
 [dev-dependencies]
 entity-types = { path = "../../../core/types" }
 ciborium = "0.2"
+# The handle's own rows: a peer over a store whose bodies are cold or unreadable.
+entity-store = { path = "../../../core/store", features = ["testing"] }
+tokio = { version = "1", features = ["rt", "macros"] }

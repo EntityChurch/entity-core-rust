@@ -6,6 +6,12 @@ license = "Apache-2.0"
 description = "entity-core app SDK — what a package needs from the peer it runs on: the port, the spawner, the byte source; the page and B each implement it once"
 publish = false
 
+[features]
+# ⛔ **The test rigs, exposed deliberately**: `write::race`, a second writer between a rewrite's read
+# and its write, for a host's own rows (`#[cfg(test)]` does not cross a crate). Enabled by a host's
+# dev-dependency only, never by a shipped build — `entity-sdk-dispatch`'s `test-rig` shape.
+test-rig = []
+
 # ⭐ The bottom package (`DESIGN-2026-12-08-j`): every other package is written against this, and
 # this names none of them. The page implements the port over `Peers`; B over its `PeerContext`.
 

@@ -99,13 +99,15 @@ fn eval_apply_closure(
         }
     };
 
-    // ⛔ **K3 (§4.8 rule 3): the body runs with this frame's authority only if
-    // this evaluation built the closure from supplied code** — its content
-    // hash is in the authorized set. A closure read from the tree, returned
-    // by a dispatch, received as a value or built in a frame without
-    // authority runs with none: its environment and body are reached in that
-    // frame. Its arguments are evaluated in this one.
-    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+    // ⛔ **K3 (§4.8 rule 3, road-and-memo DRAFT 1 R1): the body runs with
+    // this frame's authority only if the closure came by a road with
+    // authority** — built from a `compute/lambda` or reached by hash (SA-1)
+    // in a frame with authority, or restored from a binding that held it so.
+    // A closure read from the tree, returned by a dispatch, received as a
+    // value or built in a frame without authority runs with none, **whatever
+    // its hash**: its environment and body are reached in that frame. Its
+    // arguments are evaluated in this one.
+    let body_authority = ctx.closure_runs_with_authority(&closure);
 
     // v3.19b eager LoadScope: a scope_unreachable from any binding aborts the
     // apply with the error as a value (status 200 at the dispatch boundary).

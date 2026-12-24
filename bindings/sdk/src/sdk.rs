@@ -5851,6 +5851,15 @@ impl<'a> StoreAccess<'a> {
             .then_some(hash)
     }
 
+    /// The hash bound at a path, **whether or not its body is held**. [`hash_at`](Self::hash_at),
+    /// [`has`](Self::has) and [`read`](Self::read) all answer a binding whose body this store does
+    /// not hold as *nothing here*; a writer deciding whether a path is absent must not (a write
+    /// built on that answer replaces a record nobody read).
+    pub fn bound_hash(&self, path: &str) -> Option<Hash> {
+        #[allow(clippy::disallowed_methods)] // the synchronous index read `read` keeps
+        self.peer_ctx.peer.location_index().get(path)
+    }
+
     /// The type and size of the entity at a path, without reading its body.
     /// For a caller that classifies or counts (a type filter, a size total).
     pub fn header(&self, path: &str) -> Option<entity_store::Header> {

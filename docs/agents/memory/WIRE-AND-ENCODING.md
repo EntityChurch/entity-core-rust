@@ -1243,3 +1243,21 @@ peer-id code `CryptoError::UnsupportedKeyType(0xFF)`. ⚠ Each sentinel is a cod
 (`0xFE` would NOT do for `key_type`: it is the experimental type we implement). `authenticate` and
 `undecodable_peers_value` read that variant as *decodes*. Rows: `a_nine_byte_format_code_is_unrun_and_a_ten_byte_one_does_not_decode`
 (`entity-hash`), `a_wide_minimal_varint_in_a_peer_id_is_unsupported_key_type_not_structure` (`connect.rs`).
+
+## ⛔ A dial that names a peer checks the peer that answered, in the handshake (`R-DIAL-1`, core §4.7, 2026-12-09)
+
+**Symptom.** A transport profile (or a `dial_address`) for B reaches C's listener, and A pools the connection as B:
+every later dispatch addressed to B, params included, goes to C, and A's `authenticate` told C who dialed it.
+
+**Mechanism.** §4.7: the initiator checks *"the proof's `peer_id` is the peer it dialed"*, and any failure ends the
+session with no byte. Our protocol layer has the check (`verify_responder_first_frame(.., Some(expected))`), but every
+peer-layer dial called it with `None`, a **discovery dial**, whose caller must then accept or refuse the `peer_id` it
+received. The pooled dialers did neither: they pooled under the peer they asked for. The comment deferring it named an
+item, `R-DIAL-1`, recorded nowhere else, so nothing ever came back to it. **Fixed:** `perform_connect_granting` takes
+`expected_peer_id`; `adopt_transport_connection` (the profile and traversal roads) and `connect_and_pool_to` (the
+`dial_address` road) pass the peer they dial; `perform_connect` and `connect_and_pool` stay discovery dials, by
+address. Row `core/peer/tests/a_dial_that_names_a_peer_refuses_a_listener_answering_as_another.rs`.
+
+⭐ **An item id cited only in a source comment is tracked nowhere.** Gate
+`core/handler/tests/an_item_named_in_source_is_named_in_the_docs.rs`: every `R-XXX-N` a `.rs` file cites occurs under
+`docs/`. At its writing two of six did not (`R-DIAL-1`, and `R-OSC-1`, logged under its heading text only).

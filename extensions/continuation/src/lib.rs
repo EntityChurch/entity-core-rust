@@ -1499,6 +1499,8 @@ impl ContinuationHandler {
             // Core `-I` I1 is the dispatcher's to carry: an advance made under
             // a marked dispatch sends under it, and `false` here clears nothing.
             open_connection_only: false,
+            // A continuation reaches its target as any dispatch does.
+            dial_address: None,
         };
 
         tracing::debug!(
@@ -1955,6 +1957,7 @@ impl ContinuationHandler {
                 // As the forward dispatch above: the dispatcher carries core
                 // `-I`'s mark, and `false` clears nothing.
                 open_connection_only: false,
+                dial_address: None,
             };
 
             let join_before_reset = JoinData {
@@ -2091,8 +2094,8 @@ impl ContinuationHandler {
     ) -> Result<(), HandlerError> {
         match join.remaining_executions {
             Some(n) if n <= 1 => {
-                let bound = self
-                    .location_index
+                // Read first: a join this peer cannot read ends nothing.
+                self.location_index
                     .lookup(parent_path)
                     .await
                     .map_err(|e| join_storage_error(parent_path, &e))?;
@@ -2102,9 +2105,9 @@ impl ContinuationHandler {
                     .await;
                 entity_handler::refused_as_store_error(&cascade, parent_path)
                     .map_err(|e| join_storage_error(parent_path, &e))?;
-                if let Some(hash) = bound {
-                    self.content_store.remove(&hash);
-                }
+                // ⛔ The body stays in the content store: it is content-addressed,
+                // so another path, a version or a retention may name the same
+                // hash. An unbind ends this binding, never the bytes.
                 // The authority ends here: release its retention (companion item 20).
                 self.retentions.release_bound_at(parent_path);
             }
@@ -2289,7 +2292,7 @@ impl ContinuationHandler {
                         .await
                     {
                         Ok(_) => {
-                            self.content_store.remove(&current_hash);
+                            // The body stays: an unbind ends this binding, never the bytes.
                             // The authority ends here: release its retention (companion item 20).
                             self.retentions.release_bound_at(path);
                             return Ok(None);
@@ -2942,8 +2945,15 @@ impl ContinuationHandler {
 // ---------------------------------------------------------------------------
 
 impl ContinuationHandler {
+    /// `system/continuation:resume` (§3.7 as the resume draft, DRAFT 1, states
+    /// it). ⛔ **Every refusal precedes the delete** (R1): the effective target,
+    /// then the request judged as a `resume-request`, then the entry read, then
+    /// the merge, the `deliver_to` and the resumer's capability — and only then
+    /// is the suspended entry consumed, so a refused resume leaves it resumable.
     async fn handle_resume(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
-        // §3.3 + §5.2's subject rule (0.8.2.20) — see `handle_advance`.
+        // Step 1: the suspended path, through the effective set (§3.3 + §5.2's
+        // subject rule, 0.8.2.20): `path_required`, `ambiguous_resource`,
+        // `malformed_resource` — see `handle_advance`.
         let path = match entity_handler::require_single_resource_path(
             ctx.resource_target.as_ref(),
             &self.local_peer_id,
@@ -2953,14 +2963,30 @@ impl ContinuationHandler {
             Err(e) => return Ok(e),
         };
 
+        // Step 2 (R1): ⛔ **the request is judged before any suspended state is
+        // read**. Its answer depends on nothing this peer holds, so a malformed
+        // request is `400 invalid_params` at a path holding no entry as at one
+        // holding it — never `404` at one and `400` at the other.
+        let request = judge_resume_request(&ctx.params.data)?;
+
         let execute_fn = ctx
             .execute_fn
             .as_ref()
             .ok_or_else(|| HandlerError::Internal("execute_fn not available".into()))?;
 
-        // Read suspended entity at path. A failed read is `500 storage_error`.
+        // Step 3: read the suspended entry. ⛔ **Nothing at the path is `404
+        // not_found`** (§3.7), never the `500 internal_error` an `Internal`
+        // answered here (arch `-09-f` §4, go G-09g-7); a failed read is the
+        // store's pair (K-41).
         let hash = match self.location_index.lookup(&path).await {
-            Ok(h) => h.ok_or_else(|| HandlerError::Internal("not found".into()))?,
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                return Ok(error_result(
+                    STATUS_NOT_FOUND,
+                    "not_found",
+                    "nothing at path",
+                ));
+            }
             Err(e) => {
                 return Ok(entity_handler::store_refusal_result(
                     &e,
@@ -2969,7 +2995,14 @@ impl ContinuationHandler {
             }
         };
         let entity = match self.content_store.load(&hash).await {
-            Ok(e) => e.ok_or_else(|| HandlerError::Internal("entity not in store".into()))?,
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                return Ok(error_result(
+                    STATUS_NOT_FOUND,
+                    "not_found",
+                    "entity not in store",
+                ));
+            }
             Err(e) => {
                 return Ok(entity_handler::store_refusal_result(
                     &e,
@@ -2988,20 +3021,38 @@ impl ContinuationHandler {
 
         let suspended = decode_suspended(&entity)?;
 
-        // Decode resolution from request
-        let resolution = decode_resume_request(&ctx.params.data)?;
-        // §2.6's `resume-request.bounds`, judged and decoded by the rules the
-        // receive path uses (`judge_bounds`, `Bounds::from_wire`).
-        let requested_bounds = decode_resume_bounds(&ctx.params.data)?;
+        // Step 4 (R2): ⛔ **bounds are the request's, member by member; the
+        // chain is the suspended one's.** Each member `bounds` carries is kept
+        // (a present `0` included); an absent `ttl` takes this peer's §5.9 chain
+        // default, as an advance that roots does (`dispatch_bounds`); a member
+        // with no default stays absent. `chain_id` is the suspended entry's
+        // whatever the request carries (§3.10.5's MUST; core §3.11 *"identity,
+        // not a bound"*) — this took the request's, or let the seam generate
+        // one (G-09e-10 fixed the members, not the chain). `chain_depth` roots
+        // at 0: resume is a fresh operator-authorized root (§3.9), else a chain
+        // resumed after a depth suspension re-suspends at once. Explicit, so the
+        // seam holds if resume is itself reached from within a chain.
+        let mut bounds = request.bounds.unwrap_or_default();
+        if bounds.ttl.is_none() {
+            bounds.ttl = Some(DEFAULT_CHAIN_TTL);
+        }
+        bounds.chain_id = Some(suspended.chain_id.clone().unwrap_or_else(new_chain_id));
+        bounds.chain_depth = Some(0);
 
-        // ⛔ **`deliver_to` (§2.6, §3.7: `execute.deliver_to =
-        // params.deliver_to`) is honoured, and bounded as `install` bounds it**
-        // — a token this peer mints at the resumer's request (§3.6a; core §6.2
-        // rule 1), by the authority the resume runs under (B-466:
-        // `bound_deliver_to`). Before the suspended entity is consumed, so a
-        // refused resume leaves it resumable. This dropped the field, so a
-        // resume delivered nothing — and bounded nothing.
-        let deliver_to = decode_resume_deliver_to(&ctx.params.data)?;
+        // Step 5 (R3): `resolution` merges as §2.1's Merge mode; a non-map on
+        // either side is `400 invalid_params`, before the delete.
+        let merged_params = merge_resolution(&suspended.params, &request.resolution)?;
+
+        let params_entity = Entity::new("primitive/any", merged_params)
+            .map_err(|e| HandlerError::Internal(e.to_string()))?;
+
+        // Step 6 (R4): ⛔ **`deliver_to` (§2.6) is honoured and bounded as
+        // `install` bounds it** — the result token is minted at the resumer's
+        // request (§3.6a; core §6.2 rule 1), so the authority the resume runs
+        // under bounds it (B-466: `bound_deliver_to`). The dispatch mints it
+        // (`mint_result_deliver_token`, local road and remote alike); what can
+        // refuse it is judged here, before the entry is consumed.
+        let deliver_to = request.deliver_to;
         if let Some(dt) = deliver_to.as_ref() {
             if entity_capability::deliver_to_names_a_pattern(&dt.uri, &dt.operation) {
                 return Ok(error_result(
@@ -3009,6 +3060,22 @@ impl ContinuationHandler {
                     "scope_exceeds_authority",
                     "deliver_to names a pattern: its deliver_token must name one path and one \
                      operation (EXTENSION-CONTINUATION §3.6a)",
+                ));
+            }
+            // ⛔ **A `deliver_to` on another peer cannot be minted for**: the
+            // result token is self-rooted at this peer (§3.6a's premise: the
+            // inbox is in the host's namespace), and no other peer honors a
+            // root it did not sign, so the delivery is refused wherever it
+            // lands. Refused here, before the delete, with the code the
+            // receiver would answer (EXTENSION-INBOX §2.3; go's reading, sent
+            // to arch).
+            if !names_this_peer(&dt.uri, &self.local_peer_id) {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "missing_deliver_token",
+                    "deliver_to names another peer's inbox: the result deliver_token is \
+                     self-rooted at this peer, so no token that peer honors can be minted \
+                     for it (EXTENSION-CONTINUATION §3.6a, §3.7; EXTENSION-INBOX §2.3)",
                 ));
             }
             if let Some(refused) = self
@@ -3035,34 +3102,18 @@ impl ContinuationHandler {
             Err(refused) => return Ok(refused),
         };
 
-        // Merge resolution into params
-        let merged_params = merge_resolution(&suspended.params, &resolution)?;
-
-        let params_entity = Entity::new("primitive/any", merged_params)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-
-        // Delete the suspended entity. ⛔ An unbind the pipeline refused is
-        // that refusal's answer: nothing is dispatched, the body stays.
+        // Step 7: every refusal is above this line. Delete the suspended
+        // entity. ⛔ An unbind the pipeline refused is that refusal's answer:
+        // nothing is dispatched, the body stays.
         if let Some(refused) = self.unbind(&path, "system/continuation:resume").await {
             return Ok(refused);
         }
-        self.content_store.remove(&hash);
+        // ⛔ The body stays in the content store: it is content-addressed, so the
+        // same suspended body bound at a second path is still that path's entry.
+        // Removing it here answered the other path `404` (2026-12-09).
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
 
-        // Dispatch to the suspended target. ⛔ §3.7: `bounds =
-        // root_chain_depth_0(params.bounds or peer_defaults)` — the request's
-        // `bounds` when it carries one (§2.6), which this dropped, so a resume
-        // asking for `{budget: 1}` ran with the peer's whole budget (G-09e-10).
-        // Resume is an operator-authorized *fresh* dispatch: it MUST root
-        // `chain_depth` at 0 whatever the request says, else a chain resumed
-        // after a `chain_depth_exceeded` suspension re-suspends immediately.
-        // Fresh operator intent = fresh root, exactly as a fresh external
-        // trigger roots (§5). Explicit rather than relying on the resume
-        // EXECUTE carrying empty bounds — defends the seam if resume is itself
-        // reached from within a chain.
-        let mut bounds = requested_bounds.unwrap_or_default();
-        bounds.chain_depth = Some(0);
         let opts = ExecuteOptions {
             resource: suspended.resource.clone(),
             capability: armed,
@@ -3071,6 +3122,7 @@ impl ContinuationHandler {
             ..Default::default()
         };
 
+        // R5: resume answers the response of the dispatch it makes.
         let result = execute_fn(
             suspended.target.clone(),
             suspended.operation.clone(),
@@ -3184,7 +3236,7 @@ impl ContinuationHandler {
         if let Some(refused) = self.unbind(&path, "system/continuation:abandon").await {
             return Ok(refused);
         }
-        self.content_store.remove(&hash);
+        // The body stays: an unbind ends this binding, never the bytes (see resume).
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
 
@@ -3333,6 +3385,10 @@ struct SuspendedData {
     operation: String,
     resource: Option<entity_capability::ResourceTarget>,
     params: Option<Vec<u8>>,
+    /// §2.4's `chain_id`: the chain the suspended work belongs to, which a
+    /// resume keeps (§3.7 R2, §3.10.5). `None` when the entry carries no text
+    /// there.
+    chain_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3592,11 +3648,13 @@ fn decode_suspended(entity: &Entity) -> Result<SuspendedData, HandlerError> {
     let mut operation = String::new();
     let mut resource = None;
     let mut params = None;
+    let mut chain_id = None;
 
     for (k, v) in map {
         match k.as_text() {
             Some("target") => target = v.as_text().unwrap_or("").to_string(),
             Some("operation") => operation = v.as_text().unwrap_or("").to_string(),
+            Some("chain_id") => chain_id = v.as_text().map(str::to_string),
             Some("resource") => resource = decode_resource_target(v),
             Some("params") => {
                 params = Some(match v {
@@ -3617,69 +3675,100 @@ fn decode_suspended(entity: &Entity) -> Result<SuspendedData, HandlerError> {
         operation,
         resource,
         params,
+        chain_id,
     })
 }
 
-/// A resume-request's `deliver_to` (§2.6), absent when the request names none.
-fn decode_resume_deliver_to(params_data: &[u8]) -> Result<Option<DeliverySpec>, HandlerError> {
-    let val: ciborium::Value = ciborium::from_reader(params_data)
-        .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-    Ok(map
-        .iter()
-        .find(|(k, _)| k.as_text() == Some("deliver_to"))
-        .and_then(|(_, v)| decode_deliver_to(v)))
+/// A `system/continuation/resume-request` (§2.6), judged (§3.7 R1).
+#[derive(Debug, Default)]
+struct ResumeRequest {
+    /// The `resolution` map's encoding; `None` when absent or `null`.
+    resolution: Option<Vec<u8>>,
+    /// `bounds` as `system/bounds`; `None` when absent or `null`.
+    bounds: Option<Bounds>,
+    /// `deliver_to` as `system/delivery-spec`; `None` when absent or `null`.
+    deliver_to: Option<DeliverySpec>,
 }
 
-/// §2.6's `resume-request.bounds`: absent → `None` (§3.7's `peer_defaults`);
-/// present → the `system/bounds` it carries, judged by core §3.11's member
-/// types and decoded by the one decoder ([`Bounds::from_wire`]). A value that
-/// is not a `system/bounds` is `400 invalid_params`, never read as absent: a
-/// bound the resumer asked for and we dropped would run the dispatch wider.
-fn decode_resume_bounds(params_data: &[u8]) -> Result<Option<Bounds>, HandlerError> {
-    let val: ciborium::Value = ciborium::from_reader(params_data)
-        .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-    let Some((_, v)) = map.iter().find(|(k, _)| k.as_text() == Some("bounds")) else {
-        return Ok(None);
-    };
-    entity_protocol::member_types::judge_bounds(v).map_err(|e| {
+/// ⛔ **The request judged as a `resume-request`, through every type it names,
+/// before any suspended state is read** (§3.7 as the resume draft states it,
+/// R1; core §5.2: member types stops at `params.data`, which is this handler's
+/// to judge). Every refusal is `400 invalid_params`:
+///
+/// - `params` not a map;
+/// - `bounds` not a `system/bounds` (core §3.11's member types, the one
+///   statement of them: `judge_bounds`);
+/// - `deliver_to` not a `system/delivery-spec` (`judge_deliver_to`) — this read
+///   a malformed one as absent, so a resume asking for a delivery ran with none;
+/// - `resolution` not a map (R3: §2.1's Merge mode has no rule for one).
+///
+/// An optional member that is absent or `null` is none (§1.3). Unknown members
+/// are ignored.
+fn judge_resume_request(params_data: &[u8]) -> Result<ResumeRequest, HandlerError> {
+    let refuse = |why: String| {
         HandlerError::InvalidParams(format!(
-            "resume-request.bounds is not a system/bounds (EXTENSION-CONTINUATION §2.6): {e}"
+            "{why} (EXTENSION-CONTINUATION §2.6, §3.7: a resume-request is judged before the \
+             suspended entry is read)"
         ))
-    })?;
-    Bounds::from_wire(v).map(Some).ok_or_else(|| {
-        HandlerError::InvalidParams(
-            "resume-request.bounds is not a system/bounds (EXTENSION-CONTINUATION §2.6)".into(),
-        )
-    })
-}
-
-fn decode_resume_request(params_data: &[u8]) -> Result<Option<Vec<u8>>, HandlerError> {
+    };
     let val: ciborium::Value = ciborium::from_reader(params_data)
-        .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
+        .map_err(|e| refuse(format!("resume-request does not decode: {e}")))?;
     let map = val
         .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-
-    for (pk, pv) in map {
-        if pk.as_text() == Some("resolution") {
-            let bytes = match pv {
-                ciborium::Value::Bytes(b) => b.clone(),
-                _ => {
-                    let mut buf = Vec::new();
-                    ciborium::into_writer(pv, &mut buf).unwrap_or(());
-                    buf
-                }
-            };
-            return Ok(Some(bytes));
-        }
+        .ok_or_else(|| refuse("resume-request is not a map".into()))?;
+    let member = |name: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(name))
+            .map(|(_, v)| v)
+            .filter(|v| !v.is_null())
+    };
+    let mut request = ResumeRequest::default();
+    if let Some(v) = member("bounds") {
+        entity_protocol::member_types::judge_bounds(v)
+            .map_err(|e| refuse(format!("resume-request.bounds is not a system/bounds: {e}")))?;
+        request.bounds = Some(
+            Bounds::from_wire(v)
+                .ok_or_else(|| refuse("resume-request.bounds is not a system/bounds".into()))?,
+        );
     }
-    Ok(None)
+    if let Some(v) = member("deliver_to") {
+        entity_protocol::member_types::judge_deliver_to(v).map_err(|e| {
+            refuse(format!(
+                "resume-request.deliver_to is not a system/delivery-spec: {e}"
+            ))
+        })?;
+        request.deliver_to = Some(
+            decode_deliver_to(v)
+                .ok_or_else(|| refuse("resume-request.deliver_to names no uri".into()))?,
+        );
+    }
+    if let Some(v) = member("resolution") {
+        if !v.is_map() {
+            return Err(refuse(
+                "resume-request.resolution is not a map: §2.1's Merge mode merges a map, \
+                 and has no rule for any other value"
+                    .into(),
+            ));
+        }
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf)
+            .map_err(|e| HandlerError::Internal(format!("encode resolution: {e}")))?;
+        request.resolution = Some(buf);
+    }
+    Ok(request)
+}
+
+/// Whether `uri` — a `deliver_to`'s, in any spelling dispatch accepts
+/// (`entity://{peer}/…`, `/{peer}/…`, or peer-relative) — names a path in
+/// this peer's namespace. Classified as dispatch classifies it
+/// ([`EntityUri::qualify_path`]): only an absolute path names a peer by its
+/// first segment.
+fn names_this_peer(uri: &str, local_peer_id: &str) -> bool {
+    let qualified = EntityUri::qualify_path(uri, local_peer_id);
+    qualified
+        .strip_prefix('/')
+        .and_then(|rest| rest.split('/').next())
+        == Some(local_peer_id)
 }
 
 fn decode_resource_target(v: &ciborium::Value) -> Option<entity_capability::ResourceTarget> {
@@ -4795,37 +4884,58 @@ fn assemble_params(
     }
 }
 
-/// Merge resolution into suspended params.
+/// ⛔ **`resolution` merges as §2.1's Merge mode** (§3.7 as the resume draft
+/// states it, R3): `shallow_merge(suspended params or {}, resolution)` —
+/// top-level key union, no recursion, the resolution's keys winning. The
+/// resolution is a map (judged with the request, `judge_resume_request`); a
+/// suspended `params` that is not a map (absent and `null` are `{}`, §2.1's
+/// *Merge (empty scaffold)*) is `400 invalid_params`. This kept non-map params
+/// unmerged and passed an absent params the resolution whole, so one input was
+/// three answers across the cohort.
 fn merge_resolution(
     params: &Option<Vec<u8>>,
     resolution: &Option<Vec<u8>>,
 ) -> Result<Vec<u8>, HandlerError> {
-    match (params, resolution) {
-        (Some(p), Some(r)) => {
-            let mut params_val: ciborium::Value = ciborium::from_reader(p.as_slice())
-                .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
-            let res_val: ciborium::Value = ciborium::from_reader(r.as_slice())
-                .map_err(|e| HandlerError::InvalidParams(format!("decode resolution: {}", e)))?;
-
-            if let (ciborium::Value::Map(ref mut pm), ciborium::Value::Map(rm)) =
-                (&mut params_val, res_val)
-            {
-                for (k, v) in rm {
-                    // Resolution keys overwrite params
-                    pm.retain(|(pk, _)| pk != &k);
-                    pm.push((k, v));
-                }
-            }
-
-            let mut buf = Vec::new();
-            ciborium::into_writer(&params_val, &mut buf)
-                .map_err(|e| HandlerError::Internal(format!("encode merged: {}", e)))?;
-            Ok(buf)
+    let Some(r) = resolution else {
+        return Ok(match params {
+            Some(p) => p.clone(),
+            None => entity_ecf::to_ecf(&entity_ecf::Value::Null),
+        });
+    };
+    let base = match params {
+        Some(p) => ciborium::from_reader(p.as_slice())
+            .map_err(|e| HandlerError::InvalidParams(format!("decode suspended params: {e}")))?,
+        None => ciborium::Value::Null,
+    };
+    let mut merged = match base {
+        ciborium::Value::Map(m) => m,
+        ciborium::Value::Null => Vec::new(),
+        _ => {
+            return Err(HandlerError::InvalidParams(
+                "the suspended params are not a map; a resolution cannot merge into them \
+                 (EXTENSION-CONTINUATION §2.1 Merge mode, §3.7)"
+                    .into(),
+            ))
         }
-        (Some(p), None) => Ok(p.clone()),
-        (None, Some(r)) => Ok(r.clone()),
-        (None, None) => Ok(entity_ecf::to_ecf(&entity_ecf::Value::Null)),
+    };
+    let resolution: ciborium::Value = ciborium::from_reader(r.as_slice())
+        .map_err(|e| HandlerError::InvalidParams(format!("decode resolution: {e}")))?;
+    // The request was judged before the entry was read (`judge_resume_request`):
+    // a resolution here is a map, and anything else is this handler's defect.
+    let ciborium::Value::Map(resolution) = resolution else {
+        return Err(HandlerError::Internal(
+            "resolution reached the merge unjudged".into(),
+        ));
+    };
+    for (k, v) in resolution {
+        // The resolution's keys win.
+        merged.retain(|(pk, _)| pk != &k);
+        merged.push((k, v));
     }
+    let mut buf = Vec::new();
+    ciborium::into_writer(&ciborium::Value::Map(merged), &mut buf)
+        .map_err(|e| HandlerError::Internal(format!("encode merged: {}", e)))?;
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -9011,6 +9121,470 @@ mod tests {
             dispatched.chain_depth,
             Some(0),
             "§3.7: resume roots chain_depth at 0 regardless of ambient bounds"
+        );
+    }
+
+    /// What one resume of the resume draft's rows observed.
+    struct ResumeSeen {
+        status: u32,
+        code: String,
+        /// The suspended entry is still bound after the resume.
+        still_bound: bool,
+        /// The re-dispatch's bounds and params `data`, when it was made.
+        dispatched: Option<(Option<Bounds>, Vec<u8>)>,
+    }
+
+    /// One resume, as the peer's own act, of a suspended `app/sink:process`
+    /// planted with `suspended_params` and `chain_id: "susp-chain"` (`plant:
+    /// false` plants nothing), the request's `data` being `request`.
+    async fn resume_draft(
+        request: entity_ecf::Value,
+        suspended_params: Option<entity_ecf::Value>,
+        plant: bool,
+    ) -> ResumeSeen {
+        use entity_ecf::{text, Value};
+        let h = make_handler();
+        let susp_path = format!("/{}/system/continuation/suspended/draft", test_peer_id());
+        if plant {
+            let mut body = vec![
+                (text("chain_id"), text("susp-chain")),
+                (text("operation"), text("process")),
+                (text("reason"), text(CODE_BOUNDS_EXCEEDED)),
+                (text("target"), text("app/sink")),
+            ];
+            if let Some(p) = suspended_params {
+                body.push((text("params"), p));
+            }
+            let susp = Entity::new(
+                "system/continuation/suspended",
+                entity_ecf::to_ecf(&Value::Map(body)),
+            )
+            .unwrap();
+            let hash = h.content_store.put(susp).unwrap();
+            h.location_index.set(&susp_path, hash);
+        }
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sink = seen.clone();
+        let execute_fn: ExecuteFn = Arc::new(move |_uri, _op, params: Entity, opts| {
+            *sink.lock().unwrap() = Some((opts.bounds.clone(), params.data.clone()));
+            Box::pin(async {
+                Ok(HandlerResult {
+                    status: 200,
+                    result: Entity::new("primitive/null", vec![0xf6]).unwrap(),
+                    included: HashMap::new(),
+                })
+            })
+        });
+        let mut ctx = make_install_ctx(
+            Hash::compute("test", b"operator"),
+            &susp_path,
+            make_params(request),
+            HashMap::new(),
+        );
+        ctx.operation = "resume".to_string();
+        ctx.execute_fn = Some(execute_fn);
+        ctx.peer_root = true;
+        let r = h.handle(&ctx).await.unwrap_or_else(|e| match e {
+            HandlerError::InvalidParams(m) => error_result(400, "invalid_params", &m),
+            other => panic!("resume answered a handler error, not a response: {other:?}"),
+        });
+        let code = entity_handler::decode_error_entity(&r.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        let dispatched = seen.lock().unwrap().clone();
+        ResumeSeen {
+            status: r.status,
+            code,
+            still_bound: h.location_index.get(&susp_path).is_some(),
+            dispatched,
+        }
+    }
+
+    /// ⛔ **An unbind ends a binding, never the bytes** (2026-12-09). One
+    /// suspended body bound at two paths: resuming or abandoning the first used
+    /// to remove the body from the content store, so the second path, still
+    /// bound, answered `404` ("entity not in store"). Each arm acts on path A,
+    /// then resumes path B, which must dispatch. Red with any of the four
+    /// `content_store.remove` calls put back at resume or abandon.
+    #[tokio::test]
+    async fn one_body_at_two_paths_survives_a_resume_or_an_abandon_of_either() {
+        use entity_ecf::{text, Value};
+        for first in ["resume", "abandon"] {
+            let h = make_handler();
+            let body = Entity::new(
+                "system/continuation/suspended",
+                entity_ecf::to_ecf(&Value::Map(vec![
+                    (text("chain_id"), text("susp-chain")),
+                    (text("operation"), text("process")),
+                    (text("reason"), text(CODE_BOUNDS_EXCEEDED)),
+                    (text("target"), text("app/sink")),
+                ])),
+            )
+            .unwrap();
+            let hash = h.content_store.put(body).unwrap();
+            let path_a = format!("/{}/system/continuation/suspended/a", test_peer_id());
+            let path_b = format!("/{}/system/continuation/suspended/b", test_peer_id());
+            h.location_index.set(&path_a, hash);
+            h.location_index.set(&path_b, hash);
+
+            let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = dispatched.clone();
+            let execute_fn: ExecuteFn = Arc::new(move |_uri, _op, _params: Entity, _opts| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(HandlerResult {
+                        status: 200,
+                        result: Entity::new("primitive/null", vec![0xf6]).unwrap(),
+                        included: HashMap::new(),
+                    })
+                })
+            });
+            let act = |path: &str, operation: &str| {
+                let mut ctx = make_install_ctx(
+                    Hash::compute("test", b"operator"),
+                    path,
+                    make_params(Value::Map(vec![])),
+                    HashMap::new(),
+                );
+                ctx.operation = operation.to_string();
+                ctx.execute_fn = Some(execute_fn.clone());
+                ctx.peer_root = true;
+                ctx
+            };
+
+            let r = h.handle(&act(&path_a, first)).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{first} at A");
+            assert!(
+                h.location_index.get(&path_a).is_none(),
+                "{first} at A unbinds A"
+            );
+
+            let r = h.handle(&act(&path_b, "resume")).await.unwrap();
+            let code = entity_handler::decode_error_entity(&r.result)
+                .and_then(|(c, _)| c)
+                .unwrap_or_default();
+            assert_eq!(
+                (r.status, code.as_str()),
+                (STATUS_OK, ""),
+                "after {first} at A, B's entry is still its entry and resumes"
+            );
+            let expected = if first == "resume" { 2 } else { 1 };
+            assert_eq!(
+                dispatched.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "B's resume dispatched (after {first} at A)"
+            );
+            assert!(
+                h.content_store.has(&hash),
+                "the body stays: an unbind ends a binding, never the bytes"
+            );
+        }
+    }
+
+    fn map(pairs: &[(&str, entity_ecf::Value)]) -> entity_ecf::Value {
+        entity_ecf::Value::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (entity_ecf::text(*k), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// ⛔ **RESUME-BOUNDS-1 and §3.7's `404` (resume draft R1; go G-09g-5,
+    /// G-09g-7).** The request is judged after the effective target and before
+    /// the entry is read, so a malformed member is `400 invalid_params` with the
+    /// entry still bound and nothing dispatched — and at a path holding no
+    /// entry it is still `400`, not `404` (an input failing two steps: the
+    /// order decides). A well-formed request at a path holding nothing is `404
+    /// not_found`; it was `HandlerError::Internal`, answered `500
+    /// internal_error`. Before this commit: `bounds: 5` at an empty path was
+    /// the `500`, and a `deliver_to: 5` was read as absent and dispatched.
+    #[tokio::test]
+    async fn resume_r1_the_request_is_judged_before_the_entry_is_read() {
+        use entity_ecf::{integer, text, Value};
+        for (label, request) in [
+            ("bounds: 5", map(&[("bounds", integer(5))])),
+            (
+                "bounds: {ttl: \"x\"}",
+                map(&[("bounds", map(&[("ttl", text("x"))]))]),
+            ),
+            ("deliver_to: 5", map(&[("deliver_to", integer(5))])),
+            (
+                "deliver_to.operation: 5",
+                map(&[(
+                    "deliver_to",
+                    map(&[("operation", integer(5)), ("uri", text("system/inbox/x"))]),
+                )]),
+            ),
+            ("resolution: 5", map(&[("resolution", integer(5))])),
+            ("a request that is not a map", integer(5)),
+        ] {
+            let seen = resume_draft(request, None, true).await;
+            assert_eq!(
+                (seen.status, seen.code.as_str(), seen.still_bound),
+                (400, "invalid_params", true),
+                "{label}: refused before the entry is consumed"
+            );
+            assert!(seen.dispatched.is_none(), "{label}: nothing dispatched");
+        }
+
+        let seen = resume_draft(map(&[("bounds", integer(5))]), None, false).await;
+        assert_eq!(
+            (seen.status, seen.code.as_str()),
+            (400, "invalid_params"),
+            "RESUME-BOUNDS-1 ③: a malformed request at a path holding no entry is judged \
+             first — `400`, not `404`"
+        );
+        let seen = resume_draft(Value::Map(vec![]), None, false).await;
+        assert_eq!(
+            (seen.status, seen.code.as_str()),
+            (404, "not_found"),
+            "G-09g-7: nothing at the path is §3.7's `404 not_found`, never `500 internal_error`"
+        );
+
+        let seen = resume_draft(
+            map(&[("bounds", map(&[("budget", integer(7))]))]),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            (seen.status, seen.still_bound, seen.dispatched.is_some()),
+            (200, false, true),
+            "control: bounds {{budget: 7}} dispatches and consumes the entry"
+        );
+    }
+
+    /// ⛔ **§3.7 and §3.8's effective-target refusals, ahead of everything**
+    /// (go G-09g-5: go resumed the first of two targets and consumed it, and
+    /// answered a pattern `404`). Absent is `400 path_required`, two targets
+    /// `400 ambiguous_resource`, a pattern `400 malformed_resource` — for
+    /// `resume` and `abandon` alike, each with a malformed request too (the
+    /// target is judged first, R1-a), and the entry stays bound. Held before
+    /// this commit by `require_single_resource_path`; pinned here for both
+    /// operations.
+    #[tokio::test]
+    async fn resume_and_abandon_refuse_an_unusable_resource_before_anything_else() {
+        let pid = test_peer_id();
+        let held = format!("/{pid}/system/continuation/suspended/arity");
+        let other = format!("/{pid}/system/continuation/suspended/arity-2");
+        let rt = |targets: Vec<String>| {
+            Some(entity_capability::ResourceTarget {
+                targets,
+                exclude: vec![],
+            })
+        };
+        for op in ["resume", "abandon"] {
+            for (label, resource, want) in [
+                ("absent", None, "path_required"),
+                (
+                    "two targets",
+                    rt(vec![held.clone(), other.clone()]),
+                    "ambiguous_resource",
+                ),
+                (
+                    "a pattern",
+                    rt(vec![format!("/{pid}/system/continuation/suspended/*")]),
+                    "malformed_resource",
+                ),
+            ] {
+                let h = make_handler();
+                let susp = Entity::new(
+                    "system/continuation/suspended",
+                    entity_ecf::to_ecf(&map(&[
+                        ("operation", entity_ecf::text("process")),
+                        ("reason", entity_ecf::text(CODE_BOUNDS_EXCEEDED)),
+                        ("target", entity_ecf::text("app/sink")),
+                    ])),
+                )
+                .unwrap();
+                let hash = h.content_store.put(susp).unwrap();
+                h.location_index.set(&held, hash);
+                h.location_index.set(&other, hash);
+                let mut ctx = make_install_ctx(
+                    Hash::compute("test", b"operator"),
+                    &held,
+                    make_params(map(&[("bounds", entity_ecf::integer(5))])),
+                    HashMap::new(),
+                );
+                ctx.operation = op.to_string();
+                ctx.peer_root = true;
+                ctx.resource_target = resource;
+                let r = h.handle(&ctx).await.unwrap();
+                let code = entity_handler::decode_error_entity(&r.result)
+                    .and_then(|(c, _)| c)
+                    .unwrap_or_default();
+                assert_eq!((r.status, code.as_str()), (400, want), "{op} / {label}");
+                assert!(
+                    h.location_index.get(&held).is_some() && h.location_index.get(&other).is_some(),
+                    "{op} / {label}: nothing consumed"
+                );
+            }
+        }
+    }
+
+    /// ⛔ **RESUME-BOUNDS-2 (resume draft R2).** Each member `bounds` carries is
+    /// kept; an absent `ttl` takes this peer's chain default; `chain_id` is the
+    /// suspended entry's, not the request's; `chain_depth` roots at 0. Before
+    /// this commit the request's `chain_id` reached the dispatch, and an absent
+    /// `ttl` stayed absent. **Control:** a request carrying `ttl` keeps it.
+    #[tokio::test]
+    async fn resume_r2_bounds_are_the_requests_and_the_chain_the_suspended_ones() {
+        use entity_ecf::{integer, text};
+        let seen = resume_draft(
+            map(&[(
+                "bounds",
+                map(&[("budget", integer(7)), ("chain_id", text("other"))]),
+            )]),
+            None,
+            true,
+        )
+        .await;
+        let bounds = seen
+            .dispatched
+            .and_then(|(b, _)| b)
+            .expect("resumed, with bounds");
+        assert_eq!(
+            (
+                bounds.budget,
+                bounds.ttl,
+                bounds.chain_id.as_deref(),
+                bounds.chain_depth
+            ),
+            (
+                Some(7),
+                Some(DEFAULT_CHAIN_TTL),
+                Some("susp-chain"),
+                Some(0)
+            ),
+            "budget the request's, ttl the default, chain_id the suspended entry's, depth 0"
+        );
+
+        let seen = resume_draft(
+            map(&[(
+                "bounds",
+                map(&[("budget", integer(9)), ("ttl", integer(3))]),
+            )]),
+            None,
+            true,
+        )
+        .await;
+        let bounds = seen
+            .dispatched
+            .and_then(|(b, _)| b)
+            .expect("resumed, with bounds");
+        assert_eq!(
+            (bounds.budget, bounds.ttl),
+            (Some(9), Some(3)),
+            "control: the members the request carries are the ones dispatched"
+        );
+    }
+
+    /// ⛔ **RESUME-MERGE-1 (resume draft R3).** `resolution` merges as §2.1's
+    /// Merge mode: a non-map `resolution`, or a `resolution` over suspended
+    /// params that are not a map, is `400 invalid_params` with the entry still
+    /// bound. Before this commit both answered `200`, the first dispatching the
+    /// params unmerged and the second the suspended `"x"`. **Controls:**
+    /// `{a: 1, b: 1} ⊕ {b: 2, c: 3}` is `{a: 1, b: 2, c: 3}`; absent params merge
+    /// as `{}`.
+    #[tokio::test]
+    async fn resume_r3_resolution_merges_as_merge_mode() {
+        use entity_ecf::{integer, text};
+        let ab = map(&[("a", integer(1)), ("b", integer(1))]);
+        for (label, suspended, resolution) in [
+            ("resolution 5", Some(ab.clone()), integer(5)),
+            (
+                "suspended params \"x\"",
+                Some(text("x")),
+                map(&[("b", integer(2))]),
+            ),
+        ] {
+            let seen = resume_draft(map(&[("resolution", resolution)]), suspended, true).await;
+            assert_eq!(
+                (seen.status, seen.code.as_str(), seen.still_bound),
+                (400, "invalid_params", true),
+                "{label}: refused before the entry is consumed"
+            );
+            assert!(seen.dispatched.is_none(), "{label}: nothing dispatched");
+        }
+        let decode = |bytes: &[u8]| ciborium::from_reader::<ciborium::Value, _>(bytes).unwrap();
+        let seen = resume_draft(
+            map(&[("resolution", map(&[("b", integer(2)), ("c", integer(3))]))]),
+            Some(ab),
+            true,
+        )
+        .await;
+        let (_, params) = seen.dispatched.expect("resumed");
+        let mut got: Vec<(String, i128)> = decode(&params)
+            .into_map()
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.into_text().unwrap(),
+                    i128::from(v.into_integer().unwrap()),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![("a".into(), 1), ("b".into(), 2), ("c".into(), 3)],
+            "control: §2.1's shallow merge, the resolution's keys winning"
+        );
+        let seen = resume_draft(
+            map(&[("resolution", map(&[("b", integer(2))]))]),
+            None,
+            true,
+        )
+        .await;
+        let (_, params) = seen.dispatched.expect("resumed");
+        assert_eq!(
+            decode(&params),
+            decode(&entity_ecf::to_ecf(&map(&[("b", integer(2))]))),
+            "control: absent suspended params merge as {{}} (§2.1 Merge (empty scaffold))"
+        );
+    }
+
+    /// ⛔ **A resume's `deliver_to` on another peer is refused before the
+    /// delete** (resume draft R4 with R1; go's reading of `400
+    /// missing_deliver_token`): the result token is self-rooted here, so no
+    /// token that peer honors can be minted. Before this commit it was
+    /// consumed and dispatched, and the delivery refused at the far side.
+    /// **Control:** this peer's inbox, in `entity://` form, is resumed.
+    #[tokio::test]
+    async fn resume_r4_a_deliver_to_on_another_peer_is_refused_before_the_delete() {
+        use entity_ecf::text;
+        let other = entity_crypto::Keypair::from_seed([43u8; 32]).peer_id();
+        let deliver = |uri: String| {
+            map(&[(
+                "deliver_to",
+                map(&[("operation", text("receive")), ("uri", text(&uri))]),
+            )])
+        };
+        let seen = resume_draft(
+            deliver(format!("entity://{other}/system/inbox/x")),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            (seen.status, seen.code.as_str(), seen.still_bound),
+            (400, "missing_deliver_token", true),
+            "another peer's inbox: refused, still resumable"
+        );
+        assert!(seen.dispatched.is_none());
+        let seen = resume_draft(
+            deliver(format!("entity://{}/system/inbox/x", test_peer_id())),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            (seen.status, seen.still_bound),
+            (200, false),
+            "control: this peer's inbox is resumed ({})",
+            seen.code
         );
     }
 

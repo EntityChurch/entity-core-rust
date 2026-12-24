@@ -1069,11 +1069,8 @@ pub(crate) fn extract_closure(val: &ComputeValue) -> Option<ClosureValue> {
     match val {
         ComputeValue::Closure(c) => Some(c.clone()),
         ComputeValue::Entity(e) if e.entity_type == TYPE_CLOSURE => {
-            let data = decode_data(e)?;
-            let params = data_str_array(&data, "params")?;
-            let body = data_hash(&data, "body")?;
-            let env = data_hash(&data, "env");
-            Some(ClosureValue { params, body, env })
+            // A closure that arrived as an entity is data: no road (§4.8).
+            crate::eval::parse_closure_entity(e)
         }
         _ => None,
     }
@@ -1093,8 +1090,8 @@ pub(crate) fn apply_closure_to_value(
 
     // ⛔ K3 (§4.8 rule 3): `map`/`filter`/`group-by` apply a closure as
     // `compute/apply` does — its body runs with this frame's authority only
-    // if its hash is in the evaluation's authorized set.
-    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+    // if it came by a road with authority, never by its hash (R1).
+    let body_authority = ctx.closure_runs_with_authority(closure);
     ctx.in_frame(body_authority, |ctx| {
         // v3.19b: use the shared kind-tagged eager load_scope. The prior duplicate
         // in this module silently round-tripped every binding as Primitive(v) and
@@ -1131,7 +1128,7 @@ fn apply_closure_to_two_values(
     }
 
     // ⛔ K3 (§4.8 rule 3), as `apply_closure_to_value`: `fold`'s closure.
-    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+    let body_authority = ctx.closure_runs_with_authority(closure);
     ctx.in_frame(body_authority, |ctx| {
         let mut scope = match crate::eval::load_scope_kind_tagged(closure, ctx) {
             Ok(s) => s,

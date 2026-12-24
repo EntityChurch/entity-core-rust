@@ -288,6 +288,39 @@ impl CapabilityHandler {
             return Ok(refusal);
         }
 
+        // ⛔ **Core `-N` rule 4 (§6.2 `request` step 2a): the mint is judged as
+        // a DELEGATION FROM THE PRESENTED CAPABILITY, before scope.** What is
+        // minted here is a root, so no chain walk ever puts it beneath the
+        // leaf: a leaf carrying `no_delegation` that covers `request` minted a
+        // caveat-free root, and the holder delegated it freely. A caveat of
+        // the chain that forbids a child is `403 capability_denied`; else the
+        // token carries the depth that remains and lives within the least
+        // `max_delegation_ttl` (clamped below, never refused). The authority
+        // is the act's (`bounding`): a handler on its own behalf reads its
+        // grant followed by the chain its `minted_under` names; the peer's own
+        // act presents none and imposes none.
+        let created_at = now_ms();
+        let carry = match ctx.act_authority().bounding() {
+            Some((presented, _)) => match entity_handler::mint_caveats_for(
+                presented,
+                &ctx.included,
+                self.content_store.as_ref(),
+                created_at,
+            )
+            .await
+            {
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "capability:request: the presented capability's chain",
+                    ))
+                }
+                Ok(Err(_)) => return Ok(entity_handler::mint_caveat_refusal("request")),
+                Ok(Ok(carry)) => carry,
+            },
+            None => entity_capability::MintCarry::default(),
+        };
+
         // The matched policy entry is consulted twice — as the scope CEILING
         // at step 3 below, and as the temporal ceiling (`ttl_ms`) at step 4 —
         // so resolve it once, up front.
@@ -305,7 +338,6 @@ impl CapabilityHandler {
                 ))
             }
         };
-        let created_at = now_ms();
         // §6.2 step 4's temporal ceiling, computed BEFORE the step-3
         // attenuation probe so the probe and the minted token share a shape.
         // They must: `is_attenuated` enforces §5.6's "child expiration must
@@ -334,6 +366,10 @@ impl CapabilityHandler {
                 .filter(|(e, _)| e.live)
                 .and_then(|(e, _)| e.expires_at),
         );
+        // `-N` rule 4: step 4's fourth `MIN_DEFINED` term, `created_at +
+        // ttl_in_force` — clamped, never refused (a ttl of `0` is rule 2's
+        // empty interval, refused just below).
+        let expires_at = carry.clamp_expiry(created_at, expires_at);
         // ⛔ **An EMPTY interval is refused and nothing is stored** (§6.2
         // *Mints at a caller's request* rule 2, which binds `request` too;
         // post-0.8.4 -A R8): `ttl_ms: 0`, or a caller capability already past
@@ -384,7 +420,9 @@ impl CapabilityHandler {
             created_at,
             expires_at,
             not_before: None,
-            delegation_caveats: None,
+            // `-N` rule 4: the depth that remains — what the token is minted
+            // with below, so the probe and the mint share a shape.
+            delegation_caveats: carry.caveats(),
             nonce: None,
         };
         // V7.62 §6.2 evaluation contract for `request` step 3: validate the
@@ -457,6 +495,7 @@ impl CapabilityHandler {
             None,
             created_at,
             expires_at,
+            child.delegation_caveats,
             &ctx.included,
         )
         .await
@@ -909,6 +948,9 @@ impl CapabilityHandler {
             Some(parent_hash),
             created_at,
             expires_at,
+            // A §5.5 child: the chain walk reads its parents' caveats at
+            // every use (§6.2 `delegate`: *"needs no further rule"*).
+            None,
             &ctx.included,
         )
         .await
@@ -1104,6 +1146,36 @@ impl CapabilityHandler {
         };
         let (entry_expires_at, entry_minted_under) = match bounding {
             Some((presented, presented_hash)) => {
+                // ⛔ **Core `-N` rule 4, between the path check's `403` and
+                // rule 1's (`configure`'s *Order*): the entry is judged as a
+                // delegation from the authority `configure` runs under.** A
+                // policy entry is not spent once — every later handshake and
+                // `renew` mints from it — so an entry written under a leaf
+                // carrying `no_delegation` handed that authority to another
+                // peer at every handshake. The entry carries no caveat of its
+                // own (no new field, `-N` N-g): the handshake reads the chain
+                // its `minted_under` names. ⛔ **The withdrawal form (`grants:
+                // []`) passes nothing on and is never refused for a caveat**
+                // (N-e), nor is an entry with no `grants` at all.
+                if matches!(decode_policy_grants(&ctx.params), Ok(Some(ref g)) if !g.is_empty()) {
+                    match entity_handler::mint_caveats_for(
+                        presented,
+                        &ctx.included,
+                        self.content_store.as_ref(),
+                        now_ms(),
+                    )
+                    .await
+                    {
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "capability:configure: the presented capability's chain",
+                            ))
+                        }
+                        Ok(Err(_)) => return Ok(entity_handler::mint_caveat_refusal("configure")),
+                        Ok(Ok(_)) => {}
+                    }
+                }
                 // Rule 1 — scope. The entry's grants ⊆ the presented
                 // capability's. The probe carries the expiry the entry will get,
                 // for the same reason `register`'s and `request`'s do: a probe
@@ -1402,16 +1474,15 @@ impl CapabilityHandler {
         // handler's own-behalf `revoke` was refused `NoPrincipal` before its
         // grant was read (go `-09-b` G-09b-6).
         //
-        // ⚠ **Except the peer's own act, which `revoke` still refuses** (`-F`
-        // Am. 3 F13): the peer's own withdrawal is a peer-level marker write
-        // (`write_revocation_marker_async`), so `revoke` reads no own-act state
-        // and a null capability is no authority here. Gate:
+        // ⛔ **And the peer's own act PASSES it, as at `configure`** (`-C`
+        // Amendment 6 row 63, 2026-12-09): *"A dispatch that is the peer's own
+        // act (§5.2) is not a null capability, and passes this check"* — §6.8
+        // row 3, no check. This site refused it (`-F` Am. 3 F13 read the own
+        // act as the null capability §6.2 calls no authority); a dispatch with
+        // NO authority — no principal, no dispatching grant, not the peer's own
+        // act — is still refused (`Absent`). Gate:
         // `f13_a_null_capability_is_no_authority_at_revoke_or_configure`.
-        let checked = if ctx.act_authority().is_peer_own_act() {
-            Err(entity_handler::Row1Refusal::NoPrincipal)
-        } else {
-            ctx.check_act_path("revoke", &rev_path, &ctx.pattern, &self.local_peer_id)
-        };
+        let checked = ctx.check_act_path("revoke", &rev_path, &ctx.pattern, &self.local_peer_id);
         if let Err(denial) = checked {
             // ⚠ **The REFUSAL VARIANT is logged, and it earned its place.**
             // `Row1Refusal` has five variants precisely so a log line can say
@@ -1578,6 +1649,7 @@ impl CapabilityHandler {
     // whose only purpose was to answer a question the specification no longer
     // asks.
 
+    #[allow(clippy::too_many_arguments)]
     async fn mint_and_return(
         &self,
         grants: Vec<GrantEntry>,
@@ -1585,6 +1657,7 @@ impl CapabilityHandler {
         parent: Option<Hash>,
         created_at: u64,
         expires_at: Option<u64>,
+        delegation_caveats: Option<entity_capability::DelegationCaveats>,
         carried: &std::collections::HashMap<Hash, Entity>,
     ) -> Result<HandlerResult, HandlerError> {
         let token = CapabilityToken {
@@ -1596,7 +1669,7 @@ impl CapabilityHandler {
             created_at,
             expires_at,
             not_before: None,
-            delegation_caveats: None,
+            delegation_caveats,
             // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
             nonce: Some(entity_capability::Nonce::fresh()),
         };

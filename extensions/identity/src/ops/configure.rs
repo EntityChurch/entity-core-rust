@@ -171,6 +171,38 @@ impl IdentityHandler {
         // `register` refused it before -F F17.
         let authority = ctx.act_authority();
         if let Some((presented, _)) = authority.bounding() {
+            // ⛔ **Core `-N` rule 4, before rule 1: the record is judged as a
+            // delegation from the authority `configure` runs under.** Every
+            // controller cap minted from it is a token this peer issues on
+            // the caller's behalf, so a leaf carrying `no_delegation` handed
+            // its authority to every controller the quorum names. A caveat
+            // of the chain that forbids a child is `403 capability_denied`;
+            // empty `controller_grants` pass nothing on and are never refused
+            // (N-e). The caps carry the depth that remains
+            // (`issue_peer_to_controller_cap_on`, through the record's link).
+            if !controller_grants.is_empty() {
+                let now_ms = web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                match entity_handler::mint_caveats_for(
+                    presented,
+                    &ctx.included,
+                    self.content_store.as_ref(),
+                    now_ms,
+                )
+                .await
+                {
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "identity:configure: the presented capability's chain",
+                        ))
+                    }
+                    Ok(Err(_)) => return Ok(entity_handler::mint_caveat_refusal("configure")),
+                    Ok(Ok(_)) => {}
+                }
+            }
             let probe = entity_capability::CapabilityToken {
                 minted_under: None,
                 grants: controller_grants.clone(),
@@ -286,6 +318,7 @@ impl IdentityHandler {
                     ctx.author,
                     expires_at,
                     record_minted_under,
+                    &ctx.included,
                 )
                 .await
             {

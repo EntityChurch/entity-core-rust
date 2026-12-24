@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use entity_content::{
-    blob_chunk_hashes_async, create_blob_fastcdc, create_blob_fastcdc_stream, reassemble_async,
+    blob_chunk_hashes_async, create_blob, create_blob_stream, reassemble_async,
     reassemble_stream_async,
 };
 use entity_entity::Entity;
@@ -23,8 +23,6 @@ use crate::types::{
     WatcherConfigData, WriteRequestData,
 };
 
-/// v3.6 §3.5 — 1 MiB default per A2 cutover (was 4 MiB in v3.5).
-pub(crate) const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 /// L4 streaming-vs-buffered cutoff per DOMAIN-LOCAL-FILES v1.3 §4.3 /
 /// §5.3 (RECOMMENDED 64 MiB). Files above this size use the streaming
 /// chunker / reassembler to keep memory bounded; below, the buffered
@@ -44,7 +42,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Some(r) => r,
         None => {
             return not_found(
-                "no_root_mapping",
+                "root_mapping_not_found",
                 &format!("no root mapping for {tree_path}"),
             )
         }
@@ -90,7 +88,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
                 let file = std::fs::File::open(&fs_path_for_blocking)
                     .map_err(|e| (400, "io_error".to_string(), format!("open: {e}")))?;
                 let reader = std::io::BufReader::with_capacity(1 << 20, file);
-                create_blob_fastcdc_stream(&cs, reader, DEFAULT_CHUNK_SIZE).map_err(|e| {
+                create_blob_stream(&cs, reader).map_err(|e| {
                     (
                         400,
                         "internal_error".to_string(),
@@ -100,7 +98,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
             } else {
                 let raw = std::fs::read(&fs_path_for_blocking)
                     .map_err(|e| (400, "io_error".to_string(), format!("read: {e}")))?;
-                create_blob_fastcdc(&cs, &raw, DEFAULT_CHUNK_SIZE).map_err(|e| {
+                create_blob(&cs, &raw).map_err(|e| {
                     (
                         400,
                         "internal_error".to_string(),
@@ -186,7 +184,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         Some(r) => r,
         None => {
             return not_found(
-                "no_root_mapping",
+                "root_mapping_not_found",
                 &format!("no root mapping for {tree_path}"),
             )
         }
@@ -275,6 +273,14 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                         Err(entity_content::VerifyError::Unreadable(hash, why)) => {
                             return unreadable(hash, why)
                         }
+                        // R1: a held chunk of another length than its size
+                        // places bytes wrongly; nothing is written.
+                        Err(e @ entity_content::VerifyError::ChunkSizeMismatch { .. }) => {
+                            return bad_request(
+                                "invalid_params",
+                                &format!("content cannot be written as named: {e}"),
+                            )
+                        }
                         Err(_) => {}
                     }
                 }
@@ -302,7 +308,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 // memory (bounded by transport frame max per spec L1, ~16
                 // MiB default). No streaming benefit on chunker side; the
                 // disk write goes through atomic_write either way.
-                let bh = create_blob_fastcdc(&cs, &raw, DEFAULT_CHUNK_SIZE).map_err(|e| {
+                let bh = create_blob(&cs, &raw).map_err(|e| {
                     (
                         400,
                         "internal_error".to_string(),
@@ -448,7 +454,7 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Some(r) => r,
         None => {
             return not_found(
-                "no_root_mapping",
+                "root_mapping_not_found",
                 &format!("no root mapping for {tree_path}"),
             )
         }
@@ -548,7 +554,7 @@ pub(crate) async fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -
         Some(r) => r,
         None => {
             return not_found(
-                "no_root_mapping",
+                "root_mapping_not_found",
                 &format!("no root mapping for {tree_path}"),
             )
         }
@@ -817,10 +823,13 @@ pub(crate) async fn admit_content_blob(
 
     let mut to_persist: Vec<Entity> = Vec::new();
     let blob_entity = if let Some(supplied) = who.supplied(&blob) {
-        if supplied.entity_type != TYPE_CONTENT_BLOB
-            || entity_content::blob_entity_chunk_hashes(supplied).is_err()
-        {
+        if supplied.entity_type != TYPE_CONTENT_BLOB {
             return Err(wrong_type("content does not name a system/content/blob"));
+        }
+        if let Err(e) = entity_content::blob_entity_chunk_hashes(supplied) {
+            if !matches!(e, entity_content::VerifyError::MalformedBlob(_)) {
+                return Err(wrong_type("content does not name a system/content/blob"));
+            }
         }
         to_persist.push(supplied.clone());
         supplied.clone()
@@ -834,14 +843,33 @@ pub(crate) async fn admit_content_blob(
             Err(e) => return Err(unreadable(&blob, e.to_string())),
         }
     };
-    let chunks = match entity_content::blob_entity_chunk_hashes(&blob_entity) {
-        Ok((_, chunks)) => chunks,
+    // ⛔ CONTENT v3.9 §2.1 (R1): a malformed blob (`sizes` absent, not one per
+    // chunk, a zero, a wrong sum) is not used for reassembly. Refused before
+    // anything persists, supplied or held alike: the caller named content that
+    // cannot be written as named, and naming a held blob's shape discloses
+    // nothing a caller admitted to read it could not see.
+    let chunks = match entity_content::blob_entity_chunk_sizes(&blob_entity) {
+        Ok(chunks) => chunks,
+        Err(entity_content::VerifyError::MalformedBlob(why)) => {
+            return Err(bad_request(
+                "invalid_params",
+                &format!("content names a malformed blob: {why}"),
+            ))
+        }
         Err(_) => return Err(not_held()),
     };
-    for chunk in chunks {
+    for (index, (chunk, size)) in chunks.into_iter().enumerate() {
         if let Some(supplied) = who.supplied(&chunk) {
             if supplied.entity_type != TYPE_CONTENT_CHUNK {
                 return Err(wrong_type("a listed chunk is not a system/content/chunk"));
+            }
+            // R1: a supplied chunk is the length the blob's sizes name, judged
+            // before it persists. A held chunk is judged by the reassembly.
+            if entity_content::chunk_payload_size(supplied) != Some(size) {
+                return Err(bad_request(
+                    "invalid_params",
+                    &format!("listed chunk {index} is not the length the blob's sizes name"),
+                ));
             }
             to_persist.push(supplied.clone());
             continue;

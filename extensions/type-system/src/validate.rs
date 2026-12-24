@@ -307,16 +307,30 @@ impl TypeHandler {
                     )
                 }
             };
+            // ⛔ **A narrowing violation names `fields`, the TOP-LEVEL member
+            // of the `system/type` entity it is in** (`-M` M3 with Amendment 1
+            // §9.5 (f)); the field spec inside it that failed goes in
+            // `reason`, which is never compared. It named that inner field:
+            // the dotted-path reading M3 forbids, one level down. A walk fault
+            // that names no field (a cycle, an unresolved parent) stays `""`.
             for nv in narrowing_violations {
+                let (field, reason) = if nv.field.is_empty() {
+                    (String::new(), format!("narrowing violation: {}", nv.reason))
+                } else {
+                    (
+                        "fields".to_string(),
+                        format!("narrowing violation: field {}: {}", nv.field, nv.reason),
+                    )
+                };
                 violations.push(Violation {
-                    field: nv.field,
+                    field,
                     kind: "structural".to_string(),
                     constraint: if nv.constraint.is_empty() {
                         None
                     } else {
                         Some(nv.constraint)
                     },
-                    reason: format!("narrowing violation: {}", nv.reason),
+                    reason,
                 });
             }
         }

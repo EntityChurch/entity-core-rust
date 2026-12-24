@@ -597,14 +597,15 @@ async fn an_app_files_file_record_is_written_to_disk() {
 /// and `chunk_size`. Reassembly reads only the chunk list (CONTENT §3.3), so
 /// it reassembles to the same bytes whatever it claims.
 fn claiming(all: &[Entity], total: usize, chunking: u64, chunk_size: u64) -> Entity {
-    let (_, chunks) = entity_content::blob_entity_chunk_hashes(&all[0]).unwrap();
+    let chunks = entity_content::blob_entity_chunk_sizes(&all[0]).unwrap();
     Entity::new(
         entity_types::TYPE_CONTENT_BLOB,
         entity_ecf::to_ecf(&cbor_map! {
             "total_size" => Value::Integer((total as u64).into()),
             "chunk_size" => Value::Integer(chunk_size.into()),
             "chunking" => Value::Integer(chunking.into()),
-            "chunks" => Value::Array(chunks.iter().map(|h| Value::Bytes(h.to_bytes())).collect()),
+            "chunks" => Value::Array(chunks.iter().map(|(h, _)| Value::Bytes(h.to_bytes())).collect()),
+            "sizes" => Value::Array(chunks.iter().map(|(_, n)| Value::Integer((*n).into())).collect()),
         }),
     )
     .unwrap()

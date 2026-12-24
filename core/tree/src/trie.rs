@@ -15,7 +15,7 @@
 //! Algorithm: IPLD HashMap (algorithm reference: go-hamt-ipld v3.4.1).
 //! - bitWidth=5 → K=32 buckets per node
 //! - bucketSize=3 (max tuples per bucket before split)
-//! - hash = SHA-256(UTF-8(canonical-normalize(relative_key)))
+//! - hash = SHA-256(UTF-8(relative_key)), the key as bound (no normalization)
 //! - CHAMP-equivalent canonical-form: non-root nodes MUST have ≥ bucketSize+1=4
 //!   reachable entries; on delete, violating sub-nodes are collapsed and
 //!   inlined into the parent's bucket at the position that linked to them.
@@ -175,8 +175,12 @@ impl SnapshotNodeData {
     }
 }
 
-/// SHA-256 of UTF-8 bytes of the relative key. Canonical-normalize is a
-/// pass-through at this layer — callers above already normalize paths.
+/// SHA-256 of the relative key's UTF-8 bytes, **exactly as bound**
+/// (`PROPOSAL-A-TRIE-KEY-IS-ROUTED-BY-ITS-OWN-BYTES-…` K1): no peer normalizes,
+/// case-folds or rewrites a key before routing, storing or comparing it, and a
+/// bucket's order is `String`'s, which is over those same bytes. A convention
+/// that wants one spelling per name rewrites it before it binds (K2). go's
+/// `snapshot_tk1`…`tk4` rows measure it on the wire.
 fn key_hash(key: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());

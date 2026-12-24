@@ -1238,16 +1238,19 @@ fn system_tree_tracking_config() -> TypeDefinition {
 // Content types
 // ============================================================================
 
-// EXTENSION-CONTENT v3.5 §2.1 — content blob manifest. Chunk list is a
+// EXTENSION-CONTENT v3.9 §2.1 — content blob manifest. Chunk list is a
 // flat array of `system/hash` records per ENTITY-NATIVE-TYPE-SYSTEM §2.8
 // (`array_of` over a named non-`core/entity` type → flat records, not
-// `{type, data, content_hash}` envelopes).
+// `{type, data, content_hash}` envelopes). `sizes` is v3.9 R1
+// (`PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` DRAFT 2 §1.2): REQUIRED,
+// `sizes[i]` the byte length of `chunks[i]`.
 fn system_content_blob() -> TypeDefinition {
     TypeDefBuilder::new("system/content/blob")
         .field("total_size", t("primitive/uint"))
         .field("chunk_size", t("primitive/uint"))
         .field("chunking", t("primitive/uint"))
         .field("chunks", arr(t("system/hash")))
+        .field("sizes", arr(t("primitive/uint")))
         .build()
 }
 

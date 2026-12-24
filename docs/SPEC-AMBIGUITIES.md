@@ -5389,7 +5389,7 @@ does not guarantee, and step 2a needs a different failure mode than 401.
 
 ---
 
-## REVISION §4.4.4 — the oscillation pseudocode compares the root; the invariant beside it says the full identity
+## `R-OSC-1` — REVISION §4.4.4: the oscillation pseudocode compares the root; the invariant beside it says the full identity
 
 **Status:** OPEN upstream — routed 2026-08-14 with the reply to go's §4 packet.
 **Not blocking us:** the normative MUST is unambiguous and we built it; the ask
@@ -8218,6 +8218,10 @@ at go: a type with neither fields nor `extends`, `map_of` keys against `key_type
 of the whole data is reported with `field: ""`. Routed to arch: rule the unresolved nested type, since only `valid` is
 compared and two kernels now disagree on it.
 
+**Resolved (arch, 2026-12-09, `-M` Amendment 1 §9.5):** descent is a MUST, and an unresolved nested type is
+`valid: false`, `structural`, naming the top-level member, as built here. An extended primitive validates as the
+primitive, a fieldless named type is a bare record, and a narrowing violation names `fields`; the last two moved us.
+
 ## `A-CX-3` — *"a closure it built"* in 3.41 §4.2, and arch's CX-10 control
 
 **Spec:** `EXTENSION-COMPUTE` 3.41 §4.2; arch's CX-10 row (B-474 Am. 1 §9.5). **Status:** interim, 2026-12-09.
@@ -8229,6 +8233,10 @@ cannot be reached here, as go found: a `let` read from the tree cannot resolve i
 **Interim choice.** (1) A closure is recorded with its frame kind when built and resolves once materialized. (2) We row
 go's CX-10 shape, with a control in the frame with authority. CX-11 is held, as arch asks.
 
+**Resolved (arch, 2026-12-09, the COMPUTE road-and-memo draft R3):** CX-11 is `not_found` (the refused hash is `P`'s
+body), and CX-10 takes go's shape. R1 retires (1): a closure's authority now rides on its in-flight value, not on a
+record of what was built.
+
 ## `A-CN-1` — a malformed `resume-request.bounds`
 
 **Spec:** `EXTENSION-CONTINUATION` §2.6, §3.7. **Status:** interim, 2026-12-09.
@@ -8236,3 +8244,82 @@ go's CX-10 shape, with a control in the frame with authority. CX-11 is held, as 
 **Ambiguity.** §3.7 applies `params.bounds`; nothing says what a `bounds` that is not a `system/bounds` answers.
 
 **Interim choice.** `400 invalid_params` before the suspended entity is consumed, so it stays suspended (as go).
+
+**Resolved (arch, 2026-12-09, the CONTINUATION resume draft R1):** `400 invalid_params`, judged before the suspended
+entry is read, and every refusal precedes the delete. Built.
+
+## `A-RD-1` — the COMPUTE road draft's edges
+
+**Spec:** the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes* (DRAFT 1) §2.3 SA-1,
+§4.3, §4.8 R1, §6.1. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** (1) Rule 3 names *"a hash reference in the supplied graph"*; a closure reached through
+`compute/lookup/hash(H)` and bound by `let` is not named. (2) *One code, both arms*: does it bind the diagnostic too?
+(3) Whether N8's eager resolution re-runs for an environment restored in flight. (4) A closure as an entity-native
+handler's result.
+
+**Interim choice.** (1) Yes: any closure entity returned as a value in a frame with authority keeps the road (as go).
+(2) One message template, differing only by the hash the caller wrote; we recommend the draft say diagnostics MUST NOT
+distinguish *held but not admitted* from *not held*. (3) It does not re-run; its bindings are values this evaluation
+held. (4) `400 invalid_expression` here; go passes it through unroaded. Asked to be ruled.
+
+## `A-64-1` — whose authority a nested sub-dispatch of the peer's own act runs under
+
+**Spec:** core §5.2 state (b), §6.8; `-C` Amendment 6 row 64; core `-N` §4.4. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** (1) Go keeps the peer's own act through a whole chain of sub-dispatches; we keep it at the root only,
+so a handler the peer dispatched sub-dispatches under its own grant. (2) A handshake under a policy entry whose chain
+now denies delegation. (3) Whether `-N`'s ttl clamp reaches IDENTITY's controller capabilities.
+
+**Interim choice.** (1) The narrower reading: a capability the handler arms explicitly first, else its grant. (2) The
+token carries `max_delegation_depth: 0` (as go). (3) Clamped here (each mint takes a fresh `created_at`); go does not.
+
+## `A-RS-1` — the resume draft's mint, a foreign `deliver_to`, an entry with no `chain_id`
+
+**Spec:** the `EXTENSION-CONTINUATION` draft *a resume is judged before it consumes* R2, R4; INBOX §2.3.
+**Status:** interim, 2026-12-09.
+
+**Ambiguity.** (1) R4 mints the `deliver_token` *before the delete*; our handler holds no signing key, so the mint
+runs in the dispatcher. (2) A `deliver_to` naming another peer's inbox cannot be minted for, and R4 names no code. (3)
+An entry written by a plain `tree:put` may lack `chain_id`.
+
+**Interim choice.** (1) Every refusal (the pattern, a foreign peer, the bound, the resumer's capability) is judged
+before the delete; the signature is made after it, and only a storage failure recording the token can fail there. We
+recommend the MUST bind the refusal, not when the signature is made. (2) `400 missing_deliver_token` before the delete
+(as go). (3) A fresh `chain_id`, never the request's.
+
+## `A-DA4-1` — an unmarked `dial_address` that cannot be reached, or answers as another peer
+
+**Spec:** core `-D` Amendment 4 §9.3. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** Only `503 no_open_connection` (a marked dispatch) is pinned. An unmarked dispatch whose `dial_address`
+is undialable, does not connect, or answers as a different identity has no stated code.
+
+**Interim choice.** `502 reentry_dispatch_failed`, the scaffold's existing code, and nothing is sent to a peer that
+answered as someone else. We recommend the suite say a `dial_address` answering as another identity is not the target.
+
+## `A-C39-1` — empty `sizes`, R2 at `system/content:get`, a malformed blob's code
+
+**Spec:** `EXTENSION-CONTENT` v3.9 drafts: *the blob carries its chunk sizes* (DRAFT 2) R1, R2 §2.2; *one chunker*
+OC-2. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** (1) The draft spells empty content `sizes: []`, where this tree's rule is *absent, never empty*. (2) R2's
+*authored reference* for `system/content:get` step 1, which admits a hash bound at `{namespace}/{hex(H)}`, a binding
+any holder of `tree:put` on the namespace could write. (3) No code for a write carrying a malformed blob.
+
+**Interim choice.** (1) Always written, as the draft says; OC-2's pinned hash depends on it. (2) Unchanged; asked
+whether R2 binds `get` too. (3) `400 invalid_params` (as go).
+
+## `A-FSJ-1` — `app/folder-sync:join`, an application operation no convention defines, shipped from our tree
+
+**Spec:** none. `bindings/sdk-conventions/files/src/join_handler.rs` (entity-browser-rust's, moved here by `B-345`)
+registers handler `app/folder-sync`, operation `join`, and types `app/folder-sync/join` and `app/folder-sync/joined`.
+Its own doc marks it **PROVISIONAL**; arch has been told it exists (browser-rust `-11-29-c`) but no `APP-CONVENTION-*`
+names it. **Status:** hosted, not ours to design, 2026-12-09.
+
+**Ambiguity.** Every operation this tree serves owes a specification; this one is in the `app/` namespace (an L5
+convention, not core protocol), and is the only handler under `bindings/sdk-conventions/` without one
+(`app/files:get-request` stands on CONTENT §4.2 and APP-CONVENTION-FILES).
+
+**Interim choice.** Kept as browser-rust built it; asked of browser-rust (`-09-g` to them) to route it to arch as a
+convention proposal. Its wire shape is not part of our published surface until a convention names it.

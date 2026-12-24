@@ -426,16 +426,11 @@ pub const CONTENT_CHUNKING_FIXED: u64 = 0;
 /// `system/content/blob`'s `chunking` field — FastCDC/NC2 algorithm (§2.1).
 pub const CONTENT_CHUNKING_FASTCDC: u64 = 1;
 
-/// EXTENSION-CONTENT v3.6 §3.5 `DEFAULT_CHUNK_SIZE` (1 MiB).
-///
-/// A2 cutover: shifted from 4 MiB → 1 MiB per v3.6 §3.5.
-/// Matches the centroid of production CDC systems (Borg, restic,
-/// casync). Existing 4 MiB chunks remain valid (chunk_size is recorded
-/// per-blob); cross-peer dedup is preserved per `same chunk_size`
-/// equivalence class. The §5.5 circuit-breaker fix (uses incoming
-/// blob's chunk_size, not local default) makes mixed-version
-/// deployments safe — peers running this 1 MiB default exchange
-/// content with peers still on 4 MiB without spurious rewrites.
+/// EXTENSION-CONTENT v3.9 §10.1 `CHUNK_SIZE` (1 MiB): **the one target every
+/// producer writes**, FastCDC/NC2 (`PROPOSAL-ONE-CHUNKER-FOR-ALL-CONTENT-…`
+/// OC1). §3.5's size table and fixed-size production retire (OC2). A reader
+/// still accepts any declared pair (OC3): a blob made at another size
+/// reassembles, and shares no chunk with the canonical blob of the same bytes.
 pub const CONTENT_DEFAULT_CHUNK_SIZE: u64 = 1024 * 1024;
 /// EXTENSION-CONTENT §10.1 `MIN_CHUNK_SIZE` (64 KiB). Also the §4.3
 /// inline-include threshold.

@@ -240,6 +240,8 @@ const FROZEN: &[&str] = &[
     // `entity_handler::send_failed_result`); `recv_timeout` below.
     "connection_broken",
     "connection_failed",
+    // DOMAIN-LOCAL-FILES Appendix A (`write`, content mode, §4.3); seen once the scan read the local-files helpers (2026-12-09).
+    "content_not_found",
     "content_store_requires_type_scope",
     "delegate_excluded",
     "delegator_does_not_hold_role",
@@ -262,6 +264,16 @@ const FROZEN: &[&str] = &[
     "entity_too_large",
     "entry_decode",
     "expired_on_arrival",
+    // `local/files:get-request` (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §3.5, CONTENT
+    // v3.9 R2), the first `local/files` op spelled through a carrier this scan
+    // reads. `file_not_found`, `path_traversal_rejected`,
+    // `root_mapping_not_found` and `use_list_for_directories` are DOMAIN-LOCAL-
+    // FILES Appendix A's (§8.3 pins the traversal code); `filesystem_refused` is
+    // the read-through draft's §9 item 1 and its Appendix A row. ⚠ The other
+    // `local/files` ops emit through `not_found(`/`forbidden(`, which this scan
+    // does not read, so their codes are not frozen here.
+    "file_not_found",
+    "filesystem_refused",
     "forbidden_pattern",
     "handler_not_found",
     "hash_mismatch",
@@ -340,6 +352,7 @@ const FROZEN: &[&str] = &[
     "parent_not_found",
     "path_exists",
     "path_required",
+    "path_traversal_rejected",
     "payload_too_large",
     "payload_unauthorized",
     "permission_denied",
@@ -350,6 +363,8 @@ const FROZEN: &[&str] = &[
     "quorum_not_found",
     "quorum_resolver_unavailable",
     "rate_limited",
+    // DOMAIN-LOCAL-FILES Appendix A (`write` §4.3, `delete` §4.4); seen once the scan read the local-files helpers (2026-12-09).
+    "read_only_root",
     "recv_timeout",
     "reentry_dispatch_failed",
     "remote_fetch_failed",
@@ -360,6 +375,7 @@ const FROZEN: &[&str] = &[
     "role_decode_failed",
     "role_not_found",
     "role_path_mismatch",
+    "root_mapping_not_found",
     "scope_exceeds_authority",
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
@@ -406,11 +422,14 @@ const FROZEN: &[&str] = &[
     "unsupported_key_type",
     "unsupported_mode",
     "unsupported_operation",
+    "use_list_for_directories",
     // A-67 DRAFT 3 Amendment 2 §14.1 (*"version: `404 version_not_found`"*, one
     // not-held code per object) and KEPT §3f.4: an inadmissible version and a
     // version not held, at every REVISION version row.
     "version_not_found",
     "watcher_error",
+    // DOMAIN-LOCAL-FILES Appendix A (`watch` stop, §4.5); seen once the scan read the local-files helpers (2026-12-09).
+    "watcher_not_found",
     "wrong_entry_type",
     "wrong_substitute_type",
 ];
@@ -509,8 +528,29 @@ fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<
             // (`incomplete_walk`'s `missing_hash` / `declared_by`) — a carrier
             // added in the same edit as its first code, as this file requires.
             ("error_entity_with(", "error_entity_with(".len()),
+            // ⛔ **The local-files helpers `not_found(code, ..)` and
+            // `forbidden(code, ..)`** (`extensions/local-files/src/handler.rs`),
+            // blind here since they were written (found landing CONTENT v3.9,
+            // 2026-12-09): DOMAIN-LOCAL-FILES v1.4 renamed `no_root_mapping`
+            // to `root_mapping_not_found`, and four sites kept emitting the
+            // withdrawn spelling with this gate green. A message-only
+            // `not_found(..)` elsewhere is filtered by `is_code_shaped`.
+            ("not_found(", "not_found(".len()),
+            ("forbidden(", "forbidden(".len()),
         ] {
             for (idx, _) in s.match_indices(needle) {
+                // The two bare helper names match inside a longer name
+                // (`version_not_found("version")` takes an object name, not a
+                // code) and after a path (`ShellError::not_found(msg)`): only a
+                // call that starts at a word boundary is the local-files helper.
+                if matches!(needle, "not_found(" | "forbidden(")
+                    && s[..idx]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':')
+                {
+                    continue;
+                }
                 let after = &s[idx + skip..];
                 if let Some(code) = first_arg_code(after, consts) {
                     codes.insert(code);

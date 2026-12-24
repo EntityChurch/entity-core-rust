@@ -4,7 +4,19 @@
 //!
 //! - Chunks: `system/content/chunk` with a single `payload: bytes` field.
 //! - Blob:   `system/content/blob` with `total_size`, `chunk_size`,
-//!   `chunking`, `chunks: [system/hash]`.
+//!   `chunking`, `chunks: [system/hash]` and `sizes: [uint]` (v3.9 R1:
+//!   `sizes[i]` is the byte length of `chunks[i]`).
+//!
+//! ⛔ **CONTENT v3.9: every producer writes the CANONICAL blob** — FastCDC/NC2
+//! (`chunking: 1`) at the 1 MiB target, whatever the content's size, kind or
+//! handler (`PROPOSAL-ONE-CHUNKER-FOR-ALL-CONTENT-…` OC1/OC2). That is
+//! [`create_blob`], [`create_blob_stream`] and [`FastCdcChunker::canonical`],
+//! which take no size because a producer chooses none. The forms that take a
+//! pair ([`create_blob_fixed`], [`create_blob_fastcdc`],
+//! [`create_blob_fastcdc_stream`], [`blob_hash_of`]) build a blob as its
+//! author declared it: for a reader that chunks bytes again to compare (§3.3,
+//! LOCAL-FILES §5.5) and for fixtures. **No production site calls them**; gate
+//! `extensions/content/tests/blob_producer_sites.rs`.
 //!
 //! The `chunking` discriminator is `0` for fixed-size and `1` for
 //! FastCDC/NC2 — the §2.1 standardized identifiers. Two implementations
@@ -18,7 +30,8 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{ContentStore, StoreError};
 use entity_types::{
-    CONTENT_CHUNKING_FASTCDC, CONTENT_CHUNKING_FIXED, TYPE_CONTENT_BLOB, TYPE_CONTENT_CHUNK,
+    CONTENT_CHUNKING_FASTCDC, CONTENT_CHUNKING_FIXED, CONTENT_DEFAULT_CHUNK_SIZE,
+    TYPE_CONTENT_BLOB, TYPE_CONTENT_CHUNK,
 };
 use thiserror::Error;
 
@@ -54,10 +67,12 @@ fn chunk_fixed(raw: &[u8], chunk_size: usize, sink: &mut Sink<'_>) -> Result<Has
         return Err(ChunkerError::Invalid("chunk_size must be > 0"));
     }
     let mut chunks: Vec<Hash> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
     let mut offset = 0;
     while offset < raw.len() {
         let end = (offset + chunk_size).min(raw.len());
         chunks.push(sink(chunk_entity(&raw[offset..end])?)?);
+        sizes.push((end - offset) as u64);
         offset = end;
     }
     sink(blob_entity(
@@ -65,6 +80,7 @@ fn chunk_fixed(raw: &[u8], chunk_size: usize, sink: &mut Sink<'_>) -> Result<Has
         chunk_size as u64,
         CONTENT_CHUNKING_FIXED,
         &chunks,
+        &sizes,
     )?)
 }
 
@@ -93,6 +109,27 @@ pub fn blob_hash_of(raw: &[u8], chunking: u64, chunk_size: u64) -> Result<Hash, 
     }
 }
 
+/// The one target every producer writes (CONTENT v3.9 §1.3, OC1): 1 MiB.
+pub const CANONICAL_CHUNK_SIZE: usize = CONTENT_DEFAULT_CHUNK_SIZE as usize;
+
+/// ⭐ **The canonical blob of `raw`** (CONTENT v3.9 §1.3, OC1): FastCDC/NC2 at
+/// [`CANONICAL_CHUNK_SIZE`], each chunk's size recorded (R1), and empty content
+/// a blob with no chunks (OC4). The one way a producer turns bytes into a blob,
+/// so the same bytes are the same blob whoever wrote them. Writes the chunks and
+/// the blob into `store`; returns the blob hash.
+pub fn create_blob(store: &Arc<dyn ContentStore>, raw: &[u8]) -> Result<Hash, ChunkerError> {
+    create_blob_fastcdc(store, raw, CANONICAL_CHUNK_SIZE)
+}
+
+/// [`create_blob`] over a `Read`, with bounded memory: byte-identical to it on
+/// the same bytes ([`create_blob_fastcdc_stream`] at the canonical target).
+pub fn create_blob_stream<R: std::io::Read>(
+    store: &Arc<dyn ContentStore>,
+    reader: R,
+) -> Result<Hash, ChunkerError> {
+    create_blob_fastcdc_stream(store, reader, CANONICAL_CHUNK_SIZE)
+}
+
 /// FastCDC/NC2 chunker (§3.6). Derives params from `target_size` via
 /// §3.6.2, finds content-defined boundaries via §3.6.3, writes chunks
 /// and the manifest blob. Returns the blob hash.
@@ -113,6 +150,7 @@ fn chunk_fastcdc(
 ) -> Result<Hash, ChunkerError> {
     let params = CdcParams::from_target(target_size).map_err(ChunkerError::Invalid)?;
     let mut chunks: Vec<Hash> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
     let mut offset = 0;
     while offset < raw.len() {
         let remaining = raw.len() - offset;
@@ -123,6 +161,7 @@ fn chunk_fastcdc(
             find_boundary(raw, offset, &params)
         };
         chunks.push(sink(chunk_entity(&raw[offset..end])?)?);
+        sizes.push((end - offset) as u64);
         offset = end;
     }
     sink(blob_entity(
@@ -130,6 +169,7 @@ fn chunk_fastcdc(
         target_size as u64,
         CONTENT_CHUNKING_FASTCDC,
         &chunks,
+        &sizes,
     )?)
 }
 
@@ -201,10 +241,11 @@ pub struct FastCdcChunker {
     buf: Vec<u8>,
     total_size: u64,
     chunks: Vec<Hash>,
+    sizes: Vec<u64>,
 }
 
 impl FastCdcChunker {
-    /// `target_size` MUST be > 0.
+    /// `target_size` MUST be > 0. ⚠ A producer uses [`Self::canonical`].
     pub fn new(target_size: usize) -> Result<Self, ChunkerError> {
         let params = CdcParams::from_target(target_size).map_err(ChunkerError::Invalid)?;
         Ok(Self {
@@ -213,7 +254,14 @@ impl FastCdcChunker {
             target_size,
             total_size: 0,
             chunks: Vec::new(),
+            sizes: Vec::new(),
         })
+    }
+
+    /// The chunker every producer uses (CONTENT v3.9 OC1): FastCDC/NC2 at
+    /// [`CANONICAL_CHUNK_SIZE`], byte-identical to [`create_blob`].
+    pub fn canonical() -> Self {
+        Self::new(CANONICAL_CHUNK_SIZE).expect("the canonical target is in FastCDC's domain")
     }
 
     /// The largest push that never grows the buffer: the largest chunk this
@@ -267,6 +315,7 @@ impl FastCdcChunker {
         let chunk = chunk_entity(&self.buf[..end])?;
         self.buf.drain(..end);
         self.chunks.push(chunk.content_hash);
+        self.sizes.push(end as u64);
         self.total_size += end as u64;
         Ok(Some(chunk))
     }
@@ -290,6 +339,7 @@ impl FastCdcChunker {
             self.target_size as u64,
             CONTENT_CHUNKING_FASTCDC,
             &self.chunks,
+            &self.sizes,
         )
     }
 }
@@ -306,13 +356,27 @@ fn chunk_entity(payload: &[u8]) -> Result<Entity, ChunkerError> {
 }
 
 /// The `system/content/blob` manifest entity.
+///
+/// ⛔ **`sizes` is REQUIRED and always written** (v3.9 R1), so empty content is
+/// `chunks: [], sizes: []` (the one-chunker proposal's OC4). That is the one
+/// encoding of "no chunks" for both members — never absent, never null: a blob
+/// without `sizes` is not a v3.9 blob, and a reader refuses it
+/// ([`crate::verify`]'s well-formedness).
 fn blob_entity(
     total_size: u64,
     chunk_size: u64,
     chunking: u64,
     chunks: &[Hash],
+    sizes: &[u64],
 ) -> Result<Entity, ChunkerError> {
+    debug_assert_eq!(chunks.len(), sizes.len(), "one size per chunk");
     let chunks_arr = ciborium::Value::Array(chunks.iter().map(hash_to_bstr).collect::<Vec<_>>());
+    let sizes_arr = ciborium::Value::Array(
+        sizes
+            .iter()
+            .map(|s| ciborium::Value::Integer((*s).into()))
+            .collect::<Vec<_>>(),
+    );
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(vec![
         (
             entity_ecf::text("total_size"),
@@ -327,6 +391,7 @@ fn blob_entity(
             ciborium::Value::Integer(chunking.into()),
         ),
         (entity_ecf::text("chunks"), chunks_arr),
+        (entity_ecf::text("sizes"), sizes_arr),
     ]));
     Entity::new(TYPE_CONTENT_BLOB, data).map_err(|e| ChunkerError::Entity(e.to_string()))
 }

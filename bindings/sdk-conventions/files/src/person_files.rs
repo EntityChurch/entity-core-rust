@@ -1906,24 +1906,22 @@ pub async fn read_blob(
 }
 
 /// Bytes `start..end` of a file in one of the person's folders, reading only the
-/// chunks that cover them ([`file_offer::read_range_in`]); `known` carries the
-/// chunk lengths learned between reads of the same file. Returns the bytes and
-/// the file's size. Local, as [`read_bytes`].
+/// chunks that cover them ([`file_offer::read_range_in`]). Returns the bytes
+/// and the file's size. Local, as [`read_bytes`].
 pub async fn read_range(
     dispatch: &DispatchHandle,
     folder_id: &str,
     record: &FileRecord,
     start: u64,
     end: u64,
-    known: &mut file_offer::ChunkLengths,
 ) -> Result<(Vec<u8>, u64), String> {
     if !is_delivered(dispatch, folder_id, &record.content).await {
         return Err(not_delivered(&record.content));
     }
     let [first, then] = own_namespaces(folder_id);
-    match file_offer::read_range_in(dispatch, &first, &record.content, start, end, known).await {
+    match file_offer::read_range_in(dispatch, &first, &record.content, start, end).await {
         Ok(read) => Ok(read),
-        Err(why) => file_offer::read_range_in(dispatch, &then, &record.content, start, end, known)
+        Err(why) => file_offer::read_range_in(dispatch, &then, &record.content, start, end)
             .await
             .map_err(|_| why),
     }

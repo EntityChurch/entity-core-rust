@@ -45,6 +45,7 @@ use ops::{eval_arithmetic, eval_compare, eval_logic};
 pub use ops::{apply_arithmetic, apply_compare};
 // v3.19b: scope load is shared by builtins (filter/map/fold closures).
 pub(crate) use scope::load_scope as load_scope_kind_tagged;
+pub(crate) use scope::parse_closure_entity;
 // v3.19c α: the kind-tagged construct encoder is gone — construct
 // produces bare V7 §1.4 form directly (`encode_construct_field_bare` in
 // `eval/construct.rs`); the prior `load_scope_kind_tagged_encode` re-export is
@@ -175,8 +176,8 @@ pub struct EvalContext<'a> {
     ///
     /// ⛔ **Each entry keeps the KIND of frame that captured it** (COMPUTE
     /// 3.41 §4.2, [`CreatedBy`]): in a frame without authority N4 holds only
-    /// for a scope such a frame captured, or for the environment of a closure
-    /// in the authorized set (its bindings ride it, §4.8).
+    /// for a scope such a frame captured. A closure this evaluation built
+    /// never comes here: its environment rides it in flight (§4.8, R1).
     pub(crate) created_scopes: HashMap<Hash, CreatedBy>,
     /// ⛔ **The rest of §4.2's `created_by_evaluation`**: every construct this
     /// evaluation materialized, closure it built, and value a `store` it ran
@@ -201,21 +202,14 @@ pub struct EvalContext<'a> {
     /// ⛔ **§4.8: whether the frame now running has the evaluation's
     /// authority** (compute proposal *code that arrives as data runs with no
     /// authority*, K2/K3). The root runs with it. An expression
-    /// `compute/lookup/tree` reads, and a closure this evaluation did not
-    /// build from supplied code, run without it: no capability, no dispatch,
+    /// `compute/lookup/tree` reads, and a closure that did not come by a road
+    /// with authority (§4.8 rule 3, [`ClosureValue`]), run without it: no capability, no dispatch,
     /// no allowance, no sealed set, nothing supplied, not the peer's own act,
     /// and Tier 1 admits only what this evaluation created. The trampoline
     /// sets it for a tail call that drops it and restores it on return
     /// ([`evaluate`]), so a frame without authority never regains it and
     /// never leaks the loss to the frame that called it.
     pub(crate) authority: bool,
-    /// ⛔ **§4.8 rule 3: the evaluation's authorized set** — the content hash
-    /// of every closure built by a `compute/lambda` in a frame with authority
-    /// and of every `compute/closure` such a frame reached by hash (§2.3
-    /// SA-1). Keyed by hash, never a mark on a value: an environment is
-    /// stored by hash, and a closure captured in one comes back without a
-    /// mark. One set for the whole evaluation.
-    authorized_closures: std::cell::RefCell<HashSet<Hash>>,
     /// §4.2 Tier 0: the grant entry that authorized this evaluation carries
     /// `allowances.content_store_access: true`
     /// ([`carries_content_store_access`]). Read only in a frame with
@@ -288,7 +282,6 @@ impl<'a> EvalContext<'a> {
             peer_own_act: false,
             bound_paths: std::cell::OnceCell::new(),
             authority: true,
-            authorized_closures: std::cell::RefCell::new(HashSet::new()),
             content_store_access: false,
         }
     }
@@ -384,19 +377,30 @@ impl<'a> EvalContext<'a> {
         out
     }
 
-    /// §4.8 rule 3: add `closure` (a content hash) to the authorized set when
-    /// this frame has authority.
-    pub(crate) fn authorize_closure(&self, closure: &Hash) {
-        if self.authority {
-            self.authorized_closures.borrow_mut().insert(*closure);
-        }
+    /// ⛔ **§4.8 rule 3 at an application (COMPUTE road-and-memo DRAFT 1
+    /// R1)**: a closure's body runs with authority only when the applying
+    /// frame has it AND the closure came by a road with authority. **Its
+    /// content hash decides nothing**: a closure read from the tree that is
+    /// byte-identical to one this evaluation built is still data (row CX-13),
+    /// and the one this evaluation built keeps its road (CX-13's control).
+    pub(crate) fn closure_runs_with_authority(&self, closure: &ClosureValue) -> bool {
+        self.authority && closure.has_road()
     }
 
-    /// ⛔ **§4.8 rule 3 at an application**: a closure's body runs with
-    /// authority only when the applying frame has it AND the closure's
-    /// content hash is in the authorized set.
-    pub(crate) fn closure_runs_with_authority(&self, closure: &Hash) -> bool {
-        self.authority && self.authorized_closures.borrow().contains(closure)
+    /// ⛔ **The value of an entity reached by a hash reference in the supplied
+    /// graph** (§2.3 SA-1): itself — and a `compute/closure` reached so from a
+    /// frame with authority comes by a road with authority (§4.8 rule 3). One
+    /// reached from a frame without authority (an expression
+    /// `compute/lookup/tree` read, tail-called with its authority dropped)
+    /// stays data.
+    pub(crate) fn reached_by_hash(&self, entity: Entity) -> ComputeValue {
+        if self.authority && entity.entity_type == TYPE_CLOSURE {
+            if let Some(mut closure) = parse_closure_entity(&entity) {
+                closure.flight.road = true;
+                return ComputeValue::Closure(closure);
+            }
+        }
+        ComputeValue::Entity(entity)
     }
 
     /// The kind of the frame now running, as an entry records it.
@@ -435,19 +439,16 @@ impl<'a> EvalContext<'a> {
         by.holds_in(self.authority)
     }
 
-    /// ⛔ **Whether N4 holds for `env`, the environment of `closure`, in this
-    /// frame** (`load_scope`): a scope this evaluation captured, counted as
-    /// [`Self::created_by_evaluation`] counts it — and, in a frame without
-    /// authority, also the environment of a closure in the authorized set,
-    /// whose bindings ride it (§4.8: *the bindings of a closure in the
-    /// authorized set that it applies still resolve as N4 says*). Any other
-    /// closure's environment is admitted, or not, as a hash is.
-    pub(crate) fn scope_created_for(&self, closure: &Hash, env: &Hash) -> bool {
-        let Some(by) = self.created_scopes.get(env) else {
-            return false;
-        };
-        by.holds_in(self.authority)
-            || (!self.authority && self.authorized_closures.borrow().contains(closure))
+    /// ⛔ **Whether N4 holds for `env`, a stored environment, in this frame**
+    /// (`load_scope`): a scope this evaluation captured, counted as
+    /// [`Self::created_by_evaluation`] counts it. Any other environment is
+    /// admitted, or not, as a hash is. **A closure's hash plays no part** (R1):
+    /// the environment of a closure this evaluation built rides it in flight
+    /// and never comes here.
+    pub(crate) fn scope_created(&self, env: &Hash) -> bool {
+        self.created_scopes
+            .get(env)
+            .is_some_and(|by| by.holds_in(self.authority))
     }
 
     /// ⛔ **Whether the evaluation may make an effect now** (a dispatch, a
@@ -550,10 +551,10 @@ impl<'a> EvalContext<'a> {
     ///   content store, with no type check;
     /// - **with authority otherwise**: [`crate::resolve::resolve`].
     ///
-    /// ⛔ A `compute/closure` reached by hash from a frame with authority
-    /// joins the authorized set (§2.3 SA-1, §4.8 rule 3).
+    /// A `compute/closure` resolved here takes its road where it is
+    /// evaluated ([`Self::reached_by_hash`]), never by its hash.
     pub fn resolve(&self, hash: &Hash) -> Option<Entity> {
-        let entity = if !self.authority {
+        if !self.authority {
             if self.created_by_evaluation(hash) {
                 self.encountered
                     .get(hash)
@@ -579,11 +580,7 @@ impl<'a> EvalContext<'a> {
                 &self.authorized_data_hashes,
                 &|h| self.held_admitted(h),
             )
-        };
-        if let Some(e) = entity.as_ref().filter(|e| e.entity_type == TYPE_CLOSURE) {
-            self.authorize_closure(&e.content_hash);
         }
-        entity
     }
 
     pub fn resolve_or_error(&self, hash: &Hash, label: &str) -> Result<Entity, ComputeValue> {
@@ -618,7 +615,7 @@ pub(crate) enum EvalResult {
         strip_result: bool,
         /// ⛔ §4.8: the continuation runs in a frame WITHOUT authority — an
         /// expression `compute/lookup/tree` read, or the body of a closure
-        /// not in the authorized set. It only ever drops authority: nothing
+        /// that did not come by a road with authority. It only ever drops authority: nothing
         /// in a frame regains it.
         drop_authority: bool,
     },
@@ -677,7 +674,8 @@ fn evaluate_frames(
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
     if !is_compute_expression(entity) {
-        return ComputeValue::Entity(entity.clone());
+        // §2.3 SA-1: a value reached by hash is returned as itself.
+        return ctx.reached_by_hash(entity.clone());
     }
 
     if budget.depth == 0 {
@@ -715,7 +713,10 @@ fn evaluate_frames(
                 }
                 if !is_compute_expression(&next) {
                     budget.depth += 1;
-                    let result = ComputeValue::Entity(next);
+                    // SA-1, in the frame that reached it: after a
+                    // `lookup/tree` that frame has no authority, so a closure
+                    // read from the tree stays data (§4.8 rule 3).
+                    let result = ctx.reached_by_hash(next);
                     return if strip_pending {
                         strip_cast_tag(result)
                     } else {

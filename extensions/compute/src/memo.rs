@@ -10,11 +10,29 @@ use crate::types::*;
 /// Keyed on (expression_hash, scope_hash) to handle scope-dependent results.
 /// Only pure expressions are memoized — impure expressions (tree lookup,
 /// handler dispatch) are never cached.
+///
+/// ⛔ **The evaluator consults no memo, and this table does not satisfy
+/// §4.6's bound** (COMPUTE road-and-memo DRAFT 1 R2): *a memo entry is reused
+/// only within the evaluation that made it, and only in a frame of the same
+/// kind; a result that is or holds a `compute/closure` is not memoized; a
+/// cache kept across evaluations keys each entry by everything §4.2 reads to
+/// resolve* — the capability, the allowance, the sealed set and the frame's
+/// kind. A hit skips resolution by hash, and resolution is where authority is
+/// checked: keyed by expression and scope alone, a `compute/lookup/hash` one
+/// frame resolved under authority is served to a frame without it, or to
+/// another principal (rows CX-15, CX-16).
+#[deprecated(
+    note = "keyed by expression and scope alone, it serves a result across \
+            authorities (EXTENSION-COMPUTE §4.6 as road-and-memo DRAFT 1 R2 bounds it); \
+            the evaluator consults no memo"
+)]
 pub struct MemoTable {
     entries: RwLock<HashMap<(Hash, Hash), Hash>>,
     max_size: usize,
 }
 
+// The table's own items; any other use warns (and `-D warnings` refuses it).
+#[allow(deprecated)]
 impl MemoTable {
     pub fn new(max_size: usize) -> Self {
         Self {
@@ -51,6 +69,7 @@ impl MemoTable {
 
 const DEFAULT_MEMO_SIZE: usize = 10_000;
 
+#[allow(deprecated)]
 impl Default for MemoTable {
     fn default() -> Self {
         Self::new(DEFAULT_MEMO_SIZE)
@@ -108,6 +127,7 @@ pub fn scope_hash(scope: &Scope) -> Hash {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
