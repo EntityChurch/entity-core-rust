@@ -45,6 +45,11 @@ pub type Subscribing = LocalFuture<Result<Held, String>>;
 /// when we hold no tree `get` on it (core-rust G-20d-3).
 pub type Ring = Box<dyn Fn(Option<String>) + Send + Sync>;
 
+/// What a **payload** doorbell calls: the path, and the entity written there when the remote side
+/// bundled it (`include_payload`, `EXTENSION-SUBSCRIPTION` §2.2). The entity is `None` on a delete,
+/// on a source-side miss, and wherever the path is withheld; a caller then reads the path.
+pub type PayloadRing = Box<dyn Fn(Option<String>, Option<entity_entity::Entity>) + Send + Sync>;
+
 /// A local prefix watch (starts dirty; dropping it unsubscribes): the SDK's, so a duty lifted into it
 /// and every host here hold the same one.
 pub use entity_sdk::keep::Watch;
@@ -75,6 +80,23 @@ pub trait HostPeer {
         ring: Ring,
         open_only: bool,
     ) -> Option<Subscribing>;
+    /// ⭐ **Subscribe to `pattern` at `remote` with the changed entity in each notification**
+    /// (`include_payload`): what a watcher whose spec says *"each page reaches the watcher in one
+    /// delivery"* takes (`EXTENSION-HOST-PROCESS` §5.2). The caller must hold `tree:get` on the
+    /// pattern, or the remote refuses the subscribe (§2.3).
+    ///
+    /// **`None` means this host cannot**, which is the default, and the caller takes
+    /// [`subscribe_remote`](Self::subscribe_remote) and reads each path it is rung with. Measured on
+    /// a terminal's echo (`entity-browser-rust` `B-375` T1): ≈ 50 ms saved per keystroke.
+    fn subscribe_remote_payload(
+        &self,
+        _remote: &str,
+        _pattern: String,
+        _ring: PayloadRing,
+        _open_only: bool,
+    ) -> Option<Subscribing> {
+        None
+    }
     /// ⭐ **Is a connection to `remote` open right now** — the kernel's own
     /// liveness record (`system/peer/status`, `EXTENSION-NETWORK` Am. 12 §A3) as
     /// this host reads it. A timer-started run reaches only a member this
@@ -204,6 +226,16 @@ impl HostPeer for WithBytes<'_> {
     ) -> Option<Subscribing> {
         self.inner
             .subscribe_remote(remote, pattern, ring, open_only)
+    }
+    fn subscribe_remote_payload(
+        &self,
+        remote: &str,
+        pattern: String,
+        ring: PayloadRing,
+        open_only: bool,
+    ) -> Option<Subscribing> {
+        self.inner
+            .subscribe_remote_payload(remote, pattern, ring, open_only)
     }
     fn link_open(&self, remote: &str) -> bool {
         self.inner.link_open(remote)
@@ -387,6 +419,30 @@ impl HostPeer for DirectPeer {
             self.ctx
                 .subscribe_at_with_options(remote.to_string(), pattern, options, move |ev| {
                     ring(ev.path)
+                });
+        Some(Box::pin(async move {
+            fut.await
+                .map(|handle| Box::new(handle) as Held)
+                .map_err(|e| e.to_string())
+        }))
+    }
+
+    fn subscribe_remote_payload(
+        &self,
+        remote: &str,
+        pattern: String,
+        ring: PayloadRing,
+        open_only: bool,
+    ) -> Option<Subscribing> {
+        let options = entity_sdk::subscription::SubscribeOptions {
+            include_payload: true,
+            open_connection_only: open_only,
+            ..Default::default()
+        };
+        let fut =
+            self.ctx
+                .subscribe_at_with_options(remote.to_string(), pattern, options, move |ev| {
+                    ring(ev.path, ev.included)
                 });
         Some(Box::pin(async move {
             fut.await

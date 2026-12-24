@@ -10,7 +10,7 @@ use crate::types::RootConfigData;
 #[derive(Debug, Clone)]
 pub struct RootMapping {
     pub name: String,
-    /// Tree prefix (e.g., `"local/files/shared/"`). Always ends with `/`.
+    /// Tree prefix (e.g., `"host/filesystem/shared/"`). Always ends with `/`.
     pub prefix: String,
     /// Filesystem root, canonicalized when possible (e.g., `/home/alice/shared`).
     pub fs_root: PathBuf,
@@ -21,6 +21,9 @@ pub struct RootMapping {
     /// ⛔ **L-10** (§11c): where this peer's own state lives, never reached
     /// through this root ([`resolve_fs_path`] and its siblings refuse it).
     pub own_state: OwnState,
+    /// §5.6's record and §6.4's evidence for this root: one per root name for the handler's
+    /// life, shared by every clone of the mapping.
+    pub(crate) disk: std::sync::Arc<crate::diskstate::RootDisk>,
 }
 
 impl RootMapping {
@@ -35,10 +38,10 @@ impl RootMapping {
         if let Some(why) = own_state.configuration_refusal() {
             return Err(why.to_string());
         }
-        let mut prefix = cfg.prefix.clone();
-        if !prefix.is_empty() && !prefix.ends_with('/') {
-            prefix.push('/');
+        if let Some(why) = root_name_refusal(&name) {
+            return Err(why);
         }
+        let prefix = root_prefix(&name);
         let fs_root_path = Path::new(&cfg.filesystem_root);
         let fs_root = fs_root_path.canonicalize().unwrap_or_else(|_| {
             // Root may not exist yet; absolutize without canonicalizing.
@@ -59,8 +62,27 @@ impl RootMapping {
             include: cfg.include.clone(),
             publish_descriptors: cfg.publish_descriptors,
             own_state: own_state.clone(),
+            disk: Default::default(),
         })
     }
+}
+
+/// §8.1 `root_prefix`: a root's tree prefix is `host/filesystem/{root}/`, by construction (§2.5).
+pub fn root_prefix(name: &str) -> String {
+    format!("{}/{name}/", crate::types::HANDLER_PATTERN)
+}
+
+/// ⛔ §2.5: **a root's name is one path segment, lowercase**, or the root is not configured (every
+/// operation under it is `404 root_mapping_not_found`). 0.2 dropped 0.1's *"not a peer id"* clause
+/// (arch `-13-k` §2 item 3): a name names a root, and nothing here decodes it.
+pub fn root_name_refusal(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') {
+        return Some(format!("root name {name:?} is not one path segment (§2.5)"));
+    }
+    if name.chars().any(char::is_uppercase) {
+        return Some(format!("root name {name:?} is not lowercase (§2.5)"));
+    }
+    None
 }
 
 /// ⛔ **L-10** (§11c): refuse `fs_path` when it is this peer's own state or
@@ -95,29 +117,91 @@ fn reject_if_own_state(root: &RootMapping, fs_path: &Path, asked: &str) -> Resul
 /// (commit `ba21372`) found their reverse-* paths bypassing the
 /// canonical resolver; Rust has the same shape and the fix is to route
 /// those callsites here.
-pub fn resolve_fs_path(root: &RootMapping, tree_path: &str) -> Result<(PathBuf, String), String> {
+pub fn resolve_fs_path(
+    root: &RootMapping,
+    tree_path: &str,
+) -> Result<(PathBuf, String), PathRefusal> {
     let relative = tree_path
         .strip_prefix(&root.prefix)
-        .ok_or_else(|| "tree path does not start with root prefix".to_string())?;
+        .ok_or_else(|| PathRefusal::Escape("tree path does not start with root prefix".into()))?;
     if !is_safe_relative(relative) {
-        return Err(format!("path traversal rejected: {tree_path}"));
+        return Err(PathRefusal::Escape(format!(
+            "path traversal rejected: {tree_path}"
+        )));
     }
-    let fs_path = root.fs_root.join(relative);
-    reject_if_symlink_on_path(&root.fs_root, relative)?;
-    reject_if_own_state(root, &fs_path, tree_path)?;
+    let on_disk = disk_relative(root, relative)?;
+    let fs_path = root.fs_root.join(&on_disk);
+    reject_if_symlink_on_path(&root.fs_root, &on_disk)?;
+    reject_if_own_state(root, &fs_path, tree_path).map_err(PathRefusal::Escape)?;
     Ok((fs_path, relative.to_string()))
+}
+
+/// §8.5a, then §8.4: the disk-relative path a bound tree-relative name resolves to, refused when
+/// it reaches the root's trash, which no root serves.
+fn disk_relative(root: &RootMapping, relative: &str) -> Result<String, PathRefusal> {
+    let on_disk =
+        crate::names::disk_rel(&root.fs_root, relative, &root.disk).map_err(|e| match e {
+            crate::names::NameRefusal::NotNfc => PathRefusal::NotNfc,
+            crate::names::NameRefusal::Collision(n) => PathRefusal::Collision(n),
+        })?;
+    if on_disk.split('/').next() == Some(TRASH_DIR) {
+        return Err(PathRefusal::Escape(format!(
+            "path traversal rejected: {relative}"
+        )));
+    }
+    Ok(on_disk)
+}
+
+/// §5.4: where a deletion that arrived from elsewhere puts the file, at the top of the root. The
+/// peer's own state: refused like a path outside the root (§8.4), never listed, watched or
+/// written by the reverse write.
+pub(crate) const TRASH_DIR: &str = ".host-filesystem-trash";
+
+/// Why a tree path does not resolve to a filesystem path under its root.
+#[derive(Debug)]
+pub enum PathRefusal {
+    /// ⛔ §8.3/§8.4: outside the root, through a link, or on the exclusion list —
+    /// `403 path_traversal_rejected`, and the message never says which.
+    Escape(String),
+    /// The operating system refused the walk (§4.0): `403 filesystem_refused`, or
+    /// `500 io_error`. Never absence: a walk that meets absence resolves.
+    Fs(std::io::Error),
+    /// §8.5a: the tree path is not NFC, so it names nothing bound: `400 malformed_resource`.
+    NotNfc,
+    /// §8.5a: the disk cannot hold this name apart from another entry: `409 conflict`.
+    Collision(String),
+}
+
+impl std::fmt::Display for PathRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PathRefusal::Escape(m) => f.write_str(m),
+            PathRefusal::Fs(e) => write!(f, "path resolution failed: {e}"),
+            PathRefusal::NotNfc => f.write_str("the path is not NFC-normalized (§8.5a)"),
+            PathRefusal::Collision(n) => write!(
+                f,
+                "the disk cannot hold {n:?} apart from another entry (§8.5a)"
+            ),
+        }
+    }
 }
 
 /// Same as `resolve_fs_path` but takes a relative path directly. Used by
 /// watcher and reverse-write paths that already have the relative path
 /// in hand (from notify event stripping or tree-event prefix-trim).
-pub fn resolve_fs_path_relative(root: &RootMapping, relative: &str) -> Result<PathBuf, String> {
+pub fn resolve_fs_path_relative(
+    root: &RootMapping,
+    relative: &str,
+) -> Result<PathBuf, PathRefusal> {
     if !is_safe_relative(relative) {
-        return Err(format!("path traversal rejected: {relative}"));
+        return Err(PathRefusal::Escape(format!(
+            "path traversal rejected: {relative}"
+        )));
     }
-    let fs_path = root.fs_root.join(relative);
-    reject_if_symlink_on_path(&root.fs_root, relative)?;
-    reject_if_own_state(root, &fs_path, relative)?;
+    let on_disk = disk_relative(root, relative)?;
+    let fs_path = root.fs_root.join(&on_disk);
+    reject_if_symlink_on_path(&root.fs_root, &on_disk)?;
+    reject_if_own_state(root, &fs_path, relative).map_err(PathRefusal::Escape)?;
     Ok(fs_path)
 }
 
@@ -129,17 +213,34 @@ pub fn resolve_fs_path_relative(root: &RootMapping, relative: &str) -> Result<Pa
 pub(crate) fn resolve_fs_path_relative_to_leaf(
     root: &RootMapping,
     relative: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, PathRefusal> {
     if !is_safe_relative(relative) {
-        return Err(format!("path traversal rejected: {relative}"));
+        return Err(PathRefusal::Escape(format!(
+            "path traversal rejected: {relative}"
+        )));
     }
-    let parent = relative
+    let on_disk = disk_relative(root, relative)?;
+    resolve_disk_path_to_leaf(root, &on_disk)
+}
+
+/// [`resolve_fs_path_relative_to_leaf`] for a path that is ALREADY the disk's (the watcher's,
+/// read off the disk): no §8.5a mapping, every other defense.
+pub(crate) fn resolve_disk_path_to_leaf(
+    root: &RootMapping,
+    on_disk: &str,
+) -> Result<PathBuf, PathRefusal> {
+    if !is_safe_relative(on_disk) || on_disk.split('/').next() == Some(TRASH_DIR) {
+        return Err(PathRefusal::Escape(format!(
+            "path traversal rejected: {on_disk}"
+        )));
+    }
+    let parent = on_disk
         .trim_end_matches('/')
         .rsplit_once('/')
         .map_or("", |(p, _)| p);
     reject_if_symlink_on_path(&root.fs_root, parent)?;
-    let fs_path = root.fs_root.join(relative);
-    reject_if_own_state(root, &fs_path, relative)?;
+    let fs_path = root.fs_root.join(on_disk);
+    reject_if_own_state(root, &fs_path, on_disk).map_err(PathRefusal::Escape)?;
     Ok(fs_path)
 }
 
@@ -202,23 +303,34 @@ pub fn reject_if_leaf_symlink(fs_path: &Path) -> Result<(), String> {
 /// `cap-std` / `openat2(RESOLVE_BENEATH)` is still the kernel-enforced fix
 /// scheduled as the second-pass migration. What changes is which escapes the
 /// interim form actually catches.
-pub fn reject_if_symlink_on_path(fs_root: &Path, relative: &str) -> Result<(), String> {
+pub fn reject_if_symlink_on_path(fs_root: &Path, relative: &str) -> Result<(), PathRefusal> {
     let mut current = fs_root.to_path_buf();
     for component in relative.split('/').filter(|c| !c.is_empty()) {
         current.push(component);
         match std::fs::symlink_metadata(&current) {
             Ok(md) if md.file_type().is_symlink() => {
-                return Err(format!(
+                return Err(PathRefusal::Escape(format!(
                     "path traversal rejected: symlink on path: {}",
                     current.display()
-                ))
+                )))
             }
             Ok(_) => {}
             // Nothing here yet — nothing below it either, so there is no
             // further component that could be a link. `write` creating a new
-            // file lands here.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("path resolution failed: {e}")),
+            // file lands here. ENOTDIR is the same: a file where a directory
+            // was named has nothing below it, and the operation meets the
+            // absence itself (§4.0: `404`).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(())
+            }
+            // ⛔ §4.0: the OS refusing the walk is its refusal, never an escape — and the
+            // operation is not attempted either way.
+            Err(e) => return Err(PathRefusal::Fs(e)),
         }
     }
     Ok(())
@@ -296,22 +408,46 @@ mod tests {
             include: vec![],
             publish_descriptors: false,
             own_state: OwnState::nothing_on_disk(),
+            disk: Default::default(),
         }
+    }
+
+    /// `HFS-5` (§2.5): one lowercase segment, or the root is not configured. 0.2 dropped the
+    /// peer-id clause; it has no row, because a canonical peer id is base58 and mixed-case, so
+    /// the lowercase rule refuses every one a row could build either way.
+    #[test]
+    fn a_root_name_is_one_lowercase_segment() {
+        for ok in [
+            "shared", "home", "photos", "backup", "music", "disk-2", "a_b",
+        ] {
+            assert_eq!(root_name_refusal(ok), None, "{ok}");
+        }
+        for no in ["", "a/b", "Shared", "HOME"] {
+            assert!(root_name_refusal(no).is_some(), "{no:?}");
+        }
+        let cfg = RootConfigData {
+            filesystem_root: "/tmp/x".into(),
+            ..Default::default()
+        };
+        assert!(
+            RootMapping::from_config("Shared".into(), &cfg, &OwnState::nothing_on_disk()).is_err(),
+            "a refused name configures no mapping"
+        );
     }
 
     #[test]
     fn resolve_basic() {
-        let r = root("local/files/shared/", "/tmp/shared");
-        let (fs, rel) = resolve_fs_path(&r, "local/files/shared/readme.md").unwrap();
+        let r = root("host/filesystem/shared/", "/tmp/shared");
+        let (fs, rel) = resolve_fs_path(&r, "host/filesystem/shared/readme.md").unwrap();
         assert_eq!(rel, "readme.md");
         assert_eq!(fs, PathBuf::from("/tmp/shared/readme.md"));
     }
 
     #[test]
     fn resolve_rejects_dot_dot() {
-        let r = root("local/files/shared/", "/tmp/shared");
-        let err = resolve_fs_path(&r, "local/files/shared/../etc/passwd").unwrap_err();
-        assert!(err.contains("path traversal"));
+        let r = root("host/filesystem/shared/", "/tmp/shared");
+        let err = resolve_fs_path(&r, "host/filesystem/shared/../etc/passwd").unwrap_err();
+        assert!(matches!(err, PathRefusal::Escape(ref m) if m.contains("path traversal")));
     }
 
     /// `LF-CONTAIN-BOUNDARY-1` (DOMAIN-LOCAL-FILES §8.3) — a containment
@@ -324,8 +460,8 @@ mod tests {
     /// re-deriving.** Two separate mechanisms carry the boundary, neither of
     /// them an explicit boundary check:
     ///
-    /// 1. **Tree side** — [`RootMapping::from_config`] normalizes `prefix` to
-    ///    always end in `/`, so the separator is *inside* the needle and
+    /// 1. **Tree side** — [`RootMapping::from_config`] builds `prefix` from the
+    ///    root's name, ending in `/` (§8.1), so the separator is *inside* the needle and
     ///    `str::strip_prefix` cannot match a sibling whose name merely starts
     ///    with the root's. This test drives `from_config` rather than the
     ///    `root()` helper, because the helper takes the prefix verbatim and
@@ -341,24 +477,23 @@ mod tests {
     #[test]
     fn containment_prefix_breaks_on_a_component_boundary() {
         let cfg = RootConfigData {
-            prefix: "local/files/shared".to_string(), // no trailing slash
             filesystem_root: "/tmp/shared".to_string(),
             ..Default::default()
         };
         let r =
-            RootMapping::from_config("test".into(), &cfg, &OwnState::nothing_on_disk()).unwrap();
+            RootMapping::from_config("shared".into(), &cfg, &OwnState::nothing_on_disk()).unwrap();
         assert_eq!(
-            r.prefix, "local/files/shared/",
-            "prefix is boundary-normalized"
+            r.prefix, "host/filesystem/shared/",
+            "§8.1: the prefix is the name's, and ends in `/`"
         );
 
         // The sibling root whose name starts with ours is NOT contained.
         assert!(
-            resolve_fs_path(&r, "local/files/shared-backup/secret").is_err(),
+            resolve_fs_path(&r, "host/filesystem/shared-backup/secret").is_err(),
             "a sibling prefix sharing our leading characters resolved as ours"
         );
         // ...while the genuine child still resolves.
-        let (_fs, rel) = resolve_fs_path(&r, "local/files/shared/readme.md").unwrap();
+        let (_fs, rel) = resolve_fs_path(&r, "host/filesystem/shared/readme.md").unwrap();
         assert_eq!(rel, "readme.md");
 
         // Filesystem side: component-aware, not textual.

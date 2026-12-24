@@ -25,9 +25,12 @@ use entity_local_files::{
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 use entity_types::CONTENT_CHUNKING_FASTCDC;
 
-const PEER: &str = "1111111111111111111111111111111111111111111111";
+/// A canonical peer id (`Keypair::from_seed([0x11; 32])`): §7.1 judges a path by its peer segment,
+/// and a string that is not a peer id names no peer\'s path.
+const PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
 
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn the_declaration_key_is_the_floor_hash_on_a_non_floor_home() {
     entity_hash::set_default_hash_format(HASH_ALGORITHM_SHA384);
     let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -43,7 +46,6 @@ async fn the_declaration_key_is_the_floor_hash_on_a_non_floor_home() {
     h.add_root_async(
         "folder",
         RootConfigData {
-            prefix: "files/f/".into(),
             filesystem_root: tmp.path().to_string_lossy().to_string(),
             ..Default::default()
         },
@@ -58,10 +60,14 @@ async fn the_declaration_key_is_the_floor_hash_on_a_non_floor_home() {
         entity_ecf::to_ecf(&Value::Map(vec![])),
     )
     .unwrap();
-    let empty = Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
+    let empty = Entity::new(
+        "host/filesystem/empty",
+        entity_ecf::to_ecf(&Value::Map(vec![])),
+    )
+    .unwrap();
     let ctx = HandlerContext::builder(execute, empty)
         .operation("read")
-        .pattern(format!("/{PEER}/local/files"))
+        .pattern(format!("/{PEER}/host/filesystem"))
         .resource_target(ResourceTarget {
             targets: vec!["files/f/a.txt".into()],
             exclude: vec![],

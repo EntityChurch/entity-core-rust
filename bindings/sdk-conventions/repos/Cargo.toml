@@ -23,6 +23,22 @@ entity-store = { path = "../../../core/store" }
 # §3.2.1 descent is the revision DAG's own `check_relationship` (`EXTENSION-REVISION` §3.4).
 entity-revision = { path = "../../../extensions/revision" }
 ciborium = "0.2"
+# §2.2: a version's files are a file bundle — its name and W3–W5, and the entry vocabulary.
+entity-sdk-file-bundle = { path = "../file-bundle" }
+entity-local-files = { path = "../../../extensions/local-files" }
+# Reading a version's trie back (`bundle::version_files`).
+entity-tree = { path = "../../../core/tree" }
+# Reading a publisher live (`read`, `live`): the transport every kept kind shares, the remote read, and
+# a file's bytes through the file (CONTENT §4.1, `serve`).
+entity-sdk-exchange = { path = "../exchange" }
+entity-sdk-content-handler = { path = "../content-handler" }
+entity-content = { path = "../../../extensions/content" }
+entity-handler = { path = "../../../core/handler" }
+entity-capability = { path = "../../../core/capability" }
+
+# `dir`: committing a directory lifts it on the host that holds it (FILE-BUNDLE §3). Native only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+entity-sdk-workload = { path = "../workload" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

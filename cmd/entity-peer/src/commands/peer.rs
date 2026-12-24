@@ -318,11 +318,12 @@ pub async fn start(
         println!("  seed policy: {} (§6.9a)", path);
     }
 
-    // `--host-process-grant`: §6.9a entries the file form cannot carry (`allowances`).
+    // `--host-process-grant`, `--workload-grant`, `--host-filesystem-grant`: §6.9a entries the
+    // file form cannot carry (`allowances`, or simply not written there).
     let process_seed = bridges.seed_entries(peer_id.as_str());
     if !process_seed.is_empty() {
         for (grantee, _) in &process_seed {
-            println!("  host/process grant: {grantee}");
+            println!("  host bridge grant: {grantee}");
         }
         builder = builder.with_seed_policy(process_seed);
     }
@@ -626,13 +627,13 @@ pub async fn start(
         .await?;
     }
 
-    // --files: register a root mapping for the local/files handler. Matches
-    // the Go peer's `--files name:/fs/path:tree/prefix/` flag so the
-    // cross-impl validate-peer suite can target a configured root.
+    // --files: configure a root of host/filesystem. Matches the go peer's
+    // `-files name:/fs/path` so the cross-impl validate-peer suite can target
+    // a configured root.
     if let Some(spec) = files_flag {
-        let (root_name, fs_path, prefix) = parse_files_flag(spec)?;
+        let (root_name, fs_path) = parse_files_flag(spec)?;
+        let prefix = entity_core::peer::local_files::config::root_prefix(&root_name);
         let cfg = entity_core::peer::local_files::RootConfigData {
-            prefix: prefix.clone(),
             filesystem_root: fs_path.clone(),
             publish_descriptors,
             ..Default::default()
@@ -927,25 +928,25 @@ fn parse_history_flag(spec: &str) -> anyhow::Result<(String, Option<u64>)> {
 
 /// Parse the `--files` flag in `name:/fs/path:tree/prefix/` format.
 /// Matches the Go peer's parser shape so cross-impl tooling carries over.
-fn parse_files_flag(value: &str) -> anyhow::Result<(String, String, String)> {
-    // Find the first ':' (separates name) and the last ':' (separates prefix).
-    let first = value
-        .find(':')
-        .ok_or_else(|| anyhow::anyhow!("--files expects name:/fs/path:tree/prefix/"))?;
-    let last = value.rfind(':').unwrap();
-    if first == last {
-        anyhow::bail!("--files expects name:/fs/path:tree/prefix/");
+fn parse_files_flag(value: &str) -> anyhow::Result<(String, String)> {
+    // `name:/fs/path` (§2.5: the prefix is the name's). The old `:tree/prefix/` third part names
+    // a prefix 0.1 does not have, so it is refused rather than read as part of the path.
+    let (name, fs_path) = value
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("--files expects name:/fs/path"))?;
+    if name.is_empty() || fs_path.is_empty() {
+        anyhow::bail!("--files name and path must be non-empty");
     }
-    let name = value[..first].to_string();
-    let fs_path = value[first + 1..last].to_string();
-    let mut prefix = value[last + 1..].to_string();
-    if !prefix.ends_with('/') {
-        prefix.push('/');
+    if fs_path.contains(':') {
+        anyhow::bail!(
+            "--files expects name:/fs/path; a root's tree prefix is host/filesystem/{{name}}/ and \
+             is not configured (EXTENSION-HOST-FILESYSTEM §2.5)"
+        );
     }
-    if name.is_empty() || fs_path.is_empty() || prefix == "/" {
-        anyhow::bail!("--files name, path, and prefix must be non-empty");
+    if let Some(why) = entity_core::peer::local_files::config::root_name_refusal(name) {
+        anyhow::bail!("--files: {why}");
     }
-    Ok((name, fs_path, prefix))
+    Ok((name.to_string(), fs_path.to_string()))
 }
 
 /// Phase P: build a signed `system/peer/published-root` over the served

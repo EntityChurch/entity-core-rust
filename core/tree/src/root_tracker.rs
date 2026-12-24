@@ -9,10 +9,11 @@
 //! Self-guard: mutations at or under `system/tree/root` are ignored to prevent
 //! recursive updates when the tracker itself writes root hashes.
 //!
-//! Feedback-loop guard: writes tagged with a handler pattern whose output
-//! *describes* trie state rather than contributing content (the published-root
-//! publisher, the history transition recorder) are ignored too — see
-//! [`is_feedback_loop_handler`].
+//! Feedback-loop guard: bindings that *describe* trie state rather than
+//! contribute content (history, the published root and its signature) are
+//! left out BY PATH, on the incremental road and the full build alike — see
+//! [`summary_excludes`]. (A handler tag was the rule once; the full build
+//! cannot see one.)
 //!
 //! Config hot-reload: writes to `system/tree/tracking-config/*` trigger an
 //! initial build (or clear) for the affected prefix.
@@ -35,7 +36,8 @@ struct TrackingConfig {
 }
 
 /// `handler_pattern` tag the published-root publisher stamps on its own tree
-/// writes so this tracker can skip them ([`is_feedback_loop_handler`]).
+/// writes ([`is_feedback_loop_handler`]); this tracker leaves them out by path
+/// ([`summary_excludes`]), not by the tag.
 ///
 /// The publisher binds its manifest at `system/peer/published-root` and its
 /// signature at `system/signature/{hex}` — both inside a `system/`-or-universal
@@ -71,8 +73,57 @@ const MAX_ROOT_CAS_RETRIES: usize = 64;
 ///   with no publisher in the picture).
 ///
 /// Matches `entity-core-go`'s `isFeedbackLoopHandler` (`core/tree/root_tracker.go`).
+/// ⚠ **Not what the root tracker skips by** (G-14g-2): that is [`summary_excludes`],
+/// a path rule both roads read. The tag names the writer; it is no longer a skip.
 pub fn is_feedback_loop_handler(pattern: &str) -> bool {
     matches!(pattern, PUBLISHED_ROOT_HANDLER_PATTERN | "system/history")
+}
+
+/// ⛔ **The bindings no tracked root summarizes — one rule, both roads** (go `-14-g`, G-14g-1
+/// proposed, G-14g-2 ours; go `summaryExcludes`, `core/tree/root_tracker.go`). Read by the
+/// incremental road ([`RootTrackerEngine`]'s `skips`) and the full build (`bindings_under`), so a
+/// rebuild and the root kept write by write agree. Judged on the path with its namespace split
+/// off, in every namespace a tracked prefix holds:
+///
+/// - `system/tree/root` and under: the self-guard (`EXTENSION-TREE` §3.4.1a);
+/// - `system/history/` and under: history describes the tree, and every write moves a head there;
+/// - `system/peer/published-root`, and a `system/signature/` binding whose entity signs a
+///   published-root entity: a root cannot contain what signs it.
+///
+/// A signature over anything else is content. `bound` is the binding's hash (for a removal, the
+/// one removed); a signature whose entity is not held is summarized. A handler TAG cannot be this
+/// rule: the full build sees no tag, and summarized history and the published root after every
+/// rebuild — each later move then skipped, so the trie held them stale.
+pub async fn summary_excludes(
+    content_store: &dyn ContentStore,
+    path: &str,
+    bound: Option<Hash>,
+) -> bool {
+    let bare = match path.strip_prefix('/') {
+        Some(rest) => rest.split_once('/').map_or("", |(_, bare)| bare),
+        None => path,
+    };
+    if bare == "system/tree/root"
+        || bare.starts_with("system/tree/root/")
+        || bare.starts_with("system/history/")
+        || bare == PUBLISHED_ROOT_HANDLER_PATTERN
+    {
+        return true;
+    }
+    if !bare.starts_with("system/signature/") {
+        return false;
+    }
+    let Some(h) = bound else { return false };
+    let Ok(Some(sig)) = content_store.load(&h).await else {
+        return false;
+    };
+    let Ok(sig) = entity_types::SignatureData::from_entity(&sig) else {
+        return false;
+    };
+    matches!(
+        content_store.load(&sig.target).await,
+        Ok(Some(target)) if target.entity_type == entity_types::TYPE_PUBLISHED_ROOT
+    )
 }
 
 /// A configured prefix resolved to absolute (`ENTITY-CORE-PROTOCOL` §5.4,
@@ -349,21 +400,16 @@ impl RootTrackerEngine {
         path == self.root_path_exact || path.starts_with(&self.root_path_prefix)
     }
 
-    /// The events this tracker never reflects: its own output, and writes of a
-    /// feedback-loop handler (one rule, both forms).
-    fn skips(&self, event: &TreeChangeEvent) -> bool {
-        if self.is_self_path(&event.path) {
-            return true;
-        }
-        // Break the feedback cycles a wide tracked prefix opens up: a consumer
-        // that writes *about* the tree from inside the tracked prefix would
-        // otherwise advance the root and re-trigger itself. See
-        // `is_feedback_loop_handler`.
-        event
-            .context
-            .as_ref()
-            .and_then(|c| c.handler_pattern.as_deref())
-            .is_some_and(is_feedback_loop_handler)
+    /// The events this tracker never reflects: its own output, and every binding
+    /// [`summary_excludes`] names — the rule the full build reads too.
+    async fn skips(&self, event: &TreeChangeEvent) -> bool {
+        self.is_self_path(&event.path)
+            || summary_excludes(
+                self.content_store.as_ref(),
+                &event.path,
+                event.new_hash.or(event.previous_hash),
+            )
+            .await
     }
 
     /// The enabled configs the hot path reflects, from the cache. Scoped so
@@ -413,15 +459,18 @@ impl RootTrackerEngine {
     }
 
     /// The bindings a full rebuild of `qualified` indexes, relative to it,
-    /// without the tracker's own output paths (circular inclusion).
-    fn bindings_under(
+    /// without the tracker's own output paths (circular inclusion) and every
+    /// binding [`summary_excludes`] names — the rule the incremental road reads.
+    async fn bindings_under(
         &self,
         qualified: &str,
         entries: Vec<entity_store::LocationEntry>,
     ) -> std::collections::BTreeMap<String, Hash> {
         let mut bindings = std::collections::BTreeMap::new();
         for e in entries {
-            if self.is_self_path(&e.path) {
+            if self.is_self_path(&e.path)
+                || summary_excludes(self.content_store.as_ref(), &e.path, Some(e.hash)).await
+            {
                 continue;
             }
             bindings.insert(e.path[qualified.len()..].to_string(), e.hash);
@@ -450,7 +499,7 @@ impl RootTrackerEngine {
         let entries = entity_store::scan_all(self.location_index.as_ref(), &qualified)
             .await
             .map_err(TrackError::Storage)?;
-        let mut bindings = self.bindings_under(&qualified, entries);
+        let mut bindings = self.bindings_under(&qualified, entries).await;
         if let Some(rel) = self.relative_key(bare_prefix, event) {
             match event.new_hash {
                 Some(h) => bindings.insert(rel.to_string(), h),
@@ -471,7 +520,7 @@ impl RootTrackerEngine {
         let entries = entity_store::scan_all(self.location_index.as_ref(), &qualified)
             .await
             .map_err(TrackError::Storage)?;
-        let bindings = self.bindings_under(&qualified, entries);
+        let bindings = self.bindings_under(&qualified, entries).await;
         match trie::build_trie(self.content_store.as_ref(), &bindings) {
             Ok(root) => {
                 tracing::info!(
@@ -826,7 +875,7 @@ impl SyncTreeHook for RootTrackerEngine {
                 }
                 return Ok(());
             }
-            if self.skips(event) {
+            if self.skips(event).await {
                 return Ok(());
             }
             if event.path.starts_with(&self.config_path_prefix) {
@@ -838,7 +887,9 @@ impl SyncTreeHook for RootTrackerEngine {
                     .await
                     .map_err(|e| self.halt("(config)", event, TrackError::Storage(e)))?;
                 *self.cached_configs.write().unwrap() = configs;
-                return acted.map_err(|e| self.halt("(config)", event, e));
+                acted.map_err(|e| self.halt("(config)", event, e))?;
+                // A tracking-config is a binding like any other, and the full
+                // build summarizes it: so does this road (G-14g-2).
             }
             for cfg in self.enabled_configs() {
                 self.apply_event_async(&cfg.prefix, event, ctx)
@@ -1249,54 +1300,98 @@ mod tests {
         );
     }
 
-    /// Writes tagged by a feedback-loop consumer never move the trie root.
-    /// This is what stops the published-root publisher (whose manifest and
-    /// signature both land under `system/`) from re-triggering itself, and the
-    /// tracker→history→tracker cycle that runs with no publisher at all.
+    /// ⛔ **G-14g-2: the root kept write by write equals a full build, after every kind of
+    /// write** (go `-14-g`; [`summary_excludes`], one path rule both roads read). Under the
+    /// universal prefix: an ordinary binding; a history write UNTAGGED (a `put` under
+    /// `system/history/config/`); the published root, tagged by its publisher and not; a
+    /// signature over it; a signature over other content; a tracking-config write. What the rule
+    /// leaves out moves nothing, the rest moves the root, and after each a rebuild gives the root
+    /// the incremental road kept.
+    ///
+    /// Mutation: `bindings_under` without `summary_excludes` → RED (the rebuild summarizes
+    /// history); `skips` by handler tag, the old rule → RED (the untagged history write moves it).
     #[tokio::test]
-    async fn feedback_loop_handler_writes_do_not_move_the_root() {
+    async fn the_incremental_root_equals_a_full_build_after_every_kind_of_write() {
         let (cs, li, engine) = setup();
-        let cfg = make_tracking_config_entity("/", true);
         put_at(
             cs.as_ref(),
             li.as_ref(),
             &format!("/{}/system/tree/tracking-config/universal", peer_id()),
-            cfg,
+            make_tracking_config_entity("/", true),
         );
         engine.bootstrap_async().await.unwrap();
-        let before = engine.tracked_root_async("/").await.unwrap().unwrap();
-
-        for pattern in [PUBLISHED_ROOT_HANDLER_PATTERN, "system/history"] {
-            let hash = cs.put(make_entity("t", pattern)).unwrap();
-            let abs = format!("/{}/system/peer/published-root", peer_id());
-            li.set(&abs, hash);
-            let mut event = synthetic_event(&abs, Some(hash), None);
-            event.context = Some(ExecutionContext {
-                handler_pattern: Some(pattern.to_string()),
+        let published = cs
+            .put(make_entity(entity_types::TYPE_PUBLISHED_ROOT, "manifest"))
+            .unwrap();
+        let other = cs.put(make_entity("t", "content")).unwrap();
+        let sig = |target: Hash| {
+            entity_types::SignatureData {
+                target,
+                signer: Hash::compute("t", b"signer"),
+                signature: vec![7; 64],
+            }
+            .to_entity()
+            .unwrap()
+        };
+        let pid = peer_id();
+        let writes: Vec<(String, Entity, Option<&str>, bool)> = vec![
+            (format!("/{pid}/data/a"), make_entity("t", "a"), None, true),
+            (
+                format!("/{pid}/system/history/config/x"),
+                make_entity("t", "history"),
+                None,
+                false,
+            ),
+            (
+                format!("/{pid}/system/peer/published-root"),
+                make_entity(entity_types::TYPE_PUBLISHED_ROOT, "tagged"),
+                Some(PUBLISHED_ROOT_HANDLER_PATTERN),
+                false,
+            ),
+            (
+                format!("/{pid}/system/peer/published-root"),
+                make_entity(entity_types::TYPE_PUBLISHED_ROOT, "untagged"),
+                None,
+                false,
+            ),
+            (
+                format!("/{pid}/system/signature/p"),
+                sig(published),
+                None,
+                false,
+            ),
+            (format!("/{pid}/system/signature/o"), sig(other), None, true),
+            (
+                format!("/{pid}/system/tree/tracking-config/data"),
+                make_tracking_config_entity("data/", true),
+                None,
+                true,
+            ),
+        ];
+        for (path, entity, tag, moves) in writes {
+            let before = engine.tracked_root_async("/").await.unwrap().unwrap();
+            let hash = cs.put(entity).unwrap();
+            li.set(&path, hash);
+            let mut event = synthetic_event(&path, Some(hash), None);
+            event.context = tag.map(|t| ExecutionContext {
+                handler_pattern: Some(t.to_string()),
                 ..Default::default()
             });
             let mut ctx = ExecutionContext::default();
-            let _ = engine.on_tree_change_async(&event, &mut ctx).await;
+            engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
+            let kept = engine.tracked_root_async("/").await.unwrap().unwrap();
+            assert_eq!(
+                kept != before,
+                moves,
+                "{path} ({tag:?}): moves the root = {moves}"
+            );
+            engine.rebuild_prefix_async("/").await.unwrap();
             assert_eq!(
                 engine.tracked_root_async("/").await.unwrap().unwrap(),
-                before,
-                "{pattern} write must not advance the tracked root"
+                kept,
+                "{path} ({tag:?}): a full build gives the root kept write by write"
             );
         }
-
-        // Control: the same write untagged DOES advance it, so the assertions
-        // above are about the tag and not about the path.
-        let hash = cs.put(make_entity("t", "untagged")).unwrap();
-        let abs = format!("/{}/system/peer/published-root", peer_id());
-        li.set(&abs, hash);
-        let mut ctx = ExecutionContext::default();
-        let _ = engine
-            .on_tree_change_async(&synthetic_event(&abs, Some(hash), None), &mut ctx)
-            .await;
-        assert_ne!(
-            engine.tracked_root_async("/").await.unwrap().unwrap(),
-            before
-        );
     }
 
     /// ⛔ **G-24a-2: a root someone else bound at the tracked path is repaired at

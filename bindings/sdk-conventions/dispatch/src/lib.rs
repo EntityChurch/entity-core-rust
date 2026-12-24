@@ -32,4 +32,6 @@ pub mod dispatch_handle;
 /// ⭐ Why a dispatch did not answer, typed (`CR-09g-5`): a caller branches on the variant, never the text.
 pub mod error;
 pub mod fence;
+/// ⭐ Why a typed operation did not answer what was asked: the host's `status`/`code`, typed (`CR-14h-2`).
+pub mod op_error;
 pub mod remote_read;

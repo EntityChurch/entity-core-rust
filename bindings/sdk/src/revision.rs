@@ -115,8 +115,8 @@ pub struct RevisionLog {
 /// side whose **version** hash is lower — the caller's own edit half the time,
 /// the other peer's the other half. Reading `local` as *mine* keeps the wrong
 /// version on *keep mine* in exactly those merges. The caller's side is
-/// recovered from `version_local`, which §2.2 records as the caller's head
-/// before normalization — [`RevisionConflict::caller_sides`].
+/// recovered from [`Self::version_local`], which this decoder makes the
+/// caller's head whatever order the entity records — [`RevisionConflict::caller_sides`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionConflict {
     pub path: String,
@@ -125,7 +125,10 @@ pub struct RevisionConflict {
     pub local: Option<Hash>,
     pub remote: Option<Hash>,
     pub strategy: String,
-    /// The caller's head when it merged — never normalized.
+    /// The caller's head when it merged — never normalized. `EXTENSION-REVISION` 3.18 §2.2 records
+    /// the merge's ORDERED versions and names the caller's with `caller_side`; [`Self::decode`]
+    /// reads that, and an entity with no `caller_side` (written before 3.18) recorded the
+    /// caller's head here already.
     pub version_local: Hash,
     /// The version merged in.
     pub version_remote: Hash,
@@ -155,6 +158,7 @@ impl RevisionConflict {
             .ok_or_else(|| SdkError::HandlerError("conflict not a map".into()))?;
         let (mut path, mut strategy) = (None, String::new());
         let (mut base, mut local, mut remote, mut vl, mut vr) = (None, None, None, None, None);
+        let mut caller_side = None;
         for (k, v) in map {
             match k.as_text() {
                 Some("path") => path = v.as_text().map(str::to_string),
@@ -164,10 +168,22 @@ impl RevisionConflict {
                 Some("remote") => remote = decode_hash_field(v),
                 Some("version_local") => vl = decode_hash_field(v),
                 Some("version_remote") => vr = decode_hash_field(v),
+                Some("caller_side") => caller_side = v.as_text().map(str::to_string),
                 _ => {}
             }
         }
         let missing = |f: &str| SdkError::HandlerError(format!("conflict missing `{f}`"));
+        // 3.18 §2.2: the versions are the merge's ordered sides; `remote` names the caller's
+        // head as the second.
+        let (vl, vr) = match caller_side.as_deref() {
+            Some("remote") => (vr, vl),
+            None | Some("local") => (vl, vr),
+            Some(other) => {
+                return Err(SdkError::HandlerError(format!(
+                    "conflict `caller_side` is neither `local` nor `remote`: {other}"
+                )))
+            }
+        };
         Ok(Self {
             path: path.ok_or_else(|| missing("path"))?,
             base,
@@ -2567,6 +2583,58 @@ mod tests {
     #![allow(deprecated)]
     use super::*;
     use crate::sdk::PeerContextBuilder;
+
+    /// `EXTENSION-REVISION` 3.18 §2.2: an entity recording the merge's ORDERED versions names the
+    /// caller's with `caller_side`, and the decode still gives `version_local` as the caller's head.
+    /// An unknown `caller_side` is refused, never read as either side.
+    ///
+    /// Mutation: the decode's `Some("remote")` arm reading `(vl, vr)` → RED.
+    #[test]
+    fn a_conflict_naming_its_callers_side_decodes_the_callers_head_as_version_local() {
+        let h = |b: u8| {
+            let mut bytes = [0u8; 33];
+            bytes[1] = b;
+            Hash::from_bytes(&bytes).unwrap()
+        };
+        let encode = |caller_side: &str| {
+            let field = |k: &str, v: Hash| {
+                (
+                    entity_ecf::text(k),
+                    ciborium::Value::Bytes(v.to_bytes().to_vec()),
+                )
+            };
+            let fields = vec![
+                (
+                    entity_ecf::text("caller_side"),
+                    entity_ecf::text(caller_side),
+                ),
+                field("local", h(2)),
+                (entity_ecf::text("path"), entity_ecf::text("notes.txt")),
+                field("remote", h(1)),
+                (entity_ecf::text("strategy"), entity_ecf::text("three-way")),
+                field("version_local", h(10)),
+                field("version_remote", h(20)),
+            ];
+            Entity::new(
+                "system/revision/conflict",
+                entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+            )
+            .unwrap()
+        };
+        // The caller merged from the higher head (20): ordered second, so `remote` is its side.
+        let c = RevisionConflict::decode(&encode("remote")).unwrap();
+        assert_eq!((c.version_local, c.version_remote), (h(20), h(10)));
+        assert_eq!(
+            c.caller_sides("deterministic"),
+            ConflictSides {
+                mine: Some(h(1)),
+                theirs: Some(h(2))
+            }
+        );
+        let c = RevisionConflict::decode(&encode("local")).unwrap();
+        assert_eq!((c.version_local, c.version_remote), (h(10), h(20)));
+        assert!(RevisionConflict::decode(&encode("mine")).is_err());
+    }
 
     /// ⛔ **`local` is the merge's side, not the caller's** — the decode names
     /// the caller's side from `version_local`, under both merge orders.

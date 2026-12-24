@@ -5086,12 +5086,15 @@ async fn dispatch_request_unsaved(
             None => false,
         }
     };
-    let matching_grant = match entity_capability::resolve_granter_peer_id(
+    // ⛔ **Every passing entry, in order** (core `-P` DRAFT 4 §5.2): admission is
+    // "some entry passes"; which entry's TERMS apply is the handler's to select
+    // (`entity_handler::authorizing_entry`), so it gets them all.
+    let passing_grants = match entity_capability::resolve_granter_peer_id(
         &verified.capability.granter,
         local_pid.as_str(),
         |h| envelope.included.get(h),
     ) {
-        Some(granter_peer_id) => entity_capability::check_permission_with_grant(
+        Some(granter_peer_id) => entity_capability::check_permission_passing(
             &verified.operation,
             &resolved.pattern,
             // §5.2: `target_peer = extract_peer(execute.data.uri, local)` — NOT
@@ -5143,9 +5146,9 @@ async fn dispatch_request_unsaved(
             // **every** seat.
             entity_capability::ConstraintDeclaration::new(&declared_keys, &constraint_shape),
         ),
-        None => None,
+        None => Vec::new(),
     };
-    if matching_grant.is_none() {
+    if passing_grants.is_empty() {
         tracing::warn!(
             request_id = %verified.request_id,
             handler = %resolved_handler_name(&resolved),
@@ -5559,8 +5562,8 @@ async fn dispatch_request_unsaved(
     if let Some(rt) = resource_target {
         builder = builder.resource_target(rt);
     }
-    if let Some(mg) = matching_grant {
-        builder = builder.matching_grant(mg);
+    if !passing_grants.is_empty() {
+        builder = builder.passing_grants(passing_grants);
     }
     if let Some(hgh) = handler_grant_hash {
         builder = builder.handler_grant_hash(hgh);

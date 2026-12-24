@@ -13,6 +13,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::sync::Arc;
 
 use ciborium::Value;
@@ -26,7 +28,9 @@ use entity_local_files::{
 };
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
-const PEER: &str = "1111111111111111111111111111111111111111111111";
+/// A canonical peer id (`Keypair::from_seed([0x11; 32])`): §7.1 judges a path by its peer segment,
+/// and a string that is not a peer id names no peer\'s path.
+const PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
 
 fn ctx(operation: &str, path: &str, params: Entity) -> HandlerContext {
     let execute = Entity::new(
@@ -34,14 +38,15 @@ fn ctx(operation: &str, path: &str, params: Entity) -> HandlerContext {
         entity_ecf::to_ecf(&Value::Map(vec![])),
     )
     .unwrap();
-    HandlerContext::builder(execute, params)
+    let ctx = HandlerContext::builder(execute, params)
         .operation(operation)
-        .pattern(format!("/{PEER}/local/files"))
+        .pattern(format!("/{PEER}/host/filesystem"))
         .resource_target(ResourceTarget {
             targets: vec![path.to_string()],
             exclude: vec![],
         })
-        .build()
+        .build();
+    common::literal_as(ctx, PEER)
 }
 
 fn code(res: &HandlerResult) -> Option<String> {
@@ -51,7 +56,7 @@ fn code(res: &HandlerResult) -> Option<String> {
 
 async fn write(h: &LocalFilesHandler, path: &str, bytes: &[u8]) -> (Hash, Vec<Hash>) {
     let params = Entity::new(
-        "local/files/write-request",
+        "host/filesystem/write-request",
         entity_ecf::to_ecf(&Value::Map(vec![(
             entity_ecf::text("bytes"),
             Value::Bytes(bytes.to_vec()),
@@ -94,14 +99,16 @@ async fn get_request_is_scoped_to_the_record_at_the_requests_path() {
     h.add_root_async(
         "shared",
         RootConfigData {
-            prefix: "local/files/shared/".into(),
             filesystem_root: tmp.path().to_string_lossy().to_string(),
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    let (a, b) = ("local/files/shared/a.txt", "local/files/shared/b.txt");
+    let (a, b) = (
+        "host/filesystem/shared/a.txt",
+        "host/filesystem/shared/b.txt",
+    );
     let (_, _) = write(&h, a, b"the bytes at A").await;
     let (blob_b, chunks_b) = write(&h, b, b"B's bytes, which a caller at A is not served").await;
 

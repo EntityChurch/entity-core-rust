@@ -10,12 +10,11 @@
 //! What a version holds is whatever is bound under the prefix when it is committed. Binding the
 //! files is the caller's: a file-bundle entry per file (§2.2).
 
-use entity_crypto::IdentityKeypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 
-use crate::commit::mint_commit;
+use crate::commit::{mint_commit, Signer};
 use crate::log;
 use crate::records::{
     catalog_key, log_head_key, log_page_key, repo_key, Catalog, CatalogEntry, Commit, LogHead,
@@ -41,6 +40,11 @@ pub enum RepoActError {
     Refused { op: &'static str, status: u32 },
     /// The dispatch did not complete.
     Dispatch(String),
+    /// What was to be bound or read is not a well-formed file bundle (FILE-BUNDLE §2.1, §2.2), or
+    /// is not held here.
+    Bundle(String),
+    /// The directory could not be lifted into a bundle (FILE-BUNDLE §3).
+    Lift(String),
 }
 
 impl std::fmt::Display for RepoActError {
@@ -54,6 +58,8 @@ impl std::fmt::Display for RepoActError {
             }
             RepoActError::Refused { op, status } => write!(f, "the peer refused {op} ({status})"),
             RepoActError::Dispatch(e) => write!(f, "{e}"),
+            RepoActError::Bundle(e) => write!(f, "{e}"),
+            RepoActError::Lift(e) => write!(f, "{e}"),
         }
     }
 }
@@ -85,7 +91,7 @@ pub struct Committed {
 /// author (§3.3.3), and a retry commits again.
 pub async fn create(
     dispatch: &DispatchHandle,
-    signer: &IdentityKeypair,
+    signer: &(impl Signer + ?Sized),
     repo: &Repo,
     message: Option<&str>,
     now_ms: u64,
@@ -98,7 +104,7 @@ pub async fn create(
     {
         return Err(RepoActError::Exists(repo.id.as_str().to_string()));
     }
-    let prefix = abs(&me, repo.prefix.trim_start_matches('/'));
+    let prefix = versioned_prefix(&me, repo);
 
     let version = revision_commit(dispatch, &prefix).await?;
     let branch = repo.default_branch.as_str();
@@ -168,7 +174,7 @@ pub async fn create(
 /// with a commit record when there is a message, and put it at the front of the log.
 pub async fn commit(
     dispatch: &DispatchHandle,
-    signer: &IdentityKeypair,
+    signer: &(impl Signer + ?Sized),
     repo: &Repo,
     message: Option<&str>,
     now_ms: u64,
@@ -180,7 +186,7 @@ pub async fn commit(
     {
         return Err(RepoActError::NotFound(repo.id.as_str().to_string()));
     }
-    let version = revision_commit(dispatch, &abs(&me, repo.prefix.trim_start_matches('/'))).await?;
+    let version = revision_commit(dispatch, &versioned_prefix(&me, repo)).await?;
     let commit = annotate(dispatch, signer, &me, version, message, now_ms).await?;
     append_log(dispatch, &me, repo, version, now_ms).await?;
     Ok(Committed { version, commit })
@@ -202,7 +208,7 @@ pub async fn read_repo(
 /// none is valid, with an unknown author and no message, so no record is minted to fill the gap.
 async fn annotate(
     dispatch: &DispatchHandle,
-    signer: &IdentityKeypair,
+    signer: &(impl Signer + ?Sized),
     me: &str,
     version: Hash,
     message: Option<&str>,
@@ -290,8 +296,11 @@ async fn execute(
     Ok(result.result)
 }
 
-fn this_peer(dispatch: &DispatchHandle, signer: &IdentityKeypair) -> Result<String, RepoActError> {
-    let (me, signs) = (dispatch.local_peer_id(), signer.peer_id().to_string());
+fn this_peer(
+    dispatch: &DispatchHandle,
+    signer: &(impl Signer + ?Sized),
+) -> Result<String, RepoActError> {
+    let (me, signs) = (dispatch.local_peer_id(), signer.peer_id());
     if me != signs {
         return Err(RepoActError::SignerIsNotThisPeer {
             signer: signs,
@@ -313,6 +322,12 @@ async fn put(dispatch: &DispatchHandle, path: String, entity: Entity) -> Result<
         .put(path, entity)
         .await
         .map_err(|e| RepoActError::Dispatch(e.to_string()))
+}
+
+/// **The prefix `repo` versions on `peer`, as REVISION names it**: `/{peer}/{prefix}`, the declared
+/// prefix kept as written (§3.1.1), so its hash names the same refs at every reader.
+pub fn versioned_prefix(peer: &str, repo: &Repo) -> String {
+    abs(peer, repo.prefix.trim_start_matches('/'))
 }
 
 fn abs(me: &str, key: &str) -> String {

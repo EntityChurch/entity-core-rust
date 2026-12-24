@@ -13,6 +13,8 @@ publish = false
 [dependencies]
 entity-sdk = { path = "../../../bindings/sdk", default-features = false }
 entity-sdk-append-log = { path = "../append-log" }
+# `client`: a caller's operations over dispatch, on every arm that has a handle (a native peer, a page).
+entity-sdk-dispatch = { path = "../dispatch" }
 entity-capability = { path = "../../../core/capability" }
 entity-crypto = { path = "../../../core/crypto" }
 entity-ecf = { path = "../../../core/ecf" }
@@ -24,7 +26,8 @@ ciborium = "0.2"
 tracing = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1", features = ["sync", "time", "process", "io-util", "rt", "macros", "net"] }
+# 1.54: `AsyncFd::register` (pty.rs); `AsyncFd::new` is deprecated from it (tokio-rs/tokio#8587).
+tokio = { version = "1.54", features = ["sync", "time", "process", "io-util", "rt", "macros", "net"] }
 libc = "0.2"
 
 [dev-dependencies]

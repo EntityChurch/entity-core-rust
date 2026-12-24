@@ -26,6 +26,8 @@
 // a stored or pulled one must still reach the disk.
 #![allow(deprecated)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,7 +148,6 @@ impl Rig {
             .add_root_async(
                 "shared",
                 RootConfigData {
-                    prefix: "local/files/shared/".into(),
                     filesystem_root: tmp.path().to_string_lossy().to_string(),
                     ..Default::default()
                 },
@@ -174,7 +175,7 @@ impl Rig {
     }
 
     fn tree_path(&self, file: &str) -> String {
-        format!("/{}/local/files/shared/{file}", self.peer)
+        format!("/{}/host/filesystem/shared/{file}", self.peer)
     }
 
     /// Held, and bound nowhere: what any other road leaves in the store.
@@ -227,7 +228,10 @@ impl Rig {
                 GrantEntry {
                     readable: true,
                     handlers: PathScope::new(vec!["system/tree".into()]),
-                    resources: PathScope::new(vec![format!("/{}/local/files/shared/*", self.peer)]),
+                    resources: PathScope::new(vec![format!(
+                        "/{}/host/filesystem/shared/*",
+                        self.peer
+                    )]),
                     operations: IdScope::new(vec!["put".into()]),
                     peers: None,
                     constraints: None,
@@ -755,18 +759,19 @@ async fn cs_6_a_warm_stat_cache_under_another_chunking_does_not_settle_differs()
     let rig = Rig::new().await;
     let raw = payload(0xC5_6001);
     let params = Entity::new(
-        "local/files/write-request",
+        "host/filesystem/write-request",
         entity_ecf::to_ecf(&cbor_map! { "bytes" => Value::Bytes(raw.clone()) }),
     )
     .unwrap();
     let ctx = HandlerContext::builder(params.clone(), params)
-        .pattern(format!("/{}/local/files", rig.peer))
+        .pattern(format!("/{}/host/filesystem", rig.peer))
         .operation("write")
         .resource_target(ResourceTarget {
-            targets: vec!["local/files/shared/cs6w.bin".to_string()],
+            targets: vec!["host/filesystem/shared/cs6w.bin".to_string()],
             exclude: vec![],
         })
         .build();
+    let ctx = common::literal(ctx, &rig.files, &rig.peer);
     assert_eq!(
         rig.files.handle(&ctx).await.unwrap().status,
         200,
@@ -1002,6 +1007,7 @@ async fn a_flag_only_change_reaches_the_disk() {
 /// **Mutation:** delete the `is_reserved` return in `process_event` — the
 /// entry lands at `.folder/x` and this goes red.
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn an_entry_in_a_folders_reservation_never_reaches_the_disk() {
     use entity_local_files::BundleEntry;
     let rig = Rig::new().await;
@@ -1010,7 +1016,6 @@ async fn an_entry_in_a_folders_reservation_never_reaches_the_disk() {
         .add_root_async(
             "folder",
             RootConfigData {
-                prefix: "files/fid/".into(),
                 filesystem_root: folder.path().to_string_lossy().to_string(),
                 ..Default::default()
             },
@@ -1049,14 +1054,18 @@ async fn an_entry_in_a_folders_reservation_never_reaches_the_disk() {
 
 /// A grant that covers every prefix but `notes/` (LF-2's question, answered
 /// without a peer).
+/// Covers every root but `o` (its prefix `host/filesystem/o/`).
 struct AllButNotes;
 
 #[async_trait::async_trait]
 impl entity_local_files::RootCover for AllButNotes {
     async fn covers(&self, entries: Vec<entity_capability::GrantEntry>) -> Result<bool, String> {
-        Ok(entries
-            .iter()
-            .all(|e| e.resources.include.iter().all(|r| !r.starts_with("notes/"))))
+        Ok(entries.iter().all(|e| {
+            e.resources
+                .include
+                .iter()
+                .all(|r| !r.starts_with("host/filesystem/o/"))
+        }))
     }
 }
 
@@ -1078,21 +1087,20 @@ async fn a_put_under_a_root_the_grant_does_not_cover_reaches_no_disk() {
         .add_root_async(
             "o",
             RootConfigData {
-                prefix: "notes/o/".into(),
                 filesystem_root: outside.path().to_string_lossy().to_string(),
                 ..Default::default()
             },
         )
         .await
         .expect_err("not mounted");
-    assert!(refused.contains("\"notes/o/\""), "{refused}");
+    assert!(refused.contains("\"host/filesystem/o/\""), "{refused}");
     let mut caller = rig.caller(&[]);
-    caller.grants[0].resources = PathScope::new(vec![format!("/{}/notes/o/*", rig.peer)]);
+    caller.grants[0].resources = PathScope::new(vec![format!("/{}/host/filesystem/o/*", rig.peer)]);
     let raw = payload(0x5EED_0F20);
     let (blob, all) = blob_of(&raw).await;
     rig.put_at(
         &caller,
-        &format!("/{}/notes/o/x", rig.peer),
+        &format!("/{}/host/filesystem/o/x", rig.peer),
         entry(BundleEntry::File {
             content: blob,
             executable: false,
@@ -1104,5 +1112,51 @@ async fn a_put_under_a_root_the_grant_does_not_cover_reaches_no_disk() {
     assert!(
         !outside.path().join("x").exists(),
         "a put under an unmounted root reached its disk"
+    );
+}
+
+/// ⛔ `HFS-10` (§5.3, §5.6): **a file bound under a root before its bytes arrive is written to the
+/// disk when they arrive, with no tree write in between.** Bound with nothing supplied and nothing
+/// held: no file, no placeholder, and the write is pending. The bytes then arrive the honest way
+/// (`system/content:ingest`, a write under no root, so no reverse write fires for it); the
+/// fetcher's signal, `bytes_held`, runs the pending write.
+///
+/// Falsified: the `Waiting` arm not recording the write as pending → RED (the signal finds
+/// nothing to run); `bytes_held` doing nothing → RED.
+#[tokio::test]
+async fn hfs_10_a_write_waiting_for_its_bytes_runs_when_they_arrive() {
+    let rig = Rig::new().await;
+    let raw = payload(0x5EED_0A10);
+    let (blob, all) = blob_of(&raw).await;
+    rig.put(&rig.caller(&[]), "late.bin", blob, raw.len(), &[])
+        .await;
+    rig.barrier().await;
+    assert_eq!(
+        rig.on_disk("late.bin"),
+        None,
+        "nothing written, no placeholder"
+    );
+    let bound = rig
+        .pipeline
+        .lookup(&rig.tree_path("late.bin"))
+        .await
+        .unwrap();
+
+    rig.ingest(&all).await;
+    rig.barrier().await;
+    assert_eq!(
+        rig.on_disk("late.bin"),
+        None,
+        "fixture: an arrival is not a tree change under the root"
+    );
+    rig.files.bytes_held(&rig.tree_path("late.bin")).await;
+    rig.lands("late.bin", &raw).await;
+    assert_eq!(
+        rig.pipeline
+            .lookup(&rig.tree_path("late.bin"))
+            .await
+            .unwrap(),
+        bound,
+        "no tree write in between"
     );
 }

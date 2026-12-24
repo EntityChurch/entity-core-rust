@@ -1,6 +1,6 @@
-//! DOMAIN-LOCAL-FILES v1.2 — `local/files` handler over EXTENSION-CONTENT v3.5.
+//! EXTENSION-HOST-FILESYSTEM 0.4 — the `host/filesystem` handler over EXTENSION-CONTENT.
 //!
-//! Spec: `entity-system-architecture` `specs/domains/DOMAIN-LOCAL-FILES.md`.
+//! Spec: `entity-system-architecture` `specs/extra-extensions/EXTENSION-HOST-FILESYSTEM.md`.
 //!
 //! Maps a host filesystem subtree into the entity tree. File bytes are
 //! chunked via FastCDC + persisted through the CONTENT v3.5 substrate
@@ -35,6 +35,8 @@ pub mod atomic;
 pub(crate) mod bound;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod diskstate;
 pub mod domain_types;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod entry;
@@ -44,6 +46,8 @@ pub(crate) mod get_request;
 pub mod handler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod modes;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod names;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod operations;
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,7 +67,9 @@ pub use domain_types::all_domain_types;
 pub use stat_cache::StatCache;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use config::{file_skipped, matches_exclude, matches_include, resolve_fs_path, RootMapping};
+pub use config::{
+    file_skipped, matches_exclude, matches_include, resolve_fs_path, PathRefusal, RootMapping,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use handler::{root_cover_entries, LocalFilesHandler, RootCover};
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,11 +81,13 @@ pub use reverse::start_reverse_write;
 pub use types::{
     declared_prefix, decode_hash_record, entry_floor_key, floor_hex, folder_of, is_folder_reserved,
     lowest_declaration, value_to_u64, BundleEntry, DeclarationData, DeletedData, DirectoryData,
-    DirectoryEntryData, FileData, GetRequestData, RootConfigData, WatchRequestData,
-    WatcherConfigData, WriteRequestData, DECLARED_DIR, FOLDER_RESERVED, HANDLER_PATTERN,
-    TYPE_APP_FILE, TYPE_BUNDLE_DIRECTORY, TYPE_BUNDLE_FILE, TYPE_BUNDLE_LINK, TYPE_DELETED,
-    TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_FILE_DECLARATION, TYPE_GET_REQUEST,
-    TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST, TYPE_WRITE_REQUEST,
+    DirectoryEntryData, FileData, GetRequestData, ListRequestData, MalformedEntry, RootConfigData,
+    WatchRequestData, WatcherConfigData, WriteRequestData, DECLARED_DIR,
+    DEFAULT_MAX_UNBIND_FRACTION, FOLDER_RESERVED, HANDLER_PATTERN, LIST_DEFAULT_LIMIT,
+    LIST_MAX_LIMIT, TYPE_APP_FILE, TYPE_BUNDLE_DIRECTORY, TYPE_BUNDLE_FILE, TYPE_BUNDLE_LINK,
+    TYPE_DELETED, TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_FILE_DECLARATION,
+    TYPE_GET_REQUEST, TYPE_LIST_REQUEST, TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST,
+    TYPE_WRITE_REQUEST,
 };
 #[allow(deprecated)]
 pub use types::{file_record_content, AppFileData};

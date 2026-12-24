@@ -42,6 +42,16 @@ tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 notify = "6"
 mime_guess = "2"
 glob = "0.3"
+# §8.5a: a name is bound NFC.
+unicode-normalization.workspace = true
+# §6.4: a hold's set key, and its identifier.
+sha2.workspace = true
+rand.workspace = true
+
+# §2.5's root identity (`statvfs`), and HFS-12's row, which drops to an unprivileged uid to meet a
+# real EACCES (root reads any mode).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 entity-store = { workspace = true, features = ["testing"] }

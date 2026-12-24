@@ -88,15 +88,24 @@ pub(crate) fn see(
     fs_path: &Path,
     cs: &Arc<dyn ContentStore>,
     modes: &ModeProbe,
-) -> Result<Option<Seen>, String> {
+) -> Result<Option<Seen>, SeeError> {
     let metadata = match std::fs::symlink_metadata(fs_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat: {e}")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(SeeError::io("stat", e)),
     };
     let kind = metadata.file_type();
     if kind.is_symlink() {
-        return link_target(fs_path).map(|t| Some(Seen::Link(t)));
+        return link_target(fs_path)
+            .map(|t| Some(Seen::Link(t)))
+            .map_err(SeeError::Other);
     }
     if kind.is_dir() {
         return Ok(Some(if dir_is_empty(root, fs_path) {
@@ -106,7 +115,9 @@ pub(crate) fn see(
         }));
     }
     if !kind.is_file() {
-        return Err("a device, FIFO or socket: refused, never bound (§3.2)".into());
+        return Err(SeeError::Other(
+            "a device, FIFO or socket: refused, never bound (§3.2)".into(),
+        ));
     }
     see_file(fs_path, metadata, cs, modes).map(|f| Some(Seen::File(Box::new(f))))
 }
@@ -118,15 +129,15 @@ pub(crate) fn see_file(
     metadata: Metadata,
     cs: &Arc<dyn ContentStore>,
     modes: &ModeProbe,
-) -> Result<SeenFile, String> {
+) -> Result<SeenFile, SeeError> {
     let size = metadata.len();
     let content = if size >= STREAMING_THRESHOLD {
-        let file = std::fs::File::open(fs_path).map_err(|e| format!("open: {e}"))?;
+        let file = std::fs::File::open(fs_path).map_err(|e| SeeError::io("open", e))?;
         create_blob_stream(cs, std::io::BufReader::with_capacity(1 << 20, file))
-            .map_err(|e| format!("build blob (stream): {e}"))?
+            .map_err(|e| SeeError::Other(format!("build blob (stream): {e}")))?
     } else {
-        let raw = std::fs::read(fs_path).map_err(|e| format!("read: {e}"))?;
-        create_blob(cs, &raw).map_err(|e| format!("build blob: {e}"))?
+        let raw = std::fs::read(fs_path).map_err(|e| SeeError::io("read", e))?;
+        create_blob(cs, &raw).map_err(|e| SeeError::Other(format!("build blob: {e}")))?
     };
     let floor_content = floor_blob(fs_path, content)?;
     Ok(SeenFile {
@@ -142,19 +153,56 @@ pub(crate) fn see_file(
 /// The canonical blob of the file's bytes at the floor format. On a floor home
 /// that is `content`; on another, the bytes are chunked again and hashed at the
 /// floor, storing nothing (`APP-CONVENTION-FILE-BUNDLE` §2.2).
-fn floor_blob(fs_path: &Path, content: Hash) -> Result<Hash, String> {
+fn floor_blob(fs_path: &Path, content: Hash) -> Result<Hash, SeeError> {
     let floor = entity_hash::HASH_ALGORITHM_SHA256;
     if content.format_code() == floor {
         return Ok(content);
     }
-    let raw = std::fs::read(fs_path).map_err(|e| format!("read: {e}"))?;
+    let raw = std::fs::read(fs_path).map_err(|e| SeeError::io("read", e))?;
     entity_content::blob_hash_in_format(
         &raw,
         entity_types::CONTENT_CHUNKING_FASTCDC,
         entity_content::CANONICAL_CHUNK_SIZE as u64,
         floor,
     )
-    .map_err(|e| format!("floor blob: {e}"))
+    .map_err(|e| SeeError::Other(format!("floor blob: {e}")))
+}
+
+/// Why a file could not be seen. ⛔ **The OS's error keeps its kind** (§4.0): a refusal is
+/// `403 filesystem_refused` and absence `404`, which a string cannot tell apart.
+#[derive(Debug)]
+pub(crate) enum SeeError {
+    /// The operating system's answer to `what`.
+    Io(&'static str, std::io::Error),
+    /// Anything else (the content store, the chunker).
+    Other(String),
+}
+
+impl SeeError {
+    pub(crate) fn io(what: &'static str, e: std::io::Error) -> Self {
+        SeeError::Io(what, e)
+    }
+
+    /// §4.0's answer, with `absent` the operation's own not-found code.
+    pub(crate) fn refusal(&self, absent: &'static str) -> crate::operations::FsRefusal {
+        match self {
+            SeeError::Io(what, e) => crate::operations::FsRefusal::of(e, absent, what),
+            SeeError::Other(m) => crate::operations::FsRefusal::new(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                "io_error",
+                m.clone(),
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for SeeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SeeError::Io(what, e) => write!(f, "{what}: {e}"),
+            SeeError::Other(m) => f.write_str(m),
+        }
+    }
 }
 
 /// §3.1: `executable` iff the owner-execute bit is set — read only where the
@@ -307,7 +355,7 @@ pub(crate) fn file_entry(seen: &SeenFile, bound: Option<&BoundFile>, path: &str)
         _ => {
             tracing::debug!(
                 path,
-                "local-files: flag unknown (a file system that keeps no modes, nothing bound)"
+                "host-filesystem: flag unknown (a file system that keeps no modes, nothing bound)"
             );
             false
         }
@@ -405,7 +453,7 @@ async fn declare_beside(
     let Some(entry_hex) = floor_key else {
         tracing::warn!(
             path = bare_path,
-            "local-files: no floor key for the entry; no declaration"
+            "host-filesystem: no floor key for the entry; no declaration"
         );
         return;
     };
@@ -414,7 +462,7 @@ async fn declare_beside(
         Ok(page) if !page.entries.is_empty() => return,
         Ok(_) => {}
         Err(e) => {
-            tracing::warn!(path = bare_path, error = %e, "local-files: the declarations could not be read; none written");
+            tracing::warn!(path = bare_path, error = %e, "host-filesystem: the declarations could not be read; none written");
             return;
         }
     }
@@ -432,7 +480,7 @@ async fn declare_beside(
             .map_err(|_| "the binding was refused".to_string())
     };
     if let Err(e) = written.await {
-        tracing::warn!(path = bare_path, error = %e, "local-files: the declaration was not written");
+        tracing::warn!(path = bare_path, error = %e, "host-filesystem: the declaration was not written");
     }
 }
 

@@ -480,6 +480,61 @@ async fn a_finished_apply_s_record_replayed_binds_nothing() {
     );
 }
 
+/// `REV-APPLY-FOREIGN-HEAD` (`EXTENSION-REVISION` 3.18 §11.2a): an apply
+/// stopped half way, then head moved by another act — the record is
+/// removed, nothing more is bound, head is unchanged, and the next operation
+/// succeeds.
+///
+/// Mutation: `complete_pending`'s `head != rec.from` withdraw removed → RED
+/// (the rest binds, then the completion's head CAS loses).
+#[tokio::test]
+async fn an_apply_stopped_half_way_under_a_head_another_act_moved_binds_nothing_more() {
+    let disk = Disk::new();
+    let c = disk.boot().await;
+    c.auto_version_on().await;
+    let (from, target) = c.stage().await;
+    c.merge_stopped_half_way(target).await;
+    let landed = c.landed();
+    assert!(landed > 0 && landed < N, "control: stopped half way");
+
+    // Another act: head moves to a held version that is neither `from` nor
+    // the version applied (a descendant of it, over the same root).
+    let entry = c
+        .peer
+        .shared()
+        .content_store
+        .load(&target)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = field(
+        &ciborium::from_reader(entry.data.as_slice()).unwrap(),
+        "root",
+    )
+    .unwrap();
+    let other = c.raw_bind(
+        &c.head_path(),
+        &map(
+            "system/revision/entry",
+            vec![
+                ("root", root),
+                (
+                    "parents",
+                    entity_ecf::Value::Array(vec![entity_ecf::Value::Bytes(target.to_bytes())]),
+                ),
+            ],
+        ),
+    );
+    assert_ne!(Some(other), from);
+    assert_ne!(other, target);
+
+    c.status().await;
+    assert_eq!(c.landed(), landed, "nothing more is bound");
+    assert_eq!(c.get(&c.head_path()), Some(other), "head unchanged");
+    assert_eq!(c.get(&c.applying_path()), None, "the record is removed");
+    c.commit().await; // the next operation succeeds (`op` asserts `200`)
+}
+
 /// ⛔ **An ended record is DISARMED, so its replay completes nothing even
 /// where the head check would let it** (binding-admission §20.1's replay;
 /// G-10g-3 step 6): the record's apply finished, head is moved back to

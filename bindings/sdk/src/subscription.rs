@@ -774,11 +774,18 @@ impl PeerContext {
 
         // Mint a bare delivery pattern unique to this subscription. The
         // SDK-internal namespace is `system/sdk/{purpose}/{identifier}`
-        // per §11.5.7 — applications must not use this prefix.
-        let sub_nonce = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        // per §11.5.7 — applications must not use this prefix. ⛔ The clock
+        // alone does not make it unique: on wasm32 `web_time` reads
+        // `Date.now()` (milliseconds), so two subscriptions made in one
+        // millisecond named one handler, and the first one's teardown removed
+        // the second's (browser-rust CR-13l-3). The counter separates them;
+        // the clock keeps names apart across restarts.
+        let sub_nonce = sub_nonce(
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
         let bare_pattern = format!("{SDK_SUBS}{}", sub_nonce);
 
         // Register through the SDK primitive — writes interface + handler
@@ -1777,6 +1784,16 @@ fn parse_subscription_id(result: &Entity) -> Option<String> {
 /// registered under (§11.5.7): `system/sdk/subs/{nonce}`.
 const SDK_SUBS: &str = "system/sdk/subs/";
 
+/// The per-process half of a delivery handler's name (`subscribe_internal`).
+static NEXT_SUB_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A delivery handler's name under [`SDK_SUBS`]: the clock at `now_nanos`, and a counter so two
+/// subscriptions made on one clock reading never share a handler.
+fn sub_nonce(now_nanos: u128) -> String {
+    let n = NEXT_SUB_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{now_nanos}-{n}")
+}
+
 /// ⛔ **A durable store outlives the session that wrote its SDK subscriptions**
 /// (`B-153`, measured 2026-11-16 on the browser's Worker arm, OPFS: +27
 /// subscriptions, +27 signatures, +136 paths and ~20 KB of journal per reload,
@@ -1915,6 +1932,14 @@ mod tests {
     use super::*;
     use crate::sdk::PeerContextBuilder;
     use std::sync::Mutex;
+
+    /// browser-rust CR-13l-3: `web_time` on wasm32 reads milliseconds, so two subscriptions in one
+    /// millisecond read the same clock. They must still name two handlers.
+    #[test]
+    fn two_subscriptions_on_one_clock_reading_name_two_handlers() {
+        let now = 1_765_000_000_000_000_000u128;
+        assert_ne!(sub_nonce(now), sub_nonce(now));
+    }
 
     fn make_peer_context() -> PeerContext {
         PeerContextBuilder::new()

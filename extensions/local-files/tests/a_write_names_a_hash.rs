@@ -109,7 +109,6 @@ impl Rig {
             .add_root_async(
                 "shared",
                 RootConfigData {
-                    prefix: "local/files/shared/".into(),
                     filesystem_root: tmp.path().to_string_lossy().to_string(),
                     ..Default::default()
                 },
@@ -179,8 +178,11 @@ impl Rig {
             grants: vec![
                 GrantEntry {
                     readable: true,
-                    handlers: PathScope::new(vec!["local/files".into()]),
-                    resources: PathScope::new(vec![format!("/{}/local/files/shared/*", self.peer)]),
+                    handlers: PathScope::new(vec!["host/filesystem".into()]),
+                    resources: PathScope::new(vec![format!(
+                        "/{}/host/filesystem/shared/*",
+                        self.peer
+                    )]),
                     operations: IdScope::new(vec!["write".into()]),
                     peers: None,
                     constraints: None,
@@ -220,7 +222,7 @@ impl Rig {
         supplied: &[Entity],
     ) -> HandlerResult {
         let params = Entity::new(
-            "local/files/write-request",
+            "host/filesystem/write-request",
             entity_ecf::to_ecf(&cbor_map! { "content" => Value::Bytes(blob.to_bytes()) }),
         )
         .unwrap();
@@ -237,11 +239,11 @@ impl Rig {
             included.insert(e.content_hash, e.clone());
         }
         let ctx = HandlerContext::builder(params.clone(), params)
-            .pattern(format!("/{}/local/files", self.peer))
+            .pattern(format!("/{}/host/filesystem", self.peer))
             .operation("write")
             .request_id("write")
             .resource_target(ResourceTarget {
-                targets: vec![format!("local/files/shared/{file}")],
+                targets: vec![format!("host/filesystem/shared/{file}")],
                 exclude: vec![],
             })
             .principal_capability(caller.clone())

@@ -144,11 +144,12 @@ impl PublishRootEngine {
         published_root_head_path(&self.peer_id)
     }
 
-    /// The cascade context every publisher write carries. The
-    /// `handler_pattern` tag is what lets `RootTrackerEngine` skip these
-    /// writes: both of them land inside a `system/`-or-universal tracked
-    /// prefix, so untagged they would advance the trie root and re-fire the
-    /// publisher (see [`entity_tree::root_tracker::is_feedback_loop_handler`]).
+    /// The cascade context every publisher write carries, tagged with its
+    /// `handler_pattern`. Both writes land inside a `system/`-or-universal
+    /// tracked prefix; `RootTrackerEngine` leaves them out by PATH
+    /// ([`entity_tree::root_tracker::summary_excludes`]), on its incremental
+    /// road and its full build alike, so they never advance the trie root and
+    /// re-fire the publisher.
     ///
     /// A fresh context rather than the ambient cascade's: a republish is the
     /// publisher's own act, not a continuation of whatever write moved the

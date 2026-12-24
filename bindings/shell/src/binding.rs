@@ -71,7 +71,9 @@ pub type ComputeListResult = Result<Vec<(String, String, String)>, String>;
 pub type ComputeShowResult = Result<Option<Vec<(String, String)>>, String>;
 
 /// ⭐ **The data half of a binding** (`-09-h` step 4 C5): reads, writes, query, execute, compute and
-/// bootstrap. Implemented once, by `entity-shell-port`'s `ShellBinding`, over a host's port; a host
+/// bootstrap. ⛔ **Retiring (D2): it only shrinks** — a verb moves onto the typed op a window calls,
+/// over [`PeerSession::dispatch_handle`](crate::PeerSession::dispatch_handle), and its methods go
+/// (`process` first; gate `cmd/entity-peer/tests/the_stringly_shell_port_only_shrinks.rs`). Implemented once, by `entity-shell-port`'s `ShellBinding`, over a host's port; a host
 /// writes only [`PeerSession`] (gate `bindings/shell-port/tests/one_put_entity_implementation.rs`).
 ///
 /// The methods returning owned values (`Vec<String>`, `String`,

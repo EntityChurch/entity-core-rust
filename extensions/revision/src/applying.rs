@@ -386,8 +386,14 @@ impl RevisionHandler {
         };
         let lock = self.get_prefix_lock(&abs);
         let _guard = lock.lock().await;
-        let _held = self.transcribing.hold(&abs);
-        self.complete_pending(&own, &ph).await
+        // A head writer: the completion's read of head to its advance runs in
+        // the peer's head section (invariant (2), R18-2).
+        self.transcribing
+            .head_section(async {
+                let _held = self.transcribing.hold(&abs);
+                self.complete_pending(&own, &ph).await
+            })
+            .await
     }
 
     /// ⛔ **At boot, before the peer serves anything**: every pending apply,
@@ -427,8 +433,12 @@ impl RevisionHandler {
                 Some(abs) if prefix_hash(&abs) == ph => {
                     let lock = self.get_prefix_lock(&abs);
                     let _guard = lock.lock().await;
-                    let _held = self.transcribing.hold(&abs);
-                    self.complete_pending(own, ph).await?;
+                    self.transcribing
+                        .head_section(async {
+                            let _held = self.transcribing.hold(&abs);
+                            self.complete_pending(own, ph).await
+                        })
+                        .await?;
                 }
                 _ => {
                     self.withdraw(&entry.path, "not a record for this path")
@@ -462,7 +472,7 @@ impl RevisionHandler {
     }
 
     /// ⛔ **Complete the apply recorded at `ph`, or withdraw it.** The caller
-    /// holds the prefix's lock and its transcribing hold.
+    /// holds the prefix's lock, the head section and its transcribing hold.
     pub(crate) async fn complete_pending(
         &self,
         own: &OwnAuthority,

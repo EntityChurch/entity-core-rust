@@ -23,6 +23,8 @@
 // Rows plant and read fixtures through the index's synchronous primitives.
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +42,10 @@ use entity_store::{
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
-const PEER: &str = "1111111111111111111111111111111111111111111111";
-const PREFIX: &str = "local/files/home/";
+/// A canonical peer id (`Keypair::from_seed([0x11; 32])`): §7.1 judges a path by its peer segment,
+/// and a string that is not a peer id names no peer\'s path.
+const PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
+const PREFIX: &str = "host/filesystem/home/";
 const KEY: &str = ".entity/peers/p/keypair";
 const STORE: &str = ".entity/peers/p/store.db";
 const IDENTITY: &str = ".entity/identities/alice";
@@ -49,6 +53,7 @@ const SIBLING: &str = ".entity/share/notes.txt";
 
 struct Rig {
     h: Arc<LocalFilesHandler>,
+    cs: Arc<dyn ContentStore>,
     li: Arc<NotifyingLocationIndex>,
     events: broadcast::Sender<TreeChangeEvent>,
     tmp: TempDir,
@@ -80,12 +85,12 @@ impl Rig {
             }),
         ));
         let h = Arc::new(
-            LocalFilesHandler::new(PEER, cs, li.clone(), own(tmp.path())).with_pipeline(li.clone()),
+            LocalFilesHandler::new(PEER, cs.clone(), li.clone(), own(tmp.path()))
+                .with_pipeline(li.clone()),
         );
         h.add_root_async(
             "home",
             RootConfigData {
-                prefix: PREFIX.into(),
                 filesystem_root: tmp.path().to_string_lossy().into_owned(),
                 ..Default::default()
             },
@@ -94,6 +99,7 @@ impl Rig {
         .expect("a root containing the state is configured; its state is what is refused");
         Rig {
             h,
+            cs,
             li,
             events: tx,
             tmp,
@@ -122,12 +128,13 @@ impl Rig {
         .unwrap();
         let ctx = HandlerContext::builder(execute, params)
             .operation(operation)
-            .pattern(format!("/{PEER}/local/files"))
+            .pattern(format!("/{PEER}/host/filesystem"))
             .resource_target(ResourceTarget {
                 targets: vec![format!("{PREFIX}{rel}")],
                 exclude: vec![],
             })
             .build();
+        let ctx = common::literal(ctx, &self.h, PEER);
         self.h.handle(&ctx).await.unwrap()
     }
 
@@ -137,7 +144,7 @@ impl Rig {
 
     async fn write(&self, rel: &str, bytes: &[u8]) -> HandlerResult {
         let params = Entity::new(
-            "local/files/write-request",
+            "host/filesystem/write-request",
             entity_ecf::to_ecf(&Value::Map(vec![(
                 entity_ecf::text("bytes"),
                 Value::Bytes(bytes.to_vec()),
@@ -153,7 +160,11 @@ impl Rig {
 }
 
 fn empty() -> Entity {
-    Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap()
+    Entity::new(
+        "host/filesystem/empty",
+        entity_ecf::to_ecf(&Value::Map(vec![])),
+    )
+    .unwrap()
 }
 
 fn field(res: &HandlerResult, key: &str) -> Option<String> {
@@ -290,14 +301,13 @@ async fn a_root_inside_the_state_serves_nothing() {
     let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let h = Arc::new(LocalFilesHandler::new(
         PEER,
-        cs,
+        cs.clone(),
         li.clone(),
         OwnState::at([&state]),
     ));
     h.add_root_async(
         "home",
         RootConfigData {
-            prefix: PREFIX.into(),
             filesystem_root: state.join("p").to_string_lossy().into_owned(),
             ..Default::default()
         },
@@ -306,6 +316,7 @@ async fn a_root_inside_the_state_serves_nothing() {
     .unwrap();
     let rig = Rig {
         h,
+        cs,
         li: Arc::new(NotifyingLocationIndex::new(li, Arc::new(|_| {}))),
         events: broadcast::channel(1).0,
         tmp,
@@ -356,17 +367,23 @@ async fn the_watcher_never_indexes_the_state() {
 }
 
 /// **The reverse write** (tree → disk): an unbind at a tree path over the state
-/// would delete the key from disk. It does not; the same unbind over the
-/// sibling deletes the sibling, and is what the row waits on.
+/// would remove the key from disk. It does not; the same unbind over the
+/// sibling moves the sibling off its path (to the root's trash, §5.4), and is
+/// what the row waits on. Each path is bound to the entry of its own bytes, so
+/// the sibling's disk holds what the tree deleted (§5.4's precondition).
 #[tokio::test]
 async fn an_unbind_over_the_state_never_deletes_it_from_disk() {
     let rig = Rig::declared().await;
     start_reverse_write(rig.h.clone(), rig.events.subscribe());
-    let marker = MemoryContentStore::new()
-        .put(Entity::new("test/marker", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap())
-        .unwrap();
 
     for rel in [KEY, SIBLING] {
+        let bytes = std::fs::read(rig.disk(rel)).unwrap();
+        let blob = entity_content::create_blob(&rig.cs, &bytes).unwrap();
+        let entry = entity_local_files::BundleEntry::File {
+            content: blob,
+            executable: false,
+        };
+        let marker = rig.cs.put(entry.to_entity().unwrap()).unwrap();
         let path = format!("/{PEER}/{PREFIX}{rel}");
         rig.li.set(&path, marker);
         rig.li.remove(&path);
@@ -379,7 +396,7 @@ async fn an_unbind_over_the_state_never_deletes_it_from_disk() {
     }
     assert!(
         !rig.disk(SIBLING).exists(),
-        "CONTROL: the unbind deleted the sibling"
+        "CONTROL: the unbind moved the sibling off its path"
     );
     assert_eq!(
         std::fs::read(rig.disk(KEY)).ok().as_deref(),
@@ -428,7 +445,6 @@ async fn an_undetermined_peer_configures_no_root() {
         .add_root_async(
             "home",
             RootConfigData {
-                prefix: PREFIX.into(),
                 filesystem_root: tmp.path().to_string_lossy().into_owned(),
                 ..Default::default()
             },
@@ -440,7 +456,7 @@ async fn an_undetermined_peer_configures_no_root() {
         "{err}"
     );
     assert!(li
-        .get(&format!("/{PEER}/system/config/local/files/home"))
+        .get(&format!("/{PEER}/system/config/host/filesystem/root/home"))
         .is_none());
 }
 
@@ -462,14 +478,13 @@ async fn a_root_named_by_an_alias_before_it_existed_still_refuses_the_state() {
     let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let h = Arc::new(LocalFilesHandler::new(
         PEER,
-        cs,
+        cs.clone(),
         li.clone(),
         OwnState::at([&state]),
     ));
     h.add_root_async(
         "home",
         RootConfigData {
-            prefix: PREFIX.into(),
             filesystem_root: alias.join("later").to_string_lossy().into_owned(),
             ..Default::default()
         },
@@ -482,6 +497,7 @@ async fn a_root_named_by_an_alias_before_it_existed_still_refuses_the_state() {
 
     let rig = Rig {
         h,
+        cs,
         li: Arc::new(NotifyingLocationIndex::new(li, Arc::new(|_| {}))),
         events: broadcast::channel(1).0,
         tmp: real,

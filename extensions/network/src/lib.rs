@@ -1010,9 +1010,16 @@ fn new_session_id() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// Monotonic-ish discriminator for handler-named request ids (ruling 9 /
-/// F1 — a dispatch needs a real id, not a name for its category).
-fn now_nanos() -> u128 {
+/// Discriminator for handler-named request ids (ruling 9 / F1 — a dispatch
+/// needs a real id, not a name for its category): the clock and a counter. ⛔
+/// The clock alone repeats on wasm32 (`Date.now()`, milliseconds).
+fn request_stamp(nanos: u128) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos}-{n}")
+}
+
+fn clock_nanos() -> u128 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2152,7 +2159,10 @@ impl NetworkHandler {
                         targets: vec![backoff_path.clone()],
                         exclude: Vec::new(),
                     }),
-                    request_id: Some(format!("network-backoff-advance-{}", now_nanos())),
+                    request_id: Some(format!(
+                        "network-backoff-advance-{}",
+                        request_stamp(clock_nanos())
+                    )),
                     bounds: Some(entity_handler::Bounds {
                         chain_id: Some(session_for_task.chain_id.clone()),
                         ..Default::default()
@@ -2831,6 +2841,16 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::LocationIndex;
+
+    #[test]
+    fn two_backoff_advances_carry_two_request_ids() {
+        let now = 1_765_000_000_000_000_000u128;
+        assert_ne!(
+            request_stamp(now),
+            request_stamp(now),
+            "one clock reading, two names"
+        );
+    }
 
     // -----------------------------------------------------------------
     // §6.7.1 observe-address — the responder half.

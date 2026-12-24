@@ -55,6 +55,8 @@ pub const VERBS: &[&str] = &[
     "compute",
     "bootstrap",
     "inspect",
+    "process",
+    "repo",
 ];
 
 /// Returns `true` when `verb` is recognized by the crate's dispatcher.
@@ -160,6 +162,14 @@ where
         // matching `cat` / `ls` / `tree` rather than the dispatcher-tier
         // helper (the subcommand sits at position 0, not the path).
         "inspect" => verbs::inspect(shell, &args, binding, action_sink, spawn),
+        // `host/process` (Tier E): every sub-op's path is at position 1, after the sub-op, so the
+        // dispatcher expands it there (§8.1) and the verb resolves it against the working directory.
+        "process" => dispatch_with_path_arg("process", &args, &[1], binding, |a| {
+            verbs::process(shell, a, binding, spawn)
+        }),
+        // `repo` (APP-CONVENTION-REPOS): ids and host directories, never tree paths, so no alias
+        // expansion; the repository is the shell's peer's.
+        "repo" => verbs::repo(shell, &args, binding, spawn),
         _ => return None,
     };
     Some(result)

@@ -40,10 +40,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_capability::{CapabilityToken, ResourceTarget};
+use entity_capability::{CapabilityToken, GrantEntry, ResourceTarget};
 use entity_content::miss_hook::{MissOutcome, MissResolver};
 use entity_entity::Entity;
-use entity_handler::{ExecuteFn, ExecuteOptions};
+use entity_handler::{authorizing_entry, Authorizing, EntryJudgement, ExecuteFn, ExecuteOptions};
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 
@@ -121,6 +121,54 @@ pub const HANDLER_PATTERN_SOURCES: &str = "system/substitute/sources";
 /// Operation id paired with [`HANDLER_PATTERN_SOURCES`] for the consult
 /// cap-axis check.
 pub const OP_CONSULT: &str = "consult";
+
+/// The constraint keys the consult declares and enforces (S-13; SUBSTITUTE
+/// §8 as companion DRAFT 3 §2a declares them): `source_peer_id`, one
+/// publisher (`system/hash`), and `substitute_types` (`[tstr]`).
+pub const CONSULT_CONSTRAINT_KEYS: &[&str] = &["source_peer_id", "substitute_types"];
+
+/// S-13 rev 6's shape predicate for the consult's two keys: `source_peer_id`
+/// a `system/hash` (a 33-byte bstr that decodes as one), `substitute_types` an
+/// array of text. Any other shape makes the entry unreadable here.
+fn consult_constraint_understood(key: &str, value: &ciborium::Value) -> bool {
+    match key {
+        "source_peer_id" => value
+            .as_bytes()
+            .is_some_and(|b| Hash::from_bytes(b).is_ok()),
+        "substitute_types" => value
+            .as_array()
+            .is_some_and(|a| a.iter().all(|t| t.is_text())),
+        _ => true,
+    }
+}
+
+/// ⛔ **One source's access, judged per passing entry** (companion DRAFT 3
+/// §2a; core `-P` DRAFT 4 §5.2 through [`authorizing_entry`]): an entry admits
+/// it when its `source_peer_id` is absent or the claimed publisher, and its
+/// `substitute_types` is absent or holds the source's type. Both terms refuse;
+/// a source no passing entry admits is not consulted.
+fn consult_admitted(passing: &[GrantEntry], source: &Hash, substitute_type: &str) -> bool {
+    let admits = |entry: &GrantEntry| {
+        let constraint = |key: &str| entry.constraints.as_ref().and_then(|c| c.get(key));
+        let publisher = constraint("source_peer_id").is_none_or(|v| {
+            v.as_bytes()
+                .is_some_and(|b| Hash::from_bytes(b).is_ok_and(|h| h == *source))
+        });
+        let kind = constraint("substitute_types").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|a| a.iter().any(|t| t.as_text() == Some(substitute_type)))
+        });
+        publisher && kind
+    };
+    matches!(
+        authorizing_entry(passing, |entry| if admits(entry) {
+            EntryJudgement::AdmitsAsAsked
+        } else {
+            EntryJudgement::Refuses(())
+        }),
+        Some(Authorizing::AsAsked(_))
+    )
+}
 
 /// Handler-URI template that the convention extensions register against.
 /// Format: `system/substitute/<type>`. The substrate dispatches the
@@ -406,18 +454,31 @@ impl SubstituteConsultHook for ChainConsultHook {
         // wrong handler / wrong op / wrong resource each deny BEFORE
         // enumerating chain entries (which would leak both presence and
         // ordering of the local chain to an unauthorized caller).
-        let cap_ok = match caller_capability {
-            Some(cap) => entity_capability::check_permission(
+        //
+        // The consult has no dispatcher, so this IS admission's check, under
+        // the declaration §8 gives the consult (companion DRAFT 3 §2a): every
+        // passing entry, in order, for the per-source selection below.
+        let keys: Vec<String> = CONSULT_CONSTRAINT_KEYS
+            .iter()
+            .map(|k| (*k).to_string())
+            .collect();
+        let passing = match caller_capability {
+            Some(cap) => entity_capability::check_permission_passing(
                 OP_CONSULT,
                 &format!("/{}/{}", self.local_peer_id, HANDLER_PATTERN_SOURCES),
                 &self.local_peer_id,
                 resource_target,
                 cap,
                 &self.local_peer_id,
+                &self.local_peer_id,
+                entity_capability::ConstraintDeclaration::new(
+                    &keys,
+                    &consult_constraint_understood,
+                ),
             ),
-            None => false,
+            None => Vec::new(),
         };
-        if !cap_ok {
+        if passing.is_empty() {
             return Err(ConsultMiss::CapDenied);
         }
         let source = match claimed_source_peer_id {
@@ -437,6 +498,15 @@ impl SubstituteConsultHook for ChainConsultHook {
                 })
             }
         };
+        // ⛔ **Each source the chain consults is its own access `[MUST]`**
+        // (SUBSTITUTE §8 as companion DRAFT 3 §2a states it; core `-P` DRAFT 4
+        // §5.2): it asks for the claimed publisher and its `substitute_type`,
+        // and is consulted only when a passing entry admits both. A grant for
+        // two publishers is two entries; the first no longer hides the second.
+        let candidates: Vec<CandidateEntry> = candidates
+            .into_iter()
+            .filter(|c| consult_admitted(&passing, source, &c.data.substitute_type))
+            .collect();
         if candidates.is_empty() {
             return Err(ConsultMiss::Disabled);
         }

@@ -46,7 +46,10 @@ pub(crate) fn open(cols: u16, rows: u16) -> io::Result<(Master, OwnedFd)> {
         }
         Ok((
             Master {
-                fd: AsyncFd::new(master)?,
+                // SAFETY: `master` is an `OwnedFd` moved into the `AsyncFd`, so its descriptor stays
+                // open and names the same file description, and `as_raw_fd` returns it, until the
+                // `AsyncFd` drops it (`register`'s contract; tokio-rs/tokio#8587).
+                fd: AsyncFd::register(master)?,
             },
             slave,
         ))

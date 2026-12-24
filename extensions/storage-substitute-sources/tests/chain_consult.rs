@@ -268,59 +268,234 @@ async fn an_unreadable_chain_entry_is_a_transient_failure_not_an_empty_chain() {
     );
 }
 
-/// ⛔ **core -G Amendment 1 G4 at the consult: a consult grant narrowed by
-/// `constraints` is never honored wide.** `EXTENSION-SUBSTITUTE` §8 lets the
-/// consult-cap narrow by `constraints.source_peer_id` and
-/// `constraints.substitute_types`; this substrate applies neither, and so
-/// declares neither (`check_permission`, `NO_DECLARED_CONSTRAINT_KEYS`). G4's
-/// rule — a further decision from the caller's grants is `check_permission`'s,
-/// never a re-match of grant fields — then reads S-13: an entry carrying a key
-/// the decider does not enforce contributes nothing. So the narrowed entry is
-/// refused, for its own source and any other (over-refusal, the fail-closed
-/// direction), and never consulted for a source it excludes.
+// ---------------------------------------------------------------------------
+// SUBSTITUTE §8 as companion DRAFT 3 §2a states it (core `-P` DRAFT 4 §5.2,
+// step d): the consult declares `source_peer_id` and `substitute_types`, and
+// each source the chain consults is its own access
+// ---------------------------------------------------------------------------
+
+/// A publisher: its key and its identity entity, held by the consulting peer.
+struct Publisher {
+    kp: entity_crypto::Keypair,
+    identity: entity_entity::Entity,
+}
+
+impl Publisher {
+    fn new(seed: u8) -> Self {
+        let kp = entity_crypto::Keypair::from_seed([seed; 32]);
+        let identity = kp.peer_entity().unwrap();
+        Self { kp, identity }
+    }
+
+    fn id(&self) -> Hash {
+        self.identity.content_hash
+    }
+}
+
+/// A consulting peer whose chain holds `sources`: `(publisher, substitute_type,
+/// name)`, each entry signed by its publisher and bound under
+/// `system/substitute/sources/`.
+fn hook_with_chain(sources: &[(&Publisher, &str, &str)]) -> ChainConsultHook {
+    use entity_store::{ContentStore, LocationIndex};
+    let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::default());
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::default());
+    for (priority, (publisher, substitute_type, name)) in sources.iter().enumerate() {
+        cs.put(publisher.identity.clone()).unwrap();
+        let data = entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("enabled".into()),
+                ciborium::Value::Bool(true),
+            ),
+            (
+                ciborium::Value::Text("name".into()),
+                ciborium::Value::Text((*name).into()),
+            ),
+            (
+                ciborium::Value::Text("priority".into()),
+                ciborium::Value::Integer((priority as i64).into()),
+            ),
+            (
+                ciborium::Value::Text("source_peer_id".into()),
+                ciborium::Value::Bytes(publisher.id().to_bytes().to_vec()),
+            ),
+            (
+                ciborium::Value::Text("substitute_type".into()),
+                ciborium::Value::Text((*substitute_type).into()),
+            ),
+        ]));
+        let entry = entity_entity::Entity::new(
+            entity_storage_substitute_sources::TYPE_SUBSTITUTE_SOURCE,
+            data,
+        )
+        .unwrap();
+        let entry_hash = cs.put(entry).unwrap();
+        li.set(
+            &format!(
+                "/{}/{}{}",
+                LOCAL_PEER,
+                entity_storage_substitute_sources::PATH_PREFIX_SUBSTITUTE_SOURCES,
+                name
+            ),
+            entry_hash,
+        );
+        let sig = entity_types::SignatureData {
+            target: entry_hash,
+            signer: publisher.id(),
+            signature: publisher.kp.sign(&entry_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let sig_hash = cs.put(sig).unwrap();
+        li.set(
+            &entity_hash::invariant_signature_path(publisher.kp.peer_id().as_str(), &entry_hash),
+            sig_hash,
+        );
+    }
+    ChainConsultHook::new(cs, li, LOCAL_PEER)
+}
+
+/// An `execute_fn` that answers every `try` `404` and records the handler it
+/// was sent to: which sources the chain consulted.
+fn recording_execute_fn() -> (ExecuteFn, Arc<std::sync::Mutex<Vec<String>>>) {
+    let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&tried);
+    let f: ExecuteFn = Arc::new(move |handler, _op, _params, _opts: ExecuteOptions| {
+        seen.lock().unwrap().push(handler);
+        Box::pin(async move {
+            Ok::<HandlerResult, HandlerError>(HandlerResult::error(
+                entity_handler::STATUS_NOT_FOUND,
+                entity_entity::Entity::new("system/error", vec![0xa0]).unwrap(),
+            ))
+        })
+    });
+    (f, tried)
+}
+
+/// The consult grant narrowed by `constraints`.
+fn consult_narrowed(pairs: Vec<(&str, ciborium::Value)>) -> GrantEntry {
+    GrantEntry {
+        constraints: Some(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+        ..properly_scoped_consult_grant()
+    }
+}
+
+fn token_with_grants(grants: Vec<GrantEntry>) -> CapabilityToken {
+    CapabilityToken {
+        grants,
+        ..token_with_grant(properly_scoped_consult_grant())
+    }
+}
+
+/// What a consult for `source`'s content sent `try` to, under `grants`.
+async fn consulted(
+    hook: &ChainConsultHook,
+    source: &Hash,
+    grants: Vec<GrantEntry>,
+) -> (Result<entity_entity::Entity, ConsultMiss>, Vec<String>) {
+    let (f, tried) = recording_execute_fn();
+    let cap = token_with_grants(grants);
+    let r = hook
+        .consult(&fake_hash(0x51), Some(source), Some(&cap), None, &f)
+        .await;
+    let tried = tried.lock().unwrap().clone();
+    (r, tried)
+}
+
+fn publisher_is(p: &Publisher) -> ciborium::Value {
+    ciborium::Value::Bytes(p.id().to_bytes().to_vec())
+}
+
+/// **SUB-P-1** `[{consult, source_peer_id: A}, {consult, source_peer_id: B}]`,
+/// a consult for B's content: B's sources are consulted, in either order —
+/// a grant for two publishers is two entries, and the first does not hide the
+/// second. Control: the second entry removed → not consulted (`Disabled`, a
+/// 404 at CONTENT), with no `try` sent.
 ///
-/// **Control:** the same entry without `constraints` passes the cap step and
-/// reaches the empty chain (`Disabled`).
+/// *Re-taken 2026-12-14 from `a_consult_grant_narrowed_by_constraints_is_
+/// never_honored_wide`*, which pinned the withdrawn reading: the consult
+/// declared neither key, so any narrowed entry was unreadable and refused.
 #[tokio::test]
-async fn a_consult_grant_narrowed_by_constraints_is_never_honored_wide() {
-    let hook = build_hook();
-    let target = fake_hash(0x31);
-    let allowed_source = fake_hash(0x32);
-    let other_source = fake_hash(0x33);
+async fn sub_p_1_each_publisher_is_its_own_entry_in_either_order() {
+    let a = Publisher::new(0xA1);
+    let b = Publisher::new(0xB2);
+    let hook = hook_with_chain(&[(&b, "http", "b-http")]);
+    let for_a = || consult_narrowed(vec![("source_peer_id", publisher_is(&a))]);
+    let for_b = || consult_narrowed(vec![("source_peer_id", publisher_is(&b))]);
+
+    for grants in [vec![for_a(), for_b()], vec![for_b(), for_a()]] {
+        let (_, tried) = consulted(&hook, &b.id(), grants.clone()).await;
+        assert_eq!(
+            tried,
+            vec!["system/substitute/http".to_string()],
+            "B's source under {grants:?}"
+        );
+    }
+    let (r, tried) = consulted(&hook, &b.id(), vec![for_a()]).await;
+    assert_eq!(
+        (r.err(), tried),
+        (Some(ConsultMiss::Disabled), vec![]),
+        "control: no entry admits B, so B's source is not consulted"
+    );
+}
+
+/// **SUB-P-2** `[{consult, substitute_types: ["http"]}]` and a chain holding
+/// an `http` source and another: only the `http` source is consulted. Control:
+/// unconstrained, both are.
+#[tokio::test]
+async fn sub_p_2_only_the_types_an_entry_names_are_consulted() {
+    let a = Publisher::new(0xA1);
+    let hook = hook_with_chain(&[(&a, "http", "a-http"), (&a, "static-cdn", "a-cdn")]);
+    let http_only = consult_narrowed(vec![(
+        "substitute_types",
+        ciborium::Value::Array(vec![ciborium::Value::Text("http".into())]),
+    )]);
+    let (_, tried) = consulted(&hook, &a.id(), vec![http_only]).await;
+    assert_eq!(tried, vec!["system/substitute/http".to_string()]);
+    let (_, tried) = consulted(&hook, &a.id(), vec![properly_scoped_consult_grant()]).await;
+    assert_eq!(
+        tried,
+        vec![
+            "system/substitute/http".to_string(),
+            "system/substitute/static-cdn".to_string()
+        ],
+        "control: unconstrained, every source is consulted"
+    );
+}
+
+/// **S-13 inside the declared keys:** a `source_peer_id` that is not a
+/// `system/hash`, a `substitute_types` that is not `[tstr]`, or an undeclared
+/// key makes the entry unreadable for the consult: `CapDenied`, before the
+/// chain is read. Control: the well-formed entry passes the cap step.
+#[tokio::test]
+async fn a_consult_constraint_of_the_wrong_shape_or_an_unknown_key_is_unreadable() {
+    let a = Publisher::new(0xA1);
+    let hook = hook_with_chain(&[(&a, "http", "a-http")]);
     for (key, value) in [
-        (
-            "source_peer_id",
-            ciborium::Value::Bytes(allowed_source.to_bytes().to_vec()),
-        ),
+        ("source_peer_id", ciborium::Value::Text("not-a-hash".into())),
+        ("substitute_types", ciborium::Value::Text("http".into())),
         (
             "substitute_types",
-            ciborium::Value::Array(vec![ciborium::Value::Text("http".into())]),
+            ciborium::Value::Array(vec![ciborium::Value::Integer(1.into())]),
         ),
+        ("frobnicate", ciborium::Value::Bool(true)),
     ] {
-        let mut narrowed = properly_scoped_consult_grant();
-        narrowed.constraints = Some(std::collections::BTreeMap::from([(key.to_string(), value)]));
-        let cap = token_with_grant(narrowed);
-        for source in [&allowed_source, &other_source] {
-            assert_eq!(
-                hook.consult(&target, Some(source), Some(&cap), None, &nop_execute_fn())
-                    .await,
-                Err(ConsultMiss::CapDenied),
-                "G4 / S-13: a consult entry narrowed by `{key}`, which the consult does \
-                 not enforce, contributes nothing — never a consult of any source"
-            );
-        }
-    }
-    let cap = token_with_grant(properly_scoped_consult_grant());
-    assert_eq!(
-        hook.consult(
-            &target,
-            Some(&other_source),
-            Some(&cap),
-            None,
-            &nop_execute_fn()
+        let (r, tried) = consulted(
+            &hook,
+            &a.id(),
+            vec![consult_narrowed(vec![(key, value.clone())])],
         )
-        .await,
-        Err(ConsultMiss::Disabled),
-        "CONTROL: unconstrained, the cap step passes"
-    );
+        .await;
+        assert_eq!(
+            (r.err(), tried),
+            (Some(ConsultMiss::CapDenied), vec![]),
+            "`{key}: {value:?}` was read"
+        );
+    }
+    let (_, tried) = consulted(
+        &hook,
+        &a.id(),
+        vec![consult_narrowed(vec![("source_peer_id", publisher_is(&a))])],
+    )
+    .await;
+    assert_eq!(tried, vec!["system/substitute/http".to_string()], "control");
 }

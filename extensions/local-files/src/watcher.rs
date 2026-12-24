@@ -1,28 +1,35 @@
-//! Filesystem watcher (DOMAIN-LOCAL-FILES §6).
+//! File watcher (EXTENSION-HOST-FILESYSTEM §6): the filesystem into the tree.
 //!
-//! On startup the watcher performs an initial scan of the watched
-//! filesystem root and produces a `fsCreated` event for every file, link
-//! and directory found — without this seed, only post-mount edits would
-//! reach the tree. Future filesystem changes flow through `notify`-emitted
-//! events. All events are coalesced through a debounce window (default
-//! 2000 ms) per §6.3 before flushing to the tree.
+//! **A start enumerates the root first** (§4.5, §6.2): the identity is read again and compared
+//! with the one recorded (§2.5, §6.4), then the whole root is walked. Only a walk that completed
+//! starts the watcher and reports `"active"`; a root that is absent, unreadable, of another
+//! identity, or whose walk failed anywhere is `"error"` with the reason, and nothing is bound or
+//! unbound for it. Changes then flow through `notify` events, coalesced per §6.3 over a debounce
+//! window, and an overflow is recovered by a full rescan (§10.2).
 //!
-//! ⭐ **What a flush binds is FILES Amendment 14's** ([`crate::entry`]): a file
-//! entry with its flag, a link as written, an empty directory as `{}`, and a
-//! directory that has filled unbound from `directory`. A directory created
-//! under the root is watched from its first event, and what it already holds is
-//! seeded, so a directory moved in is indexed like one created.
+//! ⛔ **An unbind needs positive evidence** (§6.4): an event's path proven gone under a readable
+//! root, or a COMPLETED enumeration of a root of the recorded identity that did not find a path
+//! bound under it — and then only a path whose bound entity this peer saw on its own disk
+//! ([`crate::diskstate`]), with no pending reverse write the disk still matches (§5.6). An
+//! enumeration that would unbind every bound file, or more than `max_unbind_fraction` of them,
+//! unbinds nothing and holds the set for the owner (§6.4).
+//!
+//! ⭐ **What a flush binds is FILES Amendment 14's** ([`crate::entry`]): a file entry with its
+//! flag, a link as written, an empty directory as `{}`, and a directory that has filled unbound
+//! from `directory`. Names are bound NFC (§8.5a, [`crate::names`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use entity_store::ContentStore;
+use entity_hash::Hash;
+use entity_store::{ContentStore, LocationIndex};
 
+use crate::diskstate::{held_key, new_hold_id, Held, Identity};
 use crate::entry::{bind_entry, bound_at, file_entry, Declare, Seen, SeenFile};
 use crate::modes::{is_probe_name, ModeProbe};
-use crate::types::{entry_floor_key, BundleEntry};
+use crate::types::{entry_floor_key, BundleEntry, WatcherConfigData};
 use crate::writes::TreeWrites;
 use notify::{
     event::{CreateKind, ModifyKind, RemoveKind},
@@ -31,14 +38,24 @@ use notify::{
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::config::{file_skipped, matches_exclude, RootMapping};
+use crate::config::{file_skipped, matches_exclude, RootMapping, TRASH_DIR};
 
+/// Why a watcher did not start (§4.5): each is written to the watcher state as `"error"`.
 #[derive(Debug, Error)]
 pub enum WatcherError {
     #[error("notify error: {0}")]
     Notify(#[from] notify::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// §6.4: another directory is at the root's path.
+    #[error("root_identity_changed")]
+    IdentityChanged,
+    /// §4.5/§6.4: the root could not be enumerated (absent, unreadable, or a walk that failed).
+    #[error("{0}")]
+    Unenumerable(String, std::io::ErrorKind),
+    /// §5.6: the disk-state record could not be read, or is full.
+    #[error("{0}")]
+    Record(String),
 }
 
 /// Coalesced filesystem event type (per §6.3 table).
@@ -51,8 +68,8 @@ enum FsEvent {
 
 type Pending = Arc<Mutex<HashMap<PathBuf, FsEvent>>>;
 
-/// What every flush of one watcher shares: where blobs are stored and
-/// bindings written, the stat cache, and which file systems keep modes.
+/// What every flush of one watcher shares: where blobs are stored and bindings written and read,
+/// the stat cache, and which file systems keep modes.
 #[derive(Clone)]
 pub(crate) struct Bridge {
     pub(crate) content_store: Arc<dyn ContentStore>,
@@ -62,44 +79,146 @@ pub(crate) struct Bridge {
     pub(crate) modes: Arc<ModeProbe>,
 }
 
+impl Bridge {
+    fn index(&self) -> &dyn LocationIndex {
+        self.writes.pipeline.as_ref()
+    }
+
+    /// §2.6 through [`update_watcher_state`], on this watcher's road.
+    async fn set_state(&self, root: &str, f: impl FnOnce(&mut WatcherConfigData)) {
+        if let Err(e) = update_watcher_state(
+            self.content_store.as_ref(),
+            self.index(),
+            &self.writes,
+            &self.local_peer_id,
+            root,
+            f,
+        )
+        .await
+        {
+            tracing::warn!(root, error = %e, "host-filesystem: the watcher state was not written");
+        }
+    }
+
+    async fn state(&self, root: &str) -> WatcherConfigData {
+        read_watcher_state(
+            self.content_store.as_ref(),
+            self.index(),
+            &self.local_peer_id,
+            root,
+        )
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// A root's watcher state, or the default when none is bound or it does not decode.
+pub(crate) async fn read_watcher_state(
+    cs: &dyn ContentStore,
+    index: &dyn LocationIndex,
+    peer: &str,
+    root: &str,
+) -> Result<WatcherConfigData, String> {
+    let path = crate::handler::watcher_config_path(peer, root);
+    let Some(h) = index
+        .lookup(&path)
+        .await
+        .map_err(|e| format!("read watcher config: {e}"))?
+    else {
+        return Ok(WatcherConfigData::default());
+    };
+    Ok(
+        match cs
+            .load(&h)
+            .await
+            .map_err(|e| format!("read watcher config: {e}"))?
+        {
+            Some(ent) => WatcherConfigData::from_entity(&ent).unwrap_or_default(),
+            None => WatcherConfigData::default(),
+        },
+    )
+}
+
+/// ⛔ **§2.6: rewrite `root`'s watcher state through `f`, keeping every field `f` leaves** — the
+/// owner's `confirm_hold`, `max_unbind_fraction` and `debounce_ms` above all, which a status
+/// write must never drop. A binding that cannot be read is `Err`, and nothing is written over it.
+pub(crate) async fn update_watcher_state(
+    cs: &dyn ContentStore,
+    index: &dyn LocationIndex,
+    writes: &TreeWrites,
+    peer: &str,
+    root: &str,
+    f: impl FnOnce(&mut WatcherConfigData),
+) -> Result<entity_entity::Entity, String> {
+    let mut c = read_watcher_state(cs, index, peer, root).await?;
+    f(&mut c);
+    c.root_name = root.to_string();
+    let entity = c.to_entity()?;
+    let hash = cs
+        .put(entity.clone())
+        .map_err(|e| format!("store watcher config: {e}"))?;
+    writes
+        .bind(&crate::handler::watcher_config_path(peer, root), hash)
+        .await
+        .map_err(|_| "the watcher state binding was refused".to_string())?;
+    Ok(entity)
+}
+
+/// What a watcher's task is asked from outside its events.
+enum Nudge {
+    /// §5.4: a file left in place by a deletion is bound again.
+    Rebind(PathBuf),
+    /// §6.4: the owner wrote the watcher state; a `confirm_hold` may name the hold.
+    Confirm,
+}
+
 /// A running watcher. Holds the notify handle and a shutdown signal.
 pub struct Watcher {
     _notify: Arc<Mutex<RecommendedWatcher>>,
     shutdown_tx: mpsc::Sender<()>,
+    nudge_tx: mpsc::UnboundedSender<Nudge>,
 }
 
 impl Watcher {
-    /// Start watching `root`. The async event loop runs as a tokio task;
-    /// when this `Watcher` is dropped or `stop()` is called the loop exits.
-    /// Every flush — the seed flush here and the task's — goes through
-    /// `bridge`'s awaited pipeline.
+    /// Start watching `root` (§4.5): the identity check, then a complete walk of the root, then
+    /// the seed flush and a reconciliation, all before this returns; only then does the task run.
+    /// Every flush — the seed flush here and the task's — goes through `bridge`'s awaited
+    /// pipeline.
     pub(crate) async fn start_writes(
         root: RootMapping,
         debounce_ms: u64,
         bridge: Bridge,
     ) -> Result<Self, WatcherError> {
+        root.disk.load().await.map_err(WatcherError::Record)?;
+        if root.disk.check_identity(&root.fs_root).await == Identity::Changed {
+            return Err(WatcherError::IdentityChanged);
+        }
+        if root.disk.full() {
+            return Err(WatcherError::Record(
+                "the disk-state record is full (§5.6): clear it to reconcile again".into(),
+            ));
+        }
+        // §4.5/§6.4: the root is checked and enumerated before anything is watched or bound.
+        let walk = walk(&root, &root.fs_root);
+        if let Err((why, kind)) = &walk.complete {
+            return Err(WatcherError::Unenumerable(why.clone(), *kind));
+        }
+
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-
-        let event_tx_for_cb = event_tx.clone();
+        let (nudge_tx, mut nudge_rx) = mpsc::unbounded_channel::<Nudge>();
         let notify_watcher = Arc::new(Mutex::new(notify::recommended_watcher(move |res| {
-            let _ = event_tx_for_cb.send(res);
+            let _ = event_tx.send(res);
         })?));
-
-        // Walk the root and add each subdirectory as a watch target,
-        // skipping excluded directories entirely so we never produce
-        // events under a pruned subtree.
-        if root.fs_root.exists() {
-            walk_and_watch(&notify_watcher, &root.fs_root, &root)?;
-        }
+        walk_and_watch(&notify_watcher, &root.fs_root, &root)?;
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let debounce = Duration::from_millis(debounce_ms.max(1));
 
-        // Initial scan: seed `Created` events for everything already there.
-        // Without this, pre-existing content stays invisible to the tree
-        // until it is touched externally.
-        scan_into(&root, &root.fs_root, &pending, FsEvent::Created);
+        // The seed: everything the walk found, flushed on the caller's road, then reconciled.
+        seed(&pending, &walk, FsEvent::Created);
+        flush_pending_async(&root, &pending, &bridge).await;
+        reconcile(&root, &bridge, &walk).await;
 
         let root_for_task = root.clone();
         let pending_for_task = pending.clone();
@@ -120,36 +239,25 @@ impl Watcher {
                         flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         break;
                     }
+                    nudge = nudge_rx.recv() => match nudge {
+                        Some(Nudge::Rebind(path)) => {
+                            note(&pending_for_task, path, FsEvent::Updated);
+                            flush_timer = Some(tokio::time::Instant::now() + debounce);
+                        }
+                        Some(Nudge::Confirm) => {
+                            check_confirm(&root_for_task, &bridge_for_task).await;
+                        }
+                        None => {}
+                    },
                     maybe_event = event_rx.recv() => {
                         match maybe_event {
                             Some(Ok(evt)) => {
-                                // v1.3 §10.2 L9 — overflow recovery.
-                                // notify v6 surfaces inotify
-                                // IN_Q_OVERFLOW (and the macOS / Windows
-                                // equivalents) as an EventKind::Other
-                                // with Flag::Rescan. When the kernel
-                                // queue overflows, intervening events
-                                // are LOST — there is no recovery via
-                                // the event stream itself. We must do a
-                                // full rescan of the watched root and
-                                // seed Updated events; the stat-cache
-                                // (L7) makes the rescan cheap. Without
-                                // recovery, on-disk edits during the
-                                // overflow window stay invisible to the
-                                // tree until something else touches the
-                                // path — a sync-correctness regression.
+                                // §10.2: an overflow loses events, so the root is walked again
+                                // and reconciled both ways (§6.4).
                                 if evt.need_rescan() {
-                                    tracing::warn!(
-                                        root = ?root_for_task.fs_root,
-                                        "watcher overflow detected — rescanning root (v1.3 §10.2 L9)"
-                                    );
-                                    let seeded = scan_into(
-                                        &root_for_task,
-                                        &root_for_task.fs_root,
-                                        &pending_for_task,
-                                        FsEvent::Updated,
-                                    );
-                                    tracing::info!(seeded, "watcher rescan complete");
+                                    tracing::warn!(root = ?root_for_task.fs_root, "watcher overflow detected — rescanning root (§10.2)");
+                                    flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
+                                    rescan(&root_for_task, &pending_for_task, &bridge_for_task).await;
                                 } else {
                                     handle_notify_event(
                                         evt,
@@ -157,11 +265,11 @@ impl Watcher {
                                         &pending_for_task,
                                         &notify_for_task,
                                     );
+                                    flush_timer = Some(tokio::time::Instant::now() + debounce);
                                 }
-                                flush_timer = Some(tokio::time::Instant::now() + debounce);
                             }
                             Some(Err(err)) => {
-                                tracing::warn!(error = %err, "local-files watcher error");
+                                tracing::warn!(error = %err, "host-filesystem watcher error");
                             }
                             None => break,
                         }
@@ -174,17 +282,10 @@ impl Watcher {
             }
         });
 
-        // Seed-induced state: if the initial scan produced pending entries,
-        // flush them before returning, through the awaited writes on the
-        // caller's road (it joins that road's write scope).
-        let seeded = !pending.lock().unwrap().is_empty();
-        if seeded {
-            flush_pending_async(&root, &pending, &bridge).await;
-        }
-
         Ok(Watcher {
             _notify: notify_watcher,
             shutdown_tx,
+            nudge_tx,
         })
     }
 
@@ -192,16 +293,25 @@ impl Watcher {
         // Best-effort: drop the sender, the loop wakes via channel close.
         let _ = self.shutdown_tx.try_send(());
     }
+
+    /// §5.4: bind `fs_path` again on the next flush (a file a deletion left in place).
+    pub(crate) fn rebind(&self, fs_path: PathBuf) {
+        let _ = self.nudge_tx.send(Nudge::Rebind(fs_path));
+    }
+
+    /// §6.4: the owner wrote this root's watcher state; a `confirm_hold` may release the hold.
+    pub(crate) fn confirm(&self) {
+        let _ = self.nudge_tx.send(Nudge::Confirm);
+    }
 }
 
-/// Watch `dir` and every directory below it that is not excluded — and never
-/// one that is the peer's own state (L-10, §11c: a watch never reports it).
+/// Watch `dir` and every directory below it that is not excluded — never the root's trash, and
+/// never one that is the peer's own state (§8.4: a watch never reports it).
 fn walk_and_watch(
     watcher: &Mutex<RecommendedWatcher>,
     dir: &Path,
     root: &RootMapping,
 ) -> Result<(), notify::Error> {
-    let exclude = &root.exclude;
     if root.own_state.contains(dir) {
         return Ok(());
     }
@@ -215,8 +325,7 @@ fn walk_and_watch(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if matches_exclude(&name, exclude) || root.own_state.contains(&path) {
+            if skipped_entry(root, &dir, &entry.file_name()) || root.own_state.contains(&path) {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -231,55 +340,381 @@ fn walk_and_watch(
     Ok(())
 }
 
-/// Seed `event` for everything at and below `from` this root indexes — a file
-/// the include patterns pass, a link, a directory (so an empty one is bound) —
-/// coalesced per §6.3 with what is pending. Returns how many were seeded.
-///
-/// The seed (`Created`) and the overflow rescan (`Updated`; v1.3 §10.2 L9:
-/// with the L7 stat-cache the common case is one stat per file) share it, and
-/// so does a directory that appears under the root.
-fn scan_into(root: &RootMapping, from: &Path, pending: &Pending, event: FsEvent) -> usize {
-    let mut seeded = 0usize;
-    let mut stack = vec![from.to_path_buf()];
-    let mut seed = |path: PathBuf| {
-        let mut map = pending.lock().unwrap();
-        if let Some(ev) = coalesce(map.get(&path).copied(), event) {
-            map.insert(path, ev);
-            seeded += 1;
+/// A name no scan indexes: a probe file's, an excluded one, and the root's trash.
+fn skipped_entry(root: &RootMapping, dir: &Path, name: &std::ffi::OsStr) -> bool {
+    let lossy = name.to_string_lossy();
+    is_probe_name(&lossy)
+        || matches_exclude(&lossy, &root.exclude)
+        || (dir == root.fs_root && name == TRASH_DIR)
+}
+
+/// One enumeration (§6.4): every entry this root indexes at and below `from`, read off the disk.
+/// ⛔ `complete` is `Ok` only if the root itself and EVERY directory under it was read — a
+/// walk that fails anywhere is evidence of nothing, including what it enumerated before.
+struct Walk {
+    found: Vec<PathBuf>,
+    complete: Result<(), (String, std::io::ErrorKind)>,
+}
+
+fn walk(root: &RootMapping, from: &Path) -> Walk {
+    let mut found = Vec::new();
+    // §6.4: "a root that is absent or unreadable is not an empty root" — checked first.
+    match std::fs::metadata(&root.fs_root) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Walk {
+                found,
+                complete: Err((
+                    "the root is not a directory".into(),
+                    std::io::ErrorKind::NotADirectory,
+                )),
+            }
         }
-    };
+        Err(e) => {
+            return Walk {
+                found,
+                complete: Err((format!("the root cannot be read: {e}"), e.kind())),
+            }
+        }
+    }
+    let mut stack = vec![from.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) => {
+                return Walk {
+                    found,
+                    complete: Err((format!("{}: {e}", dir.display()), e.kind())),
+                }
+            }
         };
-        for entry in entries.flatten() {
+        // §8.5a: "the file indexed first" — a directory's entries in the bytes order of their
+        // names, so two walks of one disk index one entry first.
+        let mut listed = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => listed.push(e),
+                Err(e) => {
+                    return Walk {
+                        found,
+                        complete: Err((format!("{}: {e}", dir.display()), e.kind())),
+                    }
+                }
+            }
+        }
+        listed.sort_by_key(|e| e.file_name());
+        for entry in listed {
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_probe_name(&name)
-                || matches_exclude(&name, &root.exclude)
-                || root.own_state.contains(&path)
-            {
+            let name = entry.file_name();
+            if skipped_entry(root, &dir, &name) || root.own_state.contains(&path) {
                 continue;
             }
             let file_type = match entry.file_type() {
                 Ok(ft) => ft,
-                Err(_) => continue,
+                Err(e) => {
+                    return Walk {
+                        found,
+                        complete: Err((format!("{}: {e}", path.display()), e.kind())),
+                    }
+                }
             };
             if file_type.is_dir() {
                 stack.push(path.clone());
-                seed(path);
+                found.push(path);
             } else if file_type.is_symlink() {
-                seed(path);
+                found.push(path);
             } else if file_type.is_file() {
-                if file_skipped(&name, &root.exclude, &root.include) {
+                if file_skipped(&name.to_string_lossy(), &root.exclude, &root.include) {
                     continue;
                 }
-                seed(path);
+                found.push(path);
             }
         }
     }
-    seeded
+    Walk {
+        found,
+        complete: Ok(()),
+    }
+}
+
+fn note(pending: &Pending, path: PathBuf, event: FsEvent) {
+    let mut map = pending.lock().unwrap();
+    match coalesce(map.get(&path).copied(), event) {
+        Some(ev) => {
+            map.insert(path, ev);
+        }
+        None => {
+            map.remove(&path);
+        }
+    }
+}
+
+fn seed(pending: &Pending, walk: &Walk, event: FsEvent) {
+    for path in &walk.found {
+        note(pending, path.clone(), event);
+    }
+}
+
+/// [`rescan`] from outside a watcher's task — §6.4's *any other* rescan, which whoever runs the
+/// peer may ask for, running watcher or not.
+pub(crate) async fn rescan_now(root: &RootMapping, bridge: &Bridge) -> Result<(), String> {
+    root.disk.load().await?;
+    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    rescan(root, &pending, bridge).await;
+    Ok(())
+}
+
+/// §10.2's overflow recovery and any other rescan: §6.4's identity check, a complete walk, the
+/// flush of what it found, then the reconciliation both ways. A changed identity halts the root;
+/// an incomplete walk binds what it read and unbinds nothing.
+async fn rescan(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
+    if root.disk.check_identity(&root.fs_root).await == Identity::Changed {
+        halt(root, pending, bridge).await;
+        return;
+    }
+    let w = walk(root, &root.fs_root);
+    seed(pending, &w, FsEvent::Updated);
+    flush_scoped(root, pending, bridge).await;
+    match &w.complete {
+        Ok(()) => reconcile(root, bridge, &w).await,
+        Err((why, _)) => {
+            tracing::warn!(root = %root.name, reason = %why, "host-filesystem: a rescan could not complete; nothing unbound (§6.4)");
+            let why = why.clone();
+            bridge
+                .set_state(&root.name, |c| {
+                    c.status = "error".into();
+                    c.error_message = Some(why);
+                })
+                .await;
+        }
+    }
+}
+
+/// §6.4: another directory at the root's path — bind and unbind nothing, and say so, until the
+/// owner writes the root's configuration again.
+async fn halt(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
+    pending.lock().unwrap().clear();
+    tracing::warn!(root = %root.name, "host-filesystem: the root is not the directory configured (§6.4); nothing bound or unbound");
+    bridge
+        .set_state(&root.name, |c| {
+            c.status = "error".into();
+            c.error_message = Some("root_identity_changed".into());
+        })
+        .await;
+}
+
+/// Every binding under the root, bare path → hash: what an enumeration is evidence against. A
+/// folder's reserved paths are never a file (F-1).
+async fn bound_under(root: &RootMapping, bridge: &Bridge) -> Result<Vec<(String, Hash)>, String> {
+    let qualified = format!("/{}/{}", bridge.local_peer_id, root.prefix);
+    let entries = entity_store::scan_all(bridge.index(), &qualified)
+        .await
+        .map_err(|e| format!("list the root's bindings: {e}"))?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|e| {
+            let bare = entity_entity::EntityUri::strip_peer_prefix(&e.path).to_string();
+            (!crate::entry::is_reserved(&bare)).then_some((bare, e.hash))
+        })
+        .collect())
+}
+
+/// Whether `bare`'s file is positively gone: its disk path is absent, and the entity bound there
+/// is the one this peer saw on its own disk, with no pending write the disk still matches (§5.6).
+fn gone_from_disk(root: &RootMapping, bare: &str, bound: Hash) -> bool {
+    if root.disk.seen_as(bare) != Some(bound) {
+        return false;
+    }
+    let Some(rel) = bare.strip_prefix(&root.prefix) else {
+        return false;
+    };
+    let Ok(on_disk) = crate::names::disk_rel(&root.fs_root, rel, &root.disk) else {
+        return false;
+    };
+    let absent = matches!(
+        std::fs::symlink_metadata(root.fs_root.join(&on_disk)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    absent && !pending_holds(root, bare, None)
+}
+
+/// §5.6: a pending write is recorded for `bare` and the disk still holds what the entry recorded.
+fn pending_holds(root: &RootMapping, bare: &str, disk_now: Option<Hash>) -> bool {
+    root.disk
+        .pending_for(bare)
+        .is_some_and(|p| p.disk == disk_now)
+}
+
+/// §6.4 after a COMPLETED walk of a root of the recorded identity: a bound entry the walk did not
+/// find, positively gone, is unbound — unless the unbinds are many enough to hold.
+async fn reconcile(root: &RootMapping, bridge: &Bridge, w: &Walk) {
+    if root.disk.halted() || w.complete.is_err() {
+        return;
+    }
+    let found: BTreeSet<String> = w.found.iter().filter_map(|p| bare_of(root, p)).collect();
+    let bound = match bound_under(root, bridge).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(root = %root.name, error = %e, "host-filesystem: nothing reconciled");
+            return;
+        }
+    };
+    let gone: Vec<(String, Hash)> = bound
+        .iter()
+        .filter(|(bare, h)| !found.contains(bare) && gone_from_disk(root, bare, *h))
+        .cloned()
+        .collect();
+    let cfg = bridge.state(&root.name).await;
+    if gone.is_empty() {
+        clear_hold(root, bridge).await;
+        set_active(root, bridge).await;
+        return;
+    }
+    let fraction = cfg.unbind_fraction();
+    if gone.len() == bound.len() || gone.len() as f64 > fraction * bound.len() as f64 {
+        hold(root, bridge, gone, &cfg).await;
+        return;
+    }
+    clear_hold(root, bridge).await;
+    unbind_gone(root, bridge, &gone).await;
+    set_active(root, bridge).await;
+}
+
+/// §6.4's hold: nothing unbound; `"held"`, the count, and an identifier this handler never wrote
+/// for this watcher, with `confirm_hold` cleared. ⛔ The same set (paths each with its entity) is
+/// the same hold: it keeps its identifier and any confirmation — and a confirmation already
+/// written for it releases it now.
+async fn hold(
+    root: &RootMapping,
+    bridge: &Bridge,
+    gone: Vec<(String, Hash)>,
+    cfg: &WatcherConfigData,
+) {
+    let key = held_key(&gone);
+    if let Some(current) = root.disk.held() {
+        if current.key == key && cfg.hold.as_deref() == Some(current.id.as_str()) {
+            if cfg.confirm_hold.as_deref() == Some(current.id.as_str()) {
+                check_confirm(root, bridge).await;
+            }
+            return;
+        }
+    }
+    let held = Held {
+        id: new_hold_id(),
+        key,
+        entries: gone,
+    };
+    let (id, n) = (held.id.clone(), held.entries.len() as u64);
+    root.disk.set_held(Some(held));
+    tracing::warn!(root = %root.name, unbinds = n, hold = %id, "host-filesystem: a mass unbind held for the owner (§6.4)");
+    bridge
+        .set_state(&root.name, |c| {
+            c.status = "held".into();
+            c.error_message = None;
+            c.hold = Some(id);
+            c.held_unbinds = Some(n);
+            c.confirm_hold = None;
+        })
+        .await;
+}
+
+/// §6.4's release: the owner wrote `confirm_hold` equal to `hold`. It releases exactly the set
+/// the owner was shown — the identity unchanged, every held path still bound to the entity it was
+/// held with and still gone — else nothing, and the next enumeration holds the set as it is.
+async fn check_confirm(root: &RootMapping, bridge: &Bridge) {
+    let cfg = bridge.state(&root.name).await;
+    let Some(confirm) = cfg.confirm_hold.clone() else {
+        return;
+    };
+    let Some(held) = root.disk.take_held(&confirm) else {
+        return;
+    };
+    if root.disk.check_identity(&root.fs_root).await == Identity::Changed {
+        bridge
+            .set_state(&root.name, |c| {
+                c.status = "error".into();
+                c.error_message = Some("root_identity_changed".into());
+            })
+            .await;
+        return;
+    }
+    let mut still = Vec::new();
+    for (bare, h) in &held.entries {
+        let qualified = format!("/{}/{bare}", bridge.local_peer_id);
+        let current = bridge.index().lookup(&qualified).await.ok().flatten();
+        if current == Some(*h) && gone_from_disk(root, bare, *h) {
+            still.push((bare.clone(), *h));
+        }
+    }
+    if still.len() != held.entries.len() {
+        tracing::warn!(root = %root.name, hold = %held.id, "host-filesystem: a hold confirmed after its set changed; nothing released (§6.4)");
+        root.disk.set_held(Some(held));
+        return;
+    }
+    unbind_gone(root, bridge, &still).await;
+    tracing::info!(root = %root.name, hold = %held.id, unbound = still.len(), "host-filesystem: a hold released by the owner (§6.4)");
+    bridge
+        .set_state(&root.name, |c| {
+            c.status = "active".into();
+            c.error_message = None;
+            c.hold = None;
+            c.held_unbinds = None;
+            c.confirm_hold = None;
+        })
+        .await;
+}
+
+/// Drop a hold no enumeration would unbind any more.
+async fn clear_hold(root: &RootMapping, bridge: &Bridge) {
+    if root.disk.held().is_none() {
+        return;
+    }
+    root.disk.set_held(None);
+    bridge
+        .set_state(&root.name, |c| {
+            c.hold = None;
+            c.held_unbinds = None;
+            c.confirm_hold = None;
+        })
+        .await;
+}
+
+/// `"active"`, unless held.
+async fn set_active(root: &RootMapping, bridge: &Bridge) {
+    bridge
+        .set_state(&root.name, |c| {
+            if c.status != "held" {
+                c.status = "active".into();
+                c.error_message = None;
+            }
+        })
+        .await;
+}
+
+/// Unbind each, as a deletion event would (§6.4).
+async fn unbind_gone(root: &RootMapping, bridge: &Bridge, gone: &[(String, Hash)]) {
+    for (bare, _) in gone {
+        let qualified = format!("/{}/{bare}", bridge.local_peer_id);
+        match bridge.writes.unbind(&qualified).await {
+            Ok(()) => {
+                root.disk.forget(bare);
+                if let Some(rel) = bare.strip_prefix(&root.prefix) {
+                    bridge.stat_cache.forget(&root.fs_root.join(rel));
+                }
+            }
+            Err(_) => {
+                tracing::warn!(path = %qualified, "host-filesystem: a rescan's unbind was refused; the binding stays")
+            }
+        }
+    }
+}
+
+/// The bare tree path a disk path under the root is bound at (§8.5a), or `None` for a name that
+/// is not UTF-8 or a path outside the root.
+fn bare_of(root: &RootMapping, fs_path: &Path) -> Option<String> {
+    let rel = fs_path.strip_prefix(&root.fs_root).ok()?;
+    let name = crate::names::bound_rel(rel)?;
+    Some(format!("{}{}", root.prefix, name))
 }
 
 fn handle_notify_event(
@@ -294,13 +729,12 @@ fn handle_notify_event(
         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
     );
     for path in evt.paths {
-        let name = match path.file_name().and_then(|s| s.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
+        let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
+            continue;
         };
-        if is_probe_name(&name)
-            || matches_exclude(&name, &root.exclude)
+        if skipped_entry(root, dir, name)
             || root.own_state.contains(&path)
+            || path.starts_with(root.fs_root.join(TRASH_DIR))
         {
             continue;
         }
@@ -309,30 +743,19 @@ fn handle_notify_event(
         // The include patterns pass over FILES; a link, a directory and a
         // path already gone (whatever it was) are not theirs to filter.
         let is_file = here.as_ref().is_some_and(|m| m.is_file());
-        if is_file && !crate::config::matches_include(&name, &root.include) {
+        if is_file && !crate::config::matches_include(&name.to_string_lossy(), &root.include) {
             continue;
         }
         // A directory that appeared — made here or moved in — is watched from
         // now, and what it already holds is seeded.
         if is_dir && may_be_new_dir {
             if let Err(e) = walk_and_watch(watcher, &path, root) {
-                tracing::warn!(path = %path.display(), error = %e, "local-files: a new directory could not be watched");
+                tracing::warn!(path = %path.display(), error = %e, "host-filesystem: a new directory could not be watched");
             }
-            scan_into(root, &path, pending, FsEvent::Created);
+            seed(pending, &walk(root, &path), FsEvent::Created);
         }
-
-        let mut map = pending.lock().unwrap();
-        let new_event = match event_kind {
-            Some(ev) => coalesce(map.get(&path).copied(), ev),
-            None => continue,
-        };
-        match new_event {
-            Some(ev) => {
-                map.insert(path, ev);
-            }
-            None => {
-                map.remove(&path);
-            }
+        if let Some(ev) = event_kind {
+            note(pending, path, ev);
         }
     }
 }
@@ -379,15 +802,18 @@ fn coalesce(prev: Option<FsEvent>, next: FsEvent) -> Option<FsEvent> {
 async fn flush_scoped(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
     let ((), kept) = entity_store::scope::run(flush_pending_async(root, pending, bridge)).await;
     if let Err(e) = kept {
-        tracing::warn!(root = ?root.fs_root, error = %e, "local-files watcher: flush not kept");
+        tracing::warn!(root = ?root.fs_root, error = %e, "host-filesystem watcher: flush not kept");
     }
 }
 
-/// What one flush does to the tree, decided once for both appliers: the
-/// drained events, read off the disk, as binds and unbinds.
+/// What one flush does to the tree, decided once: the drained events, read off the disk.
 enum FlushAction {
     /// The path is provably gone: unbind it, then forget its cached state.
-    Unbind { qualified: String, fs_path: PathBuf },
+    Unbind {
+        bare: String,
+        qualified: String,
+        fs_path: PathBuf,
+    },
     /// A file, read: bind its entry unless the entry already bound is the same
     /// (F-3), then record the post-ingest state so the next event for this
     /// path (and the reverse-write that follows from the tree-change emit)
@@ -402,19 +828,43 @@ enum FlushAction {
     /// A directory with something in it: a `directory` entry bound there is
     /// redundant now, and the producer binds one only at an empty directory.
     Filled { qualified: String },
+    /// §8.5a: a name that is not UTF-8, kept on the disk and not bound.
+    NotUtf8(Vec<u8>),
+    /// §8.5a: `other` holds `name`, which is bound for `bound`.
+    Collide {
+        name: String,
+        bound: String,
+        other: String,
+    },
+    /// §6.2: never bind a file it could not read; the refusal is recorded.
+    Refused { bare: String, code: &'static str },
+    /// §5.6: a local change raced a pending delivery: surfaced, never applied.
+    Conflict { bare: String },
+    /// §8.5a: an entry a collision kept and did not bind is gone from the disk.
+    Leave { name: String, gone: String },
+    /// §6.4: the root itself could not be read; nothing unbound, and the watcher says so.
+    RootUnreadable,
+    /// Plan this path again on the next pass (after the record changed).
+    Again(PathBuf),
 }
 
 /// Drain `pending` and decide what each event does to the tree. Stores the
 /// blobs; binds nothing.
 fn plan_flush(root: &RootMapping, pending: &Pending, bridge: &Bridge) -> Vec<FlushAction> {
-    let drained: Vec<(PathBuf, FsEvent)> = {
+    let mut drained: Vec<(PathBuf, FsEvent)> = {
         let mut map = pending.lock().unwrap();
         map.drain().collect()
     };
+    // §8.5a: "the file indexed first" — in the bytes order of the disk paths.
+    drained.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut actions = Vec::new();
+    if root.disk.halted() {
+        return actions;
+    }
     // A path's coming or going can change whether its directory is empty.
     let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
     let mut planned: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut actions = Vec::new();
+    let mut names = Names::default();
     for (fs_path, event) in drained {
         if let Some(parent) = fs_path.parent() {
             if parent != root.fs_root && parent.starts_with(&root.fs_root) {
@@ -422,12 +872,56 @@ fn plan_flush(root: &RootMapping, pending: &Pending, bridge: &Bridge) -> Vec<Flu
             }
         }
         planned.insert(fs_path.clone());
-        plan_one(root, &fs_path, event, bridge, &mut actions);
+        plan_one(root, &fs_path, event, bridge, &mut names, &mut actions);
     }
     for dir in parents.difference(&planned) {
-        plan_one(root, dir, FsEvent::Updated, bridge, &mut actions);
+        plan_one(
+            root,
+            dir,
+            FsEvent::Updated,
+            bridge,
+            &mut names,
+            &mut actions,
+        );
     }
     actions
+}
+
+/// §8.5a within one flush: each directory's entries grouped by bound name, read once.
+#[derive(Default)]
+struct Names {
+    by_dir: HashMap<PathBuf, BTreeMap<String, Vec<String>>>,
+}
+
+impl Names {
+    /// The raw names in `dir` whose bound name is `name`, in bytes order.
+    fn holders(&mut self, dir: &Path, name: &str) -> Vec<String> {
+        let groups = self.by_dir.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut g: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let raw = e.file_name();
+                    if let (Some(raw), Some(bound)) =
+                        (raw.to_str(), crate::names::bound_component(&raw))
+                    {
+                        g.entry(bound).or_default().push(raw.to_string());
+                    }
+                }
+            }
+            for v in g.values_mut() {
+                v.sort();
+            }
+            g
+        });
+        groups.get(name).cloned().unwrap_or_default()
+    }
+}
+
+/// The disk-relative path of `fs_path` under the root, `/`-joined (UTF-8 by then).
+fn disk_rel_of(root: &RootMapping, fs_path: &Path) -> Option<String> {
+    let rel = fs_path.strip_prefix(&root.fs_root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(parts?.join("/"))
 }
 
 fn plan_one(
@@ -435,51 +929,115 @@ fn plan_one(
     fs_path: &Path,
     event: FsEvent,
     bridge: &Bridge,
+    names: &mut Names,
     actions: &mut Vec<FlushAction>,
 ) {
-    let relative = match fs_path.strip_prefix(&root.fs_root) {
-        Ok(p) => p.to_string_lossy().to_string(),
-        Err(_) => return,
+    let Ok(rel) = fs_path.strip_prefix(&root.fs_root) else {
+        return;
     };
-    // ⛔ L-10 (§11c): the peer's own state is never indexed nor unbound — and
+    // ⛔ L-10 (§8.4): the peer's own state is never indexed nor unbound — and
     // checked HERE, above the delete branch, which returns before the resolver.
     if root.own_state.contains(fs_path) {
         return;
     }
-    // Tree paths use `/`; normalize Windows-style backslashes if any.
-    let relative = relative.replace('\\', "/");
-    let bare = format!("{}{}", root.prefix, relative);
+    // ⛔ §8.5a: a name that is not UTF-8 is not bound; it is recorded.
+    let Some(name) = crate::names::bound_rel(rel) else {
+        actions.push(FlushAction::NotUtf8(
+            rel.as_os_str().as_encoded_bytes().to_vec(),
+        ));
+        return;
+    };
+    let Some(disk_rel) = disk_rel_of(root, fs_path) else {
+        return;
+    };
+    let bare = format!("{}{}", root.prefix, name);
     let qualified = format!("/{}/{}", bridge.local_peer_id, bare);
 
     // ⛔ F-1, A14-2: nothing at or below a folder's `.folder` is a file. A disk
     // entry there is a conflict, reported and never indexed: binding it would
     // replace the folder's record or a declaration.
     if crate::entry::is_reserved(&bare) {
-        tracing::warn!(path = %fs_path.display(), "local-files: a disk entry at its folder's reserved name; not indexed (F-1)");
+        tracing::warn!(path = %fs_path.display(), "host-filesystem: a disk entry at its folder's reserved name; not indexed (F-1)");
+        return;
+    }
+
+    // ⛔ §8.5a: two disk names, one bound name — a collision, bound for the entry indexed first
+    // (the record decides once it holds one), the other kept and not bound.
+    if let Some(c) = root.disk.collision(&name) {
+        if c.bound != disk_rel {
+            // The entry the name is bound for is gone (seen by a rescan, not an event): the
+            // record lets it go, and this entry is planned again, to take the name if it is next.
+            let bound_path = root.fs_root.join(&c.bound);
+            if disk_says_gone(&root.fs_root, &bound_path) == Some(true) {
+                actions.push(FlushAction::Leave {
+                    name,
+                    gone: c.bound,
+                });
+                actions.push(FlushAction::Again(fs_path.to_path_buf()));
+                return;
+            }
+            let here = std::fs::symlink_metadata(fs_path).is_ok();
+            if !here && disk_says_gone(&root.fs_root, fs_path) == Some(true) {
+                actions.push(FlushAction::Leave {
+                    name,
+                    gone: disk_rel,
+                });
+            } else if here && !c.others.contains(&disk_rel) {
+                actions.push(FlushAction::Collide {
+                    name,
+                    bound: c.bound,
+                    other: disk_rel,
+                });
+            }
+            return;
+        }
+    } else if event != FsEvent::Deleted {
+        let dir = fs_path.parent().unwrap_or(&root.fs_root);
+        let leaf = name.rsplit('/').next().unwrap_or(&name);
+        let holders = names.holders(dir, leaf);
+        if holders.len() > 1 {
+            let parent_rel = disk_rel.rsplit_once('/').map(|(p, _)| p);
+            let join = |raw: &str| parent_rel.map_or(raw.to_string(), |p| format!("{p}/{raw}"));
+            let first = join(&holders[0]);
+            for other in holders.iter().skip(1) {
+                actions.push(FlushAction::Collide {
+                    name: name.clone(),
+                    bound: first.clone(),
+                    other: join(other),
+                });
+            }
+            if first != disk_rel {
+                return;
+            }
+        }
+    }
+
+    // ⛔ §5.6: a pending reverse write the disk still matches is never read as a local change in
+    // either direction; a disk that changed since raced the delivery and is surfaced.
+    if let Some(p) = root.disk.pending_for(&bare) {
+        let disk_now = disk_blob(fs_path);
+        if p.disk == disk_now {
+            return;
+        }
+        actions.push(FlushAction::Conflict { bare });
         return;
     }
 
     if event == FsEvent::Deleted {
         // A rename INTO the watched dir surfaces on Linux as inotify
         // IN_MOVED_TO → notify `Modify(Name(To))`, which `classify` maps to
-        // `Deleted` even though the file just APPEARED. The handler writes
-        // every file via `atomic_write` (temp file + rename into place), so
-        // honoring such a "delete" blindly makes the handler's own writes
-        // self-destruct one debounce window later — the "upload vanishes"
-        // bug (a cross-peer write lands, then the watcher deletes it). Only
-        // honor the delete when the file is genuinely gone; if it still
-        // exists this was a rename-into-place (or an unrelated concurrent
-        // recreate), so fall through and ingest it as a write instead.
+        // `Deleted` even though the file just APPEARED. Only honor the delete
+        // when the file is genuinely gone; if it still exists this was a
+        // rename-into-place, ingested below as a write.
         //
-        // ⛔ **An unbind needs positive evidence that the file is gone**
-        // (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §8, L-3 / A-57). `!exists()` is
-        // also true for a root that is unplugged or unmounted and for a
-        // path the peer may not stat (EACCES): a drive pulled mid-session
-        // surfaced as a delete per file and unbound the folder, and the
-        // deletion synced on. Neither present nor provably gone: no change.
+        // ⛔ **An unbind needs positive evidence that the file is gone** (§6.4).
+        // `!exists()` is also true for a root that is unplugged or unmounted
+        // and for a path the peer may not stat (EACCES): neither present nor
+        // provably gone is no change.
         match disk_says_gone(&root.fs_root, fs_path) {
             Some(true) => {
                 actions.push(FlushAction::Unbind {
+                    bare,
                     qualified,
                     fs_path: fs_path.to_path_buf(),
                 });
@@ -489,20 +1047,22 @@ fn plan_one(
             None => {
                 tracing::warn!(
                     path = %fs_path.display(),
-                    "local-files: delete event on a disk view that could not be \
+                    "host-filesystem: delete event on a disk view that could not be \
                      confirmed (root absent or unreadable, or the path cannot be \
-                     stat'd) — nothing unbound (A-57)"
+                     stat'd) — nothing unbound (§6.4)"
                 );
+                if disk_says_gone(&root.fs_root, &root.fs_root).is_none() {
+                    actions.push(FlushAction::RootUnreadable);
+                }
                 return;
             }
         }
     }
 
-    // v1.3 §8.3 callsite MUST: watcher flush also routes through the
-    // resolver. notify gives us in-root paths by construction, but a link on
-    // a PARENT component would make every path below it another place's. A
-    // link at the leaf is read as a link (A14-1), never followed.
-    let resolved = match crate::config::resolve_fs_path_relative_to_leaf(root, &relative) {
+    // §8.3 callsite MUST: the watcher flush also routes through the resolver. notify gives
+    // in-root paths by construction, but a link on a PARENT component would make every path
+    // below it another place's. A link at the leaf is read as a link (A14-1), never followed.
+    let resolved = match crate::config::resolve_disk_path_to_leaf(root, &disk_rel) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(path = %fs_path.display(), error = %e, "watcher flush rejected by path defense");
@@ -511,10 +1071,8 @@ fn plan_one(
     };
 
     // L7 stat-cache fast path: if the cache says the bytes and mode on disk
-    // haven't changed since we last ingested this file, skip the rechunk
-    // entirely. This is the load-bearing optimization for sync-driven loops
-    // — reverse-write writes the file, the watcher fires for our own write,
-    // the cache hits, we skip the re-ingest.
+    // haven't changed since we last ingested this file, skip the rechunk —
+    // and the binding is still the disk's, which is the evidence §6.4 reads.
     if let Ok(md) = std::fs::symlink_metadata(&resolved) {
         if md.is_file() {
             if let crate::stat_cache::ProbeResult::Hit(_) = bridge.stat_cache.probe(&resolved, &md)
@@ -539,10 +1097,27 @@ fn plan_one(
         }),
         Ok(Some(Seen::Dir)) => actions.push(FlushAction::Filled { qualified }),
         Ok(None) => {}
+        // ⛔ §6.2: never bind a file it could not read — recorded, not skipped as if absent.
         Err(e) => {
-            tracing::warn!(path = %resolved.display(), error = %e, "local-files: not indexed (§3.2 report)");
+            tracing::warn!(path = %resolved.display(), error = %e, "host-filesystem: not indexed, the file could not be read (§6.2)");
+            actions.push(FlushAction::Refused {
+                bare,
+                code: e.refusal("file_not_found").code,
+            });
         }
     }
+}
+
+/// The blob of `fs_path`'s bytes at the default chunking, or `None` when nothing is there: what
+/// §5.6 records of the disk beside a pending write.
+pub(crate) fn disk_blob(fs_path: &Path) -> Option<Hash> {
+    let raw = std::fs::read(fs_path).ok()?;
+    entity_content::blob_hash_of(
+        &raw,
+        entity_types::CONTENT_CHUNKING_FASTCDC,
+        entity_content::CANONICAL_CHUNK_SIZE as u64,
+    )
+    .ok()
 }
 
 /// One flush through `bridge.writes`, awaited. ⛔ **A write that did not land
@@ -554,111 +1129,201 @@ async fn flush_pending_async(root: &RootMapping, pending: &Pending, bridge: &Bri
     let writes = &bridge.writes;
     let cs = bridge.content_store.as_ref();
     let pid = bridge.local_peer_id.as_str();
-    for action in plan_flush(root, pending, bridge) {
-        match action {
-            FlushAction::Unbind { qualified, fs_path } => {
-                // Nothing bound, nothing to unbind (a directory that was never
-                // empty, a file the include patterns passed over).
-                if let Ok(None) = writes.pipeline.lookup(&qualified).await {
-                    bridge.stat_cache.forget(&fs_path);
-                    continue;
-                }
-                match writes.unbind(&qualified).await {
-                    Ok(()) => bridge.stat_cache.forget(&fs_path),
-                    Err(_) => {
-                        tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays")
+    let mut full = false;
+    let mut unreadable = false;
+    // A pass can queue more (a collision's next holder takes its name): at most three passes.
+    for _ in 0..3 {
+        let actions = plan_flush(root, pending, bridge);
+        if actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            match action {
+                FlushAction::Unbind {
+                    bare,
+                    qualified,
+                    fs_path,
+                } => {
+                    // Nothing bound, nothing to unbind (a directory that was never
+                    // empty, a file the include patterns passed over).
+                    if let Ok(None) = writes.pipeline.lookup(&qualified).await {
+                        bridge.stat_cache.forget(&fs_path);
+                        continue;
+                    }
+                    match writes.unbind(&qualified).await {
+                        Ok(()) => {
+                            bridge.stat_cache.forget(&fs_path);
+                            root.disk.forget(&bare);
+                        }
+                        Err(_) => {
+                            tracing::warn!(path = %qualified, "host-filesystem watcher: unbind refused; the binding stays")
+                        }
+                    }
+                    // §8.5a: the entry a collision's name was bound for is gone — the next takes it.
+                    if let (Some(name), Some(gone)) =
+                        (bare.strip_prefix(&root.prefix), disk_rel_of(root, &fs_path))
+                    {
+                        if root.disk.collision(name).is_some() {
+                            if let Some(next) = root.disk.leave(name, &gone).await {
+                                note(pending, root.fs_root.join(next), FsEvent::Updated);
+                            }
+                        }
                     }
                 }
-            }
-            FlushAction::File {
-                bare,
-                fs_path,
-                seen,
-            } => {
-                let qualified = format!("/{pid}/{bare}");
-                let (current, bound) = match bound_at(writes.pipeline.as_ref(), cs, &qualified)
+                FlushAction::File {
+                    bare,
+                    fs_path,
+                    seen,
+                } => {
+                    let qualified = format!("/{pid}/{bare}");
+                    let (current, bound) = match bound_at(writes.pipeline.as_ref(), cs, &qualified)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(path = %qualified, error = %e, "host-filesystem watcher: the bound entry could not be read; the next event retries");
+                            continue;
+                        }
+                    };
+                    let entry = file_entry(&seen, bound.as_ref(), &bare);
+                    let BundleEntry::File { executable, .. } = entry else {
+                        continue;
+                    };
+                    let declare = Declare::over(
+                        bound.as_ref(),
+                        Declare {
+                            media_type: None,
+                            modified_at: seen.modified_at,
+                        },
+                    );
+                    let entry_hash = entry.to_entity().ok().map(|e| e.content_hash);
+                    match bind_entry(
+                        writes,
+                        cs,
+                        pid,
+                        &bare,
+                        current,
+                        &entry,
+                        seen.floor_key(executable),
+                        declare,
+                    )
                     .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(path = %qualified, error = %e, "local-files watcher: the bound entry could not be read; the next event retries");
+                    {
+                        Ok(_) => {
+                            bridge
+                                .stat_cache
+                                .record(&fs_path, &seen.metadata, seen.content);
+                            if let Some(h) = entry_hash {
+                                root.disk.saw(&bare, h);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(path = %qualified, error = ?e, "host-filesystem watcher: bind refused; the next event retries")
+                        }
+                    }
+                }
+                FlushAction::Entry { bare, entry } => {
+                    let qualified = format!("/{pid}/{bare}");
+                    let current = match writes.pipeline.lookup(&qualified).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!(path = %qualified, error = %e, "host-filesystem watcher: the binding could not be read");
+                            continue;
+                        }
+                    };
+                    let key = entry_floor_key(&entry);
+                    let entry_hash = entry.to_entity().ok().map(|e| e.content_hash);
+                    match bind_entry(
+                        writes,
+                        cs,
+                        pid,
+                        &bare,
+                        current,
+                        &entry,
+                        key,
+                        Declare::default(),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Some(h) = entry_hash {
+                                root.disk.saw(&bare, h);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(path = %qualified, error = ?e, "host-filesystem watcher: bind refused; the next event retries")
+                        }
+                    }
+                }
+                FlushAction::Filled { qualified } => {
+                    let Ok((Some(_), Some(bound))) =
+                        bound_at(writes.pipeline.as_ref(), cs, &qualified).await
+                    else {
                         continue;
-                    }
-                };
-                let entry = file_entry(&seen, bound.as_ref(), &bare);
-                let BundleEntry::File { executable, .. } = entry else {
-                    continue;
-                };
-                let declare = Declare::over(
-                    bound.as_ref(),
-                    Declare {
-                        media_type: None,
-                        modified_at: seen.modified_at,
-                    },
-                );
-                match bind_entry(
-                    writes,
-                    cs,
-                    pid,
-                    &bare,
-                    current,
-                    &entry,
-                    seen.floor_key(executable),
-                    declare,
-                )
-                .await
-                {
-                    Ok(_) => bridge
-                        .stat_cache
-                        .record(&fs_path, &seen.metadata, seen.content),
-                    Err(e) => {
-                        tracing::warn!(path = %qualified, error = ?e, "local-files watcher: bind refused; the next event retries")
+                    };
+                    if bound == crate::entry::BoundFile::Entry(BundleEntry::Directory)
+                        && writes.unbind(&qualified).await.is_err()
+                    {
+                        tracing::warn!(path = %qualified, "host-filesystem watcher: unbind refused; the binding stays");
                     }
                 }
-            }
-            FlushAction::Entry { bare, entry } => {
-                let qualified = format!("/{pid}/{bare}");
-                let current = match writes.pipeline.lookup(&qualified).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(path = %qualified, error = %e, "local-files watcher: the binding could not be read");
-                        continue;
+                FlushAction::NotUtf8(bytes) => match root.disk.refuse_not_utf8(&bytes).await {
+                    Ok(true) => {
+                        tracing::warn!(root = %root.name, name = %String::from_utf8_lossy(&bytes), "host-filesystem: not bound, the name is not UTF-8 (§8.5a)")
                     }
-                };
-                let key = entry_floor_key(&entry);
-                if let Err(e) = bind_entry(
-                    writes,
-                    cs,
-                    pid,
-                    &bare,
-                    current,
-                    &entry,
-                    key,
-                    Declare::default(),
-                )
-                .await
-                {
-                    tracing::warn!(path = %qualified, error = ?e, "local-files watcher: bind refused; the next event retries");
+                    Ok(false) => {}
+                    Err(_) => full = true,
+                },
+                FlushAction::Collide { name, bound, other } => {
+                    match root.disk.collide(&name, &bound, &other).await {
+                        Ok(true) => {
+                            tracing::warn!(root = %root.name, %name, %bound, %other, "host-filesystem: a name collision; the other entry is kept on the disk and not bound (§8.5a)")
+                        }
+                        Ok(false) => {}
+                        Err(_) => full = true,
+                    }
                 }
-            }
-            FlushAction::Filled { qualified } => {
-                let Ok((Some(_), Some(bound))) =
-                    bound_at(writes.pipeline.as_ref(), cs, &qualified).await
-                else {
-                    continue;
-                };
-                if bound == crate::entry::BoundFile::Entry(BundleEntry::Directory)
-                    && writes.unbind(&qualified).await.is_err()
-                {
-                    tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays");
+                FlushAction::Refused { bare, code } => root.disk.record_refusal(&bare, code).await,
+                FlushAction::Conflict { bare } => {
+                    tracing::warn!(path = %bare, "host-filesystem: a local change raced a pending delivery; both kept, neither applied (§5.6)");
+                    if root.disk.record_conflict(&bare).await.is_err() {
+                        full = true;
+                    }
                 }
+                FlushAction::Leave { name, gone } => {
+                    root.disk.leave(&name, &gone).await;
+                }
+                FlushAction::RootUnreadable => unreadable = true,
+                FlushAction::Again(path) => note(pending, path, FsEvent::Updated),
             }
         }
+        if pending.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    if unreadable {
+        bridge
+            .set_state(&root.name, |c| {
+                c.status = "error".into();
+                c.error_message = Some("the root cannot be read (§6.4)".into());
+            })
+            .await;
+    }
+    // ⛔ §5.6: a full record never evicts; the root stops reconciling and says so.
+    if full || root.disk.full() {
+        bridge
+            .set_state(&root.name, |c| {
+                c.status = "error".into();
+                c.error_message = Some(
+                    "the disk-state record is full (§5.6): clear it to reconcile again".into(),
+                );
+            })
+            .await;
     }
 }
 
 /// What the disk says about `path` under `root`, with positive evidence only
-/// (DOMAIN-LOCAL-FILES §8, L-3): `Some(true)` — the root is present and
+/// (§6.4): `Some(true)` — the root is present and
 /// readable and the path is not found; `Some(false)` — the path is there;
 /// `None` — the view could not be completed (an absent or unreadable root, or
 /// any error but *not found* on the path), which is never evidence of a delete.
@@ -711,13 +1376,14 @@ mod tests {
         let probe = Arc::new(entity_store::testing::ScopeProbe::new());
         let mapping = crate::config::RootMapping {
             name: "scoped".into(),
-            prefix: "local/files/scoped/".into(),
+            prefix: "host/filesystem/scoped/".into(),
             fs_root: dir.path().canonicalize().unwrap(),
             read_only: false,
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
             own_state: crate::OwnState::nothing_on_disk(),
+            disk: Default::default(),
         };
         let watcher = super::Watcher::start_writes(
             mapping,
@@ -731,23 +1397,36 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(probe.writes().is_empty(), "an empty root seeds nothing");
+        // A start writes only this root's watcher state and disk-state record (§4.5, §2.5), on
+        // its caller's road: an empty root seeds no file.
+        let started = probe.writes();
+        assert!(
+            started
+                .iter()
+                .all(|(p, _)| p.contains("/system/config/host/filesystem/watch/scoped")),
+            "an empty root seeds nothing: {started:?}"
+        );
+        let unscoped_at_start = probe.unscoped();
 
         std::fs::write(dir.path().join("f"), b"x").unwrap();
+        let file = |w: &Vec<(String, Option<u64>)>| {
+            w.iter()
+                .any(|(p, _)| p.ends_with("/host/filesystem/scoped/f"))
+        };
         for _ in 0..500 {
-            if !probe.writes().is_empty() {
+            if file(&probe.writes()) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         watcher.stop();
         assert!(
-            !probe.writes().is_empty(),
+            file(&probe.writes()),
             "the watcher never flushed the new file"
         );
         assert_eq!(
             probe.unscoped(),
-            Vec::<String>::new(),
+            unscoped_at_start,
             "a watcher flush bound outside any scope"
         );
     }
@@ -770,16 +1449,17 @@ mod tests {
             Arc::new(entity_store::Unhooked::new(li.clone()));
         let mapping = crate::config::RootMapping {
             name: "l2".into(),
-            prefix: "local/files/l2/".into(),
+            prefix: "host/filesystem/l2/".into(),
             fs_root: root.clone(),
             read_only: false,
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
             own_state: crate::OwnState::nothing_on_disk(),
+            disk: Default::default(),
         };
         let file = root.join("notes.md");
-        let qualified = format!("/{pid}/local/files/l2/notes.md");
+        let qualified = format!("/{pid}/host/filesystem/l2/notes.md");
         let flush = async || {
             let pending = Arc::new(Mutex::new(HashMap::from([(
                 file.clone(),
@@ -849,20 +1529,21 @@ mod tests {
         let li: Arc<dyn entity_store::LocationIndex> =
             Arc::new(entity_store::MemoryLocationIndex::new());
         let stat = Arc::new(crate::stat_cache::StatCache::new());
-        let qualified = format!("/{pid}/local/files/a57/f");
+        let qualified = format!("/{pid}/host/filesystem/a57/f");
         let pipeline: Arc<dyn entity_store::WritePipeline> =
             Arc::new(entity_store::Unhooked::new(li.clone()));
         let flush = async |root: &std::path::Path| {
             li.set(&qualified, entity_hash::Hash::compute("t", b"f"));
             let mapping = crate::config::RootMapping {
                 name: "a57".into(),
-                prefix: "local/files/a57/".into(),
+                prefix: "host/filesystem/a57/".into(),
                 fs_root: root.to_path_buf(),
                 read_only: false,
                 exclude: vec![],
                 include: vec![],
                 publish_descriptors: false,
                 own_state: crate::OwnState::nothing_on_disk(),
+                disk: Default::default(),
             };
             let pending = Arc::new(Mutex::new(HashMap::from([(
                 root.join("f"),
@@ -883,14 +1564,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A-57 / `LF-ABSENT-ROOT` (DOMAIN-LOCAL-FILES §8, L-3): a delete is
-    /// unbound only on positive evidence. Present → not gone; absent under a
-    /// readable root → gone; an absent root, or a path that cannot be stat'd,
-    /// → no evidence. `!exists()` answered "gone" to all three of the last.
+    /// §6.4 (was A-57 / `LF-ABSENT-ROOT`): a delete is unbound only on positive evidence.
+    /// Present → not gone; absent under a readable root → gone; an absent root, or a path that
+    /// cannot be stat'd (EACCES), → no evidence. `!exists()` answered "gone" to all three of the
+    /// last. ⛔ The EACCES arm needs a process the OS refuses: as root (`make test`) this row
+    /// re-runs itself as uid 65534, and fails rather than skip if it cannot — it used to skip
+    /// that arm whenever privileged, so it never ran in the gate.
     #[test]
     fn a_delete_is_believed_only_on_a_view_the_host_obtained() {
-        let dir = std::env::temp_dir().join(format!("lf-a57-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        if as_nobody("watcher::tests::a_delete_is_believed_only_on_a_view_the_host_obtained") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/f"), b"x").unwrap();
 
@@ -915,17 +1602,46 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o000))
                 .unwrap();
+            let refused = std::fs::symlink_metadata(dir.join("sub/f")).is_err();
             let unreadable = disk_says_gone(&dir, &dir.join("sub/f"));
             std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
-            // Root runs ignore modes; only a refused stat can be asserted.
-            if std::fs::symlink_metadata(dir.join("sub/f")).is_ok() && unreadable == Some(false) {
-                // running privileged: the stat succeeded, nothing to assert
-            } else {
-                assert_eq!(unreadable, None, "EACCES is not evidence of a delete");
-            }
+            assert!(refused, "fixture: this process must be one the OS refuses");
+            assert_eq!(unreadable, None, "EACCES is not evidence of a delete");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When root, run the one lib row `row` again as uid 65534 and take its verdict.
+    #[cfg(unix)]
+    fn as_nobody(row: &str) -> bool {
+        const AS_NOBODY: &str = "ENTITY_TEST_AS_NOBODY";
+        if unsafe { libc::geteuid() } != 0 || std::env::var_os(AS_NOBODY).is_some() {
+            return false;
+        }
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([row, "--exact", "--test-threads=1"])
+            .env(AS_NOBODY, "1")
+            .env("TMPDIR", "/tmp");
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(65534) != 0
+                    || libc::setuid(65534) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("re-run as uid 65534");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the unprivileged run of {row} failed or ran nothing:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
     }
 
     /// The watcher task over a real pipeline whose inner index is `inner`,
@@ -942,13 +1658,14 @@ mod tests {
         ));
         let mapping = crate::config::RootMapping {
             name: "piped".into(),
-            prefix: "local/files/piped/".into(),
+            prefix: "host/filesystem/piped/".into(),
             fs_root: dir.canonicalize().unwrap(),
             read_only: false,
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
             own_state: crate::OwnState::nothing_on_disk(),
+            disk: Default::default(),
         };
         let watcher = super::Watcher::start_writes(
             mapping,
@@ -1011,7 +1728,7 @@ mod tests {
         let cache = Arc::new(crate::stat_cache::StatCache::new());
         let (w, file) = watch_and_write(
             Arc::new(entity_store::testing::UnreadableUnder::new(format!(
-                "/{pid}/local/files/piped/"
+                "/{pid}/host/filesystem/piped/"
             ))),
             dir.path(),
             cache.clone(),

@@ -116,6 +116,16 @@ pub trait PeerSession {
         "local"
     }
 
+    /// ⭐ **The typed road to `peer_id`'s operations** (D2, T1): the handle a window calls the SDK
+    /// op with, so a verb calls the SAME op. `entity-shell-port`'s `ShellBinding` supplies it for every
+    /// host. The default refuses, and exists only while `PeerData` does: at T3 it becomes required.
+    fn dispatch_handle(
+        &self,
+        peer_id: &str,
+    ) -> Result<entity_sdk_dispatch::dispatch_handle::DispatchHandle, String> {
+        Err(format!("no peer {peer_id} on this host"))
+    }
+
     /// Drop `peer_id` from the host's connection registry. Idempotent. Default: nothing.
     fn remove_connection(&self, peer_id: &str) {
         let _ = peer_id;

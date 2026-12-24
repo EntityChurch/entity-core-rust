@@ -1,16 +1,24 @@
-//! Reverse write (DOMAIN-LOCAL-FILES §5).
+//! Reverse write (EXTENSION-HOST-FILESYSTEM §5): the tree onto the disk.
 //!
-//! Tree → filesystem. Implemented as a consumer of the peer's tree-change
-//! broadcast (`TreeChangeEvent`). The §10.1 MUST pins observable behavior
-//! (reverse-write fires for tree changes within configured root prefixes),
-//! not subscription wiring — the global-event-stream filter form satisfies
-//! the MUST per §5.1's flexibility note. The blob-hash circuit breaker
-//! (§5.5) prevents the watcher→tree→reverse-write→watcher loop.
+//! Tree → filesystem, as a consumer of the peer's tree-change broadcast (`TreeChangeEvent`).
+//! The §10.1 MUST pins observable behavior (reverse-write fires for tree changes within
+//! configured root prefixes), not subscription wiring — the global-event-stream filter form
+//! satisfies it per §5.1's flexibility note. The blob-hash circuit breaker (§5.5) prevents the
+//! watcher→tree→reverse-write→watcher loop.
+//!
+//! ⛔ **A write that cannot land now is pending, never dropped** (§5.3, §5.6): bytes not held yet,
+//! or a refusal by the filesystem, records the path in the root's disk-state record with what the
+//! disk held then. It runs again on the next notification for the path, when the root's watcher
+//! starts, and when whatever fetched the bytes signals ([`LocalFilesHandler::bytes_held`]) — an
+//! event, never a poll, and never in a loop.
+//!
+//! ⛔ **A deletion that arrives from elsewhere never unlinks** (§5.4): the file moves to the root's
+//! trash, and only when the disk holds what the tree deleted; otherwise it stays, as a conflict.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use entity_content::{
     blob_chunk_size, blob_chunking, blob_hash_of, reassemble_async, reassemble_stream_async,
@@ -20,11 +28,15 @@ use entity_hash::Hash;
 use entity_store::{ChangeType, TreeChangeEvent};
 use tokio::sync::broadcast;
 
+use crate::config::{RootMapping, TRASH_DIR};
 use crate::handler::LocalFilesHandler;
 use crate::types::BundleEntry;
 
 const RECENT_WRITE_WINDOW: Duration = Duration::from_secs(5);
 use crate::entry::STREAMING_THRESHOLD;
+
+/// How long a trashed file is kept by default (§5.4: bounded, the owner's to configure).
+pub const DEFAULT_TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Wire the reverse-write loop. Subscribes to `events`, filters down to
 /// changes inside configured root prefixes owned by this peer, and
@@ -64,6 +76,15 @@ async fn process_event(
 ) -> Result<(), String> {
     // Only react to changes inside the local peer's namespace.
     let bare = EntityUri::strip_peer_prefix(&evt.path);
+    // ⛔ §6.4: the owner writing a root's watcher state may name its hold in `confirm_hold`.
+    if let Some(root) = bare.strip_prefix(crate::handler::WATCH_PREFIX) {
+        if !root.contains('/') {
+            if let Some(w) = handler.watchers.read().unwrap().get(root) {
+                w.confirm();
+            }
+        }
+        return Ok(());
+    }
     if bare.starts_with("system/") {
         return Ok(());
     }
@@ -82,104 +103,338 @@ async fn process_event(
     if tracker.is_recently_written(bare, evt.hash) {
         return Ok(());
     }
-    let mark = Mark {
-        tracker,
-        path: bare,
-        hash: evt.hash,
-    };
 
     // ⛔ A folder's reservation is never written to a disk (F-1, A14-2): its
     // record and its declarations are the folder's, not files.
     if crate::entry::is_reserved(bare) {
         return Ok(());
     }
-
-    let relative = bare
-        .strip_prefix(&root.prefix)
-        .ok_or_else(|| "prefix mismatch".to_string())?;
-
-    // v1.3 §8.3 callsite MUST: reverse-write and reverse-delete route
-    // through resolve_fs_path_relative, applying both parent-traversal
-    // and leaf-symlink defenses. Go's L5 audit (commit `ba21372`) found
-    // these paths bypassing the resolver entirely — Rust had the same
-    // bug. Reverse-write is the more critical defense surface (input is
-    // incoming sync content, not a local user action).
-    //
-    // A link at the LEAF is admitted (A14-1): this road reads it as a link,
-    // replaces it or unlinks it, and never follows it. A link on a parent
-    // component is refused as before.
-    let fs_path = match crate::config::resolve_fs_path_relative_to_leaf(&root, relative) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(path = %evt.path, error = %e, "reverse write rejected by path defense");
-            return Ok(());
+    root.disk.load().await?;
+    // §5.6: a pending entry clears when the tree path changes again, or is unbound.
+    if let Some(p) = root.disk.pending_for(bare) {
+        if evt.change_type == ChangeType::Deleted || p.entity != evt.hash {
+            root.disk.clear_pending(bare).await;
         }
-    };
-
+    }
     match evt.change_type {
-        ChangeType::Deleted => {
-            // Reverse-delete also goes through the resolver. NotFound is
-            // benign here — sync may have produced a delete for a path
-            // we don't have on disk. A link is unlinked, never followed; a
-            // directory goes only if it is empty (an unbound `directory`
-            // entry whose directory has since filled stays).
-            let removed = match std::fs::symlink_metadata(&fs_path) {
-                Ok(md) if md.is_dir() => std::fs::remove_dir(&fs_path),
-                Ok(_) => std::fs::remove_file(&fs_path),
-                Err(e) => Err(e),
-            };
-            match removed {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(e) => {
-                    tracing::warn!(path = %fs_path.display(), error = %e, "reverse delete failed");
-                }
-            }
-            handler.stat_cache.forget(&fs_path);
-            Ok(())
-        }
+        ChangeType::Deleted => reverse_delete(handler, &root, bare, evt.previous_hash).await,
         ChangeType::Created | ChangeType::Modified => {
             let writer = evt
                 .context
                 .as_ref()
                 .and_then(|c| c.writer.as_ref())
                 .and_then(|w| w.get::<entity_handler::WriterSnapshot>());
-            let entity = match handler.content_store.load(&evt.hash).await {
-                Ok(Some(e)) => e,
-                Ok(None) => return Ok(()),
-                Err(e) => return Err(format!("the file entity could not be read: {e}")),
-            };
-            // A14-1's entries, and a record from before it (`app/files/file`,
-            // v1.5's `local/files/file`), so a stored or pulled one still
-            // reaches the disk. Any other type is not a file (F-8).
-            let Some(bound) = crate::entry::read_bound(&entity) else {
-                return Ok(());
-            };
-            // ⛔ **No writer, nothing written**, for every kind (§16.1): a
-            // binding no request placed never reaches the disk here.
-            let Some(writer) = writer else {
-                tracing::debug!(path = %bare, "reverse write: no writer, nothing admitted (§16.1)");
-                return Ok(());
-            };
-            match bound {
-                crate::entry::BoundFile::Entry(BundleEntry::Link { target }) => {
-                    write_link(handler, &fs_path, &target, &mark)
-                }
-                crate::entry::BoundFile::Entry(BundleEntry::Directory) => {
-                    write_directory(handler, &fs_path, &mark)
-                }
-                crate::entry::BoundFile::Entry(BundleEntry::File {
-                    content,
-                    executable,
-                }) => {
-                    reverse_write_file(handler, &fs_path, content, Some(executable), writer, &mark)
-                        .await
-                }
-                crate::entry::BoundFile::Legacy { content, .. } => {
-                    reverse_write_file(handler, &fs_path, content, None, writer, &mark).await
-                }
+            reverse_write_one(handler, &root, bare, evt.hash, writer.cloned(), tracker).await
+        }
+    }
+}
+
+/// §5.3 for one binding: `bare` is bound to `entity`, placed by `writer`. Records what happened
+/// in the root's disk state: the evidence (§6.4) when the disk holds it, a pending entry when it
+/// cannot yet, and the refusal when the filesystem refused it.
+async fn reverse_write_one(
+    handler: &LocalFilesHandler,
+    root: &RootMapping,
+    bare: &str,
+    entity: Hash,
+    writer: Option<entity_handler::WriterSnapshot>,
+    tracker: &ReverseTracker,
+) -> Result<(), String> {
+    let relative = bare
+        .strip_prefix(&root.prefix)
+        .ok_or_else(|| "prefix mismatch".to_string())?;
+    // §8.3 callsite MUST: reverse-write and reverse-delete route through the resolver, applying
+    // every defense — and §8.5a's name mapping, so a bound name reaches the file the disk holds
+    // under another form, never a second file beside it. A link at the LEAF is admitted (A14-1):
+    // this road reads it as a link, replaces it or unlinks it, and never follows it.
+    let fs_path = match crate::config::resolve_fs_path_relative_to_leaf(root, relative) {
+        Ok(p) => p,
+        Err(crate::config::PathRefusal::Collision(_)) => {
+            // §8.5a: neither file is overwritten; the name stays bound for the first.
+            tracing::warn!(path = %bare, "reverse write: the disk cannot hold this name apart from another entry; nothing written (§8.5a)");
+            root.disk.record_refusal(bare, "conflict").await;
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::warn!(path = %bare, error = %e, "reverse write rejected by path defense");
+            return Ok(());
+        }
+    };
+    let ent = match handler.content_store.load(&entity).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(format!("the file entity could not be read: {e}")),
+    };
+    // A14-1's entries, and a record from before it (`app/files/file`,
+    // v1.5's `local/files/file`), so a stored or pulled one still
+    // reaches the disk. Any other type is not a file (F-8).
+    let Some(bound) = crate::entry::read_bound(&ent) else {
+        return Ok(());
+    };
+    // ⛔ **No writer, nothing written**, for every kind (§16.1): a
+    // binding no request placed never reaches the disk here.
+    let Some(writer) = writer else {
+        tracing::debug!(path = %bare, "reverse write: no writer, nothing admitted (§16.1)");
+        return Ok(());
+    };
+    let mark = Mark {
+        tracker,
+        path: bare,
+        hash: entity,
+    };
+    let wrote = match bound {
+        crate::entry::BoundFile::Entry(BundleEntry::Link { target }) => {
+            settled(write_link(handler, &fs_path, &target, &mark))
+        }
+        crate::entry::BoundFile::Entry(BundleEntry::Directory) => {
+            settled(write_directory(handler, &fs_path, &mark))
+        }
+        crate::entry::BoundFile::Entry(BundleEntry::File {
+            content,
+            executable,
+        }) => {
+            reverse_write_file(handler, &fs_path, content, Some(executable), &writer, &mark).await?
+        }
+        crate::entry::BoundFile::Legacy { content, .. } => {
+            reverse_write_file(handler, &fs_path, content, None, &writer, &mark).await?
+        }
+    };
+    match wrote {
+        Wrote::Written | Wrote::AlreadyThere => {
+            root.disk.saw(bare, entity);
+            root.disk.clear_pending(bare).await;
+        }
+        Wrote::Waiting => {
+            let disk = crate::watcher::disk_blob(&fs_path);
+            if root
+                .disk
+                .record_pending(bare, entity, disk, Some(writer))
+                .await
+                .is_err()
+            {
+                record_full(handler, root).await;
             }
+        }
+        Wrote::Refused(code, why) => {
+            tracing::warn!(path = %bare, code, reason = %why, "reverse write refused by the filesystem; pending, recorded (§5.3)");
+            let disk = crate::watcher::disk_blob(&fs_path);
+            if root
+                .disk
+                .record_pending(bare, entity, disk, Some(writer))
+                .await
+                .is_err()
+            {
+                record_full(handler, root).await;
+            }
+            root.disk.record_refusal(bare, code).await;
+        }
+    }
+    Ok(())
+}
+
+/// A link or directory write's result, as a [`Wrote`].
+fn settled(r: Result<(), String>) -> Wrote {
+    match r {
+        Ok(()) => Wrote::Written,
+        Err(why) => Wrote::Refused("io_error", why),
+    }
+}
+
+/// §5.6: the record is full; the root stops reconciling and its watcher says so.
+async fn record_full(handler: &LocalFilesHandler, root: &RootMapping) {
+    let _ = handler
+        .update_watcher_state(&root.name, |c| {
+            c.status = "error".into();
+            c.error_message =
+                Some("the disk-state record is full (§5.6): clear it to reconcile again".into());
+        })
+        .await;
+}
+
+/// §5.3: run `root_name`'s pending reverse writes again — when its watcher starts. A path bound
+/// to something else since clears its entry; one with no writer this session stays pending.
+pub(crate) async fn retry_pending(handler: &LocalFilesHandler, root_name: &str) {
+    let Some(root) = handler.roots.read().unwrap().get(root_name).cloned() else {
+        return;
+    };
+    if root.disk.load().await.is_err() {
+        return;
+    }
+    for (bare, _) in root.disk.pending() {
+        retry_one(handler, &root, &bare).await;
+    }
+}
+
+/// One pending write, again.
+async fn retry_one(handler: &LocalFilesHandler, root: &RootMapping, bare: &str) {
+    let Some(p) = root.disk.pending_for(bare) else {
+        return;
+    };
+    let current = handler
+        .location_index
+        .lookup(&handler.qualified(bare))
+        .await
+        .ok()
+        .flatten();
+    if current != Some(p.entity) {
+        root.disk.clear_pending(bare).await;
+        return;
+    }
+    let writer = root.disk.writer_for(bare);
+    let tracker = ReverseTracker::default();
+    if let Err(e) = reverse_write_one(handler, root, bare, p.entity, writer, &tracker).await {
+        tracing::warn!(path = %bare, error = %e, "reverse write retry failed");
+    }
+}
+
+impl LocalFilesHandler {
+    /// ⛔ **§5.3's signal: the bytes of the file bound at `qualified_path` are all held now.**
+    /// Whatever fetches a file's bytes for a path under a root calls this once the file's chunks
+    /// are all in the content store, and a reverse write pending for that path runs. Local, with
+    /// no wire form; an event, never a poll. A path with nothing pending does nothing.
+    pub async fn bytes_held(&self, qualified_path: &str) {
+        let bare = EntityUri::strip_peer_prefix(qualified_path);
+        let Some(root) = self.find_root_mapping(bare) else {
+            return;
+        };
+        if root.disk.load().await.is_err() {
+            return;
+        }
+        retry_one(self, &root, bare).await;
+    }
+}
+
+/// §5.4's reverse delete: the file moves to the root's trash, and only when the disk holds what
+/// the tree deleted — compared with the entity at the event's `previous_hash` as §5.3's loop
+/// prevention compares, under that entity's own chunking. ⛔ A comparison that does not happen
+/// (no `previous_hash`, an entity not held, content unreadable) is never a match: the file stays,
+/// is surfaced as a conflict, and the watcher binds it again.
+async fn reverse_delete(
+    handler: &LocalFilesHandler,
+    root: &RootMapping,
+    bare: &str,
+    previous: Option<Hash>,
+) -> Result<(), String> {
+    let relative = bare
+        .strip_prefix(&root.prefix)
+        .ok_or_else(|| "prefix mismatch".to_string())?;
+    let fs_path = match crate::config::resolve_fs_path_relative_to_leaf(root, relative) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(path = %bare, error = %e, "reverse delete rejected by path defense");
+            return Ok(());
+        }
+    };
+    let Ok(on_disk) = std::fs::symlink_metadata(&fs_path) else {
+        // Nothing there (or nothing this peer may see): nothing to move.
+        root.disk.forget(bare);
+        return Ok(());
+    };
+    let holds = match previous {
+        Some(prev) => disk_holds(handler, &fs_path, &on_disk, prev).await,
+        None => false,
+    };
+    if !holds {
+        tracing::warn!(path = %bare, "reverse delete: the disk does not hold what the tree deleted, or it could not be compared; the file stays, a conflict (§5.4)");
+        if root.disk.record_conflict(bare).await.is_err() {
+            record_full(handler, root).await;
+        }
+        // "The watcher binds it again."
+        if let Some(w) = handler.watchers.read().unwrap().get(&root.name) {
+            w.rebind(fs_path);
+        }
+        return Ok(());
+    }
+    match move_to_trash(root, &fs_path, relative, handler.trash_retention) {
+        Ok(()) => {
+            handler.stat_cache.forget(&fs_path);
+            root.disk.forget(bare);
+            Ok(())
+        }
+        Err(e) => {
+            let code = crate::operations::FsRefusal::of(&e, "io_error", "trash").code;
+            root.disk.record_refusal(bare, code).await;
+            Err(format!("move to trash: {e}"))
+        }
+    }
+}
+
+/// Whether the disk at `fs_path` holds the entity `previous` the tree held there.
+async fn disk_holds(
+    handler: &LocalFilesHandler,
+    fs_path: &Path,
+    on_disk: &std::fs::Metadata,
+    previous: Hash,
+) -> bool {
+    let Ok(Some(deleted)) = handler.content_store.load(&previous).await else {
+        return false;
+    };
+    match crate::entry::read_bound(&deleted) {
+        Some(crate::entry::BoundFile::Entry(BundleEntry::File { content, .. }))
+        | Some(crate::entry::BoundFile::Legacy { content, .. }) => {
+            if !on_disk.is_file() {
+                return false;
+            }
+            let Ok(Some(blob)) = handler.content_store.load(&content).await else {
+                return false;
+            };
+            current_disk_blob_hash(fs_path, &blob).is_ok_and(|h| h == content)
+        }
+        Some(crate::entry::BoundFile::Entry(BundleEntry::Link { target })) => {
+            on_disk.file_type().is_symlink() && link_bytes(fs_path).as_deref() == Some(&target[..])
+        }
+        Some(crate::entry::BoundFile::Entry(BundleEntry::Directory)) => {
+            on_disk.is_dir() && std::fs::read_dir(fs_path).is_ok_and(|mut d| d.next().is_none())
+        }
+        None => false,
+    }
+}
+
+/// Move `fs_path` into the root's trash (§5.4), never unlink it. The trash keeps each file under
+/// the time and its path, and drops what is older than `retention` first.
+fn move_to_trash(
+    root: &RootMapping,
+    fs_path: &Path,
+    relative: &str,
+    retention: Duration,
+) -> std::io::Result<()> {
+    let trash = root.fs_root.join(TRASH_DIR);
+    std::fs::create_dir_all(&trash)?;
+    prune_trash(&trash, retention);
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = format!(
+        "{millis}-{}",
+        relative.trim_end_matches('/').replace('/', "%2F")
+    );
+    std::fs::rename(fs_path, trash.join(name))
+}
+
+fn prune_trash(trash: &Path, retention: Duration) {
+    let Ok(entries) = std::fs::read_dir(trash) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for e in entries.flatten() {
+        // When it was trashed is in its name: a rename keeps the file's own times.
+        let trashed = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.split_once('-'))
+            .and_then(|(t, _)| t.parse::<u128>().ok());
+        let old = trashed.is_some_and(|t| now.saturating_sub(t) > retention.as_millis());
+        if old {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
         }
     }
 }
@@ -268,7 +523,7 @@ async fn reverse_write_file(
     executable: Option<bool>,
     writer: &entity_handler::WriterSnapshot,
     mark: &Mark<'_>,
-) -> Result<(), String> {
+) -> Result<Wrote, String> {
     if let Err(refused) = crate::operations::admit_content_blob(
         handler,
         crate::operations::Admitted::Writer(writer),
@@ -285,9 +540,9 @@ async fn reverse_write_file(
         tracing::debug!(
             path = %mark.path,
             status = refused.status,
-            "reverse write: the blob is not admitted for its writer; nothing written (§16.1)"
+            "reverse write: the blob is not admitted for its writer; pending (§16.1, §5.3)"
         );
-        return Ok(());
+        return Ok(Wrote::Waiting);
     }
 
     // v1.3 Amendment 3 §5.3 + §5.5 MUST — fetch the incoming blob entity
@@ -295,7 +550,7 @@ async fn reverse_write_file(
     // this peer's default, or mixed-default peers rewrite identical content.
     let incoming_blob = match handler.content_store.load(&content).await {
         Ok(Some(b)) => b,
-        Ok(None) => return Ok(()), // Blob not yet arrived; await next sync delivery.
+        Ok(None) => return Ok(Wrote::Waiting), // §5.3: pending until the bytes arrive.
         Err(e) => return Err(format!("the incoming blob could not be read: {e}")),
     };
 
@@ -315,7 +570,10 @@ async fn reverse_write_file(
     // itself.
     let on_disk = std::fs::symlink_metadata(fs_path).ok();
     if on_disk.as_ref().is_some_and(|md| md.is_dir()) {
-        return Err("a directory is where the file goes; nothing written".into());
+        return Ok(Wrote::Refused(
+            "io_error",
+            "a directory is where the file goes; nothing written".into(),
+        ));
     }
     // A14-3: the entry is content AND flag. Where the file system keeps modes,
     // a disk whose owner-execute bit differs from the entry's is a change, and
@@ -353,7 +611,7 @@ async fn reverse_write_file(
             crate::stat_cache::ProbeResult::Hit(cached) if cached == content => {
                 // Cached blob matches incoming — no work to do, skip
                 // the rechunk + reassemble path entirely.
-                return Ok(());
+                return Ok(Wrote::AlreadyThere);
             }
             crate::stat_cache::ProbeResult::Hit(_) if settled_differs => {
                 // The same chunking, another blob: definitely a write.
@@ -370,7 +628,7 @@ async fn reverse_write_file(
                     if current_hash == content {
                         // Cache the result for next time so we hit fast.
                         handler.stat_cache.record(fs_path, &md, current_hash);
-                        return Ok(());
+                        return Ok(Wrote::AlreadyThere);
                     }
                 }
             }
@@ -384,27 +642,40 @@ async fn reverse_write_file(
     // recently-written tracker still serializes the per-path
     // window-suppression.
     if let Some(parent) = fs_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return Ok(refused_by(&e, "mkdir"));
+        }
     }
     let total_size = match entity_content::blob_entity_chunk_hashes(&incoming_blob) {
         Ok((total, _)) => total,
         Err(e) => return Err(format!("the incoming blob: {e}")),
     };
     if total_size >= STREAMING_THRESHOLD {
-        let (mut file, tmp_path) =
-            crate::atomic::open_stream_tmp(fs_path).map_err(|e| format!("write (stream): {e}"))?;
+        let (mut file, tmp_path) = match crate::atomic::open_stream_tmp(fs_path) {
+            Ok(v) => v,
+            Err(e) => return Ok(refused_by(&e, "write (stream)")),
+        };
         let filled = reassemble_stream_async(&handler.content_store, &content, &mut file)
             .await
             .map(|_| ())
             .map_err(|e| std::io::Error::other(e.to_string()));
-        crate::atomic::finish_stream_tmp_flagged(fs_path, file, &tmp_path, filled, executable)
-            .map_err(|e| format!("write (stream): {e}"))?;
+        if let Err(e) =
+            crate::atomic::finish_stream_tmp_flagged(fs_path, file, &tmp_path, filled, executable)
+        {
+            return Ok(refused_by(&e, "write (stream)"));
+        }
     } else {
-        let bytes = reassemble_async(&handler.content_store, &content)
-            .await
-            .map_err(|e| format!("reassemble: {e}"))?;
-        crate::atomic::atomic_write_flagged(fs_path, &bytes, executable)
-            .map_err(|e| format!("write: {e}"))?;
+        // §5.3: bytes this peer does not hold yet are pending, never a placeholder.
+        let bytes = match reassemble_async(&handler.content_store, &content).await {
+            Ok(b) => b,
+            Err(entity_content::VerifyError::Unreadable(h, why)) => {
+                return Err(format!("chunk {h} is held and could not be read: {why}"))
+            }
+            Err(_) => return Ok(Wrote::Waiting),
+        };
+        if let Err(e) = crate::atomic::atomic_write_flagged(fs_path, &bytes, executable) {
+            return Ok(refused_by(&e, "write"));
+        }
     }
     mark.written();
     // Update the stat-cache with the post-write state: the next reverse
@@ -413,7 +684,26 @@ async fn reverse_write_file(
     if let Ok(md) = std::fs::symlink_metadata(fs_path) {
         handler.stat_cache.record(fs_path, &md, content);
     }
-    Ok(())
+    Ok(Wrote::Written)
+}
+
+/// What a reverse write did (§5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    /// The disk now holds the entry.
+    Written,
+    /// The disk already held it (§5.5's circuit breaker).
+    AlreadyThere,
+    /// The bytes are not here yet, or not admitted for the writer yet: pending (§5.3).
+    Waiting,
+    /// The filesystem refused it: pending, and the refusal recorded (§5.3, §5.6).
+    Refused(&'static str, String),
+}
+
+/// §4.0's code for a disk write the OS refused.
+fn refused_by(e: &std::io::Error, what: &str) -> Wrote {
+    let r = crate::operations::FsRefusal::of(e, "io_error", what);
+    Wrote::Refused(r.code, r.message)
 }
 
 /// §3.1: the owner-execute bit of a regular file's fresh stat.
@@ -486,7 +776,3 @@ impl ReverseTracker {
         false
     }
 }
-
-// keep PathBuf in use (silences lint when only fs::Path is otherwise used)
-#[allow(dead_code)]
-fn _path_buf_used(_p: PathBuf) {}

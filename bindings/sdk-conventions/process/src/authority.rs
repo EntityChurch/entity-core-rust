@@ -1,307 +1,241 @@
-//! ⛔ **Who may act on this bridge** (§4.1, §4.6, 13.3), read at the call site.
+//! ⛔ **The terms an operation runs under** (Am. 5 16.2–16.4), read at the call site.
 //!
-//! **No grant, no process, and a wildcard never reaches this bridge.** Dispatch admits a request on
-//! the first grant entry that covers it, and `run`/`spawn` name no resource, so a `*` handler entry
-//! passes dispatch. Here the caller's capability is cut down to what it names **literally** — the
-//! handler `host/process`, a resource under `host/process` (on a named peer, or `*` for the peer), the
-//! operation itself — and each surviving entry is judged **alone** by the core's own row-1 predicate
-//! (`entity_capability::check_caller_path`) at the path the operation acts on. So:
-//! - a `*`, `/*/*` or `/{peer}/*` resource, a `*` handler or a `*` operation counts for nothing;
-//! - a literal entry behind a wildcard one is still found — nothing is *selected* before the check;
-//! - `allowances` (13.3) are read per admitting entry: `programs` and `terminal` are judged on **one**
-//!   entry, never one entry's program with another's terminal.
+//! **Admission is the core's, and this bridge adds no rule** (core §5.2: *"Any further decision a
+//! handler makes from the caller's grants … is made by `check_permission` … never by matching grant
+//! fields itself"*). ⛔ **A grant grants what each of its entries grants** (core `-P` DRAFT 4 §5.2):
+//! dispatch hands every entry it passed (`ctx.passing()`), and the entry whose `allowances` apply is
+//! the FIRST that admits the program asked — `programs` and `terminal` both refuse, neither narrows,
+//! and both are read from that one entry (`Authority::admits`, through `authorizing_entry`). Until
+//! `-P` this read the first passing entry alone, so a later entry naming the program was hidden by
+//! an earlier one naming none (`-P` P-1).
 //!
-//! ⛔ **The peer's own act is refused** (§4.1 *"no grant, no process … runs nothing for anyone"*; and
-//! §5.1's `capability` is required, which holds only if every run presents one). It was admitted here
-//! until `-13-i` §1, on a reading carried from WORKLOAD that the process draft does not make.
+//! Withdrawn here on 2026-12-13 (Am. 5 16.1): the literal-entry rule (a wildcard never reaching the
+//! bridge), the walk of every chain link, and the owner rule. **A grant means what it says**: one that
+//! reaches further than its author meant is fixed in the grant (`exclude`, a narrower `include`), never
+//! here.
 //!
-//! **The owner is the request's author** (§5.1 `owner: peer_id`, §4.6), resolved to its peer id —
-//! never the connection that carried the request, which over a relay (§5.5) is the relay.
+//! **The peer's own act holds no entry**, so it starts no program and binds no terminal (16.4: absent
+//! is the most restricted mode); it reaches `input`, `resize` and `signal` as the core admits it, as
+//! at go (`authorizing`, go `ext/hostprocess/authority.go`).
+//!
+//! **The author is the request's author** (16.3, core §4.2a), resolved to its peer id — never the
+//! connection that carried the request, which over a relay (§5.5) is the relay. It records who asked
+//! and authorizes nothing.
 
-use entity_capability::{CapabilityToken, GrantEntry, IdScope, PathScope};
+use ciborium::Value;
+use entity_capability::GrantEntry;
 use entity_entity::Entity;
-use entity_handler::{ActAuthority, HandlerContext};
+use entity_handler::{
+    authorizing_entry, ActAuthority, Authorizing, EntryJudgement, HandlerContext,
+};
 use entity_hash::Hash;
-
-use crate::PATTERN;
 
 pub(crate) const CODE_CAPABILITY_DENIED: &str = "capability_denied";
 
-/// One literal entry that admitted the operation, with what it allows (13.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Admitting {
+/// 16.4: what the authorizing entry's `allowances` admit. Absent is the most restricted mode — no
+/// program, no terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Allowances {
+    /// `allowances.programs`: each matched as the exact string the request carries; `"*"` is any.
     pub programs: Vec<String>,
+    /// `allowances.terminal: true`.
     pub terminal: bool,
-    /// Its resource names the judged path itself or a path beneath it — not only the namespace (§4.6:
-    /// *"a grant that names that process's path"*, R-13i-3).
-    pub names_path: bool,
 }
 
-/// The caller an operation runs for (§6 question 1): who, what it presented, and which entries
-/// admitted it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Allowances {
+    /// The `allowances` of `entry`, read as core §3.6 reads them: a key that is not the shape 16.4
+    /// names is absent, never a wider value.
+    pub fn of(entry: Option<&GrantEntry>) -> Self {
+        let Some(a) = entry.and_then(|e| e.allowances.as_ref()) else {
+            return Self::default();
+        };
+        Self {
+            programs: match a.get("programs") {
+                Some(Value::Array(ps)) => ps
+                    .iter()
+                    .filter_map(|p| p.as_text().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            terminal: matches!(a.get("terminal"), Some(Value::Bool(true))),
+        }
+    }
+
+    /// 16.4: `program` is named exactly, or `"*"` names any; a terminal needs `terminal: true` on the
+    /// same entry.
+    pub fn admits(&self, program: &str, terminal: bool) -> bool {
+        self.programs.iter().any(|p| p == "*" || p == program) && (!terminal || self.terminal)
+    }
+}
+
+/// The caller an operation runs for (§6 question 1): who asked, what it presented, and the entries
+/// whose terms may authorize it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Authority {
-    /// §5.1 `owner`: the author's peer id.
-    pub owner: String,
-    /// The capability presented (§4.5).
-    pub capability: Hash,
-    /// Every literal entry that admitted, each its own.
-    pub entries: Vec<Admitting>,
+    /// 16.3 `author`: the request's author's peer id.
+    pub author: String,
+    /// The capability presented (§4.5); `None` for the peer's own act, which presents none.
+    pub capability: Option<Hash>,
+    /// Every grant entry dispatch passed, in order (core `-P` DRAFT 4 §5.2). Empty for the peer's
+    /// own act, which holds no entry and so starts no program (16.4).
+    pub passing: Vec<GrantEntry>,
 }
 
 impl Authority {
-    /// 13.3: **one** admitting entry names `program` literally and, for a terminal, allows one. A
-    /// grant naming no program starts none.
-    pub fn admits_program(&self, program: &str, terminal: bool) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.programs.iter().any(|p| p == program) && (!terminal || e.terminal))
-    }
-
-    /// §4.6: an admitting entry names the process's own path, so a caller who is not the owner may
-    /// act on it. A grant over the namespace serves its holder's own processes only.
-    pub fn names_path(&self) -> bool {
-        self.entries.iter().any(|e| e.names_path)
+    /// ⛔ **16.4 under core `-P` §5.2**: some passing entry names `program` (or `"*"`) and, for a
+    /// terminal, allows one ON THE SAME ENTRY — terms never mix across entries. When none does, the
+    /// answer is the first entry's refusal, which for a refuse-only term is the same `403`.
+    pub fn admits(&self, program: &str, terminal: bool) -> bool {
+        matches!(
+            authorizing_entry(&self.passing, |e| {
+                if Allowances::of(Some(e)).admits(program, terminal) {
+                    EntryJudgement::AdmitsAsAsked
+                } else {
+                    EntryJudgement::Refuses(())
+                }
+            }),
+            Some(Authorizing::AsAsked(_))
+        )
     }
 }
 
-/// The authority `operation` at `path` runs under, or why there is none (`403 capability_denied`).
-/// `lookup` resolves an identity the envelope did not carry (the peer's content store).
+/// The authority an operation runs under, or why there is none (`403 capability_denied`). `lookup`
+/// resolves an identity the envelope did not carry (the peer's content store).
 pub fn authority(
     ctx: &HandlerContext,
     pid: &str,
-    operation: &str,
-    path: &str,
     lookup: impl Fn(&Hash) -> Option<Entity>,
 ) -> Result<Authority, String> {
-    let hash = match ctx.act_authority() {
-        ActAuthority::Caller { hash, .. } => hash,
-        ActAuthority::PeerOwnAct => return Err(
-            "host/process: the peer's own act presents no grant, and no grant runs nothing (§4.1)"
-                .into(),
-        ),
-        _ => return Err("host/process: an operation here needs a caller's grant (§4.1)".into()),
-    };
-    let hash = hash.ok_or("host/process: the presented capability has no hash to record (§4.5)")?;
-    let principal = ctx
-        .principal_capability
-        .as_ref()
-        .ok_or("host/process: a caller with no principal capability")?;
-    let granter = entity_capability::resolve_granter_peer_id(&principal.granter, pid, |h| {
-        ctx.included.get(h)
-    })
-    .ok_or("host/process: the capability's granter does not resolve")?;
-    let ceiling = ctx
-        .serve_bound
-        .as_ref()
-        .ok_or("host/process: no serve bound")?;
-    let mut entries = Vec::new();
-    for entry in principal
-        .grants
-        .iter()
-        .filter_map(|g| literal_entry(g, operation))
-    {
-        let one = CapabilityToken {
-            grants: vec![entry.clone()],
-            ..principal.clone()
-        };
-        if entity_capability::check_caller_path(
-            operation, path, &one, ceiling, PATTERN, pid, &granter,
-        ) {
-            entries.push(admitting(&entry, pid, path));
+    let capability = match ctx.act_authority() {
+        ActAuthority::Caller { hash, .. } => {
+            Some(hash.ok_or("host/process: the presented capability has no hash to record (§4.5)")?)
         }
-    }
-    if entries.is_empty() {
-        return Err(format!(
-            "host/process: no grant entry names `{PATTERN}`, `{path}` and `{operation}` literally \
-             (§4.1: a wildcard never reaches this bridge)"
-        ));
-    }
-    let owner = ctx
-        .author_peer_id(lookup)
-        .ok_or("host/process: the request's author does not resolve to a peer id (§5.1 `owner`)")?;
+        ActAuthority::PeerOwnAct => None,
+        ActAuthority::OwnBehalf { hash, .. } => Some(hash),
+        // §6.3, 0.8.3.17: an absent authority has no grants.
+        ActAuthority::Absent => return Err("host/process: no authority to act under".into()),
+    };
+    let author = match capability {
+        None => pid.to_string(),
+        Some(_) => ctx.author_peer_id(lookup).ok_or(
+            "host/process: the request's author does not resolve to a peer id (16.3 `author`)",
+        )?,
+    };
     Ok(Authority {
-        owner,
-        capability: hash,
-        entries,
+        author,
+        capability,
+        passing: ctx.passing().to_vec(),
     })
-}
-
-/// `grant` cut down to what it names literally for `operation` on this bridge, or `None` when nothing
-/// survives in one of the three dimensions. Excludes are kept: they only narrow.
-fn literal_entry(grant: &GrantEntry, operation: &str) -> Option<GrantEntry> {
-    let handlers: Vec<String> = grant
-        .handlers
-        .include
-        .iter()
-        .filter(|h| h.as_str() == PATTERN || h.trim_start_matches('/') == PATTERN)
-        .cloned()
-        .collect();
-    let resources: Vec<String> = grant
-        .resources
-        .include
-        .iter()
-        .filter(|r| names_this_bridge(r))
-        .cloned()
-        .collect();
-    let operations: Vec<String> = grant
-        .operations
-        .include
-        .iter()
-        .filter(|o| o.as_str() == operation)
-        .cloned()
-        .collect();
-    if handlers.is_empty() || resources.is_empty() || operations.is_empty() {
-        return None;
-    }
-    Some(GrantEntry {
-        handlers: PathScope {
-            include: handlers,
-            exclude: grant.handlers.exclude.clone(),
-        },
-        resources: PathScope {
-            include: resources,
-            exclude: grant.resources.exclude.clone(),
-        },
-        operations: IdScope {
-            include: operations,
-            exclude: grant.operations.exclude.clone(),
-        },
-        ..grant.clone()
-    })
-}
-
-/// A resource pattern naming `host/process` (or a path beneath it) literally: `/{peer}/host/process…`
-/// with a named peer **or `*` for the peer** — it still names this bridge, and §4.1's reason is
-/// consent: whoever wrote `host/process` meant processes — or the peer-relative `host/process…`.
-/// `*`, `/*/*` and `/{peer}/*` do not.
-fn names_this_bridge(pattern: &str) -> bool {
-    let rest = match pattern.strip_prefix('/') {
-        Some(after) => match after.split_once('/') {
-            Some((peer, rest)) if peer == "*" || (!peer.is_empty() && !peer.contains('*')) => rest,
-            _ => return false,
-        },
-        None => pattern,
-    };
-    rest == PATTERN || rest.starts_with(&format!("{PATTERN}/"))
-}
-
-/// A literal resource pattern naming `own` (a peer-relative path such as `host/process/{id}`) or a path
-/// beneath it — `…/{id}` or `…/{id}/*`, never `…/*` over the namespace.
-fn names_exactly(pattern: &str, own: &str) -> bool {
-    let rest = match pattern.strip_prefix('/') {
-        Some(after) => match after.split_once('/') {
-            Some((_, rest)) => rest,
-            None => return false,
-        },
-        None => pattern,
-    };
-    rest == own || rest.starts_with(&format!("{own}/"))
-}
-
-/// 13.3 `allowances.programs` and `allowances.terminal`: expanding, and absent is the most restricted
-/// mode — no program, no terminal.
-fn admitting(entry: &GrantEntry, pid: &str, path: &str) -> Admitting {
-    let allowances = entry.allowances.as_ref();
-    let own = path
-        .strip_prefix(&format!("/{pid}/"))
-        .unwrap_or(path)
-        .to_string();
-    Admitting {
-        names_path: entry
-            .resources
-            .include
-            .iter()
-            .any(|r| names_exactly(r, &own)),
-        programs: allowances
-            .and_then(|a| a.get("programs"))
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|p| p.as_text().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        terminal: allowances
-            .and_then(|a| a.get("terminal"))
-            .and_then(|v| v.as_bool())
-            == Some(true),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn only_a_pattern_naming_this_bridge_literally_survives() {
-        for yes in [
-            "/abc/host/process",
-            "/abc/host/process/*",
-            "/abc/host/process/p1",
-            "/*/host/process/*",
-            "host/process/*",
-        ] {
-            assert!(names_this_bridge(yes), "{yes}");
-        }
-        for no in [
-            "*",
-            "/*/*",
-            "/abc/*",
-            "/a*/host/process/*",
-            "/abc/host/processes",
-            "/abc/host/*",
-            "host/*",
-        ] {
-            assert!(!names_this_bridge(no), "{no}");
+    fn entry(allowances: Option<Vec<(&str, Value)>>) -> GrantEntry {
+        GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["host/process".into()]),
+            resources: entity_capability::PathScope::new(vec!["host/process/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["run".into()]),
+            peers: None,
+            constraints: None,
+            allowances: allowances.map(|kv| {
+                kv.into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<BTreeMap<_, _>>()
+            }),
         }
     }
 
-    #[test]
-    fn only_a_pattern_naming_the_process_itself_names_its_path() {
-        let own = "host/process/p1";
-        for yes in [
-            "/abc/host/process/p1",
-            "/abc/host/process/p1/*",
-            "/*/host/process/p1",
-            "host/process/p1",
-        ] {
-            assert!(names_exactly(yes, own), "{yes}");
-        }
-        for no in [
-            "/abc/host/process/*",
-            "/abc/host/process",
-            "/abc/host/process/p10",
-            "host/process/*",
-        ] {
-            assert!(!names_exactly(no, own), "{no}");
+    fn programs(ps: &[&str]) -> Value {
+        Value::Array(ps.iter().map(|p| Value::Text(p.to_string())).collect())
+    }
+
+    fn caller(passing: Vec<GrantEntry>) -> Authority {
+        Authority {
+            author: "p".into(),
+            capability: None,
+            passing,
         }
     }
 
+    /// core `-P` P-1/P-2/P-3: an entry that starts no program does not hide a later one that
+    /// names it, in either order; a program no entry names is refused.
     #[test]
-    fn programs_and_the_terminal_are_judged_on_one_entry() {
-        let a = Authority {
-            owner: "o".into(),
-            capability: Entity::new("t", vec![1]).unwrap().content_hash,
-            entries: vec![
-                Admitting {
-                    programs: vec!["/bin/sh".into()],
-                    terminal: false,
-                    names_path: false,
-                },
-                Admitting {
-                    programs: vec!["/bin/bash".into()],
-                    terminal: true,
-                    names_path: false,
-                },
-            ],
-        };
-        assert!(a.admits_program("/bin/sh", false));
-        assert!(a.admits_program("/bin/bash", true));
+    fn p_1_2_3_an_entry_naming_no_program_does_not_hide_one_that_names_it() {
+        let floor = entry(None);
+        let x = entry(Some(vec![("programs", programs(&["X"]))]));
         assert!(
-            !a.admits_program("/bin/sh", true),
-            "one entry's program never borrows another entry's terminal"
+            caller(vec![floor.clone(), x.clone()]).admits("X", false),
+            "P-1"
         );
-        assert!(!a.admits_program("/bin/zsh", false));
+        assert!(
+            caller(vec![x.clone(), floor.clone()]).admits("X", false),
+            "P-2"
+        );
+        assert!(!caller(vec![floor.clone(), x]).admits("Y", false), "P-3");
+        assert!(!caller(vec![floor]).admits("X", false), "P-1 control");
+    }
+
+    /// Terms whole: a terminal needs `terminal: true` on the entry that names the program, never
+    /// one entry's `programs` and another's `terminal`.
+    #[test]
+    fn a_terminal_and_its_program_come_from_one_entry() {
+        let x = entry(Some(vec![("programs", programs(&["X"]))]));
+        let term = entry(Some(vec![
+            ("programs", programs(&["Y"])),
+            ("terminal", Value::Bool(true)),
+        ]));
+        assert!(!caller(vec![x.clone(), term.clone()]).admits("X", true));
+        assert!(caller(vec![x, term]).admits("Y", true));
+    }
+
+    #[test]
+    fn a_program_is_named_exactly_or_by_the_star() {
+        let named = Allowances::of(Some(&entry(Some(vec![(
+            "programs",
+            programs(&["/bin/sh"]),
+        )]))));
+        assert!(named.admits("/bin/sh", false));
+        assert!(
+            !named.admits("sh", false),
+            "exact string, no path resolution"
+        );
+        assert!(!named.admits("/bin/bash", false));
+        let any = Allowances::of(Some(&entry(Some(vec![("programs", programs(&["*"]))]))));
+        assert!(
+            any.admits("/bin/bash", false),
+            "16.4: `*` admits any program"
+        );
+        assert!(
+            !any.admits("/bin/bash", true),
+            "a terminal needs `terminal: true`"
+        );
+    }
+
+    #[test]
+    fn absent_or_misshapen_allowances_start_nothing() {
+        assert_eq!(Allowances::of(None), Allowances::default());
+        assert_eq!(Allowances::of(Some(&entry(None))), Allowances::default());
+        let wrong = Allowances::of(Some(&entry(Some(vec![
+            ("programs", Value::Text("*".into())),
+            ("terminal", Value::Text("true".into())),
+        ]))));
+        assert!(
+            !wrong.admits("/bin/sh", false) && !wrong.terminal,
+            "core §3.6: a value not 16.4's shape is absent, never wider"
+        );
+    }
+
+    #[test]
+    fn a_terminal_is_the_same_entrys() {
+        let a = Allowances::of(Some(&entry(Some(vec![
+            ("programs", programs(&["/bin/bash"])),
+            ("terminal", Value::Bool(true)),
+        ]))));
+        assert!(a.admits("/bin/bash", true));
+        assert!(!a.admits("/bin/sh", true));
     }
 }

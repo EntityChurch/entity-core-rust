@@ -1,6 +1,7 @@
 pub mod bridges;
 pub mod identity;
 pub mod peer;
+pub mod shell;
 
 use entity_core::crypto::{Ed448Keypair, IdentityKeypair, Keypair};
 

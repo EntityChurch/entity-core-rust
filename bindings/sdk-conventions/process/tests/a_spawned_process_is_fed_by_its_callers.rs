@@ -2,9 +2,9 @@
 //! real pseudo-terminal: what a person's terminal pane and a second device do. Every row asserts
 //! values — bytes, sizes, states, who ended it — never only a status, and every refusal the pair.
 //!
-//! `PROC-7` a restarted bridge records `lost` · `PROC-14` input from a caller neither the owner nor
-//! granted the path is refused · `PROC-15` a repeated `seq` is applied once · `PROC-19`'s grant half
-//! (a namespace grant is not a grant naming the process). And the readings sent as `-13-i`: `seq` per
+//! `PROC-7` a restarted bridge records `lost` · `PROC-14` (Am. 5 16.7) a grant covering a process's
+//! path reaches it, whoever started it, and one naming another process is refused by the core ·
+//! `PROC-15` a repeated `seq` is applied once. And the readings sent as `-13-i`: `seq` per
 //! caller (R-13i-1), `pause` refused on a spawn (R-13i-2), what a `signal`, an idle hangup and an
 //! orderly stop end (R-13i-4).
 
@@ -68,7 +68,7 @@ async fn spawn(
         c,
         pane(s, programs, terminal),
         "spawn",
-        None,
+        Some(&s.start()),
         &req.to_entity().unwrap(),
     )
     .await
@@ -183,7 +183,7 @@ async fn a_spawned_process_takes_its_owners_input_in_order_and_ends_with_its_rec
     let record = got.record();
     assert_eq!(record.state, "running", "§5.1: the record, running");
     assert_eq!(got.log(), format!("{}/output", s.path(&record.id)));
-    assert_eq!(record.owner, c.peer_id());
+    assert_eq!(record.author, c.peer_id(), "16.3: the request's author");
 
     let a = input(&s, &c, &record.id, 0, b"hello ").await;
     a.ok("seq 0");
@@ -274,41 +274,55 @@ async fn an_input_ahead_of_its_seq_is_held_then_applied_or_refused_as_a_gap() {
     );
 }
 
-/// `PROC-14`, R-13i-1, R-13i-3: a second caller holding only the namespace grant is refused; one holding
-/// a grant naming this process's path is admitted, and **numbers its own input from 0** — its first
-/// keystroke is applied, not dropped as a repeat of the owner's.
+/// `PROC-14` (Am. 5 16.3, 16.7): a second caller whose grant covers `host/process/*` reaches a process
+/// it did not start; one whose grant names one process's path reaches that one and is refused on
+/// another by the core (`403 capability_denied`). Each caller **numbers its own input from 0**
+/// (R-13i-1): the second's first keystroke is applied, not dropped as a repeat of the first's.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_caller_needs_a_grant_naming_the_process_and_numbers_its_own_input() {
+async fn a_grant_covering_the_path_reaches_the_process_and_each_caller_numbers_its_own_input() {
     let s = common::server(0x79, config()).await;
-    let owner = s.client(0x7a).await;
+    let author = s.client(0x7a).await;
     let other = s.client(0x7b).await;
-    let got = spawn(
-        &s,
-        &owner,
-        &["/bin/cat"],
-        false,
-        &spawn_req("/bin/cat", &[], "share"),
-    )
-    .await;
-    let id = got.ok("spawn").record().id;
-    input(&s, &owner, &id, 0, b"a")
+    let mut ids = Vec::new();
+    for key in ["share", "kept"] {
+        let got = spawn(
+            &s,
+            &author,
+            &["/bin/cat"],
+            false,
+            &spawn_req("/bin/cat", &[], key),
+        )
+        .await;
+        ids.push(got.ok("spawn").record().id);
+    }
+    let (id, kept) = (ids[0].clone(), ids[1].clone());
+    input(&s, &author, &id, 0, b"a")
         .await
-        .ok("the owner's seq 0");
+        .ok("the author's seq 0");
 
-    let refused = input_as(&s, &other, pane(&s, &[], false), &id, 0, Some(b"x"), false).await;
-    assert_eq!(
-        refused.pair(),
-        (403, Some("capability_denied")),
-        "PROC-14: a namespace grant does not name this process"
-    );
-    let named = vec![grant("host/process", &s.path(&id), &["input"], &[], false)];
-    let b = input_as(&s, &other, named, &id, 0, Some(b"b"), false).await;
-    b.ok("a grant naming the path admits");
+    let b = input_as(&s, &other, pane(&s, &[], false), &id, 0, Some(b"b"), false).await;
+    b.ok("PROC-14: a grant over host/process/* reaches a process its holder did not start");
     assert_eq!(uint(&b, "next_seq"), 1, "R-13i-1: its own sequence");
-    shows(&s, &id, "stdout", "ab").await;
-    close(&s, &owner, &id, 1).await.ok("close");
+    let named = vec![grant("host/process", &s.path(&id), &["input"], &[], false)];
+    let c = input_as(&s, &other, named.clone(), &id, 1, Some(b"c"), false).await;
+    c.ok("PROC-14: a grant naming this process's path admits");
+    let elsewhere = input_as(&s, &other, named, &kept, 0, Some(b"x"), false).await;
+    assert_eq!(
+        elsewhere.pair(),
+        (403, Some("capability_denied")),
+        "PROC-14: a grant naming one process does not reach another"
+    );
+    shows(&s, &id, "stdout", "abc").await;
+    close(&s, &author, &id, 1).await.ok("close");
     ended(&s, &id, 10).await;
-    assert_eq!(so_far(&s, &id, "stdout"), b"ab");
+    assert_eq!(so_far(&s, &id, "stdout"), b"abc");
+    close(&s, &author, &kept, 0).await.ok("close the other");
+    ended(&s, &kept, 10).await;
+    assert_eq!(
+        so_far(&s, &kept, "stdout"),
+        b"",
+        "nothing reached the other process"
+    );
 }
 
 /// §5.1, §5.2: a terminal is one channel, sized by its caller, `TERM` given, and `resize` reaches the
@@ -355,8 +369,55 @@ async fn a_terminal_is_one_channel_sized_by_its_caller_and_resized() {
     );
 }
 
-/// 13.3: `spawn` with a terminal needs ONE admitting entry that names the program AND allows a
-/// terminal — never one entry's program with another's terminal.
+/// Append log Am. 2 §10.1 (a writer may close a page sooner): a terminal's page closes once its output
+/// goes quiet, not at the time cut. With a 5 s cut, the echo of one keystroke is in the tree in well
+/// under a second; with the quiet close off, the same echo waits out the cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminals_page_closes_when_its_output_goes_quiet_not_at_the_time_cut() {
+    for (quiet, seed) in [(Some(2), 0x91u8), (None, 0x93u8)] {
+        let s = common::server(
+            seed,
+            BridgeConfig {
+                terminal_quiet_ms: quiet,
+                ..config()
+            },
+        )
+        .await;
+        let c = s.client(seed + 1).await;
+        let mut req = spawn_req(SH, &[], "quiet");
+        req.terminal = Some(term(80, 24));
+        req.cut = Some((16 * 1024, 5_000));
+        let id = spawn(&s, &c, &[SH], true, &req)
+            .await
+            .ok("spawn a terminal")
+            .record()
+            .id;
+        // Whatever the shell printed at start is flushed first: the echo is then a burst of its own.
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        let typed = std::time::Instant::now();
+        input(&s, &c, &id, 0, b"echo q-$((6*7))\n").await.ok("type");
+        let mut seen = false;
+        while typed.elapsed() < Duration::from_millis(1_000) {
+            if String::from_utf8_lossy(&so_far(&s, &id, CHANNEL_TERMINAL)).contains("q-42") {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen,
+            quiet.is_some(),
+            "quiet close {quiet:?}: the echo was {} within 1 s of a 5 s cut",
+            if seen { "bound" } else { "not bound" }
+        );
+        input(&s, &c, &id, 1, b"exit 0\n").await.ok("exit");
+        ended(&s, &id, 10).await;
+    }
+}
+
+/// 16.4: `spawn` with a terminal needs the AUTHORIZING entry to name the program and allow a terminal.
+/// A later entry over the same scope is never reached (core §5.2: the first entry that passes), so it
+/// lends neither its program nor its terminal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminal_needs_one_entry_naming_the_program_and_allowing_a_terminal() {
     let s = common::server(0x81, config()).await;
@@ -368,7 +429,7 @@ async fn a_terminal_needs_one_entry_naming_the_program_and_allowing_a_terminal()
             &c,
             vec![grant("host/process", &s.mine(), &OPS, &[SH], false)],
             "spawn",
-            None,
+            Some(&s.start()),
             &req.to_entity().unwrap(),
         )
         .await;
@@ -386,14 +447,14 @@ async fn a_terminal_needs_one_entry_naming_the_program_and_allowing_a_terminal()
                 grant("host/process", &s.mine(), &OPS, &["/bin/bash"], true),
             ],
             "spawn",
-            None,
+            Some(&s.start()),
             &req.to_entity().unwrap(),
         )
         .await;
     assert_eq!(
         split.pair(),
         (403, Some("capability_denied")),
-        "one entry's program never borrows another's terminal"
+        "the first covering entry allows no terminal; the second is never reached"
     );
     req.idempotency_key = "t3".into();
     let one = spawn(&s, &c, &[SH], true, &req).await;
@@ -634,9 +695,14 @@ async fn an_ended_process_answers_its_state_and_misuse_is_refused() {
     );
     close(&s, &c, &id, 0).await.ok("close");
     ended(&s, &id, 10).await;
-    let late = input(&s, &c, &id, 1, b"x").await;
+    // 15.4: its own count, never the `seq` it sent — this caller's next is 1, after its `close` at 0.
+    let late = input(&s, &c, &id, 5, b"x").await;
     late.ok("§5.1: an ended process answers");
-    assert!(!yes(&late, "accepted"));
+    assert_eq!(
+        (yes(&late, "accepted"), uint(&late, "next_seq")),
+        (false, 1),
+        "15.4: the caller's own next_seq"
+    );
     assert_eq!(late.field("state").unwrap().as_text(), Some("exited"));
 
     let none = input(&s, &c, "0123456789abcdef0123456789abcdef", 0, b"x").await;
@@ -659,6 +725,72 @@ async fn an_ended_process_answers_its_state_and_misuse_is_refused() {
         .await
         .ok("the byte path still works");
     ended(&s, &tid, 10).await;
+}
+
+/// §5.1's `input` is `seq`, `bytes`?, `close`?: one carrying neither is a sequenced no-op, not a
+/// malformed request. So it takes its place in the caller's sequence, and an id naming no record is
+/// still `404` — go's `proc_input_to_an_ended_process_answers_its_state` sends exactly that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_carrying_only_its_seq_takes_its_place_and_an_unknown_id_is_404() {
+    let s = common::server(0x9b, config()).await;
+    let c = s.client(0x9c).await;
+    let none = input_as(
+        &s,
+        &c,
+        pane(&s, &[], false),
+        "0123456789abcdef0123456789abcdef",
+        0,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(none.pair(), (404, Some("not_found")));
+
+    let id = spawn(
+        &s,
+        &c,
+        &["/bin/cat"],
+        false,
+        &spawn_req("/bin/cat", &[], "only-seq"),
+    )
+    .await
+    .ok("spawn")
+    .record()
+    .id;
+    let empty = input_as(&s, &c, pane(&s, &[], false), &id, 0, None, false).await;
+    empty.ok("a seq-only input");
+    assert_eq!(
+        (yes(&empty, "accepted"), uint(&empty, "next_seq")),
+        (true, 1)
+    );
+    input(&s, &c, &id, 1, b"after\n").await.ok("the next seq");
+    close(&s, &c, &id, 2).await.ok("close");
+    ended(&s, &id, 10).await;
+    shows(&s, &id, "stdout", "after").await;
+}
+
+/// Append-log rule 10 (Am. 1): the `log` a `spawn` answers holds a head the moment the answer arrives,
+/// before the program has written anything — `open`, `current: 0, oldest: 1`, no page held.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_a_spawn_answers_has_a_head_before_any_output() {
+    let s = common::server(0x9e, config()).await;
+    let c = s.client(0x9f).await;
+    let a = spawn(
+        &s,
+        &c,
+        &["/bin/cat"],
+        false,
+        &spawn_req("/bin/cat", &[], "silent"),
+    )
+    .await;
+    a.ok("spawn");
+    let id = a.record().id;
+    let (head, logged) = s.log(&a.log());
+    assert!(!head.ended, "rule 7: open");
+    assert_eq!((head.current, head.oldest), (0, 1), "rule 10");
+    assert!(head.held().is_empty() && logged.is_empty(), "no page held");
+    close(&s, &c, &id, 0).await.ok("close");
+    ended(&s, &id, 10).await;
 }
 
 /// 13.1 for `spawn`: a repeated key starts nothing and answers the record it caused; different

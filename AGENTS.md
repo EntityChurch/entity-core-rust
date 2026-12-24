@@ -66,14 +66,12 @@ lists (`inbox ack`): it reads every seat's outbox against our trackers (meta `-0
 scan is blind to seats it does not name (2026-12-06: four packets, an untracked seat).
 `METHODOLOGY.md` §13 has the rest: outbox, addressee block, trackers, the watermark. **Read it.**
 ⭐ **The watermark is a control that fires** (F117). ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
-reading, not a lossy copy, and has been the better source** (F122). **Read both**, and ⛔ **re-scan
-before the BUILD and again before the REPORT**: once per session runs one behind a seat cutting
-several a day. What is ours:
+reading, not a lossy copy, and has been the better source** (F122). **Read both** — ⛔ **a cc'd
+packet shows only under `inbox --all` (`new`)**: arch's `-14-q` work order sat there while `inbox`
+read 0 (2026-12-14) — and ⛔ **re-scan before the BUILD and again before the REPORT**. What is ours:
 
-- ⛔ **Naming recipients in the TITLE LINE parses as `unaddressed`**, and arch's `spec inbound`
-  then files the packet as **UNKNOWN rather than "not ours"** — our four `.26` asks reached the
-  architecture seat only because `entity-core-go` relayed them. The addressee block goes
-  **before** the prose title does any addressing.
+- ⛔ **Naming recipients in the TITLE LINE parses as `unaddressed`** (arch files it UNKNOWN; our
+  `.26` asks reached arch only by go's relay): the addressee block goes **before** the title.
 - ⛔ **Changing a scanning rule re-takes every reading made under the old one, same session** — the
   residue is a confident negative in prose. `SPEC-RULINGS-AND-ROUTING.md`.
 
@@ -84,16 +82,9 @@ This repo runs the entity-OS methodology at the **Core** tier; the framework is
 does **not** catch process drift, stale build-state claims, unaccounted accumulation, or a
 discipline quietly eaten by a competing legitimate pressure. Those need the ratchet. What binds:
 
-- **Universal disciplines D1–D12** (`METHODOLOGY.md` §4) — as written.
-- **The review questions** (§6) — on every diff.
-- **The Audit Doctrine A0–A12** (§7.2) for *"Y is broken"* / *"something feels wrong"* —
-  including when it is our own process. **A1 is the prime: trace a value before you theorize.**
-  §7.3 when opening a new surface to design against.
-- **The ratchet** — every audit ends by syncing what it taught into this file, same session.
-  **If it didn't land here, it didn't land.**
-- **The promotion ladder** (§3) — bit us once → anti-pattern entry; a second time in a different
-  shape → ratified discipline. **A discipline with no enforcement point is theater** — name the
-  grep, the lint rule or the gate test.
+- **D1–D12, the ratchet and the promotion ladder: `AGENTS-STANDARD.md`'s, as written.** The review
+  questions (§6) on every diff. **The Audit Doctrine** (§7.2) for *"Y is broken"*, our own process
+  included: **A1, trace a value before you theorize.** §7.3 for a surface new to us.
 
 ## Memory — where the rest of what we know lives
 
@@ -112,14 +103,15 @@ cap**: a rule landing here compresses or relocates one in the same edit; *"no ro
 skips the ratchet.
 
 ⭐ **An entry that could become a check SHOULD become one — and is then deleted from memory.**
-Memory is where a finding waits *while it is still only prose*, not where findings retire.
 
 ## Setup / environment
 
 - **Cargo workspace**, built by `make` over podman (host needs `make` + podman). **Edition 2021;
   toolchain 1.94.1** (`rust-toolchain.toml`: `clippy`, `rustfmt`, `wasm32-unknown-unknown`).
-- Idioms: `tokio` (base `sync`), `ciborium`, `thiserror`, `async-trait`; Godot `gdext 0.4`;
-  FFI `cdylib` + `cbindgen`.
+- ⛔ **What we create on the host is bounded by `make`, not memory** (meta BND: ~440 GB was ours). Every build
+  verb runs `scripts/reclaim.sh`: one target key `~/.cache/cargo-target-entity-core-rust-<key>[-native]` per checkout, **≤ 80 GB, removed with its checkout**; the shared registry (~1 GB); in-tree `target/` holds only the
+  A/B `entity` binary. **Scratch is `~/.cache/scratch/entity-core-rust-<purpose>`**, deleted at close, swept after 2
+  days. `make reclaim` shows it all; `make clean` removes this checkout's.
 
 ## Build & test
 
@@ -129,12 +121,10 @@ store or SDK-barrier change** (`make check` = all but `wasm`; its browser image 
 `default-members` on purpose; each exclusion names its lane. ⛔ **`test` is `--release`; hosts run us
 UNOPTIMIZED** (ratified, K-85/86), so it ends with `test-stack` (debug, 2 MiB).
 
-**Where the gate does not reach is written down, not remembered — read `BUILD-AND-RUST.md` before
-adding a `cfg` guard, a crate or a `make` verb.** It carries the cfg matrix (a `#[cfg(feature)]`
-symbol can remove a security guard, and `make features` never compiles the *tests*), the package
-set (`default-members` **is** the coverage boundary), the wasm feature list and the worker `-p`
-flags, and the SELinux relabel race that presents as podman `Permission denied (os error 13)`
-(re-run; not a code error). Check WASM for changes to async/await, time, networking or spawn.
+**Where the gate does not reach is written down — read `BUILD-AND-RUST.md` before adding a `cfg`
+guard, a crate or a `make` verb**: the cfg matrix (a `#[cfg(feature)]` symbol can remove a security
+guard; `make features` never compiles tests), `default-members` as the coverage boundary, the wasm
+features and worker `-p` flags, podman `os error 13` (re-run). Check WASM for async, time, net, spawn.
 
 ⚠ **The wasm lane excludes `websocket` and `tls13` entirely** (neither builds for wasm32), and
 ⛔ **`signaling`/`network` are IN it while their TCP wiring is not** (`punch_establisher`,
@@ -165,13 +155,13 @@ invariants govern where changes may land: only four extension-to-extension subst
 entity storage (bootstrap, handler emit, tree put) goes through the single `emit()` path, never a
 direct `store.put()`. Other key facts:
 
-- `entity-core` is the facade crate re-exporting `core/*` as namespaced modules.
-- ⛔ `core/session` is §4.0's `ecs` channel: a **leaf with no `entity-*` dep** (bytes in, bytes
-  out, no I/O) — never add one. It also holds `plain` (pure bytes, same contract); `tls13`'s TLS
-  is I/O and lives in `core/peer/src/tls13/`. Instruments: keystone's known-answer set and the
-  published channel vectors. `CONFORMANCE-GATES.md`.
-- `bindings/wasm-worker-*` crates are **wasm32-only** (`#![cfg(target_arch = "wasm32")]`).
-- Naming: the L3 frontend team is **"Dom"**, not "EGUI".
+- `entity-core` is the facade re-exporting `core/*` as modules.
+- ⛔ `core/session` is §4.0's `ecs` channel: a **leaf with no `entity-*` dep** (bytes in/out,
+  no I/O), never add one; `tls13`'s TLS is I/O, in `core/peer/src/tls13/`. `CONFORMANCE-GATES.md`.
+- ⛔ **Every operation is a typed SDK function that runs with no window; a verb, a window and a
+  palette are adapters over THAT function** (shell guide §8.1). Gate: `entity shell` runs every
+  verb headless, `NOT_HEADLESS` shrink-only (`every_shell_verb_runs_headless.rs`).
+- `bindings/wasm-worker-*` are **wasm32-only**. The L3 frontend team is **"Dom"**.
 
 ## Boundaries — do NOT modify
 
@@ -204,8 +194,8 @@ POSTURE** — `--debug-grants --history '*'`, and `-identity framework-admin` fo
 `CONFORMANCE-GATES.md`.
 
 - ⚠ **The full harness binds FIXED ports host-wide; another seat's run reads as a peer
-  defect.** Say so on the tracker id before a long run; `POLL_PORT`/`PI_PORT` below 32768
-  (`CONFORMANCE-GATES.md`).
+  defect** (`POLL_PORT`/`PI_PORT` below 32768). ⛔ **A cross-peer run needs no meeting:** start
+  their peer with their `peer-manager`, run your rows, stop it (`CONFORMANCE-GATES.md`).
 - ⚠ **Never run `kill`; stop what you start** — `peer-manager stop <name>`, or start the peer
   as a background task and `TaskStop` it. ⛔ **What you cannot stop, hand the operator `kill
   <pid>` per process**, the PID found yourself (`ss -ltnp`) and one line on what it is — never a
@@ -386,7 +376,8 @@ merge, handshake, each dial, binding, boot, a later consumer, a reactive re-run,
 each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
-you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.
+you have measured your edit, not the row. ⛔ **A rule that picks BY HASH ORDER needs both orders built**
+*(ratified: R2, H-9)*: a fixture fixes one, and the mutation survives on luck. `TESTING-AND-EVIDENCE.md`.
 ⛔ **RE-TAKE A MOVED OR WITHDRAWN CHECK'S ROWS; DO NOT PORT THEM.** *(Ratified.)* Moving a check
 does not move its coverage. ⚠ **Worst: a row whose failure MESSAGE asserts the old diagnosis**, or
 one observing an **ABSENCE**, which holds under either rule. When a rule makes a response

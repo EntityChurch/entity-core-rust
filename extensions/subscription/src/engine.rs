@@ -1348,7 +1348,7 @@ impl Engine {
 
         let notification_hash = notification_entity.content_hash;
         let request = DeliveryRequest {
-            request_id: format!("notif-{}-{}", sub_id, now_nanos()),
+            request_id: format!("notif-{}-{}", sub_id, notification_stamp(clock_nanos())),
             deliver_uri: sub_data.deliver_uri.clone(),
             deliver_token,
             params: notification_entity,
@@ -1793,11 +1793,20 @@ fn build_notification(
     Entity::new(entity_types::TYPE_SUBSCRIPTION_NOTIFICATION, data).ok()
 }
 
-fn now_nanos() -> u64 {
+/// A notification's local request id's discriminator: the clock, and a counter beside it. ⛔ The
+/// clock alone repeats on wasm32 (`Date.now()`, milliseconds), so two notifications of one
+/// subscription in a millisecond named one arrival (browser-rust CR-13l-3's shape).
+fn notification_stamp(nanos: u128) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos}-{n}")
+}
+
+fn clock_nanos() -> u128 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1808,6 +1817,16 @@ mod tests {
     use super::*;
     use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
+
+    #[test]
+    fn two_notifications_name_two_arrivals() {
+        let now = 1_765_000_000_000_000_000u128;
+        assert_ne!(
+            notification_stamp(now),
+            notification_stamp(now),
+            "one clock reading, two names"
+        );
+    }
 
     fn make_engine() -> Arc<Engine> {
         Arc::new(Engine::new(

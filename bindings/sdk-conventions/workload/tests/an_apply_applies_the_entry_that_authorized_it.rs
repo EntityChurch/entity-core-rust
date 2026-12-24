@@ -1,11 +1,11 @@
-//! ⛔ **`allowances.payload_kinds` is read from every entry of the caller's capability that admits the
-//! `apply`, never only the one dispatch selected** (WORKLOAD §4.2, 13.1).
-//!
-//! Dispatch hands a handler the FIRST entry that covers the request. A grant under `--debug-grants`
-//! (go's harness posture) carries a wildcard entry before any literal one, so a handler reading only
-//! that entry finds no kinds and refuses an apply the caller's grant names in words — the "selected
-//! before the check" defect. Driven over the wire, a second peer applying under a capability this
-//! peer signed and recorded (-K), because dispatch's selection is what the row has to witness.
+//! ⛔ **`allowances.payload_kinds` is the AUTHORIZING entry's** (core `-P` DRAFT 4 §5.2; WORKLOAD
+//! Am. 7 §15): *a grant grants what each of its entries grants*. Dispatch hands the handler every
+//! entry that passed; the authorizing one is the FIRST of those that names the kind asked, and its
+//! terms apply whole. So a broad entry with no `allowances` first (go's `--debug-grants` connection
+//! grant) no longer hides a later entry naming the kind (`-P` P-1). Driven over the wire, a second
+//! peer applying under a capability this peer signed and recorded (-K), because which entries
+//! dispatch passed is what the row has to witness. Re-taken 2026-12-14 for `-P`: the 12-13 rows
+//! asserted the withdrawn first-entry rule.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -186,10 +186,22 @@ fn literal(pid: &str) -> GrantEntry {
 }
 
 fn literal_at(resource: &str) -> GrantEntry {
+    naming(resource, KIND_CONTAINER_STACK)
+}
+
+/// `wildcard()` with `payload_kinds: ["*"]`.
+fn wildcard_star() -> GrantEntry {
+    GrantEntry {
+        allowances: naming("/*/*", "*").allowances,
+        ..wildcard()
+    }
+}
+
+fn naming(resource: &str, kind: &str) -> GrantEntry {
     let mut allowances = BTreeMap::new();
     allowances.insert(
         "payload_kinds".to_string(),
-        Value::Array(vec![Value::Text(KIND_CONTAINER_STACK.into())]),
+        Value::Array(vec![Value::Text(kind.into())]),
     );
     GrantEntry {
         readable: true,
@@ -288,42 +300,63 @@ impl Rig {
     }
 }
 
+/// ⛔ **core `-P` DRAFT 4 §5.2 (P-1, P-2, P-3).** Re-taken 2026-12-14 from
+/// `a_kind_behind_a_broad_entry_with_no_allowances_is_never_reached` and
+/// `a_kind_on_the_first_covering_entry_admits_the_apply`, which asserted the withdrawn first-entry
+/// rule: a kind a later passing entry names is admitted, in either order; a kind no entry names is
+/// refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_literal_kind_behind_a_wildcard_entry_admits_the_apply() {
-    let r = rig("behind").await;
+async fn every_passing_entry_admits_the_kind_it_names_in_either_order() {
+    let r = rig("either").await;
     assert_eq!(
-        r.apply(vec![wildcard(), literal(&r.pid)], "behind").await,
+        r.apply(vec![wildcard(), literal(&r.pid)], "p1").await,
         (202, None),
-        "dispatch selected the wildcard; the literal entry behind it names the kind"
+        "P-1: the broad entry naming no kind, first, no longer hides the entry naming it"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_literal_kind_first_admits_the_apply() {
-    let r = rig("first").await;
     assert_eq!(
-        r.apply(vec![literal(&r.pid), wildcard()], "first").await,
-        (202, None)
+        r.apply(vec![literal(&r.pid), wildcard()], "p2").await,
+        (202, None),
+        "P-2: the same entries reversed"
+    );
+    let other_kind = naming(&format!("/{}/host/workload/*", r.pid), "native-stack");
+    assert_eq!(
+        r.apply(vec![wildcard(), other_kind], "p3").await,
+        (403, Some("capability_denied".into())),
+        "P-3: a kind no passing entry names is refused"
     );
 }
 
+/// WL-1's wildcard arm and WL-24 (Am. 6 14.3): `{*, /*/*, *}` with no `allowances` is refused; with
+/// `payload_kinds: ["*"]` it admits every kind.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wildcard_alone_names_no_kind_and_admits_none() {
+async fn a_broad_grant_admits_what_its_allowances_name() {
     let r = rig("alone").await;
     assert_eq!(
         r.apply(vec![wildcard()], "alone").await,
         (403, Some("capability_denied".into())),
-        "§4.2: a wildcard admits none"
+        "WL-1: absent allowances admit no kind"
+    );
+    assert_eq!(
+        r.apply(vec![wildcard_star()], "star").await,
+        (202, None),
+        "WL-24: `*` admits every kind"
     );
 }
 
+/// An entry that does not cover this `apply` is passed over by the core's check, so it neither admits
+/// nor hides anything: the next entry is the authorizing one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kind_on_an_entry_that_does_not_admit_this_apply_counts_for_nothing() {
+async fn an_entry_that_does_not_cover_the_apply_is_passed_over() {
     let r = rig("elsewhere").await;
     let other = literal_at(&format!("/{}/host/workload/other", r.pid));
     assert_eq!(
-        r.apply(vec![wildcard(), other], "elsewhere").await,
+        r.apply(vec![other.clone(), wildcard()], "elsewhere").await,
         (403, Some("capability_denied".into())),
-        "the entry naming the kind covers another instance, not this one"
+        "the kind is named only for another instance; the broad entry authorizes and names none"
+    );
+    assert_eq!(
+        r.apply(vec![other, literal(&r.pid)], "next").await,
+        (202, None),
+        "passed over, and the next entry names the kind"
     );
 }

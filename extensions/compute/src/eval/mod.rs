@@ -205,10 +205,10 @@ pub struct EvalContext<'a> {
     /// ([`evaluate`]), so a frame without authority never regains it and
     /// never leaks the loss to the frame that called it.
     pub(crate) authority: bool,
-    /// §4.2 Tier 0: the grant entry that authorized this evaluation carries
-    /// `allowances.content_store_access: true`
-    /// ([`carries_content_store_access`]). Read only in a frame with
-    /// authority.
+    /// §4.2 Tier 0: the evaluation named `content_store_access: true` and the
+    /// grant entry that authorized it carries `allowances.content_store_access:
+    /// true` ([`carries_content_store_access`]; companion DRAFT 3 §2). Read
+    /// only in a frame with authority.
     pub(crate) content_store_access: bool,
 }
 
@@ -338,13 +338,11 @@ impl<'a> EvalContext<'a> {
         self
     }
 
-    /// §4.2 Tier 0 from the grant entry that authorized this evaluation (see
+    /// §4.2 Tier 0, as the evaluation's ask and its authorizing entry decide
+    /// it (`EvaluationAsk::content_store_tier`; see
     /// [`Self::content_store_access`]).
-    pub(crate) fn with_content_store_access(
-        mut self,
-        authorizing_entry: Option<&entity_capability::GrantEntry>,
-    ) -> Self {
-        self.content_store_access = carries_content_store_access(authorizing_entry);
+    pub(crate) fn with_content_store_access(mut self, granted: bool) -> Self {
+        self.content_store_access = granted;
         self
     }
 

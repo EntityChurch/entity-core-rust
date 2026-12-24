@@ -1446,7 +1446,8 @@ impl PullVersioning {
                 prefix: c.prefix.clone(),
                 auto_version: on,
                 merge_order: Some(c.merge_order.clone()),
-                oscillation_depth: c.oscillation_depth,
+                // The kernel reads no `oscillation_depth` (REVISION R18-6).
+                oscillation_depth: None,
                 exclude: c.exclude.clone(),
                 exclude_types: c.exclude_types.clone(),
                 checkout_under_auto_version: Some(c.checkout_under_auto_version.clone()),

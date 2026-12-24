@@ -30,7 +30,7 @@ pub async fn mint_chain_of(
 ) -> Result<Option<Vec<CapabilityToken>>, StoreError> {
     let mut chain = vec![presented.clone()];
     let mut seen: Vec<Hash> = Vec::new();
-    let mut next = presented.parent.or(presented.minted_under);
+    let mut next = next_of(presented);
     while let Some(h) = next {
         if seen.contains(&h) || chain.len() > MAX_MINT_CHAIN {
             return Ok(None);
@@ -47,13 +47,17 @@ pub async fn mint_chain_of(
         let Ok(link) = CapabilityToken::from_entity(&entity) else {
             return Ok(None);
         };
-        // `parent` is §5.5's link; `minted_under` is followed only at a root
-        // (rule 3: it is no chain link, and a presented link carrying it is
-        // refused at presentation, B C-10).
-        next = link.parent.or(link.minted_under);
+        next = next_of(&link);
         chain.push(link);
     }
     Ok(Some(chain))
+}
+
+/// The link after `link` in `chain_of`: `parent` is §5.5's link; `minted_under` is followed only at
+/// a root (rule 3: it is no chain link, and a presented link carrying it is refused at
+/// presentation, B C-10).
+fn next_of(link: &CapabilityToken) -> Option<Hash> {
+    link.parent.or(link.minted_under)
 }
 
 /// [`entity_capability::mint_caveats`] over [`mint_chain_of`]`(presented)`:

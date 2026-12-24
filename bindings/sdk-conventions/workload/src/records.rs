@@ -506,8 +506,9 @@ impl Description {
 pub struct Instance {
     pub description: Hash,
     pub lifecycle: String,
-    /// The applying principal: a peer-id, or this peer's own for its own act.
-    pub owner: String,
+    /// Am. 6 14.2: the request's author — a peer-id, or this peer's own for its own act. It records
+    /// who applied and authorizes nothing.
+    pub author: String,
     /// The capability it presented; absent on the peer's own act, which presents none.
     pub capability: Option<Hash>,
     pub status: String,
@@ -520,7 +521,7 @@ impl Instance {
         let mut e = vec![
             ("description", hash_value(&self.description)),
             ("lifecycle", text(&self.lifecycle)),
-            ("owner", text(&self.owner)),
+            ("author", text(&self.author)),
             ("status", text(&self.status)),
             ("updated_at", Value::from(self.updated_at)),
         ];
@@ -538,7 +539,8 @@ impl Instance {
         Ok(Self {
             description: req_hash(&m, "description")?,
             lifecycle: req_text(&m, "lifecycle")?,
-            owner: req_text(&m, "owner")?,
+            // An instance this host wrote before Am. 6 named it `owner`; still read, written `author`.
+            author: req_text(&m, "author").or_else(|_| req_text(&m, "owner"))?,
             capability: get_hash(&m, "capability")?,
             status: req_text(&m, "status")?,
             reason: get_text(&m, "reason")?,

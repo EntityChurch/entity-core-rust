@@ -343,9 +343,8 @@ impl InputRequest {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("`close` is not a boolean".into()),
         };
-        if bytes.as_ref().is_none_or(|b| b.is_empty()) && !close {
-            return Err("`input` carries no bytes and does not close".into());
-        }
+        // §5.1 makes `bytes` and `close` both optional and refuses neither's absence: an `input`
+        // carrying only its `seq` is a sequenced no-op, which takes its place in the caller's order.
         Ok(InputRequest {
             seq: get_uint(&m, "seq")?.ok_or("`seq` is required")?,
             bytes,
@@ -381,15 +380,23 @@ pub fn resize_params(cols: u16, rows: u16) -> Result<Entity, String> {
     )
 }
 
+/// §5.1's signals by name, as a caller writes them in [`signal_params`].
+pub const SIGNAL_INTERRUPT: &str = "interrupt";
+pub const SIGNAL_TERMINATE: &str = "terminate";
+pub const SIGNAL_HANGUP: &str = "hangup";
+pub const SIGNAL_KILL: &str = "kill";
+
 /// §5.1's signals, named by meaning, and the host signal each is.
+#[cfg(not(target_arch = "wasm32"))]
 pub const SIGNALS: [(&str, i32); 4] = [
-    ("interrupt", libc::SIGINT),
-    ("terminate", libc::SIGTERM),
-    ("hangup", libc::SIGHUP),
-    ("kill", libc::SIGKILL),
+    (SIGNAL_INTERRUPT, libc::SIGINT),
+    (SIGNAL_TERMINATE, libc::SIGTERM),
+    (SIGNAL_HANGUP, libc::SIGHUP),
+    (SIGNAL_KILL, libc::SIGKILL),
 ];
 
 /// `signal`'s params (§5.1): one of [`SIGNALS`] by name.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_signal(params: &Entity) -> Result<(&'static str, i32), String> {
     let m = decode(params, TYPE_SIGNAL)?;
     let name = req_text(&m, "signal")?;
@@ -432,9 +439,9 @@ fn is_env_name(s: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessRecord {
     pub id: String,
-    pub owner: String,
-    /// The capability the caller presented (§4.5). Every record this bridge writes has one: the peer's
-    /// own act is refused (§4.1). Optional only so a record written before that rule still decodes.
+    /// Am. 5 16.3: the request's author, as a peer id. It records who asked and authorizes nothing.
+    pub author: String,
+    /// The capability the caller presented (§4.5); absent for the peer's own act, which presents none.
     pub capability: Option<Hash>,
     pub idempotency_key: String,
     pub program: String,
@@ -478,7 +485,7 @@ impl ProcessRecord {
     pub fn to_value(&self) -> Value {
         let mut m = vec![
             ("id", text(&self.id)),
-            ("owner", text(&self.owner)),
+            ("author", text(&self.author)),
             ("idempotency_key", text(&self.idempotency_key)),
             ("program", text(&self.program)),
             (
@@ -559,7 +566,9 @@ impl ProcessRecord {
         };
         Ok(ProcessRecord {
             id: req_text(m, "id")?,
-            owner: req_text(m, "owner")?,
+            // A record this host wrote before Am. 5 named the field `owner`; still read, so a restart
+            // marks it `lost` (§5.4) rather than skipping it. Written only as `author`.
+            author: req_text(m, "author").or_else(|_| req_text(m, "owner"))?,
             capability,
             idempotency_key: req_text(m, "idempotency_key")?,
             program: req_text(m, "program")?,
@@ -598,6 +607,91 @@ pub fn result_entity(
         m.push(("output", Value::Array(items.to_vec())));
     }
     entity_of(TYPE_RESULT, &map(m))
+}
+
+// ── the caller's half: what the bridge answers and writes, read back ─────────────────────────────
+
+/// What `run` and `spawn` answer (`host/process/result`), as a caller reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// The process record as of the answer: ended for a `run`, `running` for a `spawn`.
+    pub record: ProcessRecord,
+    /// The output log's prefix (§5.2): a head here, pages at `{log}/{n}`.
+    pub log: String,
+    /// `run` only: the output inline, when it was within `max_output_bytes`.
+    pub output: Option<Vec<Value>>,
+}
+
+impl Answer {
+    pub fn decode(answer: &Entity) -> Result<Self, String> {
+        let m = decode(answer, TYPE_RESULT)?;
+        let record = ProcessRecord::from_value(get(&m, "record").ok_or("`record` is required")?)?;
+        let output = match get(&m, "output") {
+            None => None,
+            Some(Value::Array(items)) => Some(items.clone()),
+            Some(_) => return Err("`output` is not an array".into()),
+        };
+        Ok(Answer {
+            record,
+            log: req_text(&m, "log")?,
+            output,
+        })
+    }
+}
+
+/// What `input` answers (`host/process/input-result`), as a caller reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputAnswer {
+    pub accepted: bool,
+    /// The `seq` this caller sends next (§5.3: each caller numbers its own input from 0).
+    pub next_seq: u64,
+    /// Present when the process has ended: input reaches nothing any more.
+    pub state: Option<String>,
+}
+
+impl InputAnswer {
+    pub fn decode(answer: &Entity) -> Result<Self, String> {
+        let m = decode(answer, TYPE_INPUT_RESULT)?;
+        let accepted = match get(&m, "accepted") {
+            Some(Value::Bool(b)) => *b,
+            _ => return Err("`accepted` is required and true or false".into()),
+        };
+        Ok(InputAnswer {
+            accepted,
+            next_seq: get_uint(&m, "next_seq")?.ok_or("`next_seq` is required")?,
+            state: get_text(&m, "state")?,
+        })
+    }
+}
+
+/// One output item read back (§5.2): its channel and its bytes.
+pub type OutputItem = (String, Vec<u8>);
+
+/// One output item read back (§5.2).
+pub fn decode_output_item(item: &Value) -> Result<OutputItem, String> {
+    let Value::Map(m) = item else {
+        return Err("an output item is not a map".into());
+    };
+    let bytes = match get(m, "bytes") {
+        Some(Value::Bytes(b)) => b.clone(),
+        _ => return Err("an output item carries no inline `bytes`".into()),
+    };
+    Ok((req_text(m, "channel")?, bytes))
+}
+
+/// An output page (`host/process/output-page`) read back: its number and its items, in order.
+pub fn decode_output_page(page: &Entity) -> Result<(u64, Vec<OutputItem>), String> {
+    let m = decode(page, TYPE_OUTPUT_PAGE)?;
+    let n = get_uint(&m, "page")?.ok_or("`page` is required")?;
+    let items = match get(&m, "items") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(decode_output_item)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+        Some(_) => return Err("`items` is not an array".into()),
+    };
+    Ok((n, items))
 }
 
 // ── encoding helpers ──────────────────────────────────────────────────────────────────────────────
@@ -655,5 +749,90 @@ fn get_uint(m: &[(Value, Value)], key: &str) -> Result<Option<u64>, String> {
             .map(Some)
             .map_err(|_| format!("`{key}` is not an unsigned integer")),
         Some(_) => Err(format!("`{key}` is not an unsigned integer")),
+    }
+}
+
+#[cfg(test)]
+mod caller_half {
+    use super::*;
+
+    fn record(state: &str) -> ProcessRecord {
+        ProcessRecord {
+            id: "p1".into(),
+            author: "author".into(),
+            capability: None,
+            idempotency_key: "k".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-i".into()],
+            cwd: None,
+            env_names: vec![],
+            terminal: Some(Terminal {
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+            }),
+            started_at: 1,
+            state: state.into(),
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            ended_by: None,
+        }
+    }
+
+    #[test]
+    fn a_spawn_answer_reads_back_as_written() {
+        let r = record(STATE_RUNNING);
+        let e = result_entity(&r, "/p/host/process/p1/output", None).unwrap();
+        let a = Answer::decode(&e).unwrap();
+        assert_eq!(a.record, r);
+        assert_eq!(a.log, "/p/host/process/p1/output");
+        assert_eq!(a.output, None);
+        let items = vec![output_item(CHANNEL_TERMINAL, b"hi")];
+        let e = result_entity(&r, "/l", Some(&items)).unwrap();
+        assert_eq!(Answer::decode(&e).unwrap().output, Some(items));
+    }
+
+    #[test]
+    fn an_input_answer_reads_back_as_written() {
+        let e = input_result_entity(true, 3, None).unwrap();
+        assert_eq!(
+            InputAnswer::decode(&e).unwrap(),
+            InputAnswer {
+                accepted: true,
+                next_seq: 3,
+                state: None
+            }
+        );
+        let e = input_result_entity(false, 0, Some(STATE_EXITED)).unwrap();
+        assert_eq!(
+            InputAnswer::decode(&e).unwrap().state.as_deref(),
+            Some(STATE_EXITED)
+        );
+    }
+
+    #[test]
+    fn an_output_page_reads_back_its_items_in_order() {
+        let page = entity_sdk_append_log::Page {
+            page: 4,
+            items: vec![
+                output_item(CHANNEL_TERMINAL, b"ab"),
+                output_item(CHANNEL_TERMINAL, b"\x1b[0m"),
+            ],
+            written_at: 9,
+        };
+        let e = entity_of(TYPE_OUTPUT_PAGE, &page.to_value()).unwrap();
+        let (n, items) = decode_output_page(&e).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(
+            items,
+            vec![
+                (CHANNEL_TERMINAL.to_string(), b"ab".to_vec()),
+                (CHANNEL_TERMINAL.to_string(), b"\x1b[0m".to_vec()),
+            ]
+        );
+        // A head is not a page.
+        let head = entity_of(TYPE_OUTPUT_HEAD, &page.to_value()).unwrap();
+        assert!(decode_output_page(&head).is_err());
     }
 }

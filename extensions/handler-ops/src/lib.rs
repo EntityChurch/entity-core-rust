@@ -1498,6 +1498,7 @@ mod tests {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             // S-15 rule 3: `parent` on the minted grant is THIS value.
             capability_hash: Some(presented_hash),
             handler_grant_hash: Some(Hash::compute("test", b"hgrant")),

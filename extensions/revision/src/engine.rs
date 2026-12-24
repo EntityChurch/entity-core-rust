@@ -99,10 +99,12 @@ impl RevisionEngine {
         self
     }
 
-    /// Whether the revision handler is transcribing `config`'s prefix now.
+    /// Whether this write is the revision handler's own transcription of
+    /// `config`'s prefix ([`crate::Transcribing::own_transcription`]): the
+    /// one write H-11 item 1 leaves to the transcription's version.
     fn transcribing_now(&self, config: &RevisionConfig) -> bool {
         self.transcribing
-            .holds(&entity_tree::root_tracker::absolute_prefix(
+            .own_transcription(&entity_tree::root_tracker::absolute_prefix(
                 &config.prefix,
                 &self.local_peer_id_str,
             ))
@@ -326,7 +328,24 @@ impl RevisionEngine {
     /// not READ halts `500 storage_error`** — never a version chained from no
     /// head, an emit skipped, or a branch left behind. A body not kept, or a
     /// branch bind refused, halts too.
+    ///
+    /// ⛔ **A head writer: it runs in the peer's head section**, from its read
+    /// of head to its CAS ([`crate::Transcribing::head_section`]; R18-2). Out
+    /// of it, an emit that read head before a transcription's check advanced
+    /// head after it, and the transcription's bindings were left live under
+    /// no version.
     async fn auto_version_once_async(
+        &self,
+        config: &RevisionConfig,
+        ctx: &ExecutionContext,
+    ) -> Result<(), entity_store::CascadeHalt> {
+        self.transcribing
+            .head_section(self.emit_in_head_section(config, ctx))
+            .await
+    }
+
+    /// [`Self::auto_version_once_async`]'s body, inside the head section.
+    async fn emit_in_head_section(
         &self,
         config: &RevisionConfig,
         ctx: &ExecutionContext,
@@ -379,14 +398,11 @@ impl RevisionEngine {
                     return Ok(());
                 }
             }
-            // ⛔ **H-11 item 1, looked at AGAIN, after the root is read**: the
-            // filter above ran before this version began, and a transcription
-            // that started since may have bound half its paths into the root
-            // just read. Versioned, that half would win head from the
-            // transcription's CAS (*"an unfinished apply is never captured as a
-            // version"*). Not held now means not begun when the root was read
-            // (a clean root), or ended — and an ended one moved head off
-            // `current_head`, so the CAS below loses and re-reads.
+            // ⛔ **H-11 item 1, looked at AGAIN, after the root is read.** This
+            // runs inside the head section, so no transcription begins or ends
+            // between the root read and the CAS below; a hold seen here is this
+            // task's own transcription, whose half-applied root is never a
+            // version (*"an unfinished apply is never captured as a version"*).
             if self.transcribing_now(config) {
                 return Ok(());
             }
@@ -438,11 +454,10 @@ impl RevisionEngine {
             // holding no lock, so N writes run N cascades — and N copies of this
             // function — concurrently, and a plain `set` orphaned the loser's
             // version (measured live: 4 of 8 concurrent writes left in
-            // `status.pending` permanently). Single-writer-per-prefix is NOT
-            // available: this write re-enters the cascade, and for a
-            // universal-prefix config the path back through the root tracker
-            // re-enters this very function for the same prefix — a per-prefix
-            // mutex would deadlock.
+            // `status.pending` permanently). It now ALSO runs in the peer's
+            // head section (R18-2), which re-enters on its own task rather
+            // than deadlock; the CAS stays, for a head write outside invariant
+            // (2)'s enumeration.
             let cas = match current_head {
                 Some(expected) => index
                     .compare_and_swap_async(&head_path, expected, entry_hash, ctx.clone())
@@ -806,7 +821,6 @@ pub struct RevisionConfig {
     pub prefix: String,
     pub auto_version: bool,
     pub merge_order: String,
-    pub oscillation_depth: Option<u64>,
     pub exclude: Vec<String>,
     pub exclude_types: Vec<String>,
     pub checkout_under_auto_version: String,
@@ -836,7 +850,6 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
     let mut prefix = None;
     let mut auto_version = false;
     let mut merge_order: Option<String> = None;
-    let mut oscillation_depth = None;
     let mut exclude = Vec::new();
     let mut exclude_types = Vec::new();
     let mut checkout_policy: Option<String> = None;
@@ -851,9 +864,6 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
             }
             "merge_order" => {
                 merge_order = v.as_text().map(|s| s.to_string());
-            }
-            "oscillation_depth" => {
-                oscillation_depth = v.as_integer().map(|i| i128::from(i) as u64);
             }
             "exclude" => {
                 if let Some(arr) = v.as_array() {
@@ -884,7 +894,6 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
         prefix: prefix?,
         auto_version,
         merge_order: merge_order.unwrap_or_else(|| DEFAULT_MERGE_ORDER.to_string()),
-        oscillation_depth,
         exclude,
         exclude_types,
         checkout_under_auto_version: checkout_policy
@@ -1020,16 +1029,6 @@ fn validate_in_frame(
                     "merge_order {:?}: must be \"deterministic\" or \"caller-perspective\"",
                     other
                 ),
-                status: 400,
-            });
-        }
-    }
-
-    if let Some(depth) = config.oscillation_depth {
-        if depth < 2 {
-            return Err(ConfigValidationError {
-                code: "config/oscillation-depth-below-minimum".into(),
-                message: format!("oscillation_depth {} is below minimum 2", depth),
                 status: 400,
             });
         }
@@ -1760,7 +1759,6 @@ mod tests {
             prefix: prefix.to_string(),
             auto_version,
             merge_order: DEFAULT_MERGE_ORDER.to_string(),
-            oscillation_depth: None,
             exclude: Vec::new(),
             exclude_types: Vec::new(),
             checkout_under_auto_version: DEFAULT_CHECKOUT_POLICY.to_string(),

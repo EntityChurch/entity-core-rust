@@ -30,8 +30,8 @@ use entity_tree::trie;
 
 use admit::{refuse_no_principal, version_not_found, Supplied};
 use dag::{
-    build_revision_entry, check_relationship, decode_revision_entry, detect_oscillation,
-    merge_base, walk_history, MergeBase, Relationship, RelationshipAnswer, RevisionEntryData,
+    build_revision_entry, check_relationship, decode_revision_entry, merge_base, walk_history,
+    MergeBase, Relationship, RelationshipAnswer, RevisionEntryData,
 };
 use merge::{merge_snapshots, store_conflict_async};
 
@@ -596,13 +596,17 @@ impl RevisionHandler {
         let lock = self.get_prefix_lock(&prefix);
         let _guard = lock.lock().await;
 
-        let (version_hash, root_hash, _parent): (Hash, Hash, Option<Hash>) =
-            commit_logic::perform_commit(
+        // ⛔ A head writer (invariant (2)): its read of head and its head bind
+        // run in the peer's head section (R18-2). The bind is a plain `set`,
+        // so outside it an emit's version landed between the two was orphaned.
+        let (version_hash, root_hash, _parent): (Hash, Hash, Option<Hash>) = self
+            .transcribing
+            .head_section(commit_logic::perform_commit(
                 self.content_store.as_ref(),
                 self.location_index.as_ref(),
                 &prefix,
                 &self.local_peer_id,
-            )
+            ))
             .await?;
 
         // EXTENSION-REVISION §4.3.1 commit-result (authoritative handler wire
@@ -2040,135 +2044,143 @@ impl RevisionHandler {
         // Get target bindings via trie
         let target_snap_bindings = self.get_version_bindings(target_version).await?;
 
-        // S1: check for uncommitted changes (advisory warning per §4.4.12)
-        let head_path = rev_head_path(&self.local_peer_id, &ph);
-        let live_tree_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        // EXTENSION-REVISION v3.2 §4.4.12 (A.3) version-transcription
-        // invariant: checkout's diff baseline MUST be the committed local
-        // head trie, NOT the live tree. Live-tree paths not in either
-        // version (in-flight writes pending AV capture, untracked paths,
-        // prior app state) MUST be preserved. Empty-trie fallback when
-        // there is no committed head yet (first-ever sync).
-        //
-        // ⛔ A head this peer cannot READ is `Err`, never the empty trie: read
-        // as empty, every live path counted as uncommitted (K-41).
-        let committed_head_bindings = match self.location_index.lookup(&head_path).await? {
-            Some(h) => match self.get_version_bindings(h).await {
-                Ok(b) => b,
-                Err(RevError::Store(e)) => return Err(e.into()),
-                Err(e @ RevError::Refused(_)) => return Err(e),
-                Err(RevError::Handler(_)) => BTreeMap::new(),
-            },
-            None => BTreeMap::new(),
-        };
-        let has_uncommitted = committed_head_bindings != live_tree_bindings;
+        // ⛔ A head writer (invariant (2)): from its read of the committed head
+        // to its head bind and the snapshot it applies, in the peer's head
+        // section (R18-2). Its own writes' emits (§6A's intermediates) run on
+        // this task and re-enter the section.
+        self.transcribing
+            .head_section(async {
+            // S1: check for uncommitted changes (advisory warning per §4.4.12)
+            let head_path = rev_head_path(&self.local_peer_id, &ph);
+            let live_tree_bindings = self.compute_snapshot_bindings(&prefix).await?;
+            // EXTENSION-REVISION v3.2 §4.4.12 (A.3) version-transcription
+            // invariant: checkout's diff baseline MUST be the committed local
+            // head trie, NOT the live tree. Live-tree paths not in either
+            // version (in-flight writes pending AV capture, untracked paths,
+            // prior app state) MUST be preserved. Empty-trie fallback when
+            // there is no committed head yet (first-ever sync).
+            //
+            // ⛔ A head this peer cannot READ is `Err`, never the empty trie: read
+            // as empty, every live path counted as uncommitted (K-41).
+            let committed_head_bindings = match self.location_index.lookup(&head_path).await? {
+                Some(h) => match self.get_version_bindings(h).await {
+                    Ok(b) => b,
+                    Err(RevError::Store(e)) => return Err(e.into()),
+                    Err(e @ RevError::Refused(_)) => return Err(e),
+                    Err(RevError::Handler(_)) => BTreeMap::new(),
+                },
+                None => BTreeMap::new(),
+            };
+            let has_uncommitted = committed_head_bindings != live_tree_bindings;
 
-        // ⛔ §9.5 *"no partial writes"* and H-13 *"refuses … before its first
-        // write"*: every path is checked BEFORE the head moves. The check
-        // inside `apply_snapshot_diff` ran after the head write below, so a
-        // denied checkout answered `403` with the head already at the target.
-        if let Err(refusal) = self
-            .authorize_snapshot_diff(
-                ctx,
-                &prefix,
-                &committed_head_bindings,
-                &target_snap_bindings,
-            )
-            .await
-        {
-            return refusal.into_answer("checkout");
-        }
+            // ⛔ §9.5 *"no partial writes"* and H-13 *"refuses … before its first
+            // write"*: every path is checked BEFORE the head moves. The check
+            // inside `apply_snapshot_diff` ran after the head write below, so a
+            // denied checkout answered `403` with the head already at the target.
+            if let Err(refusal) = self
+                .authorize_snapshot_diff(
+                    ctx,
+                    &prefix,
+                    &committed_head_bindings,
+                    &target_snap_bindings,
+                )
+                .await
+            {
+                return refusal.into_answer("checkout");
+            }
 
-        // Advance head and active-branch BEFORE applying bindings (§6A rule).
-        // Under auto-version ON, intermediate writes created while applying
-        // the target snapshot descend from target_version rather than orphaning.
-        self.bind(&head_path, target_version).await?;
-        if let Some(ref name) = target_branch {
-            self.set_active_branch(&ph, name).await?;
-        } else {
-            // Detached HEAD — clear active branch.
-            let ab_path = rev_active_branch_path(&self.local_peer_id, &ph);
-            self.unbind(&ab_path).await?;
-        }
+            // Advance head and active-branch BEFORE applying bindings (§6A rule).
+            // Under auto-version ON, intermediate writes created while applying
+            // the target snapshot descend from target_version rather than orphaning.
+            self.bind(&head_path, target_version).await?;
+            if let Some(ref name) = target_branch {
+                self.set_active_branch(&ph, name).await?;
+            } else {
+                // Detached HEAD — clear active branch.
+                let ab_path = rev_active_branch_path(&self.local_peer_id, &ph);
+                self.unbind(&ab_path).await?;
+            }
 
-        // Apply target snapshot to tree using committed-head trie as
-        // baseline (§4.4.12 v3.2). Removable set is exactly paths in
-        // committed-head-trie ∧ absent-from-target — live-tree-only
-        // paths are preserved.
-        let cascade_warnings = match self
-            .apply_snapshot_diff(
-                ctx,
-                &prefix,
-                &committed_head_bindings,
-                &target_snap_bindings,
-            )
-            .await
-        {
-            Ok(w) => w,
-            Err(refusal) => return refusal.into_answer("checkout"),
-        };
+            // Apply target snapshot to tree using committed-head trie as
+            // baseline (§4.4.12 v3.2). Removable set is exactly paths in
+            // committed-head-trie ∧ absent-from-target — live-tree-only
+            // paths are preserved.
+            let cascade_warnings = match self
+                .apply_snapshot_diff(
+                    ctx,
+                    &prefix,
+                    &committed_head_bindings,
+                    &target_snap_bindings,
+                )
+                .await
+            {
+                Ok(w) => w,
+                Err(refusal) => return refusal.into_answer("checkout"),
+            };
 
-        // Post-op head. Under auto-version OFF it equals target_version; under
-        // auto-version ON it is the final intermediate V_N whose root matches
-        // target_version.root (§6A.4 "Result structure").
-        let final_head = self
-            .location_index
-            .lookup(&head_path)
-            .await?
-            .unwrap_or(target_version);
+            // Post-op head. Under auto-version OFF it equals target_version; under
+            // auto-version ON it is the final intermediate V_N whose root matches
+            // target_version.root (§6A.4 "Result structure").
+            let final_head = self
+                .location_index
+                .lookup(&head_path)
+                .await?
+                .unwrap_or(target_version);
 
-        let mut fields = vec![
-            (
-                entity_ecf::text("head"),
-                entity_ecf::Value::Bytes(final_head.to_bytes().to_vec()),
-            ),
-            (entity_ecf::text("status"), entity_ecf::text("checked_out")),
-            (
-                entity_ecf::text("target_version"),
-                entity_ecf::Value::Bytes(target_version.to_bytes().to_vec()),
-            ),
-            // Kept for backward compatibility with callers that look at `version`.
-            (
-                entity_ecf::text("version"),
-                entity_ecf::Value::Bytes(target_version.to_bytes().to_vec()),
-            ),
-        ];
-        if auto_version_on && policy == "warn" && final_head != target_version {
-            fields.push((
-                entity_ecf::text("note"),
-                entity_ecf::text(
-                    "auto_version produced intermediate versions; head differs from target_version",
+            let mut fields = vec![
+                (
+                    entity_ecf::text("head"),
+                    entity_ecf::Value::Bytes(final_head.to_bytes().to_vec()),
                 ),
-            ));
-        }
-        if let Some(ref name) = target_branch {
-            fields.push((entity_ecf::text("branch"), entity_ecf::text(name)));
-        }
-        if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
-            fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
-        }
-        if has_uncommitted {
-            fields.push((
-                entity_ecf::text("uncommitted_changes"),
-                entity_ecf::bool_val(true),
-            ));
-            fields.push((
-                entity_ecf::text("warning"),
-                entity_ecf::text(
-                    "tree has uncommitted changes that will be overwritten by checkout",
+                (entity_ecf::text("status"), entity_ecf::text("checked_out")),
+                (
+                    entity_ecf::text("target_version"),
+                    entity_ecf::Value::Bytes(target_version.to_bytes().to_vec()),
                 ),
-            ));
-        }
-        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
+                // Kept for backward compatibility with callers that look at `version`.
+                (
+                    entity_ecf::text("version"),
+                    entity_ecf::Value::Bytes(target_version.to_bytes().to_vec()),
+                ),
+            ];
+            if auto_version_on && policy == "warn" && final_head != target_version {
+                fields.push((
+                    entity_ecf::text("note"),
+                    entity_ecf::text(
+                        "auto_version produced intermediate versions; head differs from target_version",
+                    ),
+                ));
+            }
+            if let Some(ref name) = target_branch {
+                fields.push((entity_ecf::text("branch"), entity_ecf::text(name)));
+            }
+            if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
+                fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
+            }
+            if has_uncommitted {
+                fields.push((
+                    entity_ecf::text("uncommitted_changes"),
+                    entity_ecf::bool_val(true),
+                ));
+                fields.push((
+                    entity_ecf::text("warning"),
+                    entity_ecf::text(
+                        "tree has uncommitted changes that will be overwritten by checkout",
+                    ),
+                ));
+            }
+            fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
 
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        let result = Entity::new("system/revision/checkout-result", data)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        Ok(HandlerResult {
-            status: STATUS_OK,
-            result,
-            included: std::collections::HashMap::new(),
-        })
+            let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+            let result = Entity::new("system/revision/checkout-result", data)
+                .map_err(|e| HandlerError::Internal(e.to_string()))?;
+            Ok(HandlerResult {
+                status: STATUS_OK,
+                result,
+                included: std::collections::HashMap::new(),
+            })
+            })
+            .await
     }
 }
 
@@ -2246,7 +2258,7 @@ impl RevisionHandler {
             }
         }
 
-        // W6/W7: load config for oscillation_depth and merge_order fallback
+        // W7: load config for the merge_order fallback
         let prefix_config = self.load_prefix_config(&ph).await?;
         let merge_order = mp
             .merge_order
@@ -2515,37 +2527,14 @@ impl RevisionHandler {
             trie::build_trie(self.content_store.as_ref(), &merge_result.merged_bindings)
                 .map_err(HandlerError::Internal)?;
 
-        // The merge version's identity — root plus sorted parents. Built here
-        // rather than after the oscillation check because §4.4.4 invariant (3)
-        // compares the *full* identity against recent ancestors.
+        // The merge version's identity — root plus sorted parents. ⛔ A result
+        // with an existing version's root and other parents is a cross-link,
+        // committed (§4.4.4 invariant (3) as a merge rule). The oscillation
+        // branch is retired (FOLLOWING Am. 8 R18-6): a candidate names
+        // `local_head` as a parent, so no ancestor of it can share the
+        // candidate's identity without a hash cycle, and it never fired.
         let mut parents = vec![local_head, remote_version];
         trie::sorted_parents(&mut parents);
-
-        // Oscillation detection
-        // W6: oscillation_depth from config, clamped to min 2
-        let osc_depth = prefix_config
-            .as_ref()
-            .and_then(|c| c.oscillation_depth)
-            .map(|d| std::cmp::max(2, d as usize))
-            .unwrap_or(8);
-        if detect_oscillation(
-            self.content_store.as_ref(),
-            merged_root,
-            &parents,
-            local_head,
-            osc_depth,
-        )
-        .await?
-        {
-            return Ok(merge_status_result(
-                "oscillation_detected",
-                None,
-                &[],
-                0,
-                0,
-                &[],
-            ));
-        }
 
         // Create merge version using RevisionEntryData
         let entry_data = RevisionEntryData {
@@ -2596,6 +2585,7 @@ impl RevisionHandler {
                 conflict,
                 local_head,
                 remote_version,
+                merge_order,
                 &self.local_peer_id,
             )
             .await?;
@@ -2776,6 +2766,7 @@ impl RevisionHandler {
             if Some(l) == from {
                 plan.record = open;
                 plan.sides = Some((l, r));
+                plan.merge_order = merge_order.to_string();
             }
         }
         let conflicts = rev_conflicts_prefix(&self.local_peer_id, ph);
@@ -2812,6 +2803,7 @@ impl RevisionHandler {
                     conflict,
                     own_head,
                     other,
+                    &plan.merge_order,
                     &self.local_peer_id,
                 )
                 .await?;
@@ -2831,6 +2823,8 @@ struct FastForwardConflicts {
     record: Vec<merge::ConflictInfo>,
     /// `(the follower's previous head, the merge's other parent)`.
     sides: Option<(Hash, Hash)>,
+    /// The order `record` was classified in, so each conflict names the follower's side.
+    merge_order: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -3213,6 +3207,7 @@ impl RevisionHandler {
                 conflict,
                 local_head,
                 version_hash,
+                "caller-perspective",
                 &self.local_peer_id,
             )
             .await?;
@@ -3423,6 +3418,7 @@ impl RevisionHandler {
                 conflict,
                 local_head,
                 version_hash,
+                "caller-perspective",
                 &self.local_peer_id,
             )
             .await?;
@@ -4751,6 +4747,7 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
         execute_fn: parent.execute_fn.clone(),
         included: parent.included.clone(),
         matching_grant: parent.matching_grant.clone(),
+        passing_grants: parent.passing_grants.clone(),
         capability_hash: parent.capability_hash,
         handler_grant_hash: parent.handler_grant_hash,
         // The same dispatch, so the same dispatching handler's grant.
@@ -4938,8 +4935,13 @@ impl RevisionHandler {
     /// `version`, then the active branch. The caller has authorized every path
     /// (§9.5) and stored `version`; it holds the prefix lock.
     ///
-    /// [`Transcribed::Stale`] when head is not `from`: before any binding, or
-    /// at the head CAS after them (§3n.3 — those bindings were conditional).
+    /// ⛔ **R18-2: a stale transcription applies nothing.** The check that
+    /// head is `from`, every binding and the advance run in ONE head section
+    /// ([`Transcribing::head_section`]), so no head writer moves head between
+    /// them, and [`Transcribed::Stale`] is answered before the first binding.
+    /// It was *"land, then swap"* (kept-version §3n.3, reversed): an emit that
+    /// read head before the check advanced it after, and the merge's bindings
+    /// stayed live under no version for the next write's emit to capture.
     #[allow(clippy::too_many_arguments)]
     async fn transcribe(
         &self,
@@ -4952,42 +4954,51 @@ impl RevisionHandler {
         version: Hash,
     ) -> Result<Result<Transcribed, ApplyRefusal>, RevError> {
         let head_path = rev_head_path(&self.local_peer_id, ph);
-        if self.location_index.lookup(&head_path).await? != from {
-            return Ok(Ok(Transcribed::Stale));
-        }
         let tree_prefix = self.qualify_tree_prefix(prefix);
-        // ⛔ Held through the head CAS and the branch, not only the bindings:
-        // released before them, a live write's auto-version could version the
-        // applied tree from `from` and take head, leaving the merge `stale`.
-        let _held = self.transcribing.hold(&tree_prefix);
-        // H-11 item 3: recorded before the first binding, removed after head.
-        let armed = self
-            .arm_apply(hctx, &tree_prefix, ph, from, version)
-            .await?;
-        let warnings = match self
-            .apply_steps(hctx, &tree_prefix, from_bindings, target, false)
-            .await?
-        {
-            Ok(w) => w,
-            // The record stays: the apply is completed before the prefix is
-            // next served (H-11 item 3).
-            Err(applying::StepStop::Rejected(at)) => return Ok(Err(ApplyRefusal::Rejected(at))),
-            Err(applying::StepStop::Withdrawn) => {
-                return Ok(Err(ApplyRefusal::Denied(
-                    "a first apply checked every binding before it".into(),
-                )))
-            }
-        };
-        let advanced = self.advance_head(ph, from, version).await?;
-        if let Some(armed) = armed {
-            self.end_record(&armed.path).await?;
-            entity_store::scope::commit_now().await?;
-        }
-        Ok(Ok(if advanced {
-            Transcribed::Applied(warnings)
-        } else {
-            Transcribed::Stale
-        }))
+        self.transcribing
+            .head_section(async {
+                if self.location_index.lookup(&head_path).await? != from {
+                    return Ok(Ok(Transcribed::Stale));
+                }
+                // ⛔ Held through the head CAS and the branch, not only the
+                // bindings: this task's own writes mint no version for the
+                // prefix (H-11 item 1).
+                let _held = self.transcribing.hold(&tree_prefix);
+                // H-11 item 3: recorded before the first binding, removed after head.
+                let armed = self
+                    .arm_apply(hctx, &tree_prefix, ph, from, version)
+                    .await?;
+                let warnings = match self
+                    .apply_steps(hctx, &tree_prefix, from_bindings, target, false)
+                    .await?
+                {
+                    Ok(w) => w,
+                    // The record stays: the apply is completed before the
+                    // prefix is next served (H-11 item 3).
+                    Err(applying::StepStop::Rejected(at)) => {
+                        return Ok(Err(ApplyRefusal::Rejected(at)))
+                    }
+                    Err(applying::StepStop::Withdrawn) => {
+                        return Ok(Err(ApplyRefusal::Denied(
+                            "a first apply checked every binding before it".into(),
+                        )))
+                    }
+                };
+                // Inside the section no enumerated head writer moved head, so
+                // a lost swap here is a write outside invariant (2)'s
+                // enumeration; it is answered stale, as it always was.
+                let advanced = self.advance_head(ph, from, version).await?;
+                if let Some(armed) = armed {
+                    self.end_record(&armed.path).await?;
+                    entity_store::scope::commit_now().await?;
+                }
+                Ok(Ok(if advanced {
+                    Transcribed::Applied(warnings)
+                } else {
+                    Transcribed::Stale
+                }))
+            })
+            .await
     }
 
     /// ⛔ **The bindings that move `tree_prefix` from `from_bindings` to
@@ -6386,6 +6397,7 @@ mod tests {
             execute_fn: None,
             included: std::collections::HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -7862,6 +7874,52 @@ mod tests {
         assert!(li.get(&foo_path).is_some(), "data/foo must remain bound");
     }
 
+    /// `REV-REVERT-REBINDS-DELETED` (FOLLOWING Am. 8 R18-5). The reverse road: a version that
+    /// DELETED a path, reverted, binds it again. `from` (head)
+    /// binds the deletion marker there and the live path is unbound, so the conditional bind
+    /// (`EXTENSION-REVISION` 3.18 §4.4.4 `conditional_bind`) must read `from`'s marker as the
+    /// unbound value it left in the live tree. Compared as the marker's hash, the unbound path
+    /// reads as a live write and the restore is skipped.
+    ///
+    /// Mutation: `transcribe::steps`'s `live(from.get(path))` → `from.get(path).copied()` → RED.
+    #[tokio::test]
+    async fn revert_of_a_deletion_binds_the_path_again() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let foo_path = format!("/{}/data/foo", test_peer_id());
+
+        // v1: foo bound.
+        let original = put_entity(store.as_ref(), li.as_ref(), "data/foo", "original");
+        handler
+            .handle(&owner_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        // v2: foo unbound, committed as the deletion marker.
+        li.remove(&foo_path);
+        let r2 = handler
+            .handle(&owner_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        let v2 = extract_version_hash(&r2.result);
+
+        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+            (
+                entity_ecf::text("version"),
+                entity_ecf::Value::Bytes(v2.to_bytes().to_vec()),
+            ),
+        ]));
+        let params = Entity::new("system/revision/revert-params", params_data).unwrap();
+        let result = handler.handle(&owner_ctx("revert", params)).await.unwrap();
+        assert_eq!(result.status, STATUS_OK);
+
+        assert_eq!(
+            li.get(&foo_path),
+            Some(original),
+            "reverting the deletion binds data/foo again, to its v1 value"
+        );
+    }
+
     #[tokio::test]
     async fn test_merge_fast_forward() {
         let (store, li) = make_stores();
@@ -8543,9 +8601,12 @@ mod tests {
     /// can order a head move between the read and the swap): a `cherry-pick` or `revert` whose
     /// head moved after it was read answers `200 stale_local_head_retry` with **no `version`**
     /// (the version built was not adopted, so the answer names none), `source` / `reverted` as
-    /// the request named them, and head where the other writer put it. What was applied before
-    /// the move is `transcribe`'s conditional bindings (§3n.3), rowed for the pre-check by
-    /// `a_head_that_moved_before_the_apply_answers_stale_and_applies_nothing`.
+    /// the request named them, and head where the other writer put it. This row's move is made
+    /// INSIDE the index, by no head writer, so it reaches reads the head section (R18-2) closes
+    /// to every writer invariant (2) enumerates: it pins the answer's shape. That a stale
+    /// transcription applies nothing is rowed by
+    /// `a_head_that_moved_before_the_apply_answers_stale_and_applies_nothing` here and, against
+    /// a real concurrent emit, by `core/peer/tests/rev_one_act_is_one_version.rs`.
     ///
     /// Head is read more than once on the way to the swap, so every read is tried as the one
     /// after which head moves; the row requires one to land stale, and asserts each that does.
@@ -9633,6 +9694,60 @@ mod tests {
                 cfg_before,
                 "a per-call rule is never written"
             );
+        }
+    }
+
+    /// `REV-DELETE-VS-EDIT-DEFAULT` through `merge` itself (FOLLOWING Am. 8 R18-3), both
+    /// sides deleting: with no per-call value, no record and no config, a delete against an
+    /// edit is `preserve-on-conflict`: `200 merged`, no conflict, the edit bound in the merge
+    /// version AND in the live tree. go's `TestRevDeleteVsEditDefault` arms one and two;
+    /// `merge.rs` holds the record arm.
+    ///
+    /// Falsified: the marker-vs-entity arm taking the remote side's hash whichever side
+    /// deleted (`entity_side_hash = *r`) → RED on the remote-deleting arm only, which is why
+    /// it is here.
+    #[tokio::test]
+    async fn a_delete_against_an_edit_keeps_the_edit_whichever_side_deleted() {
+        let marker = entity_entity::canonical_deletion_marker_hash();
+        for local_deletes in [true, false] {
+            let at = if local_deletes {
+                "local deleted"
+            } else {
+                "remote deleted"
+            };
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let (s, l) = (store.as_ref(), li.as_ref());
+            let live_f = format!("/{}/data/f", test_peer_id());
+            let (vr, edit) = if local_deletes {
+                let vr = h7_delete_against_edit(&handler, &store, &li).await;
+                let edit = handler.get_version_bindings(vr).await.unwrap()["f"];
+                (vr, edit)
+            } else {
+                put_entity(s, l, "data/f", "base");
+                put_entity(s, l, "data/s", "stable");
+                let v0 = h7_commit(&handler).await;
+                li.remove(&live_f);
+                let vr = h7_commit(&handler).await;
+                assert_eq!(
+                    handler.get_version_bindings(vr).await.unwrap().get("f"),
+                    Some(&marker),
+                    "setup: the remote commit must bind f to the marker"
+                );
+                li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+                let edit = put_entity(s, l, "data/f", "local-edit");
+                h7_commit(&handler).await;
+                (vr, edit)
+            };
+            let r = handler.handle(&h7_merge_ctx(vr, &[])).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{at}");
+            assert_eq!(h7_status(&r), "merged", "{at}: no conflict");
+            let merged = handler
+                .get_version_bindings(h7_head(&li).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(merged.get("f"), Some(&edit), "{at}: the merge version");
+            assert_eq!(li.get(&live_f), Some(edit), "{at}: the live tree");
         }
     }
 
@@ -11892,6 +12007,103 @@ mod tests {
         assert_ne!(va, vb, "control: with no record each peer's config decides");
     }
 
+    /// ⛔ `REV-CONFLICT-CALLER-SIDE` (`EXTENSION-REVISION` 3.18 §11.2a, §2.2; KEPT H-9): both
+    /// orders of one two-sided edit. The conflict records the merge's ORDERED sides — under
+    /// `deterministic`, `version_local` the lower version — and `caller_side` names the side that
+    /// is the merging peer's own entity and head, in each order.
+    ///
+    /// Mutation: `conflict_entity`'s swapped arm naming `"local"` → RED.
+    #[tokio::test]
+    async fn rev_conflict_caller_side_names_the_merging_peers_own_entity_in_either_order() {
+        let mut named = Vec::new();
+        for at_x in [true, false] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let t = |s: &str| r3_text(&store, s);
+            let o = r3_version(&store, &[("a.md", t("a0"))], &[]);
+            let x = r3_version(&store, &[("a.md", t("a-x"))], &[o]);
+            let y = r3_version(&store, &[("a.md", t("a-y"))], &[o]);
+            let (head, other, mine) = if at_x {
+                (x, y, t("a-x"))
+            } else {
+                (y, x, t("a-y"))
+            };
+            let (r, _) = r3_merge(&handler, &li, head, other, None).await;
+            assert_eq!(h7_status(&r), "merged_with_conflicts");
+
+            let at = li
+                .get(&rev_conflict_path(
+                    &test_peer_id(),
+                    &test_ph("data/"),
+                    "a.md",
+                ))
+                .expect("the conflict is recorded");
+            let conflict = store.load(&at).await.unwrap().unwrap();
+            let hash = |k: &str| {
+                decode_result_field(&conflict, k)
+                    .and_then(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+            };
+            let side = decode_result_field(&conflict, "caller_side")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .expect("caller_side is required");
+            let version_of = |s: &str| hash(&format!("version_{s}")).unwrap();
+            assert!(
+                version_of("local") < version_of("remote"),
+                "deterministic: the versions are recorded in the merge's order"
+            );
+            assert_eq!(
+                hash(&side),
+                Some(mine),
+                "caller_side names this peer's entity"
+            );
+            assert_eq!(version_of(&side), head, "and this peer's head");
+            named.push(side);
+        }
+        named.sort();
+        assert_eq!(
+            named,
+            ["local", "remote"],
+            "control: the two orders exercise both arms"
+        );
+    }
+
+    /// ⛔ `REV-RULE-MARKER-1` (`EXTENSION-REVISION` 3.18 §11.2a, §2.3a): a merge base binding the
+    /// deletion marker at `.merge-rule` binds no rule record. Step 0 is skipped, and the merge is
+    /// not refused `409 shallow_history` for a record body no store holds; this peer's own config
+    /// decides.
+    ///
+    /// Mutation: `classify_merge`'s marker guard removed → RED (`409`, naming the base).
+    #[tokio::test]
+    async fn rev_rule_marker_1_a_marker_at_the_bases_merge_rule_is_no_record() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        h7_merge_config(&handler, "*", Some("source-wins"), None).await;
+        let t = |s: &str| r3_text(&store, s);
+        let marker = entity_entity::canonical_deletion_marker_hash();
+        let o = r3_version(&store, &[("a.md", t("a0")), (".merge-rule", marker)], &[]);
+        let x = r3_version(&store, &[("a.md", t("a-x")), (".merge-rule", marker)], &[o]);
+        let y = r3_version(&store, &[("a.md", t("a-y")), (".merge-rule", marker)], &[o]);
+        assert!(
+            !store.has(&marker),
+            "control: the marker's body is not held"
+        );
+
+        let (r, merged) = r3_merge(&handler, &li, x, y, None).await;
+        assert_eq!(
+            r.status,
+            STATUS_OK,
+            "{:?}",
+            entity_handler::decode_error_entity(&r.result)
+        );
+        assert_eq!(h7_status(&r), "merged");
+        let bound = handler.get_version_bindings(merged).await.unwrap();
+        assert_eq!(
+            bound.get("a.md"),
+            Some(&t("a-y")),
+            "step 0 skipped: this peer's `*` source-wins decided a.md"
+        );
+    }
+
     /// `REV-RULE-FROM-BASE` arm 3 (§4.3 item 1): an entity of another type at
     /// `.merge-rule`, and a real record at `notes/.merge-rule`, are neither read
     /// as a rule. The two peers' configs decide, so two versions.
@@ -12359,6 +12571,40 @@ mod tests {
         let merged = h7_head(&li).unwrap();
         let bound = handler.get_version_bindings(merged).await.unwrap();
         (r, merged, bound)
+    }
+
+    /// ⛔ **A merge whose result has an existing version's root and other parents is a
+    /// cross-link, and is COMMITTED** (§4.4.4 invariant (3), kept by FOLLOWING Am. 8 R18-6 as a
+    /// merge rule when it retired the oscillation branch). `X` merges `Y` with `target-wins`,
+    /// so the merged root is `X`'s own; parents `{X, Y}` are a lineage no version has.
+    /// Re-taken from `dag::test_cross_link_same_root_different_parents_is_not_oscillation`,
+    /// which rowed the rule through the retired `detect_oscillation`.
+    ///
+    /// Mutation: a root-only check refusing a result whose root is the local head's → RED.
+    #[tokio::test]
+    async fn r18_6_a_merge_keeping_the_local_root_is_a_cross_link_and_is_committed() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let (x, y) = h8_world(&store, &h8_rec("cx", None), &h8_rec("cy", None), &[]);
+        r2_anchor(&li, x, &[y]);
+        let x_root = decode_revision_entry(&store.load(&x).await.unwrap().unwrap())
+            .unwrap()
+            .root;
+        let r = handler
+            .handle(&h8_merge_ctx(
+                y,
+                &[("strategy", entity_ecf::text("target-wins"))],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+        let head = h7_head(&li).unwrap();
+        assert_ne!(head, x, "the cross-link was committed: {:?}", r.result);
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
+        assert_eq!(entry.root, x_root, "the merged root is the local head's");
+        let mut parents = vec![x, y];
+        trie::sorted_parents(&mut parents);
+        assert_eq!(entry.parents, parents);
     }
 
     fn h8_keep_both(order: Option<&str>) -> Vec<(&'static str, entity_ecf::Value)> {
@@ -14580,6 +14826,39 @@ mod tests {
             (remote, rl, vs)
         }
 
+        /// ⛔ `REV-DELETE-TRAVELS` (`EXTENSION-REVISION` 3.18 §11.2a, §4.4.4 invariant (1)): A
+        /// deletes a path and commits; B follows and goes in (`pull`): the path is unbound at B.
+        /// The deletion travels as the marker A's version binds, which B's transcription turns
+        /// into an unbind. (The row's control, `fetch-diff` + `tree:merge`, is TREE's and is not
+        /// driven here.)
+        ///
+        /// Mutation: `transcribe::steps` keeping a target marker as a value → RED (B binds the
+        /// marker at the path).
+        #[tokio::test]
+        async fn rev_delete_travels_a_followed_deletion_unbinds_the_path() {
+            let (remote, rl, _vs) = remote_with(1).await;
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let pull = || {
+                let mut ctx = owner_ctx("pull", follow(vec![]));
+                ctx.execute_fn = Some(route(remote.clone(), Log::default()));
+                ctx
+            };
+            let a = format!("/{}/data/a", test_peer_id());
+            assert_eq!(local.handle(&pull()).await.unwrap().status, STATUS_OK);
+            assert!(
+                ll.get(&a).is_some(),
+                "control: B went in and binds the path"
+            );
+
+            rl.remove(&a);
+            commit(&remote).await;
+            let r = local.handle(&pull()).await.unwrap();
+            assert_eq!(r.status, STATUS_OK);
+            assert_eq!(ll.get(&a), None, "the deletion travelled");
+            assert_eq!(head(&ll), pointer(&ll), "B went in to A's head");
+        }
+
         /// ⛔ `REV-FOLLOW-BINDS-NOTHING` (R-1 §1.3 item 1 `[MUST]`): client-mode `fetch` writes
         /// the pointer to the remote's head and the content store, and NOTHING in the live tree;
         /// `head` does not move. Going in is a later `merge` of the pointer's version.
@@ -15050,6 +15329,116 @@ mod tests {
             assert!(!more);
             let (_, all, _) = fetched(&handler.handle(&ask(filler("unheld"))).await.unwrap());
             assert_eq!(all.len(), 5, "H-15: an unheld since walks as absent");
+        }
+
+        /// ⛔ `REV-FETCH-BUDGET-1` over a history WITH MERGES (FOLLOWING Am. 8 R18-1 `[MUST]`):
+        /// every version comes after each walked version naming it as a parent, so a follower
+        /// continuing from the unreturned parents gets nothing twice. arch's history: `H → {A,
+        /// B}`, `A → C`, `B → D → C`, `C → v0`, cut at four. Breadth-first returned `H A B C`,
+        /// left `D` in the frontier, and `D`'s page returned `C` again; a chain never shows it.
+        ///
+        /// Mutation: `fetch_walk` back to breadth-first order → RED (`C` twice).
+        #[tokio::test]
+        async fn r18_1_a_frontier_page_never_repeats_a_version_over_merges() {
+            // ⛔ Breadth-first goes wrong here only when `A` precedes `B` in `H`'s parents,
+            // which is hash order: both orders are built, or the row passes on luck.
+            let mut orders = std::collections::HashSet::new();
+            for salt in 0..16 {
+                orders.insert(frontier_pages_over_merges(&format!("{salt}")).await);
+                if orders.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(orders.len(), 2, "both parent orders of `H` were built");
+        }
+
+        /// One run of [`r18_1_a_frontier_page_never_repeats_a_version_over_merges`]; `true`
+        /// when `A` sorts before `B` among `H`'s parents.
+        async fn frontier_pages_over_merges(salt: &str) -> bool {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/a", "a");
+            let v0 = commit(&handler).await;
+            let root = decode_revision_entry(&store.load(&v0).await.unwrap().unwrap())
+                .unwrap()
+                .root;
+            // An unheld salt parent keeps two versions with one held parent apart.
+            let version = |parents: Vec<Hash>, tag: &str| {
+                let mut parents = parents;
+                parents.push(filler(&format!("{tag}{salt}")));
+                parents.sort();
+                store
+                    .put(build_revision_entry(&RevisionEntryData { root, parents }).unwrap())
+                    .unwrap()
+            };
+            let c = version(vec![v0], "C");
+            let a = version(vec![c], "A");
+            let d = version(vec![c], "D");
+            let b = version(vec![d], "B");
+            let h = version(vec![a, b], "H");
+            li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), h);
+
+            let mut returned: Vec<Hash> = Vec::new();
+            let mut frontier: Vec<Hash> = Vec::new();
+            for page in 0.. {
+                assert!(page < 6, "the follower never finished: {returned:?}");
+                let mut extra = vec![("depth", entity_ecf::integer(4))];
+                if !frontier.is_empty() {
+                    extra.push((
+                        "frontier",
+                        entity_ecf::Value::Array(frontier.iter().map(|f| hb(*f)).collect()),
+                    ));
+                }
+                let r = handler
+                    .handle(&owner_ctx("fetch", make_params("data/", extra)))
+                    .await
+                    .unwrap();
+                let (_, got, more) = fetched(&r);
+                for v in &got {
+                    let name = [("H", h), ("A", a), ("B", b), ("D", d), ("C", c), ("v0", v0)]
+                        .iter()
+                        .find(|(_, x)| x == v)
+                        .map(|(n, _)| *n);
+                    assert!(
+                        !returned.contains(v),
+                        "⛔ R18-1 (salt {salt}): page {page} returned {name:?} again"
+                    );
+                }
+                returned.extend(got);
+                if !more {
+                    break;
+                }
+                // A follower continues from every parent it was told of and was not sent.
+                let mut next = Vec::new();
+                for v in &returned {
+                    let e = decode_revision_entry(&store.load(v).await.unwrap().unwrap()).unwrap();
+                    for p in e.parents {
+                        if store.has(&p) && !returned.contains(&p) && !next.contains(&p) {
+                            next.push(p);
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            // `A` and `B` are ready together, in `H`'s parent order: only the order R18-1
+            // states is asserted.
+            let at = |v: Hash| returned.iter().position(|x| *x == v).unwrap();
+            assert_eq!(
+                returned[..4]
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>(),
+                [h, a, b, d].into_iter().collect(),
+                "the first page: `C` waits for `D`, which names it"
+            );
+            assert!(at(h) < at(a) && at(h) < at(b) && at(b) < at(d) && at(d) < at(c));
+            let all: std::collections::HashSet<Hash> = returned.iter().copied().collect();
+            assert_eq!(
+                all,
+                [h, a, b, d, c, v0].into_iter().collect(),
+                "every version, once"
+            );
+            a < b
         }
 
         /// ⛔ `REV-PULL-PAGES` (H-12 `[MUST]`): a history longer than a page pulls to the same
@@ -15565,34 +15954,52 @@ mod tests {
 
     /// `REV-FF-RECORDS-OWN-CONFLICT` (KEPT §3f.2 first sentence): B merges A's
     /// edit and conflicts; A's pull fast-forwards onto B's merge, which names
-    /// A's head as a parent, and A records its own conflict — `version_local`
-    /// its previous head, its edit reachable through the entity — and mints
-    /// nothing: A's head is B's merge.
+    /// A's head as a parent, and A records its own conflict — `caller_side`
+    /// naming its previous head's side (3.18 §4.4.4), whose entity is A's own
+    /// edit — and mints nothing: A's head is B's merge. Driven in both roles.
     ///
-    /// Falsified: `plan.record` never filled → RED (no conflict at A).
+    /// Falsified: `plan.record` never filled → RED (no conflict at A); the
+    /// fast-forward's conflicts stored under the wrong order → RED.
     #[tokio::test]
     async fn rev_ff_records_own_conflict_the_follower_is_told_its_edit_lost() {
-        let (a, b, ea, eb) = ff3f2_two_edits().await;
-        let a_head = h7_head(&a.2).unwrap();
-        assert_eq!(ff3f2_pull(&b, &a).await, "merged_with_conflicts");
-        let merge = h7_head(&b.2);
-        assert_eq!(ff3f2_pull(&a, &b).await, "fast_forward");
-        assert_eq!(
-            h7_head(&a.2),
-            merge,
-            "no version minted: A's head is B's merge"
-        );
-        let c = ff3f2_conflict(&a).expect("the follower records its own conflict");
-        assert_eq!(
-            ff3f2_field(&c, "version_local"),
-            Some(a_head),
-            "version_local is A's previous head"
-        );
-        let sides = [ff3f2_field(&c, "local"), ff3f2_field(&c, "remote")];
-        assert!(
-            sides.contains(&Some(ea)) && sides.contains(&Some(eb)),
-            "both edits reachable"
-        );
+        // Both roles, so one of the two follower heads is the higher version
+        // and its side is ordered second (`caller_side: "remote"`).
+        let mut named = Vec::new();
+        for a_follows in [true, false] {
+            let (a, b, ea, eb) = ff3f2_two_edits().await;
+            let (f, m, ef, em) = if a_follows {
+                (a, b, ea, eb)
+            } else {
+                (b, a, eb, ea)
+            };
+            let f_head = h7_head(&f.2).unwrap();
+            assert_eq!(ff3f2_pull(&m, &f).await, "merged_with_conflicts");
+            let merge = h7_head(&m.2);
+            assert_eq!(ff3f2_pull(&f, &m).await, "fast_forward");
+            assert_eq!(
+                h7_head(&f.2),
+                merge,
+                "no version minted: the follower's head is the merge"
+            );
+            let c = ff3f2_conflict(&f).expect("the follower records its own conflict");
+            let side = decode_result_field(&c, "caller_side")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .expect("caller_side is required");
+            assert_eq!(
+                ff3f2_field(&c, &format!("version_{side}")),
+                Some(f_head),
+                "caller_side names the follower's previous head"
+            );
+            assert_eq!(ff3f2_field(&c, &side), Some(ef), "and its own edit");
+            let sides = [ff3f2_field(&c, "local"), ff3f2_field(&c, "remote")];
+            assert!(
+                sides.contains(&Some(ef)) && sides.contains(&Some(em)),
+                "both edits reachable"
+            );
+            named.push(side);
+        }
+        named.sort();
+        assert_eq!(named, ["local", "remote"], "control: both arms ran");
     }
 
     /// KEPT §3f.2's exception: *"by a version that is not a merge leaving that

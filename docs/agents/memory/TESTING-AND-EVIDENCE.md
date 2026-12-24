@@ -31,6 +31,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | the store contract suite **called by name**, case by case, in each backend's own test module | a case added to `test_suite.rs` ran on whichever backends someone remembered, and the browser stores ran **none** of it until step 5 (e) (2026-11-19). Now two closed lists every backend runs (`run_content_cases`, `run_index_cases`) and a gate over the file's own `test_*` names: `every_case_is_in_a_list_every_backend_runs`, mutation-checked |
 | a file's **production part** read as *"everything above its first `#[cfg(test)]`"*, and sixteen files with production code below one (a `mod tests;` line, a test-only `use` or method, an early inline test module) | **every** source-scan gate (thirteen) blind to those regions at once: 1,810 lines of COMPUTE, ATTESTATION's `verify_attestation_signature` calls, STORE's journal, ROLE/QUORUM/IDENTITY's re-exports, the policy entry's `minted_under` encoder. Found writing `stored_minted_under_homes.rs` (core `-G`/`-F` round, 2026-12-07; retired the same day by `-F` F11, when the naming came to read the field rather than a list of homes), whose count came up one short. Items moved to the files' ends; gate `the_production_part_ends_at_the_first_cfg_test.rs` |
 | `local/files`' own helpers `not_found(code, ..)` and `forbidden(code, ..)` | DOMAIN-LOCAL-FILES v1.4 renamed `no_root_mapping` to `root_mapping_not_found`, and four sites kept the withdrawn spelling, defined nowhere, with `status_code_vocabulary.rs` green; three more defined codes were invisible with it. The eighth and ninth carriers, word-bounded so `version_not_found("version")` stays out (CONTENT v3.9 round, 2026-12-09) |
+| a call argument spelled as a **constant** where the gate reads a string **literal** (`own_grant_pipeline(entity_local_files::HANDLER_PATTERN)`) | `every_hook_writes_under_its_handlers_grant.rs` reported the filesystem bridge's own-grant pipeline as **vanished** (host/filesystem move, 2026-12-13). Here it failed loudly only because the count was pinned per pattern; a floor-only gate would have stayed green. Fixed by spelling the literal at the call and saying why beside it. **Before replacing a literal with a constant, grep the gates for the literal** |
 | a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
@@ -412,6 +413,16 @@ before and after and put the floor in the gate.
 presented read as the fix. go's C1 rows (`v38`/`v310`/`v314`) were re-run against the tip and
 moved not at all: the dispatch path presented a SECOND re-encoding of the same token. **Re-run the
 row that named the defect before calling it fixed.** `CONFORMANCE-GATES.md` has the A/B recipe.
+
+## ⚠ A fixture's peer id must be canonical once any check reads the path's peer segment (2026-12-13)
+
+**Symptom you arrive with:** a row that passed for months now answers `403 capability_denied` under a grant you can
+see names the path. **Cause:** the fixture's peer id is a placeholder (`"1111…1"`, 46 ones), which decodes to key type
+`0x00` and is **no canonical peer id**, so `/{that}/host/filesystem/x` is no peer's path and `check_caller_path`
+rightly admits nothing. It never mattered while nothing judged the peer segment. The host/filesystem §7.1 check made
+every `local-files` row hit it at once (2026-12-13). **Fix the fixture, not the check:** derive the id from a seeded
+key (`Keypair::from_seed([0x11; 32]).peer_id()`) and say why beside the constant. **Grep before you add a path
+check:** `grep -rn '"1111111111' --include=*.rs` lists the fixtures it will break.
 
 ## A fixture an AUTHORIZATION FILTER drops makes the row pass for a reason unrelated to its subject
 
@@ -2178,7 +2189,21 @@ answer first, so the broken rule chose it too. Nothing in the row depended on th
 **What to do.** When the rule chooses by hash, **build the fixture so the answer the broken rule would give sorts
 first**: vary a salt in the wrong candidate until it is the smaller hash
 (`r2_a_merge_base_is_never_a_non_maximal_common_ancestor`), or build the case twice with the hashes' roles swapped
-(`r2_a_criss_cross_…`). Then run the mutation and require red. *Candidate* (once).
+(`r2_a_criss_cross_…`). Then run the mutation and require red.
+
+**Second instance, another shape (2026-12-14, H-9):** not half a rule but a SIDE. `caller_side` is chosen by
+`merge::sides_swapped` (deterministic: the lower version is `local`), and `rev_ff_records_own_conflict_…`'s fixture
+made the follower's head the lower one, so the fast-forward never swapped and dropping the plan's `merge_order`
+SURVIVED (`mutate.sh`). Fix: drive both roles and assert both values occurred (`named == ["local", "remote"]`).
+**Ratified** (`AGENTS.md`); its enforcement point is `scripts/mutate.sh` reading RED.
+
+**Third instance, an ORDER over a history (2026-12-14 (j), R18-1):** `fetch`'s walk was breadth-first, and
+`REV-FETCH-BUDGET-1` ran over a five-version **chain**, where every order is topological, so we reported it passing to
+arch. A chain cannot witness an order rule; a history with merges can. The first merge-history row then SURVIVED the
+breadth-first mutation: breadth-first goes wrong on arch's history only when `A` precedes `B` in `H`'s parents (hash
+order). Fix: salt until both orders are built and assert both were
+(`r18_1_a_frontier_page_never_repeats_a_version_over_merges`), plus 300 seeded random histories at the walk. **Before
+citing a row for an order rule, ask whether its fixture admits a wrong order at all.**
 
 ## ⛔ A row that leaned on a MISSING LATER STEP goes red when that step is built (2026-12-11, NET-CLOSE-1)
 
@@ -2298,3 +2323,45 @@ and go's client do.
 **Do:** when a rig builds the request, check that each field the handler reads is one the rig actually sets. A
 control row asserting the refusal (`400` for a resource naming a process) is what showed it.
 Gate: `a_wildcard_peer_naming_the_bridge_admits_and_the_namespace_may_end_in_a_slash`'s control.
+
+## ⚠ Use `scripts/mutate.sh`: a hand-rolled runner re-hit the traps it closes, and two it did not (2026-12-13)
+
+**What happened.** A session wrote its own mutation loop rather than looking in `scripts/`. It then hit
+`mutate.sh`'s documented trap: it restored with `mv`, cargo kept the mutated build, and the next row "hung" against the
+real code. Two traps were new:
+- **A mutation that does not compile** (a leftover `format!` argument, an untyped `None`) fails every row and reads
+  as RED. That measures the edit, not the row.
+- **A row that waits on a process that should exit** (`.output()` on a peer that wrongly starts) HANGS under the
+  mutation instead of failing. Bound every such wait in the row (`timeout(…, wait_with_output())`).
+
+**Enforcement:** `scripts/mutate.sh` now reports `DID NOT COMPILE` (exit 3) and `TIMED OUT` (exit 4, bounded by
+`MUTATE_TIMEOUT`) separately from `RED` and `SURVIVED`. Self-tested on one of each.
+
+
+## ⛔ A refusal row run as root passes vacuously — `make test` IS root (2026-12-14, HOST-FILESYSTEM §4.0)
+
+**Symptom.** A row that `chmod 000`s its fixture to meet EACCES is green under `make test` and proves nothing, or
+it carries an `if privileged { nothing to assert }` arm, which is the same row with the vacuity written down.
+
+**Mechanism.** The toolchain container runs as root, and root reads a mode-000 file and writes a mode-555 directory.
+`watcher.rs`'s `a_delete_is_believed_only_on_a_view_the_host_obtained` skipped its EACCES arm whenever privileged, so
+that arm never ran in the gate. Its mutation (EACCES read as *gone*) was green until re-taken.
+
+**Fix.** The row re-runs ITSELF as uid 65534 when it finds itself root: `tests/common::as_nobody(row)` (integration
+rows), the same in `watcher.rs`'s test module (lib rows). It uses `pre_exec` `setgroups`/`setgid`/`setuid`, `--exact`,
+and a parent that requires the child's `1 passed`, so it fails rather than skips. The fixture asserts the OS refused
+before anything else. **Enforcement:** `extensions/local-files/tests/a_refusal_fixture_runs_as_a_process_the_os_refuses.rs`:
+any `.rs` file that calls `set_permissions` with `0o000` must call `as_nobody(`.
+
+⚠ **Bit while building the gate:** `cargo fmt` reflowed a line between two scripted edits, the second edit's text no
+longer matched, and a `str.replace` without a count check applied nothing. The run read as a failing gate rather than
+a no-op. **Assert every scripted replacement's count.**
+
+## ⚠ `scripts/mutate.sh`, a third time: a session hand-rolled its runner again (2026-12-14)
+
+The HOST-FILESYSTEM 0.4 session wrote `~/.cache/scratch/.../mut.py` without opening `scripts/`. Its results held:
+- it restored by rewriting in place, so the file's mtime was fresh and no stale build could stand;
+- every RED it counted named a test `FAILED`;
+- the one mutation that did not compile (`E0004`) was re-run in a compiling form.
+
+The rule did not fire, though. **Before writing any mutation loop, `ls scripts/`.**

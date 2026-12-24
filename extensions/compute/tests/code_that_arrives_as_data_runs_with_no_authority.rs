@@ -310,6 +310,7 @@ impl Peer {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -323,12 +324,33 @@ impl Peer {
     /// `install` the expression at `root` under a token of `grants`, whose
     /// FIRST entry is the one dispatch matched (as the dispatcher hands it).
     async fn install_under(&self, root: &str, grants: Vec<GrantEntry>) -> HandlerResult {
-        let matched = grants[0].clone();
+        self.install_asking(root, grants, vec![]).await
+    }
+
+    /// `install_under`, its params `params` — `content_store_access: true` to ask
+    /// for the content-store tier (companion DRAFT 3 §2). Dispatch hands every
+    /// entry of `grants` that passes `system/compute` `install`, in order.
+    async fn install_asking(
+        &self,
+        root: &str,
+        grants: Vec<GrantEntry>,
+        params: Vec<(&str, Value)>,
+    ) -> HandlerResult {
+        let passing: Vec<GrantEntry> = grants
+            .iter()
+            .filter(|g| {
+                g.handlers.include.iter().any(|h| h == "system/compute")
+                    && g.operations.include.iter().any(|o| o == "install")
+            })
+            .cloned()
+            .collect();
         let (token, link, sig) = self.token(grants);
         let mut ctx = self.ctx("install", root);
         ctx.caller_capability = Some(token);
         ctx.capability_hash = Some(link.content_hash);
-        ctx.matching_grant = Some(matched);
+        ctx.matching_grant = passing.first().cloned();
+        ctx.passing_grants = passing;
+        ctx.params = Entity::new("primitive/map", entity_ecf::to_ecf(&canonical(params))).unwrap();
         for e in [&link, &self.identity, &sig] {
             ctx.included.insert(e.content_hash, e.clone());
         }
@@ -366,6 +388,11 @@ impl Peer {
     /// capability whose entries are `matched` (the one dispatch matched) and
     /// `tree` — on this peer's one handler, so whatever it keeps between
     /// evaluations is kept here too.
+    ///
+    /// ⚠ It names `content_store_access: true` exactly when `matched` carries
+    /// the allowance: the rows that call it are about what a frame or a memo
+    /// lets through, not about the ask (companion DRAFT 3 §2), whose rows
+    /// drive [`Self::eval_passing`].
     async fn eval_under(
         &self,
         path: &str,
@@ -374,9 +401,40 @@ impl Peer {
         tree: GrantEntry,
         budget: Option<u64>,
     ) -> Entity {
+        let asks = matched
+            .allowances
+            .as_ref()
+            .and_then(|a| a.get("content_store_access"))
+            == Some(&Value::Bool(true));
+        let params = if asks {
+            vec![("content_store_access", Value::Bool(true))]
+        } else {
+            vec![]
+        };
+        let r = self
+            .eval_passing(path, grantee, vec![matched], tree, params, budget)
+            .await;
+        assert_eq!(r.status, 200, "eval answers 200: {:?}", r.result);
+        r.result
+    }
+
+    /// `eval` of the expression at `path` by `grantee`, under a capability
+    /// whose entries are `passing` — every one an entry dispatch passed, in
+    /// order — then `tree`; its params `params` and `bounds.budget` `budget`.
+    async fn eval_passing(
+        &self,
+        path: &str,
+        grantee: Hash,
+        passing: Vec<GrantEntry>,
+        tree: GrantEntry,
+        params: Vec<(&str, Value)>,
+        budget: Option<u64>,
+    ) -> HandlerResult {
+        let mut grants = passing.clone();
+        grants.push(tree);
         let token = CapabilityToken {
             minted_under: None,
-            grants: vec![matched.clone(), tree],
+            grants,
             granter: Granter::Single(self.identity.content_hash),
             grantee,
             parent: None,
@@ -388,14 +446,14 @@ impl Peer {
         };
         let mut ctx = self.ctx("eval", path);
         ctx.caller_capability = Some(token);
-        ctx.matching_grant = Some(matched);
+        ctx.matching_grant = passing.first().cloned();
+        ctx.passing_grants = passing;
+        ctx.params = Entity::new("primitive/map", entity_ecf::to_ecf(&canonical(params))).unwrap();
         ctx.bounds = budget.map(|n| Bounds {
             budget: Some(n),
             ..Default::default()
         });
-        let r = self.handler.handle(&ctx).await.expect("eval answers");
-        assert_eq!(r.status, 200, "eval answers 200: {:?}", r.result);
-        r.result
+        self.handler.handle(&ctx).await.expect("eval answers")
     }
 
     async fn eval(&self, path: &str) -> Entity {
@@ -731,11 +789,18 @@ async fn cx_8_a_closure_from_the_tree_runs_with_no_authority() {
     );
 }
 
-/// **CX-9 self-application.** `GUIDE-COMPUTE` §3.4's `fib` at `n = 20`, by
+/// **CX-9 self-application.** `GUIDE-COMPUTE` §3.4's `fib`, by
 /// self-application — every reference by hash or scope, so the whole program
-/// is supplied code: `6765`, no depth error. The road §4 G teaches works at
-/// depth (it needs K3's road: a lambda built with authority keeps it when
-/// applied through `self`).
+/// is supplied code: no depth error. The road §4 G teaches works at depth (it
+/// needs K3's road: a lambda built with authority keeps it when applied
+/// through `self`).
+///
+/// ⚠ **Re-taken 2026-12-14 for core `-P` DRAFT 4 §1a.** This row ran `n = 20`
+/// (the guide's example is `n = 10`), which needs more than the peer default of
+/// 100,000 operations, and got them from an entry carrying
+/// `max_compute_operations: 5000000`: the escalation §1a forbids, which now
+/// reads as the default. So the property runs at `n = 15` (`610`) under the
+/// default, and `n = 20` under that entry is pinned as `budget_exhausted`.
 #[tokio::test(flavor = "multi_thread")]
 async fn cx_9_self_application_runs_at_depth() {
     let p = Peer::new();
@@ -780,32 +845,42 @@ async fn cx_9_self_application_runs_at_depth() {
         decode_data(&Peer::lambda(&["self", "n"], body)).unwrap(),
     );
     let f = scope("f");
-    let twenty = p.literal(entity_ecf::integer(20));
-    let run = Peer::apply_closure(f, vec![("n", h(twenty)), ("self", h(f))]);
-    let run = p.node(TYPE_APPLY, decode_data(&run).unwrap());
-    p.bind(
-        "app/cx9/e",
-        Peer::expr(
-            TYPE_LET,
-            canonical(vec![
-                (
-                    "bindings",
-                    Value::Array(vec![canonical(vec![
-                        ("name", entity_ecf::text("f")),
-                        ("value", h(fib)),
-                    ])]),
-                ),
-                ("body", h(run)),
-            ]),
-        ),
-    );
+    let program = |at: &str, n: i64| {
+        let n = p.literal(entity_ecf::integer(n));
+        let run = Peer::apply_closure(f, vec![("n", h(n)), ("self", h(f))]);
+        let run = p.node(TYPE_APPLY, decode_data(&run).unwrap());
+        p.bind(
+            at,
+            Peer::expr(
+                TYPE_LET,
+                canonical(vec![
+                    (
+                        "bindings",
+                        Value::Array(vec![canonical(vec![
+                            ("name", entity_ecf::text("f")),
+                            ("value", h(fib)),
+                        ])]),
+                    ),
+                    ("body", h(run)),
+                ]),
+            ),
+        );
+    };
+    program("app/cx9/e", 15);
+    program("app/cx9/e20", 20);
 
-    let result = p.eval_with_budget("app/cx9/e", Some(5_000_000)).await;
+    let result = p.eval("app/cx9/e").await;
     assert_eq!(
         value_of(&result),
-        Some(entity_ecf::integer(6765)),
+        Some(entity_ecf::integer(610)),
         "{result:?} ({:?})",
         code_of(&result)
+    );
+    let guide = p.eval_with_budget("app/cx9/e20", Some(5_000_000)).await;
+    assert_eq!(
+        (guide.entity_type.as_str(), code_of(&guide).as_deref()),
+        (TYPE_ERROR, Some("budget_exhausted")),
+        "n = 20 needs more than the default, and an entry's 5,000,000 reads as it: {guide:?}"
     );
 }
 
@@ -850,13 +925,21 @@ fn refusal(r: &HandlerResult) -> (u32, Option<String>) {
     )
 }
 
-/// **CR-4.** A token whose FIRST entry authorizes `system/compute` `install`
-/// with no allowance and whose SECOND, for another resource, carries
-/// `content_store_access: true`; the installed expression resolves a
-/// non-compute hash with no path hint: `install` answers `400
-/// no_authorization_path` (the authorizing entry carries no allowance).
-/// Control: the allowance on the first entry → install admits, and on a
-/// dependency change the entity resolves (Tier 0, read from the same entry).
+/// `content_store_access: true`, as `install` or `eval` names it.
+fn asking_the_content_store() -> Vec<(&'static str, Value)> {
+    vec![("content_store_access", Value::Bool(true))]
+}
+
+/// **CR-4.** *Re-taken 2026-12-14 for companion DRAFT 3 §2: install now NAMES
+/// the content-store tier, and the term refuses.* A token whose FIRST entry
+/// authorizes `system/compute` `install` with no allowance and whose SECOND,
+/// for `system/query`, carries `content_store_access: true`; the installed
+/// expression resolves a non-compute hash with no path hint, and install names
+/// `content_store_access: true`: `403 capability_denied` — the second entry
+/// never passed install's check, so its allowance carries nothing. Control:
+/// the allowance on the first entry → install admits, and on a dependency
+/// change the entity resolves (Tier 0, read from the same entry, re-derived
+/// from the recorded ask).
 #[tokio::test(flavor = "multi_thread")]
 async fn cr_4_the_allowance_is_the_authorizing_entrys() {
     let p = Peer::new();
@@ -868,16 +951,20 @@ async fn cr_4_the_allowance_is_the_authorizing_entrys() {
         entry(&["system/query"], &["find"], &["/*/*"]),
         Value::Bool(true),
     ));
-    let r = p.install_under(root, grants).await;
+    let r = p
+        .install_asking(root, grants, asking_the_content_store())
+        .await;
     assert_eq!(
         refusal(&r),
-        (400, Some("no_authorization_path".to_string())),
+        (403, Some("capability_denied".to_string())),
         "an allowance on an entry that did not authorize install carried it"
     );
 
     let mut grants = Peer::installer_grants(root);
     grants[0] = allowing(grants[0].clone(), Value::Bool(true));
-    let r = p.install_under(root, grants).await;
+    let r = p
+        .install_asking(root, grants, asking_the_content_store())
+        .await;
     assert_eq!(
         r.status, 200,
         "control: the authorizing entry's allowance: {:?}",
@@ -893,9 +980,10 @@ async fn cr_4_the_allowance_is_the_authorizing_entrys() {
     );
 }
 
-/// **CR-5 the value.** As CR-4's control, with the allowance's value `1`,
-/// then `"yes"`, then `false`: each `400 no_authorization_path`. Control: the
-/// value `true` is admitted.
+/// **CR-5 the value.** *Re-taken 2026-12-14 (companion DRAFT 3 §2).* As CR-4's
+/// control, install naming `content_store_access: true`, with the allowance's
+/// value `1`, then `"yes"`, then `false`: each `403 capability_denied` — no
+/// entry carries what install asked. Control: the value `true` is admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn cr_5_only_true_carries_the_allowance() {
     let p = Peer::new();
@@ -908,16 +996,20 @@ async fn cr_5_only_true_carries_the_allowance() {
     ] {
         let mut grants = Peer::installer_grants(root);
         grants[0] = allowing(grants[0].clone(), value.clone());
-        let r = p.install_under(root, grants).await;
+        let r = p
+            .install_asking(root, grants, asking_the_content_store())
+            .await;
         assert_eq!(
             refusal(&r),
-            (400, Some("no_authorization_path".to_string())),
+            (403, Some("capability_denied".to_string())),
             "content_store_access: {value:?} carried the allowance"
         );
     }
     let mut grants = Peer::installer_grants(root);
     grants[0] = allowing(grants[0].clone(), Value::Bool(true));
-    let r = p.install_under(root, grants).await;
+    let r = p
+        .install_asking(root, grants, asking_the_content_store())
+        .await;
     assert_eq!(r.status, 200, "control: `true` carries it: {:?}", r.result);
 }
 
@@ -2436,4 +2528,434 @@ async fn arm_replay_1_uninstall_removes_the_record_and_its_bytes_evaluate_nothin
          evaluated: {:?}",
         p.at("app/ar3/r/result").await
     );
+}
+
+// ---------------------------------------------------------------------------
+// Core `-P` DRAFT 4 §5.2 / companion DRAFT 3 §2 (`-P` step c): an evaluation is
+// authorized by the first passing entry that admits what it ASKS — its
+// operations, its depth, and the content-store tier only when it names
+// `content_store_access: true` — and is bounded at the ask
+// ---------------------------------------------------------------------------
+
+/// An `eval` entry carrying `constraints["system/compute"]` `limits`.
+fn eval_limited(limits: Vec<(&str, i64)>) -> GrantEntry {
+    let mut e = eval_entry(false);
+    let limits = canonical(
+        limits
+            .into_iter()
+            .map(|(k, n)| (k, entity_ecf::integer(n)))
+            .collect(),
+    );
+    e.constraints = Some(BTreeMap::from([("system/compute".to_string(), limits)]));
+    e
+}
+
+fn error_code(r: &HandlerResult) -> (u32, &str, Option<String>) {
+    (r.status, r.result.entity_type.as_str(), code_of(&r.result))
+}
+
+/// `range(n)` bound at `at`: `n` operations.
+fn range_of(p: &Peer, at: &str, n: i64) {
+    let n = p.literal(entity_ecf::integer(n));
+    p.bind(
+        at,
+        Peer::expr(
+            TYPE_APPLY,
+            canonical(vec![
+                ("args", canonical(vec![("n", h(n))])),
+                ("operation", entity_ecf::text("eval")),
+                (
+                    "path",
+                    entity_ecf::text(entity_compute::builtins::BUILTIN_RANGE),
+                ),
+            ]),
+        ),
+    );
+}
+
+/// `1 + (1 + (… + 0))`, `k` additions nested in their right operand, bound at
+/// `at`: an evaluation that is `k + 1` frames deep, and answers `k`.
+fn nested(p: &Peer, at: &str, k: i64) {
+    let one = p.literal(entity_ecf::integer(1));
+    let mut inner = p.literal(entity_ecf::integer(0));
+    for _ in 1..k {
+        inner = p.node(
+            TYPE_ARITHMETIC,
+            canonical(vec![
+                ("left", h(one)),
+                ("op", entity_ecf::text("add")),
+                ("right", h(inner)),
+            ]),
+        );
+    }
+    p.bind(
+        at,
+        Peer::expr(
+            TYPE_ARITHMETIC,
+            canonical(vec![
+                ("left", h(one)),
+                ("op", entity_ecf::text("add")),
+                ("right", h(inner)),
+            ]),
+        ),
+    );
+}
+
+fn max_depth(n: i64) -> Vec<(&'static str, Value)> {
+    vec![("max_depth", entity_ecf::integer(n))]
+}
+
+/// **C-P-1** `[{eval, max_compute_operations: 10}, {eval}]`, an evaluation
+/// needing 1,000 steps: completes — the second entry admits the default the
+/// evaluation asks, so the first's 10 hides nothing. Control: the second entry
+/// removed → stopped at 10 (`budget_exhausted`).
+#[tokio::test(flavor = "multi_thread")]
+async fn c_p_1_a_smaller_budget_first_does_not_hide_the_entry_that_admits_the_ask() {
+    let p = Peer::new();
+    range_of(&p, "app/cp1/e", 1_000);
+    let caller = p.installer.content_hash;
+    let ten = || eval_limited(vec![("max_compute_operations", 10)]);
+
+    let r = p
+        .eval_passing(
+            "app/cp1/e",
+            caller,
+            vec![ten(), eval_entry(false)],
+            whole_tree(),
+            vec![],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.result);
+    assert_ne!(
+        r.result.entity_type,
+        TYPE_ERROR,
+        "the first entry's 10 hid the second's default: {:?}",
+        code_of(&r.result)
+    );
+
+    let r = p
+        .eval_passing("app/cp1/e", caller, vec![ten()], whole_tree(), vec![], None)
+        .await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("budget_exhausted".into())),
+        "control: under the 10-step entry alone the evaluation stops"
+    );
+}
+
+/// **C-P-2** `[{eval}, {eval, content_store_access: true}]`, an `eval` naming
+/// `content_store_access: true` whose pathless lookup sits in a helper reached
+/// by hash: resolves, in either order. The same `eval` not naming it:
+/// `not_found` for the lookup, in either order — whatever the entry carries.
+/// Control: the second entry removed, naming it → `403 capability_denied`.
+#[tokio::test(flavor = "multi_thread")]
+async fn c_p_2_the_content_store_tier_is_what_the_eval_names_in_either_order() {
+    let p = Peer::new();
+    let secret = held_secret(&p, "cp2");
+    let lookup = p.node(TYPE_LOOKUP_HASH, decode_data(&by_hash(secret)).unwrap());
+    let helper = p.node(
+        TYPE_LAMBDA,
+        decode_data(&Peer::lambda(&[], lookup)).unwrap(),
+    );
+    p.bind("app/cp2/e", Peer::apply_closure(helper, vec![]));
+    let caller = p.installer.content_hash;
+    let eval = |passing: Vec<GrantEntry>, params: Vec<(&'static str, Value)>| {
+        p.eval_passing("app/cp2/e", caller, passing, whole_tree(), params, None)
+    };
+
+    for passing in [
+        vec![eval_entry(false), eval_entry(true)],
+        vec![eval_entry(true), eval_entry(false)],
+    ] {
+        let r = eval(passing.clone(), asking_the_content_store()).await;
+        assert_eq!(
+            (r.status, r.result.content_hash),
+            (200, secret),
+            "named, under {passing:?}: {:?}",
+            code_of(&r.result)
+        );
+        let r = eval(passing.clone(), vec![]).await;
+        assert_eq!(
+            error_code(&r),
+            (200, TYPE_ERROR, Some("not_found".into())),
+            "not named, under {passing:?}: the entry's allowance opened the tier"
+        );
+    }
+
+    let r = eval(vec![eval_entry(false)], asking_the_content_store()).await;
+    assert_eq!(
+        refusal(&r),
+        (403, Some("capability_denied".into())),
+        "control: no passing entry carries what the eval named"
+    );
+}
+
+/// **C-P-3** `[{eval, max_compute_depth: 100}, {eval}]`, an `eval` naming
+/// `max_depth: 500` that recurses ~450 deep: completes, either order.
+/// Control: the second entry removed → `depth_exceeded`. **Core P-7**: bounded
+/// at the ASK, not at the entry's larger value — the same `eval` recursing
+/// ~550 deep → `depth_exceeded`, though the second entry allows the default
+/// 1,024; premise: not naming `max_depth`, it completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn c_p_3_a_depth_asked_is_granted_by_the_entry_that_admits_it_and_bounded_at_the_ask() {
+    let p = Peer::new();
+    nested(&p, "app/cp3/450", 450);
+    nested(&p, "app/cp3/550", 550);
+    let caller = p.installer.content_hash;
+    let hundred = || eval_limited(vec![("max_compute_depth", 100)]);
+    let eval = |at: &'static str, passing: Vec<GrantEntry>, params| {
+        p.eval_passing(at, caller, passing, whole_tree(), params, None)
+    };
+
+    for passing in [
+        vec![hundred(), eval_entry(false)],
+        vec![eval_entry(false), hundred()],
+    ] {
+        let r = eval("app/cp3/450", passing.clone(), max_depth(500)).await;
+        assert_eq!(
+            (r.status, value_of(&r.result)),
+            (200, Some(entity_ecf::integer(450))),
+            "under {passing:?}: {:?}",
+            code_of(&r.result)
+        );
+    }
+    let r = eval("app/cp3/450", vec![hundred()], max_depth(500)).await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("depth_exceeded".into())),
+        "control: under the 100-deep entry alone"
+    );
+
+    let both = vec![hundred(), eval_entry(false)];
+    let r = eval("app/cp3/550", both.clone(), vec![]).await;
+    assert_eq!(
+        (r.status, value_of(&r.result)),
+        (200, Some(entity_ecf::integer(550))),
+        "P-7 premise: asking the default, 550 deep completes: {:?}",
+        code_of(&r.result)
+    );
+    let r = eval("app/cp3/550", both, max_depth(500)).await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("depth_exceeded".into())),
+        "P-7: the evaluation asked 500 and got the entry's 1,024"
+    );
+}
+
+/// ⛔ **`C-P-6`**, `A-P-1` (our reading, built at go `-14-f`; ruled, companion DRAFT 3 Am. 2): an ask above the peer's default is read at the
+/// default, so the entry granting the default admits it in either order. Operations:
+/// `[{eval, max_compute_operations: 10}, {eval}]`, `budget: 500000`, `range(1000)` completes;
+/// (in `params.budget` and `bounds.budget`; `bounds` absent already reads as the default);
+/// depth: `[{eval, max_compute_depth: 100}, {eval}]`, `max_depth: 4096`, 450 deep completes.
+/// Uncapped, no entry admitted either ask and the first, narrowest, answered. Controls: the small
+/// entry alone stops each.
+///
+/// Mutation: `EvaluationAsk::of_eval`'s `.min(PEER_DEFAULT_MAX_OPS)` removed → RED (small first:
+/// `budget_exhausted`); its `.min(PEER_DEFAULT_MAX_DEPTH)` removed → RED (`depth_exceeded`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_p_1_an_ask_above_the_default_reaches_the_entry_that_grants_the_default() {
+    let p = Peer::new();
+    range_of(&p, "app/ap1/ops", 1_000);
+    nested(&p, "app/ap1/depth", 450);
+    let caller = p.installer.content_hash;
+    let ten = || eval_limited(vec![("max_compute_operations", 10)]);
+    let hundred = || eval_limited(vec![("max_compute_depth", 100)]);
+    let budget = || vec![("budget", entity_ecf::integer(500_000))];
+    let eval = |at: &'static str, passing: Vec<GrantEntry>, params, bounds| {
+        p.eval_passing(at, caller, passing, whole_tree(), params, bounds)
+    };
+
+    for passing in [
+        vec![ten(), eval_entry(false)],
+        vec![eval_entry(false), ten()],
+    ] {
+        let r = eval("app/ap1/ops", passing.clone(), budget(), Some(500_000)).await;
+        assert_eq!(r.status, 200);
+        assert_ne!(
+            r.result.entity_type,
+            TYPE_ERROR,
+            "ops under {passing:?}: {:?}",
+            code_of(&r.result)
+        );
+    }
+    let r = eval("app/ap1/ops", vec![ten()], budget(), Some(500_000)).await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("budget_exhausted".into())),
+        "control: the 10-step entry alone"
+    );
+
+    for passing in [
+        vec![hundred(), eval_entry(false)],
+        vec![eval_entry(false), hundred()],
+    ] {
+        let r = eval("app/ap1/depth", passing.clone(), max_depth(4096), None).await;
+        assert_eq!(
+            (r.status, value_of(&r.result)),
+            (200, Some(entity_ecf::integer(450))),
+            "depth under {passing:?}: {:?}",
+            code_of(&r.result)
+        );
+    }
+    let r = eval("app/ap1/depth", vec![hundred()], max_depth(4096), None).await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("depth_exceeded".into())),
+        "control: the 100-deep entry alone"
+    );
+}
+
+/// **C-P-4, the depth arm** (core P-10; the operations arm is
+/// `c_p_4_an_entry_limit_above_the_default_reads_as_the_default`):
+/// `[{eval, max_compute_depth: 4096}]` and `max_depth: 2000`, recursing
+/// ~1,500 deep: `depth_exceeded` at the default 1,024. Premise: ~900 deep
+/// completes under the same entry and ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn c_p_4_a_depth_limit_above_the_default_reads_as_the_default() {
+    let p = Peer::new();
+    nested(&p, "app/cp4/900", 900);
+    nested(&p, "app/cp4/1500", 1_500);
+    let caller = p.installer.content_hash;
+    let deep = || vec![eval_limited(vec![("max_compute_depth", 4_096)])];
+
+    let r = p
+        .eval_passing(
+            "app/cp4/900",
+            caller,
+            deep(),
+            whole_tree(),
+            max_depth(2_000),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (r.status, value_of(&r.result)),
+        (200, Some(entity_ecf::integer(900))),
+        "PREMISE: {:?}",
+        code_of(&r.result)
+    );
+    let r = p
+        .eval_passing(
+            "app/cp4/1500",
+            caller,
+            deep(),
+            whole_tree(),
+            max_depth(2_000),
+            None,
+        )
+        .await;
+    assert_eq!(
+        error_code(&r),
+        (200, TYPE_ERROR, Some("depth_exceeded".into())),
+        "an entry's 4,096 reads as the default 1,024"
+    );
+}
+
+/// **C-P-5** (companion Amendment 1) an `install` naming
+/// `content_store_access: true` under `[{install}, {install,
+/// content_store_access: true}]` whose expression holds a pathless lookup: the
+/// subgraph record carries `content_store_access: true`, and a re-evaluation
+/// after a dependency changes resolves the lookup — install's entry, the
+/// SECOND, re-derived from the recorded ask. The same install not naming it:
+/// `400 no_authorization_path` (Phase 2b refuses a pathless lookup it audits,
+/// whatever the entry carries; go R-9). And an install that names nothing
+/// records no key: absent, never `false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn c_p_5_install_records_its_ask_and_the_re_evaluation_re_derives_from_it() {
+    let p = Peer::new();
+    let root = "app/cp5/r";
+    let doc_h = hint_less_hash_lookup(&p, root);
+    let grants = || {
+        let mut g = Peer::installer_grants(root);
+        let allowed = allowing(g[0].clone(), Value::Bool(true));
+        g.insert(1, allowed);
+        g
+    };
+
+    let r = p.install_asking(root, grants(), vec![]).await;
+    assert_eq!(
+        refusal(&r),
+        (400, Some("no_authorization_path".into())),
+        "an install that did not name the tier was admitted on its entry's allowance"
+    );
+
+    let r = p
+        .install_asking(root, grants(), asking_the_content_store())
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.result);
+    let sg = subgraph_record(&p, root).await;
+    assert_eq!(
+        sg.get("content_store_access"),
+        Some(&Value::Bool(true)),
+        "the record carries install's ask"
+    );
+    p.write(&format!("{root}/d"), Peer::lit(Value::Bool(true)))
+        .await;
+    assert_eq!(
+        p.li.get(&p.q(&format!("{root}/result"))),
+        Some(doc_h),
+        "the re-evaluation did not re-derive install's entry from its ask: {:?}",
+        p.at(&format!("{root}/result")).await
+    );
+
+    // An install naming nothing records nothing.
+    let plain = "app/cp5/plain";
+    p.bind(plain, Peer::lit(entity_ecf::integer(1)));
+    let r = p
+        .install_asking(plain, Peer::installer_grants(plain), vec![])
+        .await;
+    assert_eq!(r.status, 200, "{:?}", r.result);
+    assert_eq!(
+        subgraph_record(&p, plain).await.get("content_store_access"),
+        None,
+        "an install that asked nothing wrote the key"
+    );
+}
+
+/// The decoded subgraph record install bound for `root`.
+async fn subgraph_record(p: &Peer, root: &str) -> Value {
+    let path = format!(
+        "system/compute/processes/{}",
+        entity_compute::walker::deterministic_id(root)
+    );
+    decode_data(&p.at(&path).await.expect("the subgraph is bound")).unwrap()
+}
+
+/// **Only `true` asks** (companion DRAFT 3 §2, as only `true` carries the
+/// allowance, C1): an install naming `content_store_access` `1`, `"yes"` or
+/// `false` under an entry carrying the allowance asks nothing, so its pathless
+/// lookup is `400 no_authorization_path`. Control: `true` is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_value_true_asks_for_the_content_store() {
+    let p = Peer::new();
+    let root = "app/cpt/r";
+    hint_less_hash_lookup(&p, root);
+    let grants = || {
+        let mut g = Peer::installer_grants(root);
+        g[0] = allowing(g[0].clone(), Value::Bool(true));
+        g
+    };
+    for value in [
+        entity_ecf::integer(1),
+        entity_ecf::text("yes"),
+        Value::Bool(false),
+    ] {
+        let r = p
+            .install_asking(
+                root,
+                grants(),
+                vec![("content_store_access", value.clone())],
+            )
+            .await;
+        assert_eq!(
+            refusal(&r),
+            (400, Some("no_authorization_path".into())),
+            "content_store_access: {value:?} asked for the tier"
+        );
+    }
+    let r = p
+        .install_asking(root, grants(), asking_the_content_store())
+        .await;
+    assert_eq!(r.status, 200, "control: {:?}", r.result);
 }

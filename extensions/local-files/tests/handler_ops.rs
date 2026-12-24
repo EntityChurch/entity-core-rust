@@ -14,6 +14,8 @@
 // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,7 +30,9 @@ use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocati
 use entity_types::CONTENT_MIN_CHUNK_SIZE;
 use tempfile::TempDir;
 
-const TEST_PEER: &str = "1111111111111111111111111111111111111111111111";
+/// A canonical peer id (`Keypair::from_seed([0x11; 32])`): §7.1 judges a path by its peer segment,
+/// and a string that is not a peer id names no peer\'s path.
+const TEST_PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
 
 async fn build_handler() -> (
     Arc<LocalFilesHandler>,
@@ -46,7 +50,6 @@ async fn build_handler() -> (
         entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
-        prefix: "local/files/shared/".into(),
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         ..Default::default()
     };
@@ -57,27 +60,28 @@ async fn build_handler() -> (
 fn make_ctx(operation: &str, resource: &str, params: Entity) -> HandlerContext {
     let execute_data = entity_ecf::to_ecf(&Value::Map(vec![]));
     let execute = Entity::new("system/protocol/execute", execute_data).unwrap();
-    HandlerContext::builder(execute, params)
+    let ctx = HandlerContext::builder(execute, params)
         .operation(operation)
-        .pattern(format!("/{}/local/files", TEST_PEER))
+        .pattern(format!("/{}/host/filesystem", TEST_PEER))
         .resource_target(ResourceTarget {
             targets: vec![resource.to_string()],
             exclude: vec![],
         })
-        .build()
+        .build();
+    // §7.1: every operation here presents a literal grant; these rows' axis is the filesystem.
+    common::literal_as(ctx, TEST_PEER)
 }
 
-/// The peer's own act (§6.8 row 3): admission still needs the binding, and
-/// judges no grant. A context with no authority at all reads nothing bound
-/// (binding-admits §16.4).
-fn own(mut ctx: HandlerContext) -> HandlerContext {
-    ctx.peer_root = true;
-    ctx
+/// A caller whose grant also reads `system/content`: a content-mode `write` of a bound blob is
+/// admitted when the blob is readable there (A-67 §15.5). Was the peer's own act, which §7.1
+/// refuses at this extension.
+fn own(ctx: HandlerContext) -> HandlerContext {
+    common::reading_content(ctx, TEST_PEER)
 }
 
 fn empty_params() -> Entity {
     let data = entity_ecf::to_ecf(&Value::Map(vec![]));
-    Entity::new("local/files/empty", data).unwrap()
+    Entity::new("host/filesystem/empty", data).unwrap()
 }
 
 fn write_params(bytes: Option<Vec<u8>>, content_hash: Option<entity_hash::Hash>) -> Entity {
@@ -89,7 +93,7 @@ fn write_params(bytes: Option<Vec<u8>>, content_hash: Option<entity_hash::Hash>)
         entries.push((entity_ecf::text("content"), Value::Bytes(h.to_bytes())));
     }
     let data = entity_ecf::to_ecf(&Value::Map(entries));
-    Entity::new("local/files/write-request", data).unwrap()
+    Entity::new("host/filesystem/write-request", data).unwrap()
 }
 
 /// The blob `blob` and every chunk it lists, as a request's `included`.
@@ -155,13 +159,13 @@ async fn read_round_trip_persists_file_entity() {
     let (h, cs, li, tmp) = build_handler().await;
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
 
-    let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/readme.md", empty_params());
     let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
     assert_eq!(res.result.entity_type, TYPE_FILE);
 
     // The RESULT is v1.5's shape; the path binds a file-bundle entry (FILES A14-1).
-    let qualified = format!("/{}/local/files/shared/readme.md", TEST_PEER);
+    let qualified = format!("/{}/host/filesystem/shared/readme.md", TEST_PEER);
     let bound = li.get(&qualified).expect("file entity bound");
     let stored = cs.load(&bound).await.unwrap().expect("entity in store");
     assert_eq!(stored.entity_type, TYPE_BUNDLE_FILE);
@@ -177,7 +181,7 @@ async fn cross_handler_blob_hash_convergence() {
     let (h, cs, _li, tmp) = build_handler().await;
     let payload = b"hello world from the substrate";
     std::fs::write(tmp.path().join("a.txt"), payload).unwrap();
-    let ctx = make_ctx("read", "local/files/shared/a.txt", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/a.txt", empty_params());
     let res = h.handle(&ctx).await.unwrap();
     let file_blob_hash = file_content_hash(&res.result);
 
@@ -189,7 +193,7 @@ async fn cross_handler_blob_hash_convergence() {
     .unwrap();
     assert_eq!(
         file_blob_hash, direct_hash,
-        "local/files blob hash must match direct content chunking",
+        "host/filesystem blob hash must match direct content chunking",
     );
 }
 
@@ -205,7 +209,7 @@ async fn inline_include_boundary_at_64kib() {
     let res_below = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/below.bin",
+            "host/filesystem/shared/below.bin",
             empty_params(),
         ))
         .await
@@ -213,7 +217,7 @@ async fn inline_include_boundary_at_64kib() {
     let res_above = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/above.bin",
+            "host/filesystem/shared/above.bin",
             empty_params(),
         ))
         .await
@@ -231,7 +235,7 @@ async fn write_bytes_mode_persists_and_disk_content_matches() {
     let payload = b"written via bytes mode".to_vec();
     let params = write_params(Some(payload.clone()), None);
     let res = h
-        .handle(&make_ctx("write", "local/files/shared/out.txt", params))
+        .handle(&make_ctx("write", "host/filesystem/shared/out.txt", params))
         .await
         .unwrap();
     assert_eq!(res.status, 200, "write should succeed");
@@ -253,8 +257,8 @@ async fn write_content_mode_dedup() {
     .unwrap();
 
     let params = write_params(None, Some(blob_hash));
-    let mut ctx = make_ctx("write", "local/files/shared/dedup.txt", params);
-    ctx.included = carried(&cs, blob_hash).await;
+    let mut ctx = make_ctx("write", "host/filesystem/shared/dedup.txt", params);
+    ctx.included.extend(carried(&cs, blob_hash).await);
     let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
     let result_blob = file_content_hash(&res.result);
@@ -287,7 +291,7 @@ async fn write_rejects_both_or_neither() {
     let res_both = h
         .handle(&make_ctx(
             "write",
-            "local/files/shared/x.txt",
+            "host/filesystem/shared/x.txt",
             write_params(Some(vec![1]), Some(entity_hash::Hash::zero())),
         ))
         .await
@@ -299,7 +303,7 @@ async fn write_rejects_both_or_neither() {
     let res_neither = h
         .handle(&make_ctx(
             "write",
-            "local/files/shared/x.txt",
+            "host/filesystem/shared/x.txt",
             write_params(None, None),
         ))
         .await
@@ -318,7 +322,7 @@ async fn list_returns_directory_entries() {
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
 
     let res = h
-        .handle(&make_ctx("list", "local/files/shared/", empty_params()))
+        .handle(&make_ctx("list", "host/filesystem/shared/", empty_params()))
         .await
         .unwrap();
     assert_eq!(res.status, 200);
@@ -339,18 +343,18 @@ async fn delete_removes_file_and_unbinds_tree_path() {
     let _ = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/gone.txt",
+            "host/filesystem/shared/gone.txt",
             empty_params(),
         ))
         .await
         .unwrap();
-    let qualified = format!("/{}/local/files/shared/gone.txt", TEST_PEER);
+    let qualified = format!("/{}/host/filesystem/shared/gone.txt", TEST_PEER);
     assert!(li.get(&qualified).is_some());
 
     let res = h
         .handle(&make_ctx(
             "delete",
-            "local/files/shared/gone.txt",
+            "host/filesystem/shared/gone.txt",
             empty_params(),
         ))
         .await
@@ -380,7 +384,7 @@ async fn rejects_leaf_symlink_to_outside_root() {
     let res = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/escape",
+            "host/filesystem/shared/escape",
             empty_params(),
         ))
         .await
@@ -394,7 +398,7 @@ async fn rejects_leaf_symlink_to_outside_root() {
     let res_w = h
         .handle(&make_ctx(
             "write",
-            "local/files/shared/escape",
+            "host/filesystem/shared/escape",
             write_params(Some(b"override".to_vec()), None),
         ))
         .await
@@ -412,7 +416,7 @@ async fn write_empty_file_via_bytes_mode() {
     let res = h
         .handle(&make_ctx(
             "write",
-            "local/files/shared/empty.txt",
+            "host/filesystem/shared/empty.txt",
             write_params(Some(vec![]), None),
         ))
         .await
@@ -428,7 +432,7 @@ async fn rejects_path_traversal() {
     let res = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/../escape.txt",
+            "host/filesystem/shared/../escape.txt",
             empty_params(),
         ))
         .await
@@ -448,7 +452,6 @@ async fn read_only_root_rejects_write() {
         entity_local_files::OwnState::nothing_on_disk(),
     );
     let cfg = RootConfigData {
-        prefix: "local/files/ro/".into(),
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         read_only: true,
         ..Default::default()
@@ -456,7 +459,7 @@ async fn read_only_root_rejects_write() {
     h.add_root_async("ro", cfg).await.unwrap();
     let ctx = make_ctx(
         "write",
-        "local/files/ro/x.txt",
+        "host/filesystem/ro/x.txt",
         write_params(Some(vec![1, 2]), None),
     );
     let res = h.handle(&ctx).await.unwrap();
@@ -571,8 +574,8 @@ async fn streaming_content_mode_write_round_trip_above_threshold() {
     .unwrap();
 
     let params = write_params(None, Some(blob_hash));
-    let mut ctx = make_ctx("write", "local/files/shared/big.bin", params);
-    ctx.included = carried(&cs, blob_hash).await;
+    let mut ctx = make_ctx("write", "host/filesystem/shared/big.bin", params);
+    ctx.included.extend(carried(&cs, blob_hash).await);
     let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
 
@@ -648,7 +651,6 @@ async fn build_handler_with_descriptors(
         entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
-        prefix: "local/files/shared/".into(),
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         publish_descriptors,
         ..Default::default()
@@ -666,7 +668,7 @@ async fn descriptor_published_when_enabled_and_media_type_known() {
     let (h, cs, li, tmp) = build_handler_with_descriptors(true).await;
     std::fs::write(tmp.path().join("readme.txt"), b"# hello\n").unwrap();
 
-    let ctx = make_ctx("read", "local/files/shared/readme.txt", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/readme.txt", empty_params());
     let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
     let blob_hash = file_content_hash(&res.result);
@@ -717,7 +719,7 @@ async fn descriptor_not_published_when_disabled() {
     let (h, _cs, li, tmp) = build_handler_with_descriptors(false).await;
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
 
-    let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/readme.md", empty_params());
     h.handle(&ctx).await.unwrap();
 
     let prefix = format!("/{}/system/content/descriptor/", TEST_PEER);
@@ -731,7 +733,7 @@ async fn descriptor_skipped_when_media_type_unknown() {
     let (h, _cs, li, tmp) = build_handler_with_descriptors(true).await;
     std::fs::write(tmp.path().join("noext"), b"raw bytes").unwrap();
 
-    let ctx = make_ctx("read", "local/files/shared/noext", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/noext", empty_params());
     h.handle(&ctx).await.unwrap();
 
     let prefix = format!("/{}/system/content/descriptor/", TEST_PEER);
@@ -784,7 +786,7 @@ async fn rejects_list_through_symlinked_directory() {
     let res = h
         .handle(&make_ctx(
             "list",
-            "local/files/shared/escape-dir",
+            "host/filesystem/shared/escape-dir",
             empty_params(),
         ))
         .await
@@ -835,7 +837,7 @@ async fn rejects_read_through_intermediate_symlinked_directory() {
     let res = h
         .handle(&make_ctx(
             "read",
-            "local/files/shared/escape-dir/secret.txt",
+            "host/filesystem/shared/escape-dir/secret.txt",
             empty_params(),
         ))
         .await
@@ -849,7 +851,7 @@ async fn rejects_read_through_intermediate_symlinked_directory() {
     let ok = h
         .handle(&make_ctx(
             "write",
-            "local/files/shared/not-yet-created.txt",
+            "host/filesystem/shared/not-yet-created.txt",
             write_params(Some(b"inside\n".to_vec()), None),
         ))
         .await
@@ -924,14 +926,22 @@ async fn containment_holds_at_the_handler_for_list_read_and_escaping_parents() {
     let mut leaks: Vec<String> = Vec::new();
     for (op, resource, needle) in [
         // 1. list of an escaping symlink
-        ("list", "local/files/shared/escape-dir", "top-secret.txt"),
+        (
+            "list",
+            "host/filesystem/shared/escape-dir",
+            "top-secret.txt",
+        ),
         // 2. list THROUGH an escaping parent — the leaf (`nested`) is an
         //    ordinary directory, so a leaf-only defense admits it.
-        ("list", "local/files/shared/escape-dir/nested", "secret.txt"),
+        (
+            "list",
+            "host/filesystem/shared/escape-dir/nested",
+            "secret.txt",
+        ),
         // 3. read through an escaping parent
         (
             "read",
-            "local/files/shared/escape-dir/nested/secret.txt",
+            "host/filesystem/shared/escape-dir/nested/secret.txt",
             "content",
         ),
     ] {
@@ -998,13 +1008,12 @@ async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
         entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
-        prefix: "local/files/shared/".into(),
         filesystem_root: tmp.path().to_string_lossy().to_string(),
         ..Default::default()
     };
     h.add_root_async("shared", cfg).await.expect("add_root");
     std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
-    let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
+    let ctx = make_ctx("read", "host/filesystem/shared/readme.md", empty_params());
     let res = h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200, "control: the read answers");
     let blob = file_content_hash(&res.result);
@@ -1042,7 +1051,6 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     h.add_root_async(
         "shared",
         RootConfigData {
-            prefix: "local/files/shared/".into(),
             filesystem_root: tmp.path().to_string_lossy().to_string(),
             ..Default::default()
         },
@@ -1061,7 +1069,7 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     let control = h
         .handle(&own(make_ctx(
             "write",
-            "local/files/shared/control.bin",
+            "host/filesystem/shared/control.bin",
             write_params(None, Some(blob)),
         )))
         .await
@@ -1072,7 +1080,7 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
     let res = h
         .handle(&own(make_ctx(
             "write",
-            "local/files/shared/held.bin",
+            "host/filesystem/shared/held.bin",
             write_params(None, Some(blob)),
         )))
         .await

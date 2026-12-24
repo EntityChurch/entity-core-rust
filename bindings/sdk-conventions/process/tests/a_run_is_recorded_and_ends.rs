@@ -1,6 +1,6 @@
 //! `run` (§5.1) on real host processes, through the handler: what the process is given, what it is
 //! recorded as, how it ends, and what its output log holds. Over the wire, each run under a literal
-//! grant naming its program, so authority is not the axis here (`a_wildcard_never_reaches_the_bridge.rs` is). Every row asserts values — exit
+//! grant naming its program, so authority is not the axis here (`a_grant_is_read_as_the_core_reads_it.rs` is). Every row asserts values — exit
 //! codes, bytes, variable names, pids, page numbers — never only a status.
 //!
 //! `PROC-3` a repeated key starts one process · `PROC-4` the record is written before the start and
@@ -20,7 +20,7 @@ use entity_sdk_append_log::HeadView;
 use entity_sdk_process::{BridgeConfig, ProcessRecord, RunRequest};
 
 /// A server, and one client whose every `run` presents a literal grant naming its program: authority
-/// is not the axis here (`a_wildcard_never_reaches_the_bridge.rs` is).
+/// is not the axis here (`a_grant_is_read_as_the_core_reads_it.rs` is).
 struct Rig {
     s: Server,
     c: common::Client,
@@ -65,7 +65,7 @@ impl Rig {
                 &self.c,
                 vec![entry("host/process", &self.s.mine(), "run", &[program])],
                 "run",
-                None,
+                Some(&self.s.start()),
                 params,
             )
             .await;
@@ -164,6 +164,12 @@ async fn a_program_the_host_refuses_is_os_refused_and_its_record_was_written_fir
         ("starting", Some("bridge"), None),
         "it never ran; nothing is invented about an exit"
     );
+    // Rule 10: its log was opened before the attempt, and ends with no page — so the `log` a repeat
+    // of the key answers is a head, never nothing.
+    let (head, logged) = r.log(&format!("{prefix}{}/output", record.id));
+    assert!(head.ended, "the log ends with the record");
+    assert_eq!((head.current, head.oldest), (0, 1), "rule 10: no page");
+    assert!(logged.is_empty());
 }
 
 /// `PROC-11`: `args` are the argument vector — no shell expands `$HOME`, `*` or `;`.
@@ -356,10 +362,25 @@ async fn a_run_with_no_timeout_or_one_past_the_bound_is_refused_before_any_recor
     let params = Entity::new("host/process/run", entity_ecf::to_ecf(&Value::Map(m))).unwrap();
     let res =
         r.s.ctx
-            .execute("host/process", "run", params, Default::default())
+            .execute(
+                "host/process",
+                "run",
+                params,
+                entity_handler::ExecuteOptions {
+                    resource: Some(entity_capability::ResourceTarget {
+                        targets: vec![format!("/{}/host/process/", r.s.ctx.peer_id())],
+                        exclude: vec![],
+                    }),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
-    assert_eq!(res.status, 400);
+    assert_eq!(
+        (res.status, common::code_of(&res.result).as_deref()),
+        (400, Some("invalid_params")),
+        "§5.4: no `timeout_ms` — refused for it, not for the resource (16.2)"
+    );
     assert!(
         r.s.ctx
             .store()
@@ -367,4 +388,78 @@ async fn a_run_with_no_timeout_or_one_past_the_bound_is_refused_before_any_recor
             .is_empty(),
         "no record for a refused run"
     );
+}
+
+/// §15.5, §7: a `run`'s log is bounded by the peer and drops its oldest page, so a chatty program
+/// cannot write into the tree until its timeout. The first page is unbound, the head says so, and the
+/// tail is what is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runs_log_keeps_the_peers_bound_and_drops_its_oldest_pages() {
+    let r = rig(BridgeConfig {
+        run_cut: entity_sdk_append_log::Cut {
+            max_bytes: 1024,
+            max_ms: 1_000,
+        },
+        run_retain_bytes: 8 * 1024,
+        ..BridgeConfig::default()
+    })
+    .await;
+    let a = r
+        .run(&req(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do echo $i; i=$((i+1)); done",
+            ],
+            "chatty",
+        ))
+        .await;
+    assert_eq!((a.status, a.code.as_deref()), (200, None));
+    assert!(a.output.is_none(), "~108 KB is past the inline bound");
+    let prefix = a.log.unwrap();
+    let (head, logged) = r.log(&prefix);
+    assert!(head.ended);
+    assert!(
+        head.oldest > 0,
+        "rule 8: oldest rose, held {:?}",
+        head.held()
+    );
+    assert!(
+        r.s.ctx.store().get(&format!("{prefix}/0")).is_none(),
+        "page 0 fell below oldest and is unbound"
+    );
+    let kept = channel(&logged, "stdout");
+    assert!(
+        kept.len() <= 8 * 1024 + 1024,
+        "the tree holds the bound, not the output: {} bytes",
+        kept.len()
+    );
+    assert!(kept.ends_with(b"\n19999\n"), "the tail is what is kept");
+}
+
+/// §7: inline output is held until the end and answered in one frame, so `max_output_bytes` is
+/// bounded by the peer; past it, refused before any record. At the bound, admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_max_output_bytes_past_the_peers_bound_is_refused_before_any_record() {
+    let r = rig(BridgeConfig {
+        max_output_bytes: 4096,
+        ..BridgeConfig::default()
+    })
+    .await;
+    let mut q = req("sh", &["-c", "echo ok"], "past");
+    q.max_output_bytes = Some(4097);
+    let a = r.run(&q).await;
+    assert_eq!((a.status, a.code.as_deref()), (400, Some("invalid_params")));
+    assert!(
+        r.s.ctx
+            .store()
+            .list(&format!("/{}/host/process/", r.s.ctx.peer_id()))
+            .is_empty(),
+        "no record for a refused run"
+    );
+    let mut q = req("sh", &["-c", "echo ok"], "at");
+    q.max_output_bytes = Some(4096);
+    let a = r.run(&q).await;
+    assert_eq!((a.status, a.code.as_deref()), (200, None));
+    assert_eq!(channel(&a.output.unwrap(), "stdout"), b"ok\n");
 }

@@ -94,6 +94,43 @@ fn no_item_is_held_past_the_time_cut_and_silence_makes_no_page() {
     assert!(log.due(5_000).is_none(), "an empty interval binds nothing");
 }
 
+/// Am. 2 §10.1: rule 4's limits are upper bounds, and a writer may close a page sooner (its source went
+/// quiet). `close_now` closes what is being filled, numbered as any page, and nothing when nothing is.
+#[test]
+fn a_page_may_close_before_its_deadline_and_silence_still_makes_no_page() {
+    let mut log = Log::new(
+        Cut {
+            max_bytes: 1 << 20,
+            max_ms: 40,
+        },
+        None,
+    );
+    assert!(
+        log.close_now(1_000).is_none(),
+        "nothing being filled, no page"
+    );
+    assert!(taken(log.push(item(1, 4), 1_000)).is_empty());
+    let f = log
+        .close_now(1_002)
+        .expect("closed at once, 38 ms before its deadline");
+    let page = f.page.unwrap();
+    assert_eq!((page.page, page.items.len()), (0, 1));
+    assert_eq!(uint(head_field(&f.head, "current")), Some(0));
+    assert_eq!(
+        log.deadline(),
+        None,
+        "the next page's clock starts at its first item"
+    );
+    assert!(log.close_now(1_003).is_none());
+    assert!(taken(log.push(item(2, 4), 1_010)).is_empty());
+    assert_eq!(log.deadline(), Some(1_050));
+    assert_eq!(
+        log.close_now(1_011).unwrap().page.unwrap().page,
+        1,
+        "dense: the next number"
+    );
+}
+
 /// Rule 6 / `LOG-4`: the end closes the page being filled, then one head write says `ended`, names the
 /// last page and carries the end record; nothing is taken afterwards.
 #[test]
@@ -121,8 +158,33 @@ fn the_end_binds_the_last_page_then_one_ended_head_and_nothing_after() {
     assert_eq!(log.end(end, 30), Err(Ended));
 }
 
-/// An empty log that ends (interim, `SPEC-AMBIGUITIES`): `current: 0, oldest: 1` — the held range is
-/// empty, so a reader is never sent to a page 0 that was never written.
+/// Rule 10 (Am. 1): a log has a head from the moment it opens, `current: 0, oldest: 1`, `open`; binding
+/// page 0 sets `oldest` to 0, which the head writes by leaving it out.
+#[test]
+fn a_log_has_a_head_from_the_moment_it_opens() {
+    let mut log = Log::new(
+        Cut {
+            max_bytes: 4,
+            max_ms: 10,
+        },
+        None,
+    );
+    let opened = log.open(1);
+    assert!(opened.page.is_none() && opened.dropped.is_empty());
+    assert_eq!(uint(head_field(&opened.head, "current")), Some(0));
+    assert_eq!(uint(head_field(&opened.head, "oldest")), Some(1));
+    assert_eq!(
+        head_field(&opened.head, "state"),
+        Some(Value::Text("open".into()))
+    );
+    let flushes = taken(log.push(item(0, 4), 2));
+    assert_eq!(flushes.len(), 1, "a full page closes");
+    assert_eq!(uint(head_field(&flushes[0].head, "current")), Some(0));
+    assert_eq!(head_field(&flushes[0].head, "oldest"), None, "oldest 0");
+}
+
+/// An empty log that ends (rule 10): `current: 0, oldest: 1` — the held range is empty, so a reader is
+/// never sent to a page 0 that was never written.
 #[test]
 fn an_empty_log_that_ends_holds_no_page() {
     let mut log = Log::new(

@@ -1894,6 +1894,7 @@ fn system_revision_entry() -> TypeDefinition {
 fn system_revision_conflict() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/conflict")
         .field("base", opt("system/hash"))
+        .field("caller_side", t("primitive/string"))
         .field("local", opt("system/hash"))
         .field("path", t("primitive/string"))
         .field("remote", opt("system/hash"))
@@ -2314,6 +2315,10 @@ fn system_compute_subgraph() -> TypeDefinition {
             "authorized_data_hashes",
             FieldSpec::optional_array(FieldSpec::type_ref("system/hash")),
         )
+        // Install's content-store ask, which every re-evaluation re-derives
+        // install's entry from (COMPUTE 3.42 companion Amendment 1); absent
+        // when not asked.
+        .field("content_store_access", opt("primitive/bool"))
         .build()
 }
 
@@ -2323,6 +2328,8 @@ fn system_compute_install_request() -> TypeDefinition {
     // (handler-write target, not an authorization target).
     TypeDefBuilder::new("system/compute/install-request")
         .field("result_path", opt("system/tree/path"))
+        // Asks for the content-store tier (COMPUTE 3.42, companion DRAFT 3 §2).
+        .field("content_store_access", opt("primitive/bool"))
         .build()
 }
 
@@ -3413,6 +3420,8 @@ fn system_query_expression() -> TypeDefinition {
         .field("order_by", opt("primitive/string"))
         .field("descending", opt("primitive/bool"))
         .field("include_entities", opt("primitive/bool"))
+        // companion DRAFT 3 §1.1 (QUERY 1.13): "tree" (default) or "content_store".
+        .field("scope", opt("primitive/string"))
         .build()
 }
 
@@ -3454,6 +3463,9 @@ fn system_query_constraints() -> TypeDefinition {
 fn system_query_allowances() -> TypeDefinition {
     TypeDefBuilder::new("system/query/allowances")
         .field("scope", opt("primitive/string"))
+        // Companion DRAFT 3 §5.5.1 (B-566): the types a content-store query may return without a
+        // path. go reflects the same member (`core/types/query.go`, `ContentStoreTypes`).
+        .field("content_store_types", opt("system/capability/id-scope"))
         .build()
 }
 

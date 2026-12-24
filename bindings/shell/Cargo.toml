@@ -18,6 +18,17 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 # requiring each embedding to wire its own pretty-printer.
 ciborium.workspace = true
 
+# ⭐ D2 (core-rust `DESIGN-2026-12-14-b`, arch composition Am. 5, `GUIDE-SHELL-FRAMING` §8.1): a verb is a
+# parser over the SAME typed op a window calls, so this crate depends on the ops. Adds nothing to any build:
+# every crate linking `entity-shell` (Godot, `cmd/entity-peer`, browser-rust's page and backend) already
+# links these through `entity-shell-port`. Add a convention crate here as its verbs move off `PeerData`.
+entity-sdk-dispatch = { path = "../sdk-conventions/dispatch" }
+entity-sdk-process = { path = "../sdk-conventions/process" }
+# `repo`: the repository ops a Repos window calls (APP-CONVENTION-REPOS).
+entity-sdk-repos = { path = "../sdk-conventions/repos" }
+entity-hash = { path = "../../core/hash" }
+entity-local-files = { path = "../../extensions/local-files" }
+
 [dev-dependencies]
 # Single-threaded tokio runtime to drive async verbs in unit tests.
 # Production builds pick their own runtime feature set; the dev-dep

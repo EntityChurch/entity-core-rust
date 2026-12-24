@@ -15,6 +15,14 @@
 //!
 //! Mutation: the engine's `transcribing.holds` filter removed (or the peer
 //! handing the two different sets) → RED (head is not the merged version).
+//!
+//! And R18-2 (FOLLOWING Am. 8): every head writer runs in ONE head section,
+//! so a stale transcription applies nothing and a live write made during one
+//! is versioned after it. Rows `a_merge_that_meets_a_moved_head_applies_nothing`
+//! and `a_live_write_during_a_merge_is_versioned_after_it` re-take
+//! `an_auto_version_begun_before_the_apply_never_captures_it_half_done`, which
+//! parked an emit at its head read, inside what is now the section, and waited
+//! for the merge to get half done: under R18-2 the merge waits for the emit.
 #![cfg(all(not(target_arch = "wasm32"), feature = "revision"))]
 // The copy's state is set with the raw index, which runs no hook.
 #![allow(clippy::disallowed_methods)]
@@ -276,24 +284,27 @@ async fn until(what: &str, ready: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("never reached: {what}"));
 }
 
-/// ⛔ **An auto-version BEGUN before the apply never captures it half done**
-/// (H-11 item 1: *"an unfinished apply is never captured as a version"*).
-///
-/// A live write's auto-version passes the engine's `transcribing` filter
-/// before the merge holds the prefix, and is parked at its head read. The
-/// merge then applies half its bindings and is parked too. Released, the
-/// engine reads head (still `from`) and a tracked root holding half the
-/// merge; were it to version that, its CAS would win and the merge would
-/// answer `stale_local_head_retry` over a partial version at head.
-///
-/// Mutation: the engine's re-check after its root read removed → RED (status
-/// `stale_local_head_retry`, head not the target).
-#[tokio::test]
-async fn an_auto_version_begun_before_the_apply_never_captures_it_half_done() {
-    let stalls = std::sync::Arc::new(entity_store::testing::StallsLookup::new());
+/// The version `v` names: its parents, and the paths its root binds.
+async fn version(c: &Copy, v: Hash) -> (Vec<Hash>, std::collections::BTreeMap<String, Hash>) {
+    let shared = c.peer.shared();
+    let entry = shared.content_store.load(&v).await.unwrap().unwrap();
+    let entry = entity_revision::dag::decode_revision_entry(&entry).unwrap();
+    let bound =
+        entity_tree::trie::collect_all_bindings_async(shared.content_store.as_ref(), entry.root)
+            .await
+            .unwrap();
+    (entry.parents, bound)
+}
+
+/// A copy with auto-version on over `data/`, head at `before`, and `target`
+/// a version that adds `f00`…`f39`, none of them bound live.
+async fn copy_with_target(
+    stalls: &std::sync::Arc<entity_store::testing::StallsLookup>,
+    seed: u8,
+) -> (Copy, Option<Hash>, Hash) {
     let c = Copy {
         peer: PeerBuilder::new()
-            .keypair(Keypair::from_seed([0x13; 32]))
+            .keypair(Keypair::from_seed([seed; 32]))
             .location_index(stalls.clone())
             .build()
             .unwrap(),
@@ -308,23 +319,117 @@ async fn an_auto_version_begun_before_the_apply_never_captures_it_half_done() {
         c.raw_unbind(&c.p(&format!("f{i:02}")));
     }
     c.raw_head(before);
+    (c, before, target)
+}
 
-    // A live write; its auto-version parks at its head read, past the filter.
-    let head_path = c.head_path();
-    stalls.arm(head_path.clone());
+/// A live write to `data/live` from another task, through the hooked pipeline
+/// (its auto-version runs as the peer's would).
+fn live_write(c: &Copy) -> (String, tokio::task::JoinHandle<entity_store::CascadeResult>) {
     let shared = c.peer.shared();
     let live = c.p("live");
     let live_hash = shared.content_store.put(doc("live")).unwrap();
     let pipeline = shared.pipeline.clone();
-    let live_path = live.clone();
+    let path = live.clone();
     let writer = tokio::spawn(async move {
         pipeline
-            .set_async(&live_path, live_hash, Default::default())
+            .set_async(&path, live_hash, Default::default())
             .await
     });
-    until("the engine's head read", || stalls.reached(&head_path) == 1).await;
+    (live, writer)
+}
 
-    // The merge, parked halfway through its bindings.
+/// ⛔ **R18-2: a stale transcription applies NOTHING** (FOLLOWING Am. 8; §4.4.4
+/// invariant (2): every head writer is serialized against every other, from
+/// its read of head to its advance).
+///
+/// A live write's auto-version is parked AFTER its transcribing re-check and
+/// BEFORE its head CAS (at the applying-record read between them). A merge
+/// that read head at `before` starts beside it. The emit advances head; the
+/// merge, which may not check head until no other head writer is between its
+/// read and its advance, finds head moved and answers `200
+/// stale_local_head_retry` with none of its 40 bindings in the live tree.
+///
+/// Before (kept-version §3n.3, *"land, then swap"*): the merge checked head
+/// while the emit was parked, landed its bindings, and lost its swap to the
+/// emit — 40 paths live under no version, the caller told nothing happened.
+///
+/// Mutation: the engine's emit run outside the head section, or
+/// `transcribe`'s check outside it → RED.
+#[tokio::test]
+async fn a_merge_that_meets_a_moved_head_applies_nothing() {
+    let stalls = std::sync::Arc::new(entity_store::testing::StallsLookup::new());
+    let (c, before, target) = copy_with_target(&stalls, 0x14).await;
+
+    let applying = c.head_path().replace("/head", "/applying");
+    stalls.arm(applying.clone());
+    let (live, writer) = live_write(&c);
+    until("the emit, past its re-check, before its CAS", || {
+        stalls.reached(&applying) == 1
+    })
+    .await;
+
+    let (answer, ()) = tokio::join!(c.merge(target), async {
+        // Room for the merge to go as far as it can while the emit is parked.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        stalls.release(&applying);
+        writer.await.unwrap();
+    });
+
+    assert_eq!(
+        field(&answer, "status")
+            .and_then(|s| s.as_text().map(str::to_string))
+            .as_deref(),
+        Some("stale_local_head_retry"),
+        "the merge read head at `before`, and an emit moved it: {answer:?}"
+    );
+    assert_eq!(
+        field(&answer, "version"),
+        None,
+        "a stale answer names no version"
+    );
+    for i in 0..N {
+        assert_eq!(
+            c.bound(&c.p(&format!("f{i:02}"))).await,
+            None,
+            "⛔ R18-2: a stale transcription applied f{i:02} — live under no version"
+        );
+    }
+    let head = c.head().await.expect("the emit's version");
+    let (parents, bound) = version(&c, head).await;
+    assert_eq!(
+        parents,
+        before.into_iter().collect::<Vec<_>>(),
+        "the emit chained from `before`"
+    );
+    assert!(
+        bound.contains_key("live"),
+        "the live write is the emit's version: {bound:?}"
+    );
+    assert!(c.bound(&live).await.is_some(), "the live write is kept");
+}
+
+/// ⛔ **A live write made DURING a transcription waits, and is versioned after
+/// it from the transcription's version** (R18-2's head section; §6.1's
+/// carve-out is for the transcription's OWN writes; §6A: *"the next
+/// auto-version emit captures the in-flight writes as an intermediate version
+/// that descends from `target_version`"*). Also H-11 item 1: no emit runs
+/// while the apply is half done, so no version captures it half done.
+///
+/// The merge is parked halfway through its 40 bindings; a live write from
+/// another task arrives. The merge lands as `fast_forward` onto `target`; the
+/// live write's emit then versions it with `target` as its parent.
+///
+/// Before: the engine skipped every write to a prefix being transcribed,
+/// whoever made it, so the live write was versioned by nothing until a later
+/// write.
+///
+/// Mutation: `own_transcription` reading the hold alone (any task's write
+/// skipped) → RED (head stays `target`; `live` in no version).
+#[tokio::test]
+async fn a_live_write_during_a_merge_is_versioned_after_it() {
+    let stalls = std::sync::Arc::new(entity_store::testing::StallsLookup::new());
+    let (c, _before, target) = copy_with_target(&stalls, 0x15).await;
+
     let half = c.p(&format!("f{:02}", N / 2));
     stalls.arm(half.clone());
     let (answer, ()) = tokio::join!(c.merge(target), async {
@@ -336,9 +441,15 @@ async fn an_auto_version_begun_before_the_apply_never_captures_it_half_done() {
             c.bound(&c.p("f00")).await.is_some(),
             "the merge is parked INSIDE its apply (f00 landed)"
         );
-        stalls.release(&head_path);
-        writer.await.unwrap();
+        let (_live, writer) = live_write(&c);
+        // The live write's emit may run only once the merge has left the section.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !writer.is_finished(),
+            "the live write's emit waited for no head writer"
+        );
         stalls.release(&half);
+        writer.await.unwrap();
     });
 
     assert_eq!(
@@ -346,8 +457,21 @@ async fn an_auto_version_begun_before_the_apply_never_captures_it_half_done() {
             .and_then(|s| s.as_text().map(str::to_string))
             .as_deref(),
         Some("fast_forward"),
-        "the merge lost its head to a version of its own half-applied tree (H-11 item 1)"
+        "{answer:?}"
     );
-    assert_eq!(c.head().await, Some(target));
-    assert!(c.bound(&live).await.is_some(), "the live write is kept");
+    let head = c.head().await.unwrap();
+    assert_ne!(
+        head, target,
+        "⛔ the live write made during the merge was never versioned"
+    );
+    let (parents, bound) = version(&c, head).await;
+    assert_eq!(
+        parents,
+        vec![target],
+        "the live write's version descends from the merge's"
+    );
+    assert!(bound.contains_key("live"), "{bound:?}");
+    for i in 0..N {
+        assert!(bound.contains_key(&format!("f{i:02}")), "f{i:02} carried");
+    }
 }

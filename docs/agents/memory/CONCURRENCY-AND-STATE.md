@@ -103,6 +103,17 @@ from here.** Memory is where a finding waits while it is still only prose.
   the ordering is held by `test_distinct_timestamps_yield_distinct_paths` /
   `test_path_safety_sanitization` / `test_mirror_pointer_in_body`, which fail if the sweep
   moves after the bind.
+- **Second instance, open (2026-12-13): `host/process`.** §4.5 makes the process record a MUST-write for every `run`
+  and `spawn` and leaves its retention to *"the peer's policy"*; the append log bounds a LIVE log (`retain`) and says
+  nothing of an ended one. So every ended process leaves its record, its head and up to `retain.max_bytes` of pages
+  in the tree, with no operation in any draft that removes them. **We collect nothing yet, deliberately:** the record
+  is also the idempotency key's memory (§13.1), so a collector would re-run a repeated request's program, which is
+  wire-observable. Routed with CONTINUATION's shape as the recommendation (`-13-m` A-13m-1, A-13m-2). Build the
+  collector when it is ruled, at the top of the bind path as above.
+- ⚠ **A tree removal frees nothing on disk.** `remove_async_impl` unbinds the path, and the bytes stay in the content
+  store. A drop-oldest log bounds the TREE, while every page and every rewritten head stays on disk. There is no
+  content-store sweep in this tree (`docs/BACKLOG.md` → *Storage*). `GUIDE-GC` settles that the sweep is ours and
+  defines the live set. Do not cite a `retain` bound as a disk bound.
 
 ## Residue from a prior attempt
 
@@ -624,3 +635,21 @@ else shares the key.** Grep: a `HashMap<String, Instant>` or a time window consu
 
 **Enforcement:** `a_flag_only_change_reaches_the_disk` (`extensions/local-files/tests/a_tree_write_names_a_hash.rs`)
 writes the path twice inside the window. A mutation of the tracker back to path-only turns it red (2026-12-10).
+
+## ⚠ A clock reading is not a name: on wasm32 it is milliseconds, and two things made in one share it (2026-12-14, CR-13l-3)
+
+*Candidate; four sites in one sweep.* `web_time::SystemTime` reads `Date.now()` on wasm32, so an id built from the clock
+alone (`sub-{nanos}`, `system/sdk/subs/{nanos}`, `notif-{sub}-{nanos}`, `network-backoff-advance-{nanos}`) repeats for
+two of them made in one millisecond. Native reads nanoseconds and never shows it, so **every native row passes**. What
+repeated: a second subscriber's delivery handler was the first's, so one teardown removed both. At a browser peer a
+second `subscribe` bound the first's record path and replaced it as a renewal. **A name is the clock AND a
+per-process counter** (`sub_nonce`, `new_subscription_id`, `notification_stamp`, `request_stamp`). The wire's own
+`request_id` is random (`fresh_request_id`) and was never affected. ⚠ **A row that calls the namer twice on native
+passes without the counter**: pass the clock in and pin it. Grep: `as_nanos()` or `as_millis()` feeding a
+`format!` that names something.
+
+**Enforcement:** `two_subscriptions_on_one_clock_reading_name_two_handlers`,
+`two_subscribes_on_one_clock_reading_name_two_records`, `two_notifications_name_two_arrivals`,
+`two_backoff_advances_carry_two_request_ids`, each red with its counter removed (2026-12-14). ⚠ **Not covered:**
+`local-files`' `random_suffix` (`atomic.rs`, native only, `nanos ^ pid`). Its successor's atomic write is
+HOST-FILESYSTEM 0.3 §4.3's MUST, built on the `host-filesystem` branch, which owes it a unique temp name.

@@ -22,7 +22,7 @@ const PROBE_PREFIX: &str = ".entity-mode-probe-";
 
 /// Whether `name` is a probe file's, which no scan indexes.
 pub(crate) fn is_probe_name(name: &str) -> bool {
-    name.starts_with(PROBE_PREFIX)
+    name.starts_with(PROBE_PREFIX) || name.starts_with(crate::names::FOLD_PROBE_PREFIX)
 }
 
 /// Which file systems keep modes, as this bridge found them.

@@ -5117,7 +5117,7 @@ impl PeerContext {
         }
     }
 
-    // -- `local/files`: this host's disk, as two named verbs -----------------
+    // -- `host/filesystem`: this host's disk, as two named verbs -------------
     //
     // ⛔ **Two verbs, deliberately NOT an accessor.** The handler is
     // `Arc<LocalFilesHandler>` behind `Peer::local_files_handler()` — the
@@ -5136,13 +5136,16 @@ impl PeerContext {
     // `PeerBuilder` (`B-124`): B's whole reason to exist is disk, and the only
     // road to it was the kernel's.
 
-    /// Mount a filesystem root on this peer's `local/files` handler
-    /// (`EXTENSION-LOCAL-FILES` §3.1): `cfg.prefix` is the tree prefix the
-    /// directory appears under and `cfg.filesystem_root` is the directory.
+    /// Mount a filesystem root on this peer's `host/filesystem` handler
+    /// (`EXTENSION-HOST-FILESYSTEM` §2.5): `name` is the root's name (one
+    /// lowercase segment that is not a peer id), its tree prefix is
+    /// `host/filesystem/{name}/`, and `cfg.filesystem_root` is the directory.
     ///
     /// ⚠ `cfg.read_only: false` is the **ceiling** a caller's grant is drawn
     /// from, never the permission: which connected peer may read or write under
-    /// the prefix is decided by capability, as it is for every other handler.
+    /// the root is decided by capability: **a grant reaches it as it reaches
+    /// any handler**, dispatch admitting on the first entry that covers the
+    /// request (§7.1, core §5.2).
     ///
     /// The future owns what it needs (an `Arc` clone of the handler), so a host
     /// holding the context behind a `RefCell` can release the borrow first.

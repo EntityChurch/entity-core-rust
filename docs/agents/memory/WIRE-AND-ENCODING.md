@@ -1294,3 +1294,13 @@ that directory and covers it, which 14.2 forbids. So an older reader does not de
 Found by the podman driver's author, not by a row. **A member that moves a placement, a boundary or an authority is
 refused when unimplemented, never ignored**: `under` is refused by name (`records.rs`). Ask it of every member a draft
 amends into a record we decode.
+
+## ⚠ An identity's JSON file records the LEGACY form of its Ed25519 peer-id (2026-12-13)
+
+`~/.entity/identities/<name>.json`'s `peer_id` is the SHA-256 form (`hash_type` `0x01`, `2KS7wDt4…` for
+`framework-admin`). §1.5 v7.65 Am. 4 keeps that form decode-only for Ed25519, and the canonical form is the identity
+form (`0x00`, `2KA1tyQW…`). A grant keyed by the legacy string is a seed entry that **never matches** the connecting
+peer, whose policy is looked up by its canonical id. Derive the id from the KEY, as go's peer-manager does
+(`kp.PeerID()`); never copy `peer_id` out of the JSON. **Enforcement:** `entity peer start --host-process-grant` and
+`--workload-grant` refuse a non-canonical id (`is_canonical_peer_id`).
+

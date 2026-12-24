@@ -28,6 +28,7 @@ use crate::records::{
 
 // Every code this bridge emits, each defined in a specification (§3.3's force).
 pub(crate) const CODE_INVALID_PARAMS: &str = "invalid_params";
+pub(crate) const CODE_INVALID_REQUEST: &str = "invalid_request";
 pub(crate) const CODE_STORAGE_ERROR: &str = "storage_error";
 pub(crate) const CODE_SERVICE_UNAVAILABLE: &str = "service_unavailable";
 pub(crate) const CODE_NOT_FOUND: &str = "not_found";
@@ -59,10 +60,15 @@ pub(crate) fn refused(status: u32, code: &'static str, message: impl Into<String
 pub struct BridgeConfig {
     /// The largest `timeout_ms` a caller may ask for.
     pub max_timeout_ms: u64,
-    /// `max_output_bytes` when the request names none.
+    /// `max_output_bytes` when the request names none, and the largest a `run` may ask for: inline
+    /// output is held in memory until the process ends and answered in one frame.
     pub default_max_output_bytes: u64,
+    pub max_output_bytes: u64,
     /// The output log's cut for a `run` (§5.2: a build log can take seconds).
     pub run_cut: Cut,
+    /// A `run`'s log keeps this many bytes, dropping the oldest page past it (§15.5): a `run` declares
+    /// no `retain`, and without one a chatty program writes into the tree until its timeout.
+    pub run_retain_bytes: u64,
     /// After a `terminate` the bridge sends to end a process (a timeout, a hangup, its own stop), how
     /// long before what remains of the group is killed (§5.4).
     pub grace_ms: u64,
@@ -73,6 +79,11 @@ pub struct BridgeConfig {
     pub terminal_cut: Cut,
     /// … and one with pipes.
     pub pipes_cut: Cut,
+    /// ⭐ A terminal's page closes once its output has been quiet this long, before `cut.max_ms` (append
+    /// log Am. 2 §10.1: the cut's limits are upper bounds). What a person waits for on each keystroke is
+    /// the shell's echo, which is one burst: closing when the burst ends, not at the time cut, is the
+    /// latency back. `None`: pages close only at the cut.
+    pub terminal_quiet_ms: Option<u64>,
     /// The smallest `cut.max_ms` and the largest `cut.max_bytes` a `spawn` may declare (§7).
     pub min_cut_ms: u64,
     pub max_cut_bytes: u64,
@@ -93,10 +104,12 @@ impl Default for BridgeConfig {
         BridgeConfig {
             max_timeout_ms: 10 * 60 * 1000,
             default_max_output_bytes: 64 * 1024,
+            max_output_bytes: 1024 * 1024,
             run_cut: Cut {
                 max_bytes: 64 * 1024,
                 max_ms: 1_000,
             },
+            run_retain_bytes: 64 * 1024 * 1024,
             grace_ms: 2_000,
             drain_ms: 1_000,
             terminal_cut: Cut {
@@ -107,6 +120,7 @@ impl Default for BridgeConfig {
                 max_bytes: 64 * 1024,
                 max_ms: 1_000,
             },
+            terminal_quiet_ms: Some(2),
             min_cut_ms: 10,
             max_cut_bytes: 64 * 1024,
             default_retain_bytes: 4 * 1024 * 1024,
@@ -153,7 +167,7 @@ struct Live {
     pgid: u32,
     stdin: Mutex<Option<ChildStdin>>,
     master: Option<Arc<Master>>,
-    /// Per author (the record's `owner` form): each caller numbers its own input from 0.
+    /// Per author (the record's `author` form): each caller numbers its own input from 0.
     input: Mutex<HashMap<String, Seq>>,
     applied: Notify,
     last_input: StdMutex<Instant>,
@@ -177,6 +191,8 @@ impl Live {
 /// idle hangup.
 struct Policy {
     cut: Cut,
+    /// Close a page once the output has been quiet this long (a terminal's, [`BridgeConfig::terminal_quiet_ms`]).
+    quiet_ms: Option<u64>,
     retain: Option<Retain>,
     timeout_ms: Option<u64>,
     max_inline: Option<u64>,
@@ -191,6 +207,9 @@ pub struct Bridge {
     /// One admission at a time, so two requests under one key start one process (13.1).
     admit: Mutex<()>,
     live: StdMutex<HashMap<String, Arc<Live>>>,
+    /// Per ended process, each caller's next `seq` (15.4: an ended process's `input` answers the
+    /// caller's own `next_seq`). One small map per process this bridge ran; a restart forgets it.
+    ended_seqs: StdMutex<HashMap<String, HashMap<String, u64>>>,
 }
 
 impl Bridge {
@@ -201,6 +220,7 @@ impl Bridge {
             config,
             admit: Mutex::new(()),
             live: StdMutex::new(HashMap::new()),
+            ended_seqs: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -262,6 +282,15 @@ impl Bridge {
                 req.timeout_ms, self.config.max_timeout_ms
             )));
         }
+        let max_inline = req
+            .max_output_bytes
+            .unwrap_or(self.config.default_max_output_bytes);
+        if max_inline > self.config.max_output_bytes {
+            return Err(bad(format!(
+                "`max_output_bytes` {max_inline} is outside this peer's bound 0..={}",
+                self.config.max_output_bytes
+            )));
+        }
         admit_program(&authority, &req.program, false)?;
         let record = match self
             .admit_record(
@@ -270,10 +299,10 @@ impl Bridge {
                 &authority,
                 &req.idempotency_key,
                 |r| req.matches(r),
-                |id, owner| ProcessRecord {
+                |id, author| ProcessRecord {
                     id,
-                    owner,
-                    capability: Some(authority.capability),
+                    author,
+                    capability: authority.capability,
                     idempotency_key: req.idempotency_key.clone(),
                     program: req.program.clone(),
                     args: req.args.clone(),
@@ -301,21 +330,21 @@ impl Bridge {
             terminal: None,
             stdin: false,
         };
-        let (record, started) = self.start(&peer, &spec, record).await?;
         let policy = Policy {
             cut: self.config.run_cut,
-            // No retain on a run's log: never paused, never dropped.
-            retain: None,
+            quiet_ms: None,
+            retain: Some(Retain {
+                max_bytes: self.config.run_retain_bytes,
+                overflow: Overflow::DropOldest,
+            }),
             timeout_ms: Some(req.timeout_ms),
-            max_inline: Some(
-                req.max_output_bytes
-                    .unwrap_or(self.config.default_max_output_bytes),
-            ),
+            max_inline: Some(max_inline),
             idle_hangup_ms: None,
             live: None,
         };
+        let (record, started, output_log) = self.start(&peer, &spec, record, &policy).await?;
         let log = self.output_path(&record.id);
-        let (record, output) = self.supervise(record, started, policy).await;
+        let (record, output) = self.supervise(record, started, output_log, policy).await;
         Ok(Ran {
             record,
             log,
@@ -333,7 +362,7 @@ impl Bridge {
         authority: Authority,
     ) -> Result<Ran, Refusal> {
         let peer = self.peer()?;
-        // 13.3: the program named by one admitting entry, and that same entry allowing a terminal.
+        // 16.4: the program and the terminal, both the authorizing entry's.
         admit_program(&authority, &req.program, req.terminal.is_some())?;
         let policy = self.spawn_policy(&req)?;
         let record = match self
@@ -343,10 +372,10 @@ impl Bridge {
                 &authority,
                 &req.idempotency_key,
                 |r| req.matches(r),
-                |id, owner| ProcessRecord {
+                |id, author| ProcessRecord {
                     id,
-                    owner,
-                    capability: Some(authority.capability),
+                    author,
+                    capability: authority.capability,
                     idempotency_key: req.idempotency_key.clone(),
                     program: req.program.clone(),
                     args: req.args.clone(),
@@ -374,7 +403,7 @@ impl Bridge {
             terminal: req.terminal.as_ref(),
             stdin: true,
         };
-        let (record, mut started) = self.start(&peer, &spec, record).await?;
+        let (record, mut started, output_log) = self.start(&peer, &spec, record, &policy).await?;
         let (ended, _) = watch::channel(false);
         let live = Arc::new(Live {
             record: StdMutex::new(record.clone()),
@@ -399,7 +428,19 @@ impl Bridge {
                 live: Some(live.clone()),
                 ..policy
             };
-            me.supervise(supervised, started, policy).await;
+            me.supervise(supervised, started, output_log, policy).await;
+            // Each caller's count outlives the process, before an `input` can stop finding it live.
+            let seqs = live
+                .input
+                .lock()
+                .await
+                .iter()
+                .map(|(who, s)| (who.clone(), s.next))
+                .collect();
+            me.ended_seqs
+                .lock()
+                .expect("ended seqs")
+                .insert(id.clone(), seqs);
             me.live.lock().expect("live").remove(&id);
             let _ = live.ended.send(true);
         });
@@ -471,6 +512,7 @@ impl Bridge {
         }
         Ok(Policy {
             cut,
+            quiet_ms: req.terminal.as_ref().and(c.terminal_quiet_ms),
             retain: Some(retain),
             timeout_ms: None,
             max_inline: None,
@@ -501,7 +543,7 @@ impl Bridge {
         build: impl FnOnce(String, String) -> ProcessRecord,
     ) -> Result<Admitted, Refusal> {
         let _one = self.admit.lock().await;
-        if let Some(prior) = self.by_key(peer, &authority.owner, key).await? {
+        if let Some(prior) = self.by_key(peer, &authority.author, key).await? {
             if !matches(&prior) {
                 return Err(bad(format!(
                     "idempotency_key `{key}` already started a different process ({})",
@@ -510,37 +552,54 @@ impl Bridge {
             }
             return Ok(Admitted::Repeat(prior));
         }
-        let record = build(id, authority.owner.clone());
+        let record = build(id, authority.author.clone());
         put_record(peer, &self.record_path(&record.id), &record).await?;
         Ok(Admitted::New(record))
     }
 
-    /// Start it; on the OS's refusal the record keeps `starting`, ended by the bridge (`A-HP-1` item 4).
+    /// Open its output log, then start it (append-log rule 10: the path `run` and `spawn` answer, and a
+    /// repeat of the key answers, always holds a head). On the OS's refusal the record keeps
+    /// `starting`, ended by the bridge, and the log ends with no page (15.6).
     async fn start(
         &self,
         peer: &PeerContext,
         spec: &Spec<'_>,
         mut record: ProcessRecord,
-    ) -> Result<(ProcessRecord, exec::Started), Refusal> {
+        policy: &Policy,
+    ) -> Result<(ProcessRecord, exec::Started, Log), Refusal> {
         let path = self.record_path(&record.id);
-        let started = match exec::start(spec) {
-            Ok(s) => s,
-            Err(e) => {
-                record.ended_at = Some(now_ms());
-                record.ended_by = Some(ENDED_BY_BRIDGE.into());
-                let _ = put_record(peer, &path, &record).await;
-                return Err(refused(
+        let log_prefix = self.output_path(&record.id);
+        let mut log = Log::new(policy.cut, policy.retain);
+        let opened = append_log::bind(peer, &log_prefix, &output_tags(), &log.open(now_ms())).await;
+        let refusal = match opened {
+            Err(e) => refused(
+                500,
+                CODE_STORAGE_ERROR,
+                format!("the output log could not be opened: {e}"),
+            ),
+            Ok(()) => match exec::start(spec) {
+                Ok(started) => {
+                    record.state = STATE_RUNNING.into();
+                    if let Err(r) = put_record(peer, &path, &record).await {
+                        tracing::warn!(id = %record.id, "host/process: running not recorded: {}", r.message);
+                    }
+                    return Ok((record, started, log));
+                }
+                Err(e) => refused(
                     403,
                     CODE_OS_REFUSED,
                     format!("the host refused to start `{}`: {e}", spec.program),
-                ));
-            }
+                ),
+            },
         };
-        record.state = STATE_RUNNING.into();
-        if let Err(r) = put_record(peer, &path, &record).await {
-            tracing::warn!(id = %record.id, "host/process: running not recorded: {}", r.message);
+        // It never ran: the record keeps `starting` and the bridge ends it; then the log ends, no page.
+        record.ended_at = Some(now_ms());
+        record.ended_by = Some(ENDED_BY_BRIDGE.into());
+        let _ = put_record(peer, &path, &record).await;
+        if let Ok(flushes) = log.end(record.end_value(), now_ms()) {
+            self.bind_all(&log_prefix, &output_tags(), &flushes).await;
         }
-        Ok((record, started))
+        Err(refusal)
     }
 
     /// Supervise one process to its end: its output into the log (and inline, for a `run`), its
@@ -550,14 +609,11 @@ impl Bridge {
         &self,
         mut record: ProcessRecord,
         mut started: exec::Started,
+        mut log: Log,
         policy: Policy,
     ) -> (ProcessRecord, Option<Vec<Value>>) {
         let log_prefix = self.output_path(&record.id);
-        let tags = Tags {
-            head: TYPE_OUTPUT_HEAD.into(),
-            page: TYPE_OUTPUT_PAGE.into(),
-        };
-        let mut log = Log::new(policy.cut, policy.retain);
+        let tags = output_tags();
         let mut inline: Option<Vec<Value>> = policy.max_inline.map(|_| Vec::new());
         let max_inline = policy.max_inline.unwrap_or(0);
         let mut total = 0u64;
@@ -574,6 +630,9 @@ impl Bridge {
         let idle = policy.idle_hangup_ms.map(Duration::from_millis);
         let mut idle_at = idle.map(|d| Instant::now() + d);
         let mut hung_up = false;
+        let quiet = policy.quiet_ms.map(Duration::from_millis);
+        // When the page being filled closes for quiet: reset by every burst.
+        let mut quiet_at: Option<Instant> = None;
 
         loop {
             if status.is_some() && !output_open {
@@ -596,9 +655,16 @@ impl Bridge {
                         if let Ok(Ok(flushes)) = log.push(item, now_ms()) {
                             self.bind_all(&log_prefix, &tags, &flushes).await;
                         }
+                        quiet_at = quiet.map(|q| Instant::now() + q);
                     }
                     None => output_open = false,
                 },
+                _ = sleep_until(quiet_at.unwrap_or(far)), if quiet_at.is_some() => {
+                    quiet_at = None;
+                    if let Some(f) = log.close_now(now_ms()) {
+                        self.bind_all(&log_prefix, &tags, &[f]).await;
+                    }
+                }
                 _ = sleep_until(log_due), if log.deadline().is_some() => {
                     if let Some(f) = log.due(now_ms()) {
                         self.bind_all(&log_prefix, &tags, &[f]).await;
@@ -754,32 +820,16 @@ impl Bridge {
         }
     }
 
-    /// §4.6: the record's owner, or a caller whose literal grant names **this** process's path
-    /// (R-13i-3). Returns the record.
-    async fn owned(
-        &self,
-        id: &str,
-        authority: &Authority,
-        operation: &str,
-    ) -> Result<ProcessRecord, Refusal> {
-        let record = self.record_of(id).await?.ok_or_else(|| {
+    /// The process `id` names, or `404`. Who may act on it is the grant covering its path, which
+    /// dispatch judged (Am. 5 16.3): no owner rule here.
+    async fn existing(&self, id: &str) -> Result<ProcessRecord, Refusal> {
+        self.record_of(id).await?.ok_or_else(|| {
             refused(
                 404,
                 CODE_NOT_FOUND,
                 format!("host/process: no process {id}"),
             )
-        })?;
-        if record.owner != authority.owner && !authority.names_path() {
-            return Err(refused(
-                403,
-                CODE_CAPABILITY_DENIED,
-                format!(
-                    "host/process: `{operation}` is for the process's owner, or a grant naming its own \
-                     path (§4.6)"
-                ),
-            ));
-        }
-        Ok(record)
+        })
     }
 
     /// `input` (§5.3): applied in the caller's own `seq` order; a repeat is accepted and not applied
@@ -790,12 +840,21 @@ impl Bridge {
         req: InputRequest,
         authority: Authority,
     ) -> Result<InputAnswer, Refusal> {
-        let record = self.owned(id, &authority, "input").await?;
+        let record = self.existing(id).await?;
         let Some(live) = self.held(id) else {
-            // §5.1: *"or the process's state if it has ended"*.
+            // 15.4: answered, not refused — the caller's own `next_seq` (0 if it sent none, or this
+            // bridge did not run it), and the state.
+            let next_seq = self
+                .ended_seqs
+                .lock()
+                .expect("ended seqs")
+                .get(id)
+                .and_then(|m| m.get(&authority.author))
+                .copied()
+                .unwrap_or(0);
             return Ok(InputAnswer {
                 accepted: false,
-                next_seq: req.seq,
+                next_seq,
                 state: Some(record.state),
             });
         };
@@ -811,7 +870,7 @@ impl Bridge {
             )));
         }
         *live.last_input.lock().expect("last input") = Instant::now();
-        let who = authority.owner.clone();
+        let who = authority.author.clone();
         let seq = req.seq;
         {
             let mut seqs = live.input.lock().await;
@@ -863,9 +922,10 @@ impl Bridge {
         id: &str,
         cols: u16,
         rows: u16,
-        authority: Authority,
+        // Who asked; dispatch judged the grant over the process's path (16.3), and nothing here reads it.
+        _authority: Authority,
     ) -> Result<ProcessRecord, Refusal> {
-        let record = self.owned(id, &authority, "resize").await?;
+        let record = self.existing(id).await?;
         if record.terminal.is_none() {
             return Err(bad(format!("process {id} has no terminal to resize")));
         }
@@ -883,9 +943,10 @@ impl Bridge {
         &self,
         id: &str,
         signal: i32,
-        authority: Authority,
+        // Who asked; dispatch judged the grant over the process's path (16.3), and nothing here reads it.
+        _authority: Authority,
     ) -> Result<ProcessRecord, Refusal> {
-        let record = self.owned(id, &authority, "signal").await?;
+        let record = self.existing(id).await?;
         if let Some(live) = self.held(id) {
             if signal == libc::SIGINT {
                 exec::signal_group(live.pgid, signal);
@@ -962,14 +1023,14 @@ impl Bridge {
         }
     }
 
-    /// The record `owner` started under `key`, if any. ⛔ **Loaded, never listed from the snapshot**
+    /// The record `author` started under `key`, if any. ⛔ **Loaded, never listed from the snapshot**
     /// (WORKLOAD's WL-3): after a restart a repeat must still find it; a store that cannot answer
-    /// refuses the request rather than reading as "no prior process". Keys are the owner's: another
+    /// refuses the request rather than reading as "no prior process". Keys are the author's: another
     /// caller's key never answers this one.
     async fn by_key(
         &self,
         peer: &PeerContext,
-        owner: &str,
+        author: &str,
         key: &str,
     ) -> Result<Option<ProcessRecord>, Refusal> {
         let prefix = format!("/{}/{}/", self.peer_id, crate::PATTERN);
@@ -982,7 +1043,7 @@ impl Bridge {
             .into_iter()
             .filter(|(p, _)| !p[prefix.len()..].contains('/'))
             .filter_map(|(_, e)| ProcessRecord::from_entity(&e).ok())
-            .find(|r| r.idempotency_key == key && r.owner == owner))
+            .find(|r| r.idempotency_key == key && r.author == author))
     }
 }
 
@@ -995,9 +1056,10 @@ fn bad(message: impl Into<String>) -> Refusal {
     refused(400, CODE_INVALID_PARAMS, message)
 }
 
-/// 13.3: a grant names the programs it admits, literally; none named starts none.
+/// 16.4: an entry dispatch passed names the program (or `"*"`), and for a terminal allows one on that
+/// same entry (core `-P` §5.2); an entry naming none starts none.
 fn admit_program(authority: &Authority, program: &str, terminal: bool) -> Result<(), Refusal> {
-    if authority.admits_program(program, terminal) {
+    if authority.admits(program, terminal) {
         return Ok(());
     }
     Err(refused(
@@ -1005,13 +1067,13 @@ fn admit_program(authority: &Authority, program: &str, terminal: bool) -> Result
         CODE_CAPABILITY_DENIED,
         if terminal {
             format!(
-                "host/process: no grant that admitted this request names `{program}` in \
-                 `allowances.programs` with `allowances.terminal: true` in the same entry (13.3)"
+                "host/process: the grant entry that authorized this request does not name \
+                 `{program}` (or `*`) in `allowances.programs` with `allowances.terminal: true` (16.4)"
             )
         } else {
             format!(
-                "host/process: no grant that admitted this request names `{program}` in \
-                 `allowances.programs` (13.3)"
+                "host/process: the grant entry that authorized this request does not name \
+                 `{program}` (or `*`) in `allowances.programs` (16.4)"
             )
         },
     ))
@@ -1055,6 +1117,13 @@ async fn put_record(peer: &PeerContext, path: &str, record: &ProcessRecord) -> R
         .await
         .map(|_| ())
         .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{path}: {e}")))
+}
+
+fn output_tags() -> Tags {
+    Tags {
+        head: TYPE_OUTPUT_HEAD.into(),
+        page: TYPE_OUTPUT_PAGE.into(),
+    }
 }
 
 fn now_ms() -> u64 {

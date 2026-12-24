@@ -27,6 +27,10 @@ pub struct HostBridges {
     pub workload_runner: Option<String>,
     /// `--workload-grant <PEER_ID>`: who may `apply` and `stop` a `container-stack` job here.
     pub workload_grants: Vec<String>,
+    /// `--host-filesystem-grant <PEER_ID>=<ROOT>[,<ROOT>…]`: who may reach which roots of
+    /// EXTENSION-HOST-FILESYSTEM here. The handler is the kernel's, always served; only a literal
+    /// grant reaches it (§7.1). Matches go peer's `-host-filesystem-grant`.
+    pub filesystem_grants: Vec<FilesystemGrant>,
 }
 
 impl HostBridges {
@@ -60,10 +64,10 @@ impl HostBridges {
         Ok(())
     }
 
-    /// The §6.9a seed entries `--host-process-grant` declares, one per grantee. Each is ONE literal
-    /// `host/process` entry (§4.1) over `/{peer_id}/host/process/*` — its holder's own processes,
-    /// since a namespace grant names no other's path (§4.6) — with 13.3's allowances on that same
-    /// entry. A seed entry reaches the caller in the connection grant this peer signs and records
+    /// The §6.9a seed entries `--host-process-grant` declares, one per grantee. Each flag is ONE
+    /// `host/process` entry over `/{peer_id}/host/process/*` — every process there (Am. 5 16.3) —
+    /// with 16.4's allowances on that same entry, in the order the flags were given (core §5.2: the
+    /// first entry that passes is the one applied). A seed entry reaches the caller in the connection grant this peer signs and records
     /// at the handshake; the canonical seed-policy FILE cannot carry it, because `allowances` has
     /// no ratified JSON form.
     ///
@@ -87,11 +91,18 @@ impl HostBridges {
                 .or_default()
                 .push(workload_entry(peer_id));
         }
+        for g in &self.filesystem_grants {
+            by_grantee
+                .entry(g.grantee.clone())
+                .or_default()
+                .extend(g.entries());
+        }
         by_grantee.into_iter().collect()
     }
 }
 
-/// One `--host-process-grant <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]`.
+/// One `--host-process-grant <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]`; a program is an absolute
+/// path, or `*` for any (Am. 5 16.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessGrant {
     pub grantee: String,
@@ -101,12 +112,13 @@ pub struct ProcessGrant {
 
 impl ProcessGrant {
     pub fn parse(spec: &str) -> anyhow::Result<Self> {
-        let usage = "expected <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]";
+        let usage = "expected <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal], a PROGRAM an absolute \
+                     path or `*`";
         let (grantee, rest) = spec
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("--host-process-grant {spec:?}: {usage}"))?;
-        // A literal grant names its holder (§4.1). `default` would be every peer that connects, and
-        // `self` is refused by the bridge whatever it holds (the peer's own act starts nothing).
+        // The flag grants one peer. `default` would be every peer that connects (a seed-policy file
+        // can say that), and the peer's own act holds no entry, so `self` would start nothing.
         if !entity_core::capability::is_canonical_peer_id(grantee) {
             anyhow::bail!(
                 "--host-process-grant {spec:?}: {grantee:?} is not a peer-id (a grant to start \
@@ -118,9 +130,9 @@ impl ProcessGrant {
             _ => (rest, false),
         };
         let programs: Vec<String> = programs.split(',').map(str::to_string).collect();
-        // §4.3: a program is run directly and named literally, so a relative or empty name would
-        // admit whatever the bridge's `PATH` resolves.
-        if let Some(bad) = programs.iter().find(|p| !p.starts_with('/')) {
+        // §4.3: a program is run directly and matched as the exact string, so a relative or empty
+        // name would admit whatever the bridge's `PATH` resolves. `*` is 16.4's any program.
+        if let Some(bad) = programs.iter().find(|p| *p != "*" && !p.starts_with('/')) {
             anyhow::bail!(
                 "--host-process-grant {spec:?}: {bad:?} is not an absolute path ({usage})"
             );
@@ -163,6 +175,65 @@ impl ProcessGrant {
             constraints: None,
             allowances: Some(allowances),
         }
+    }
+}
+
+/// One `--host-filesystem-grant <PEER_ID>=<ROOT>[,<ROOT>…]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesystemGrant {
+    pub grantee: String,
+    pub roots: Vec<String>,
+}
+
+impl FilesystemGrant {
+    pub fn parse(spec: &str) -> anyhow::Result<Self> {
+        let usage = "expected <PEER_ID>=<ROOT>[,<ROOT>…]";
+        let (grantee, rest) = spec
+            .split_once('=')
+            .filter(|(_, r)| !r.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--host-filesystem-grant {spec:?}: {usage}"))?;
+        if !entity_core::capability::is_canonical_peer_id(grantee) {
+            anyhow::bail!(
+                "--host-filesystem-grant {spec:?}: {grantee:?} is not a peer-id (a grant over a \
+                 host's disk names one peer; `default` and `self` are refused)"
+            );
+        }
+        let roots: Vec<String> = rest.split(',').map(str::to_string).collect();
+        for r in &roots {
+            if let Some(why) = entity_core::peer::local_files::config::root_name_refusal(r) {
+                anyhow::bail!("--host-filesystem-grant {spec:?}: {why}");
+            }
+        }
+        Ok(Self {
+            grantee: grantee.to_string(),
+            roots,
+        })
+    }
+
+    /// One entry: every operation over each named root and its subtree (core §5.4: `r/*` does not
+    /// cover `r`, so both are named). `watch` is in it, because §4.5's resource is the root itself
+    /// (0.2; the second, bare-namespace `watch` entry went with `root_name`). Peer-relative, so in
+    /// this peer's frame, which signs it.
+    fn entries(&self) -> Vec<GrantEntry> {
+        let pattern = entity_core::peer::local_files::HANDLER_PATTERN;
+        let resources = self
+            .roots
+            .iter()
+            .flat_map(|r| [format!("{pattern}/{r}"), format!("{pattern}/{r}/*")])
+            .collect();
+        let entry = |resources, operations: Vec<&str>| GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec![pattern.to_string()]),
+            resources: PathScope::new(resources),
+            operations: IdScope::new(operations.into_iter().map(str::to_string).collect()),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        vec![entry(
+            resources,
+            vec!["read", "write", "list", "delete", "watch", "get-request"],
+        )]
     }
 }
 
@@ -224,7 +295,7 @@ pub async fn install(
             .map_err(|e| anyhow::anyhow!(e))?;
         println!(
             "  host/process: installed — programs run, as this account, for a caller whose grant \
-             names host/process and the program literally"
+             covers host/process/ and names the program (or `*`) in allowances.programs"
         );
         Some((bridge, registered))
     } else {
@@ -294,6 +365,8 @@ mod tests {
         assert!(g.terminal);
         let g = ProcessGrant::parse(&format!("{PEER}=/bin/echo")).unwrap();
         assert!(!g.terminal);
+        let g = ProcessGrant::parse(&format!("{PEER}=*")).unwrap();
+        assert_eq!(g.programs, ["*"], "Am. 5 16.4: `*` is any program");
         for bad in [
             "default=/bin/sh".to_string(),
             "self=/bin/sh".to_string(),
@@ -316,6 +389,11 @@ mod tests {
             ],
             workload_runner: Some("localhost/x@sha256:00".into()),
             workload_grants: vec![peer.as_str().to_string()],
+            filesystem_grants: vec![FilesystemGrant::parse(&format!(
+                "{}=shared,home",
+                peer.as_str()
+            ))
+            .unwrap()],
         };
         let seeded = asked.seed_entries("me");
         assert_eq!(seeded.len(), 1, "one key, or the second is never written");
@@ -324,6 +402,43 @@ mod tests {
             .iter()
             .map(|g| g.handlers.include[0].as_str())
             .collect();
-        assert_eq!(handlers, ["host/process", "host/workload"]);
+        assert_eq!(
+            handlers,
+            ["host/process", "host/workload", "host/filesystem"]
+        );
+    }
+
+    /// §7.1: the grant names its roots literally, each root and beneath it, in one entry that
+    /// carries `watch` too: §4.5's resource is the root (0.2). §2.5's name rule refuses a root no
+    /// `--files` could configure.
+    #[test]
+    fn a_filesystem_grant_names_each_root_literally() {
+        let peer = entity_core::crypto::Keypair::from_seed([7; 32]).peer_id();
+        let g = FilesystemGrant::parse(&format!("{}=shared,home", peer.as_str())).unwrap();
+        let entries = g.entries();
+        assert_eq!(
+            entries[0].resources.include,
+            [
+                "host/filesystem/shared",
+                "host/filesystem/shared/*",
+                "host/filesystem/home",
+                "host/filesystem/home/*"
+            ]
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "no bare-namespace `watch` entry since 0.2"
+        );
+        assert!(entries[0].operations.include.contains(&"watch".to_string()));
+        for bad in [
+            format!("{}=Shared", peer.as_str()),
+            format!("{}=", peer.as_str()),
+            format!("{}=a/b", peer.as_str()),
+            "default=shared".to_string(),
+            format!("{}=shared,{}", peer.as_str(), peer.as_str()),
+        ] {
+            assert!(FilesystemGrant::parse(&bad).is_err(), "{bad} is refused");
+        }
     }
 }

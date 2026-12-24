@@ -165,7 +165,7 @@ const OWN_GRANT_USES: &[(&str, usize)] = &[
     ("system/quorum", 1),
     ("system/identity", 1),
     ("system/role", 1),
-    ("local/files", 1),
+    ("host/filesystem", 1),
     ("system/clock", 1),
     ("system/revision", 2),
     ("system/history", 1),

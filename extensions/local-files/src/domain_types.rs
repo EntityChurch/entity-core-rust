@@ -1,5 +1,5 @@
-//! Domain type definitions for `local/files/*` (DOMAIN-LOCAL-FILES §2,
-//! §3.2, §3.3). Domain types are not bootstrap (§11) — they're written
+//! Domain type definitions for `host/filesystem/*` (EXTENSION-HOST-FILESYSTEM §2,
+//! §3.2–§3.4, §11). Domain types are not bootstrap (§11) — they're written
 //! into the tree at handler-install time, mirroring the Go reference
 //! impl's `RegisterTypes`. Persistence makes them visible to remote
 //! peers walking `system/type/local/files/*` for validation.
@@ -20,7 +20,7 @@ fn opt_arr(element: FieldSpec) -> FieldSpec {
 }
 
 fn file() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/file")
+    TypeDefBuilder::new("host/filesystem/file")
         .field("path", t("primitive/string"))
         .field("size", t("primitive/uint"))
         .field("modified_at", opt("primitive/uint"))
@@ -70,15 +70,17 @@ fn app_file() -> TypeDefinition {
 }
 
 fn directory() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/directory")
+    TypeDefBuilder::new("host/filesystem/directory")
         .field("path", t("primitive/string"))
-        .field("children", opt_arr(t("local/files/directory/entry")))
+        .field("children", opt_arr(t("host/filesystem/directory/entry")))
+        .field("total", opt("primitive/uint"))
+        .field("cursor", opt("primitive/string"))
         .field("modified_at", opt("primitive/uint"))
         .build()
 }
 
 fn directory_entry() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/directory/entry")
+    TypeDefBuilder::new("host/filesystem/directory/entry")
         .field("name", t("primitive/string"))
         .field("entity_path", t("system/tree/path"))
         .field("entry_type", t("primitive/string"))
@@ -88,15 +90,14 @@ fn directory_entry() -> TypeDefinition {
 }
 
 fn deleted() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/deleted")
+    TypeDefBuilder::new("host/filesystem/deleted")
         .field("path", t("primitive/string"))
         .field("existed", t("primitive/bool"))
         .build()
 }
 
 fn root_config() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/root-config")
-        .field("prefix", t("system/tree/path"))
+    TypeDefBuilder::new("host/filesystem/root-config")
         .field("filesystem_root", t("primitive/string"))
         .field("read_only", opt("primitive/bool"))
         .field("exclude", opt_arr(t("primitive/string")))
@@ -106,16 +107,20 @@ fn root_config() -> TypeDefinition {
 }
 
 fn watcher_config() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/watcher-config")
+    TypeDefBuilder::new("host/filesystem/watcher-config")
         .field("root_name", t("primitive/string"))
         .field("status", t("primitive/string"))
         .field("debounce_ms", opt("primitive/uint"))
         .field("error_message", opt("primitive/string"))
+        .field("hold", opt("primitive/string"))
+        .field("held_unbinds", opt("primitive/uint"))
+        .field("confirm_hold", opt("primitive/string"))
+        .field("max_unbind_fraction", opt("primitive/float"))
         .build()
 }
 
 fn write_request() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/write-request")
+    TypeDefBuilder::new("host/filesystem/write-request")
         .field("bytes", opt("primitive/bytes"))
         .field("content", opt("system/hash"))
         .field("media_type", opt("primitive/string"))
@@ -126,21 +131,27 @@ fn write_request() -> TypeDefinition {
 /// EXTENSION-CONTENT §4.2's `get-request` convention, as DOMAIN-LOCAL-FILES
 /// v1.6 DRAFT 4 §3.2 item 1 adopts it.
 fn get_request() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/get-request")
+    TypeDefBuilder::new("host/filesystem/get-request")
         .field("blob_hash", t("system/hash"))
         .field("hashes", arr(t("system/hash")))
         .build()
 }
 
 fn watch_request() -> TypeDefinition {
-    TypeDefBuilder::new("local/files/watch-request")
-        .field("root_name", t("primitive/string"))
+    TypeDefBuilder::new("host/filesystem/watch-request")
         .field("action", opt("primitive/string"))
         .field("debounce_ms", opt("primitive/uint"))
         .build()
 }
 
-/// The 8 domain type definitions (§11), the file-bundle entries and the
+fn list_request() -> TypeDefinition {
+    TypeDefBuilder::new("host/filesystem/list-request")
+        .field("cursor", opt("primitive/string"))
+        .field("limit", opt("primitive/uint"))
+        .build()
+}
+
+/// The 9 domain type definitions (§11), the file-bundle entries and the
 /// declaration this handler binds (FILES A14-1, A14-2), the retired
 /// `app/files/file` it still reads, and v1.6's `get-request` input — all
 /// registered at handler install.
@@ -159,6 +170,7 @@ pub fn all_domain_types() -> Vec<TypeDefinition> {
         watcher_config(),
         write_request(),
         watch_request(),
+        list_request(),
         get_request(),
     ]
 }

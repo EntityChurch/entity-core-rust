@@ -422,6 +422,15 @@ impl MergeStrategy {
     }
 }
 
+/// ⛔ **Whether a merge swapped its two sides** (§4.4.4 `normalize_merge_sides`) — the one
+/// statement of the rule, read by [`normalize_merge_sides`] and by the conflict entity's
+/// `caller_side` ([`store_conflict_async`]). Under `"deterministic"` the merge's `local` side is
+/// the lower version hash, so the caller's head moves to `remote` exactly when the other version
+/// sorts below it; under `"caller-perspective"` never.
+pub fn sides_swapped(caller_version: Hash, other_version: Hash, merge_order: &str) -> bool {
+    merge_order == "deterministic" && other_version < caller_version
+}
+
 /// Normalize merge sides for deterministic ordering.
 ///
 /// In "deterministic" mode, the side with the lower hash (by binary comparison)
@@ -439,7 +448,7 @@ pub fn normalize_merge_sides<'a>(
     Hash,
     Hash,
 ) {
-    if merge_order == "deterministic" && remote_version < local_version {
+    if sides_swapped(local_version, remote_version, merge_order) {
         (remote, local, remote_version, local_version)
     } else {
         (local, remote, local_version, remote_version)
@@ -1160,18 +1169,26 @@ fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionRes
 /// prior conflict could not be read (never a conflict that forgets the one
 /// it supersedes) or the bind was refused (never a conflict reported stored
 /// that is not there).
+///
+/// `caller_version` is the head of the peer that ran the operation and `other_version` the
+/// version it met; `merge_order` is the order `info`'s sides were classified in (the prefix's,
+/// for `merge` and a fast-forward's own conflicts; `"caller-perspective"` for `cherry-pick` and
+/// `revert`, which never swap). The entity records the versions in that order and names the
+/// caller's side (§2.2 `caller_side`, `[MUST]`).
+#[allow(clippy::too_many_arguments)]
 pub async fn store_conflict_async(
     store: &dyn ContentStore,
     pipeline: &dyn entity_store::WritePipeline,
     prefix_hash: &str,
     info: &ConflictInfo,
-    local_version: Hash,
-    remote_version: Hash,
+    caller_version: Hash,
+    other_version: Hash,
+    merge_order: &str,
     local_peer_id: &str,
 ) -> Result<Hash, entity_store::StoreError> {
     let conflict_path = conflict_path(local_peer_id, prefix_hash, info);
     let supersedes = pipeline.lookup(&conflict_path).await?;
-    let entity = conflict_entity(info, supersedes, local_version, remote_version)
+    let entity = conflict_entity(info, supersedes, caller_version, other_version, merge_order)
         .map_err(entity_store::StoreError::Internal)?;
     let hash = store.put(entity)?;
     let cascade = pipeline
@@ -1196,10 +1213,22 @@ fn conflict_path(local_peer_id: &str, prefix_hash: &str, info: &ConflictInfo) ->
 fn conflict_entity(
     info: &ConflictInfo,
     supersedes: Option<Hash>,
-    local_version: Hash,
-    remote_version: Hash,
+    caller_version: Hash,
+    other_version: Hash,
+    merge_order: &str,
 ) -> Result<Entity, String> {
-    let mut fields = Vec::new();
+    // §4.4.4: `version_local`/`version_remote` are the merge's ordered sides, as `local`/`remote`
+    // are, and `caller_side` says which of them is the caller's (H-9).
+    let swapped = sides_swapped(caller_version, other_version, merge_order);
+    let (local_version, remote_version, caller_side) = if swapped {
+        (other_version, caller_version, "remote")
+    } else {
+        (caller_version, other_version, "local")
+    };
+    let mut fields = vec![(
+        entity_ecf::text("caller_side"),
+        entity_ecf::text(caller_side),
+    )];
 
     if let Some(base) = &info.base {
         fields.push((
@@ -1651,6 +1680,7 @@ mod tests {
         assert_eq!(result.merged_bindings["a"], h1);
     }
 
+    /// `REV-DELETE-VS-EDIT-DEFAULT`, the no-record arm (FOLLOWING Am. 8 R18-3).
     #[test]
     fn delete_vs_edit_default_preserve_on_conflict() {
         // EXTENSION-REVISION v3.1 §2.3 Amendment 4: delete-vs-edit
@@ -1812,6 +1842,7 @@ mod tests {
             &info,
             Hash::zero(),
             Hash::zero(),
+            "deterministic",
             "peer1",
         )
         .await
@@ -1826,6 +1857,7 @@ mod tests {
             &info,
             Hash::zero(),
             Hash::zero(),
+            "deterministic",
             "peer1",
         )
         .await
@@ -1878,6 +1910,81 @@ mod tests {
         // Hash prefix is 8 hex chars
         let suffix = keep_path.strip_prefix("a.keep-both-").unwrap();
         assert_eq!(suffix.len(), 8);
+    }
+
+    /// ⛔ `REV-DELETE-VS-EDIT-DEFAULT`, the record arm (FOLLOWING Am. 8 R18-3): where the base
+    /// binds a rule record and no entry matches, a delete against an edit is
+    /// `preserve-on-conflict` — the edit bound, no conflict — and never the peer-local config
+    /// (§11.2) or `default_three_way`. Local deleted `a`, remote edited it; the peer holds a
+    /// `deletion-wins` config for `a`, which the record arm must not reach.
+    ///
+    /// Controls: with no record that config decides (the delete wins), and a record entry
+    /// matching `a` decides (the record is read). Mutation: a no-match record falling through
+    /// to the peer-local cascade → RED.
+    #[test]
+    fn r18_3_a_record_matching_nothing_decides_a_delete_by_the_default() {
+        let (store, li) = stores();
+        let config = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+            "pattern" => entity_ecf::text("a"),
+            "deletion_resolution" => entity_ecf::text("deletion-wins")
+        });
+        let config = store
+            .put(Entity::new("system/revision/merge-config", config).unwrap())
+            .unwrap();
+        li.set("/test-peer/system/revision/config/merge/path/a-dw", config);
+        let h0 = put_test_entity(&store, "test/type", "base");
+        let h1 = put_test_entity(&store, "test/type", "edited");
+        let marker = canonical_deletion_marker_hash();
+        let base: BTreeMap<String, Hash> = [("a".to_string(), h0)].into();
+        let local: BTreeMap<String, Hash> = [("a".to_string(), marker)].into();
+        let remote: BTreeMap<String, Hash> = [("a".to_string(), h1)].into();
+        let record = |pattern: &str| {
+            let data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "rules" => entity_ecf::Value::Array(vec![entity_ecf::cbor_map! {
+                    "deletion_resolution" => entity_ecf::text("deletion-wins"),
+                    "pattern" => entity_ecf::text(pattern),
+                    "strategy" => entity_ecf::text("three-way")
+                }])
+            });
+            BaseRule::from_entity(
+                &Entity::new(entity_types::TYPE_REVISION_MERGE_RULE, data).unwrap(),
+            )
+            .unwrap()
+        };
+        let merge = |rule: Option<&BaseRule>| {
+            run(merge_snapshots_with_rule(
+                Some(&base),
+                &local,
+                &remote,
+                "data/",
+                &PerCallRule::default(),
+                rule,
+                &store,
+                &li,
+                Hash::zero(),
+                Hash::zero(),
+                "test-peer",
+            ))
+        };
+
+        let unmatched = record("other/*");
+        let r = merge(Some(&unmatched));
+        assert_eq!(r.conflicts.len(), 0, "no conflict entity");
+        assert_eq!(
+            r.merged_bindings["a"], h1,
+            "⛔ R18-3: a record matching nothing decides by preserve-on-conflict"
+        );
+        assert_eq!(
+            merge(None).merged_bindings["a"],
+            marker,
+            "control: no record, the config"
+        );
+        let matched = record("a");
+        assert_eq!(
+            merge(Some(&matched)).merged_bindings["a"],
+            marker,
+            "control: the record's matching entry decides"
+        );
     }
 
     #[test]

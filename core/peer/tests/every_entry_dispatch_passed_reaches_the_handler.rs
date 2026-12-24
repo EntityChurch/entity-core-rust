@@ -1,15 +1,15 @@
-//! ⛔ **core -G Amendment 1 G4, row G-5: a handler applies the grant entry
-//! dispatch matched** — *"the first entry of the presented capability's
-//! `grants`, in order, that passes every test of its loop"* — and never
-//! re-selects one by matching grant fields itself.
+//! ⛔ **core `-P` DRAFT 4 §5.2: every entry dispatch PASSED reaches the handler, in order, and
+//! no entry it failed does** — *"a grant grants what each of its entries grants"*. QUERY then
+//! selects the first entry that admits the query as asked (companion DRAFT 3 §1.3).
 //!
-//! `-G` §10.3 states G-5 in process. It is driven here through the real wire
-//! dispatch, because the selection is the dispatcher's
-//! (`check_permission_with_grant`, `ctx.matching_grant`) and a row that hands
-//! `system/query` a grant directly cannot witness it. The visible difference is
-//! QUERY's own: an entry whose `allowances.scope` is `content_store` and that
-//! carries no `type_scope` is refused `403 content_store_requires_type_scope`
-//! (§5.5.2), while one with no `allowances` reads the tree (`200`).
+//! **Re-taken 2026-12-14 from G-5** (`g5_a_handler_applies_the_entry_dispatch_matched`), which
+//! asserted the withdrawn first-entry rule: its control (*"B passes and is first, so its
+//! `content_store` scope applies"*) is false under `-P`, where a query naming no `scope` is a tree
+//! query (companion §1.6) and the entry never chooses one. Not ported: re-taken on the new rule.
+//!
+//! Driven through the real wire dispatch, because which entries reach the handler is the
+//! dispatcher's (`check_permission_passing` → `HandlerContext::passing_grants`), and a row that
+//! hands `system/query` its entries directly cannot witness that (QUERY's own `q_p_*` rows do).
 
 #![allow(clippy::disallowed_methods)]
 #![cfg(all(not(target_arch = "wasm32"), feature = "query"))]
@@ -56,7 +56,7 @@ async fn start(seed: u8) -> Server {
     }
 }
 
-/// `system/query:find`, with `allowances` as given and `peers` as given.
+/// `system/query:find`, with `peers` as given; `content_store` opens it for every type.
 fn find_grant(peers: Option<IdScope>, content_store: bool) -> GrantEntry {
     GrantEntry {
         readable: true,
@@ -66,10 +66,18 @@ fn find_grant(peers: Option<IdScope>, content_store: bool) -> GrantEntry {
         peers,
         constraints: None,
         allowances: content_store.then(|| {
-            BTreeMap::from([(
-                "scope".to_string(),
-                ciborium::Value::Text("content_store".into()),
-            )])
+            BTreeMap::from([
+                (
+                    "scope".to_string(),
+                    ciborium::Value::Text("content_store".into()),
+                ),
+                (
+                    "content_store_types".to_string(),
+                    entity_ecf::cbor_map! {
+                        "include" => ciborium::Value::Array(vec![entity_ecf::text("*")])
+                    },
+                ),
+            ])
         }),
     }
 }
@@ -102,8 +110,8 @@ fn bind_policy(shared: &PeerShared, identity_hex: &str, grants: &[GrantEntry]) {
     );
 }
 
-/// A `find` over the wire under the handshake token minted from `grants`:
-/// the status and the refusal's code.
+/// A content-store `find` over the wire under the handshake token minted from `grants`: the
+/// status and the refusal's code.
 async fn find_under(seed: u8, grants: &[GrantEntry]) -> (u32, Option<String>) {
     let server = start(seed).await;
     let kp = IdentityKeypair::Ed25519(Keypair::from_seed([seed.wrapping_add(1); 32]));
@@ -132,7 +140,8 @@ async fn find_under(seed: u8, grants: &[GrantEntry]) -> (u32, Option<String>) {
     let expr = Entity::new(
         "system/query/expression",
         entity_ecf::to_ecf(&entity_ecf::cbor_map! {
-            "type_filter" => entity_ecf::text("app/g5/note")
+            "type_filter" => entity_ecf::text("app/p/note"),
+            "scope" => entity_ecf::text("content_store")
         }),
     )
     .unwrap();
@@ -141,7 +150,7 @@ async fn find_under(seed: u8, grants: &[GrantEntry]) -> (u32, Option<String>) {
         &cap,
         &link.auth_included,
         &HashMap::new(),
-        "g5",
+        "p",
         &format!("/{}/system/query", server.pid),
         &server.pid,
         "find",
@@ -153,7 +162,7 @@ async fn find_under(seed: u8, grants: &[GrantEntry]) -> (u32, Option<String>) {
     )
     .unwrap();
     let resp = link
-        .dispatch_raw("g5".to_string(), entity_wire::encode_envelope(&envelope))
+        .dispatch_raw("p".to_string(), entity_wire::encode_envelope(&envelope))
         .await
         .unwrap();
     server.task.abort();
@@ -161,38 +170,36 @@ async fn find_under(seed: u8, grants: &[GrantEntry]) -> (u32, Option<String>) {
     (resp.status, code)
 }
 
-/// **G-5.** B first, scoped to another peer Q (`peers: {include: [Q]}`) and
-/// carrying `allowances.scope: content_store`; A after it, scoped to this peer
-/// with no `allowances`. Dispatch matches A — B fails the peers dimension here
-/// — so `system/query` applies A's allowances, the tree scope: `200`.
-/// **Control:** B's `peers` absent (this peer), still first in `grants` — the
-/// first entry that passes is B, and B's `content_store` scope applies: `403
-/// content_store_requires_type_scope`.
+/// **A later passing entry is not hidden.** A (no `allowances`) first, B (opens the content
+/// store) after it, both passing here: the content-store query is admitted by B (`200`). Under
+/// first-entry-wins the handler saw A alone and answered `scope_not_authorized`.
 ///
-/// **Mutation (measured):** hand the handler the first grant whose
-/// `operations` name the request's, re-selected from the capability rather
-/// than the one `check_permission_with_grant` matched (the selection G4
-/// forbids); the first assert goes red with B's `403`.
+/// **An entry dispatch failed never arrives.** B scoped to another peer Q (`peers: {include:
+/// [Q]}`) fails dispatch's peers test here, so only A reaches QUERY: `403 scope_not_authorized`,
+/// A's answer. **Control:** A alone, the same answer.
+///
+/// **Mutation (measured):** `HandlerContextBuilder::passing_grants` keeping only the first entry;
+/// the first assert goes red with `403 scope_not_authorized`.
 #[tokio::test]
-async fn g5_a_handler_applies_the_entry_dispatch_matched() {
+async fn every_entry_dispatch_passed_reaches_the_handler_and_no_other() {
     let q = Keypair::from_seed([0x5a; 32])
         .peer_id()
         .as_str()
         .to_string();
-    let b_elsewhere = find_grant(Some(IdScope::new(vec![q])), true);
     let a = find_grant(None, false);
-    assert_eq!(
-        find_under(0x50, &[b_elsewhere, a.clone()]).await,
-        (200, None),
-        "G4: the handler applies A — the entry dispatch matched — not B, which \
-         dispatch did not match at this peer"
-    );
-
     let b_here = find_grant(None, true);
     assert_eq!(
-        find_under(0x52, &[b_here, a]).await,
-        (403, Some("content_store_requires_type_scope".to_string())),
-        "CONTROL: B passes dispatch and is first in `grants`, so its `content_store` \
-         scope applies"
+        find_under(0x50, &[a.clone(), b_here]).await,
+        (200, None),
+        "-P §5.2: B, a later entry dispatch passed, admits the content-store query"
     );
+
+    let b_elsewhere = find_grant(Some(IdScope::new(vec![q])), true);
+    let refused = (403, Some("scope_not_authorized".to_string()));
+    assert_eq!(
+        find_under(0x52, &[b_elsewhere, a.clone()]).await,
+        refused,
+        "B failed dispatch at this peer, so it never reaches the handler: A's answer"
+    );
+    assert_eq!(find_under(0x54, &[a]).await, refused, "CONTROL: A alone");
 }

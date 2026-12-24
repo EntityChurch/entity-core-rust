@@ -26,9 +26,9 @@
 //!   evidence the mount happened rather than evidence the call returned.
 //!   Falsified by replacing the body with `Ok(())`: the config entity is
 //!   absent.
-//! - **the refusal** — an error the verb swallows. Two roots whose prefixes
-//!   overlap is the handler's own refusal (`insert_root`), and it must arrive
-//!   as an `Err` naming the overlap, not as a silent success. A verb that
+//! - **the refusal** — an error the verb swallows. A root name §2.5 refuses
+//!   (`Shared`, not lowercase) is the handler's own refusal, and it must arrive
+//!   as an `Err` naming it, not as a silent success. A verb that
 //!   `.ok()`s its handler call passes the mount row and reds here.
 //! - **the watcher, both ways** — `start_local_watcher` awaits the seed flush,
 //!   so after it returns **every file already under the root is bound**: that
@@ -48,11 +48,11 @@ use entity_peer::local_files::RootConfigData;
 use entity_sdk::PeerContextBuilder;
 
 const ROOT: &str = "shared";
-const PREFIX: &str = "local/files/shared/";
+/// §8.1: a root's prefix is its name's.
+const PREFIX: &str = "host/filesystem/shared/";
 
-fn cfg(dir: &std::path::Path, prefix: &str) -> RootConfigData {
+fn cfg(dir: &std::path::Path) -> RootConfigData {
     RootConfigData {
-        prefix: prefix.to_string(),
         filesystem_root: dir.to_string_lossy().into_owned(),
         // The ceiling a connected peer's grant is drawn from, not a
         // permission — the same posture the desktop backend mounts with.
@@ -71,26 +71,29 @@ async fn add_local_root_mounts_a_root_the_tree_then_holds() {
         .expect("a peer with the local-files extension");
     ctx.start_engines();
 
-    ctx.add_local_root(ROOT, cfg(dir.path(), PREFIX))
+    ctx.add_local_root(ROOT, cfg(dir.path()))
         .await
         .expect("the root mounts");
 
-    let path = format!("/{}/system/config/local/files/{}", ctx.peer_id(), ROOT);
+    let path = format!(
+        "/{}/system/config/host/filesystem/root/{}",
+        ctx.peer_id(),
+        ROOT
+    );
     let entity = ctx.get(&path).await.expect("the config path reads").expect(
         "a mounted root binds its root-config entity in the tree; absent means \
              `add_local_root` never reached the handler",
     );
 
     assert_eq!(
-        entity.entity_type, "local/files/root-config",
+        entity.entity_type, "host/filesystem/root-config",
         "something else is bound at the root's config path"
     );
 }
 
 #[tokio::test]
-async fn an_overlapping_prefix_is_refused_through_the_verb() {
+async fn a_refused_root_name_is_refused_through_the_verb() {
     let first = tempfile::tempdir().expect("a temp dir");
-    let second = tempfile::tempdir().expect("a second temp dir");
     let ctx = PeerContextBuilder::new()
         .generate_keypair()
         .own_state(entity_peer::local_files::OwnState::nothing_on_disk())
@@ -98,21 +101,17 @@ async fn an_overlapping_prefix_is_refused_through_the_verb() {
         .expect("a peer with the local-files extension");
     ctx.start_engines();
 
-    ctx.add_local_root(ROOT, cfg(first.path(), PREFIX))
-        .await
-        .expect("the first root mounts");
-
-    // The same prefix again under a different name: `insert_root` refuses an
-    // overlap, and that refusal is the person's directory not being silently
-    // shadowed by another one.
+    // §2.5: a root's name is one lowercase segment, so `Shared` configures nothing. The handler
+    // refuses it, and a verb that dropped the error would pass this with `Ok(())`. (Was the
+    // overlap refusal under `local/files`; under 0.1 two roots cannot overlap.)
     let refused = ctx
-        .add_local_root("other", cfg(second.path(), PREFIX))
+        .add_local_root("Shared", cfg(first.path()))
         .await
-        .expect_err("an overlapping prefix must be refused, not accepted");
+        .expect_err("a root name that is not lowercase must be refused, not accepted");
 
     let why = refused.to_string();
     assert!(
-        why.contains("overlap"),
+        why.contains("not lowercase"),
         "the handler's own refusal did not survive the verb: {why}"
     );
 }
@@ -140,7 +139,7 @@ async fn start_local_watcher_seeds_the_tree_from_disk_and_refuses_an_unmounted_r
         "the refusal did not name the root asked for: {refused}"
     );
 
-    ctx.add_local_root(ROOT, cfg(dir.path(), PREFIX))
+    ctx.add_local_root(ROOT, cfg(dir.path()))
         .await
         .expect("the root mounts");
 

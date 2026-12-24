@@ -19,6 +19,8 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +41,9 @@ use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocati
 use entity_types::{CONTENT_CHUNKING_FASTCDC, CONTENT_MIN_CHUNK_SIZE};
 use tempfile::TempDir;
 
-const PEER: &str = "1111111111111111111111111111111111111111111111";
+/// A canonical peer id (`Keypair::from_seed([0x11; 32])`): §7.1 judges a path by its peer segment,
+/// and a string that is not a peer id names no peer\'s path.
+const PEER: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
 
 /// The canonical blob of `raw` (W6): FastCDC at 1 MiB.
 fn canonical(raw: &[u8]) -> Hash {
@@ -59,6 +63,7 @@ struct Rig {
     li: Arc<dyn LocationIndex>,
     tmp: TempDir,
     prefix: String,
+    name: String,
 }
 
 impl Rig {
@@ -86,10 +91,12 @@ impl Rig {
             )
             .with_mode_probe(modes),
         );
+        // §8.1: the root's prefix is its name's. A row asks for `prefix`; it gets the root named by
+        // its last segment (a folder row's `files/{id}/` is held: a folder is never a root, arch -13-n).
+        let name = prefix.trim_end_matches('/').rsplit('/').next().unwrap();
         h.add_root_async(
-            "root",
+            name,
             RootConfigData {
-                prefix: prefix.into(),
                 filesystem_root: tmp.path().to_string_lossy().to_string(),
                 ..Default::default()
             },
@@ -101,7 +108,8 @@ impl Rig {
             cs,
             li,
             tmp,
-            prefix: prefix.into(),
+            prefix: entity_local_files::config::root_prefix(name),
+            name: name.into(),
         }
     }
 
@@ -121,18 +129,22 @@ impl Rig {
         .unwrap();
         let ctx = HandlerContext::builder(execute, params)
             .operation(op)
-            .pattern(format!("/{PEER}/local/files"))
+            .pattern(format!("/{PEER}/host/filesystem"))
             .resource_target(ResourceTarget {
                 targets: vec![format!("{}{name}", self.prefix)],
                 exclude: vec![],
             })
             .build();
+        let ctx = common::literal(ctx, &self.h, PEER);
         self.h.handle(&ctx).await.unwrap()
     }
 
     async fn read(&self, name: &str) {
-        let empty =
-            Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
+        let empty = Entity::new(
+            "host/filesystem/empty",
+            entity_ecf::to_ecf(&Value::Map(vec![])),
+        )
+        .unwrap();
         let res = self.handle("read", name, empty).await;
         assert_eq!(res.status, 200, "read {name}");
     }
@@ -143,7 +155,7 @@ impl Rig {
             m.push((text("media_type"), text(mt)));
         }
         let params = Entity::new(
-            "local/files/write-request",
+            "host/filesystem/write-request",
             entity_ecf::to_ecf(&Value::Map(m)),
         )
         .unwrap();
@@ -255,9 +267,9 @@ fn several_chunks() -> Vec<u8> {
 /// (§4.3), the binding is re-chunked.
 #[tokio::test]
 async fn a_mounted_file_binds_a_bundle_entry_and_nothing_else() {
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     rig.put_file("seeded.txt", b"seeded", 0o644, 1_700_000_000);
-    rig.h.start_watcher("root", 20).await.unwrap();
+    rig.h.start_watcher(&rig.name, 20).await.unwrap();
 
     rig.put_file("evented.txt", b"evented", 0o644, 1_700_000_000);
     rig.put_file("read.txt", b"read", 0o644, 1_700_000_000);
@@ -273,7 +285,7 @@ async fn a_mounted_file_binds_a_bundle_entry_and_nothing_else() {
         "fixture: the named blob is not canonical"
     );
     let params = Entity::new(
-        "local/files/write-request",
+        "host/filesystem/write-request",
         entity_ecf::to_ecf(&Value::Map(vec![(
             text("content"),
             Value::Bytes(named.to_bytes()),
@@ -287,13 +299,14 @@ async fn a_mounted_file_binds_a_bundle_entry_and_nothing_else() {
     .unwrap();
     let ctx = HandlerContext::builder(execute, params)
         .operation("write")
-        .pattern(format!("/{PEER}/local/files"))
+        .pattern(format!("/{PEER}/host/filesystem"))
         .resource_target(ResourceTarget {
-            targets: vec!["local/files/shared/content.bin".into()],
+            targets: vec!["host/filesystem/shared/content.bin".into()],
             exclude: vec![],
         })
         .included(carried)
         .build();
+    let ctx = common::literal(ctx, &rig.h, PEER);
     let res = rig.h.handle(&ctx).await.unwrap();
     assert_eq!(res.status, 200);
     let result: Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
@@ -353,7 +366,7 @@ async fn a_mounted_file_binds_a_bundle_entry_and_nothing_else() {
 /// not (F-3: the entry did not change).
 #[tokio::test]
 async fn an_owner_execute_file_binds_executable_by_a_fresh_stat() {
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     assert!(
         ModeProbe::new().keeps_modes(rig.tmp.path()),
         "fixture: the test file system keeps modes"
@@ -401,7 +414,7 @@ async fn an_owner_execute_file_binds_executable_by_a_fresh_stat() {
 /// and clears it.
 #[tokio::test]
 async fn a_modeless_mount_takes_the_flag_from_the_bound_entry() {
-    let rig = Rig::at("local/files/shared/", ModeProbe::fixed(false)).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::fixed(false)).await;
     rig.plant(
         "run.sh",
         file(b"#!/bin/sh\necho one\n", true).to_entity().unwrap(),
@@ -422,7 +435,7 @@ async fn a_modeless_mount_takes_the_flag_from_the_bound_entry() {
     );
 
     let control = Rig::over(
-        "local/files/shared/",
+        "host/filesystem/shared/",
         ModeProbe::fixed(true),
         rig.cs.clone(),
         rig.li.clone(),
@@ -445,7 +458,7 @@ async fn a_modeless_mount_takes_the_flag_from_the_bound_entry() {
 #[tokio::test]
 async fn a_link_is_bound_as_written_and_never_followed() {
     use std::os::unix::ffi::OsStrExt;
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret"), b"not the root's").unwrap();
     std::fs::create_dir(outside.path().join("dir")).unwrap();
@@ -463,7 +476,7 @@ async fn a_link_is_bound_as_written_and_never_followed() {
     for (name, target) in &links {
         std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), rig.disk(name)).unwrap();
     }
-    rig.h.start_watcher("root", 20).await.unwrap();
+    rig.h.start_watcher(&rig.name, 20).await.unwrap();
 
     for (name, target) in &links {
         assert_eq!(
@@ -494,18 +507,21 @@ async fn a_link_is_bound_as_written_and_never_followed() {
 /// unbinds it, and the root never binds one (W4).
 #[tokio::test]
 async fn an_empty_directory_binds_a_directory_entry() {
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     std::fs::create_dir_all(rig.disk("empty")).unwrap();
     rig.put_file("full/f", b"f", 0o644, 1_700_000_000);
-    rig.h.start_watcher("root", 20).await.unwrap();
+    rig.h.start_watcher(&rig.name, 20).await.unwrap();
     assert_eq!(rig.bound("empty").await, Some(BundleEntry::Directory));
     assert_eq!(
         rig.bound_hash("full"),
         None,
         "a directory with a file in it is inferred"
     );
-    assert_eq!(rig.li.get(&format!("/{PEER}/local/files/shared")), None);
-    assert_eq!(rig.li.get(&format!("/{PEER}/local/files/shared/")), None);
+    assert_eq!(rig.li.get(&format!("/{PEER}/host/filesystem/shared")), None);
+    assert_eq!(
+        rig.li.get(&format!("/{PEER}/host/filesystem/shared/")),
+        None
+    );
 
     std::fs::create_dir(rig.disk("later")).unwrap();
     let wait = async |name: &str, want: Option<BundleEntry>| {
@@ -533,7 +549,7 @@ async fn an_empty_directory_binds_a_directory_entry() {
 #[tokio::test]
 async fn a_replacing_write_keeps_the_mode() {
     use std::os::unix::fs::PermissionsExt;
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     rig.put_file("tool", b"v1", 0o755, 1_700_000_000);
     rig.read("tool").await;
     rig.write("tool", b"v2", None).await;
@@ -553,6 +569,7 @@ async fn a_replacing_write_keeps_the_mode() {
 /// a re-read under a new disk time — and a fresh handler over the same tree,
 /// as after a restart — adds none; an edit is a new entry with its own.
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn the_first_index_time_is_a_declaration_beside_the_entry() {
     let rig = Rig::at("files/f1/", ModeProbe::new()).await;
     rig.put_file("doc.md", b"# one\n", 0o644, 1_700_000_000);
@@ -607,13 +624,14 @@ async fn the_first_index_time_is_a_declaration_beside_the_entry() {
 /// home and is not written**; and a write's declared media type is a
 /// declaration, never a member of the entry.
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn outside_a_folder_no_declaration_is_written() {
-    let rig = Rig::at("local/files/shared/", ModeProbe::new()).await;
+    let rig = Rig::at("host/filesystem/shared/", ModeProbe::new()).await;
     rig.write("a.txt", b"a", Some("text/x-declared")).await;
     assert_eq!(rig.bound("a.txt").await, Some(file(b"a", false)));
     assert!(
         rig.li
-            .list(&format!("/{PEER}/local/files/shared/.folder"))
+            .list(&format!("/{PEER}/host/filesystem/shared/.folder"))
             .is_empty(),
         "a declaration was written outside a folder"
     );
@@ -638,6 +656,7 @@ async fn outside_a_folder_no_declaration_is_written() {
 /// their declarations sit at two keys, so no merge sees two changes at one
 /// path. A reader shows the lowest key on both.
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn two_devices_with_the_same_bytes_bind_one_entry() {
     let a = Rig::at("files/f3/", ModeProbe::new()).await;
     let b = Rig::at("files/f3/", ModeProbe::new()).await;
@@ -668,6 +687,7 @@ async fn two_devices_with_the_same_bytes_bind_one_entry() {
 /// are never indexed (the folder's record planted there stays); `read`,
 /// `write` and `delete` of the reserved path answer `400 invalid_params`.
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn the_folder_reservation_is_neither_indexed_nor_materialized() {
     let rig = Rig::at("files/f4/", ModeProbe::new()).await;
     let record = rig.plant(
@@ -681,7 +701,7 @@ async fn the_folder_reservation_is_neither_indexed_nor_materialized() {
     )
     .unwrap();
     rig.put_file("ok.txt", b"ok", 0o644, 1_700_000_000);
-    rig.h.start_watcher("root", 20).await.unwrap();
+    rig.h.start_watcher(&rig.name, 20).await.unwrap();
     assert!(rig.bound_hash("ok.txt").is_some(), "control: the seed ran");
     assert_eq!(
         rig.bound_hash(".folder"),
@@ -690,9 +710,13 @@ async fn the_folder_reservation_is_neither_indexed_nor_materialized() {
     );
     assert_eq!(rig.bound_hash(".folder/declared/x"), None);
 
-    let empty = Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
+    let empty = Entity::new(
+        "host/filesystem/empty",
+        entity_ecf::to_ecf(&Value::Map(vec![])),
+    )
+    .unwrap();
     let write = Entity::new(
-        "local/files/write-request",
+        "host/filesystem/write-request",
         entity_ecf::to_ecf(&Value::Map(vec![(
             text("bytes"),
             Value::Bytes(b"x".to_vec()),
@@ -727,6 +751,7 @@ async fn the_folder_reservation_is_neither_indexed_nor_materialized() {
 /// Mutation: `is_folder_reserved` without the `.merge-rule` arm → RED (the
 /// record is replaced by the disk file's entry).
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn the_rule_record_at_a_folders_top_is_neither_indexed_nor_materialized() {
     let rig = Rig::at("files/f6/", ModeProbe::new()).await;
     let record = rig.plant(
@@ -749,7 +774,7 @@ async fn the_rule_record_at_a_folders_top_is_neither_indexed_nor_materialized() 
         0o644,
         1_700_000_000,
     );
-    rig.h.start_watcher("root", 20).await.unwrap();
+    rig.h.start_watcher(&rig.name, 20).await.unwrap();
     assert!(
         rig.bound_hash("notes/.merge-rule").is_some(),
         "control: below the top it is a file, and the seed ran"
@@ -759,9 +784,13 @@ async fn the_rule_record_at_a_folders_top_is_neither_indexed_nor_materialized() 
         Some(record),
         "the folder's rule record was replaced from the disk"
     );
-    let empty = Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
+    let empty = Entity::new(
+        "host/filesystem/empty",
+        entity_ecf::to_ecf(&Value::Map(vec![])),
+    )
+    .unwrap();
     let write = Entity::new(
-        "local/files/write-request",
+        "host/filesystem/write-request",
         entity_ecf::to_ecf(&Value::Map(vec![(
             text("bytes"),
             Value::Bytes(b"x".to_vec()),
@@ -791,6 +820,7 @@ async fn the_rule_record_at_a_folders_top_is_neither_indexed_nor_materialized() 
 /// beside the entry; a second read rebinds nothing (no bounce in the mixed
 /// window: F-3 compares entries, and the migrated one is unchanged).
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 #[allow(deprecated)]
 async fn a_mounted_legacy_record_migrates_on_reindex() {
     let rig = Rig::at("files/f5/", ModeProbe::new()).await;
@@ -869,7 +899,7 @@ async fn a_mounted_legacy_record_migrates_on_reindex() {
 async fn an_unchanged_entry_is_not_a_write() {
     let probe = Arc::new(entity_store::testing::ScopeProbe::new());
     let rig = Rig::over(
-        "local/files/shared/",
+        "host/filesystem/shared/",
         ModeProbe::new(),
         Arc::new(MemoryContentStore::new()),
         probe.clone(),

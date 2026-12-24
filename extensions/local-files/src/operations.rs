@@ -17,8 +17,8 @@ use entity_types::CONTENT_MIN_CHUNK_SIZE;
 use crate::config::{matches_exclude, matches_include, resolve_fs_path};
 use crate::handler::{bad_request, forbidden, not_found, resource_bare_path, LocalFilesHandler};
 use crate::types::{
-    DeletedData, DirectoryData, DirectoryEntryData, FileData, WatchRequestData, WatcherConfigData,
-    WriteRequestData,
+    DeletedData, DirectoryData, DirectoryEntryData, FileData, ListRequestData, WatchRequestData,
+    WriteRequestData, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT,
 };
 
 // L4 streaming-vs-buffered cutoff (DOMAIN-LOCAL-FILES v1.3 §4.3 / §5.3,
@@ -45,7 +45,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     };
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
-        Err(e) => return forbidden("path_traversal_rejected", &e),
+        Err(e) => return path_refused(&e),
     };
 
     if crate::entry::is_reserved(&tree_path) {
@@ -61,39 +61,27 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     let cs = h.content_store.clone();
     let modes = h.modes.clone();
     let fs_path_for_blocking = fs_path.clone();
-    let seen = tokio::task::spawn_blocking(
-        move || -> Result<crate::entry::SeenFile, (u32, String, String)> {
-            let metadata = match std::fs::symlink_metadata(&fs_path_for_blocking) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err((
-                        404,
-                        "file_not_found".into(),
-                        format!("file not found: {}", fs_path_for_blocking.display()),
-                    ))
-                }
-                Err(e) => return Err((400, "io_error".into(), format!("stat: {e}"))),
-            };
-            if metadata.is_dir() {
-                return Err((
-                    400,
-                    "use_list_for_directories".into(),
-                    "use list operation for directories".into(),
-                ));
-            }
-            crate::entry::see_file(&fs_path_for_blocking, metadata, &cs, &modes)
-                .map_err(|e| (400, "io_error".to_string(), e))
-        },
-    )
-    .await
-    .map_err(|e| (500, "join_error".to_string(), format!("blocking task: {e}")));
+    // ⛔ §4.0: `404 file_not_found` only where the OS said ENOENT/ENOTDIR; a refusal is
+    // `403 filesystem_refused`, from the stat or from the read itself; the rest `500 io_error`.
+    let seen = tokio::task::spawn_blocking(move || -> Result<crate::entry::SeenFile, FsRefusal> {
+        let metadata = std::fs::symlink_metadata(&fs_path_for_blocking)
+            .map_err(|e| FsRefusal::of(&e, "file_not_found", "stat"))?;
+        if metadata.is_dir() {
+            return Err(FsRefusal::new(
+                400,
+                "use_list_for_directories",
+                "use list operation for directories",
+            ));
+        }
+        crate::entry::see_file(&fs_path_for_blocking, metadata, &cs, &modes)
+            .map_err(|e| e.refusal("file_not_found"))
+    })
+    .await;
 
     let seen = match seen {
         Ok(Ok(v)) => v,
-        Ok(Err((404, code, msg))) => return not_found(&code, &msg),
-        Ok(Err((403, code, msg))) => return forbidden(&code, &msg),
-        Ok(Err((_status, code, msg))) => return bad_request(&code, &msg),
-        Err((_status, code, msg)) => return bad_request(&code, &msg),
+        Ok(Err(refusal)) => return refusal.answer(),
+        Err(e) => return io_error(&format!("blocking task: {e}")),
     };
     let (blob_hash, raw_len) = (seen.content, seen.size);
 
@@ -170,7 +158,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     }
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
-        Err(e) => return forbidden("path_traversal_rejected", &e),
+        Err(e) => return path_refused(&e),
     };
 
     let params = match WriteRequestData::from_params(&ctx.params) {
@@ -274,12 +262,11 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     // The blocking closure reads through the awaited reassembler too, driven on
     // this runtime: native only, where a blocking thread may `block_on`.
     let rt = tokio::runtime::Handle::current();
-    let result = tokio::task::spawn_blocking(
-        move || -> Result<(entity_hash::Hash, u64), (u32, String, String)> {
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(entity_hash::Hash, u64), FsRefusal> {
             if let (true, Some(raw), Some(bh)) = (preloaded, bytes.as_ref(), content_hash) {
                 // Content-mode, read above: the blob is held as it is.
-                write_bytes_to_disk(&fs_path_for_blocking, raw, create_dirs)
-                    .map_err(|e| (400, "io_error".to_string(), e))?;
+                write_bytes_to_disk(&fs_path_for_blocking, raw, create_dirs)?;
                 return Ok((bh, raw.len() as u64));
             }
             if let Some(raw) = bytes {
@@ -288,23 +275,18 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 // MiB default). No streaming benefit on chunker side; the
                 // disk write goes through atomic_write either way.
                 let bh = create_blob(&cs, &raw).map_err(|e| {
-                    (
-                        400,
-                        "internal_error".to_string(),
-                        format!("build blob: {e}"),
-                    )
+                    FsRefusal::new(400, "internal_error", format!("build blob: {e}"))
                 })?;
-                write_bytes_to_disk(&fs_path_for_blocking, &raw, create_dirs)
-                    .map_err(|e| (400, "io_error".to_string(), e))?;
+                write_bytes_to_disk(&fs_path_for_blocking, &raw, create_dirs)?;
                 let len = raw.len() as u64;
                 Ok((bh, len))
             } else {
                 let bh = content_hash.unwrap();
                 if !cs.has(&bh) {
-                    return Err((
+                    return Err(FsRefusal::new(
                         404,
-                        "content_not_found".into(),
-                        "blob not found in content store".into(),
+                        "content_not_found",
+                        "blob not found in content store",
                     ));
                 }
                 // Decode total_size from the blob manifest WITHOUT
@@ -313,11 +295,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 let (total_size, _chunk_hashes) = rt
                     .block_on(blob_chunk_hashes_async(&cs, &bh))
                     .map_err(|e| {
-                        (
-                            400,
-                            "internal_error".to_string(),
-                            format!("decode blob: {e}"),
-                        )
+                        FsRefusal::new(400, "internal_error", format!("decode blob: {e}"))
                     })?;
                 // L4: stream reassembly + write for blobs above the
                 // threshold. The streaming reassembler pulls one chunk at
@@ -328,9 +306,8 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 if total_size >= STREAMING_THRESHOLD {
                     if create_dirs {
                         if let Some(parent) = fs_path_for_blocking.parent() {
-                            std::fs::create_dir_all(parent).map_err(|e| {
-                                (400, "io_error".to_string(), format!("mkdir: {e}"))
-                            })?;
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| FsRefusal::of(&e, "file_not_found", "mkdir"))?;
                         }
                     }
                     crate::atomic::atomic_write_stream(&fs_path_for_blocking, |w| {
@@ -338,28 +315,21 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                             .map(|_| ())
                             .map_err(|e| std::io::Error::other(e.to_string()))
                     })
-                    .map_err(|e| (400, "io_error".to_string(), format!("write (stream): {e}")))?;
+                    .map_err(|e| FsRefusal::of(&e, "file_not_found", "write (stream)"))?;
                 } else {
                     let raw = rt.block_on(reassemble_async(&cs, &bh)).map_err(|e| {
-                        (
-                            400,
-                            "internal_error".to_string(),
-                            format!("reassemble: {e}"),
-                        )
+                        FsRefusal::new(400, "internal_error", format!("reassemble: {e}"))
                     })?;
-                    write_bytes_to_disk(&fs_path_for_blocking, &raw, create_dirs)
-                        .map_err(|e| (400, "io_error".to_string(), e))?;
+                    write_bytes_to_disk(&fs_path_for_blocking, &raw, create_dirs)?;
                 }
                 Ok((bh, total_size))
             }
-        },
-    )
-    .await;
+        })
+        .await;
     let (blob_hash, raw_bytes_len) = match result {
         Ok(Ok(v)) => v,
-        Ok(Err((404, code, msg))) => return not_found(&code, &msg),
-        Ok(Err((_status, code, msg))) => return bad_request(&code, &msg),
-        Err(e) => return bad_request("join_error", &format!("blocking task: {e}")),
+        Ok(Err(refusal)) => return refusal.answer(),
+        Err(e) => return io_error(&format!("blocking task: {e}")),
     };
 
     // ⭐ The entry is produced from the disk as written, by the producer every
@@ -372,15 +342,15 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     let modes = h.modes.clone();
     let fs_path_for_blocking = fs_path.clone();
     let seen = tokio::task::spawn_blocking(move || {
-        let metadata =
-            fs::symlink_metadata(&fs_path_for_blocking).map_err(|e| format!("stat: {e}"))?;
+        let metadata = fs::symlink_metadata(&fs_path_for_blocking)
+            .map_err(|e| crate::entry::SeeError::io("stat", e))?;
         crate::entry::see_file(&fs_path_for_blocking, metadata, &cs, &modes)
     })
     .await;
     let seen = match seen {
         Ok(Ok(seen)) => seen,
-        Ok(Err(e)) => return bad_request("io_error", &format!("the written file: {e}")),
-        Err(e) => return bad_request("join_error", &format!("blocking task: {e}")),
+        Ok(Err(e)) => return e.refusal("file_not_found").answer(),
+        Err(e) => return io_error(&format!("blocking task: {e}")),
     };
     let (size, modified_at) = (seen.size, seen.modified_at);
     let _ = raw_bytes_len;
@@ -431,7 +401,7 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Err(r) => return r,
     };
     // Normalize: ensure trailing slash so resolve gives an empty relative for
-    // root listings ("local/files/shared/" → "").
+    // root listings ("host/filesystem/shared/" → "").
     if !tree_path.ends_with('/') {
         tree_path.push('/');
     }
@@ -446,7 +416,16 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     };
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
-        Err(e) => return forbidden("path_traversal_rejected", &e),
+        Err(e) => return path_refused(&e),
+    };
+    // §3.4: params MAY be absent — the first page at the default limit.
+    let page = match ListRequestData::from_params(&ctx.params) {
+        Ok(p) => p,
+        Err(e) => return bad_request("invalid_params", &format!("list-request: {e}")),
+    };
+    let limit = match page.limit.unwrap_or(LIST_DEFAULT_LIMIT) {
+        0 => return bad_request("invalid_params", "limit must be at least 1"),
+        l => l.min(LIST_MAX_LIMIT) as usize,
     };
     // v1.3 C-2 — read_dir + per-entry stat run in spawn_blocking.
     // Directory enumeration on a huge dir + per-entry metadata calls
@@ -456,26 +435,32 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     let exclude = root.exclude.clone();
     let include = root.include.clone();
     let own_state = root.own_state.clone();
-    let listing = tokio::task::spawn_blocking(
-        move || -> Result<Vec<DirectoryEntryData>, (u32, String, String)> {
-            let read_dir = std::fs::read_dir(&fs_path_for_blocking).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    (
-                        404,
-                        "directory_not_found".to_string(),
-                        format!("directory not found: {}", fs_path_for_blocking.display()),
-                    )
-                } else {
-                    (400, "io_error".to_string(), format!("readdir: {e}"))
-                }
-            })?;
+    let at_root = relative.is_empty();
+    let listing =
+        tokio::task::spawn_blocking(move || -> Result<Vec<DirectoryEntryData>, FsRefusal> {
+            let read_dir = std::fs::read_dir(&fs_path_for_blocking)
+                .map_err(|e| FsRefusal::of(&e, "directory_not_found", "readdir"))?;
             let mut children: Vec<DirectoryEntryData> = Vec::new();
-            for entry in read_dir.flatten() {
-                let name = match entry.file_name().into_string() {
-                    Ok(n) => n,
-                    Err(_) => continue,
+            // §8.5a: a name is listed as bound — NFC — and once: two disk names with one NFC
+            // form are one name, listed for the entry indexed first (bytes order). A name that
+            // is not UTF-8 is not bound, so not listed.
+            let mut listed: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+            listed.sort_by_key(|e| e.file_name());
+            let mut seen_names = std::collections::BTreeSet::new();
+            for entry in listed {
+                let raw = entry.file_name();
+                // §5.4/§8.4: the root's trash is this peer's own state, never listed.
+                if at_root && raw == crate::config::TRASH_DIR {
+                    continue;
+                }
+                let Some(name) = crate::names::bound_component(&raw) else {
+                    continue;
                 };
-                // ⛔ L-10 (§11c): a listing omits the peer's own state.
+                if crate::modes::is_probe_name(&name) || !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                // ⛔ §8.4: a listing omits what is on the exclusion list, and `total` does not
+                // count it.
                 if matches_exclude(&name, &exclude) || own_state.contains(&entry.path()) {
                     continue;
                 }
@@ -506,19 +491,20 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
                 });
             }
             Ok(children)
-        },
-    )
-    .await;
-    let children = match listing {
+        })
+        .await;
+    let admitted = match listing {
         Ok(Ok(c)) => c,
-        Ok(Err((404, code, msg))) => return not_found(&code, &msg),
-        Ok(Err((_status, code, msg))) => return bad_request(&code, &msg),
-        Err(e) => return bad_request("join_error", &format!("blocking task: {e}")),
+        Ok(Err(refusal)) => return refusal.answer(),
+        Err(e) => return io_error(&format!("blocking task: {e}")),
     };
+    let (children, total, cursor) = page_of(admitted, page.cursor.as_deref(), limit);
 
     let dir_data = DirectoryData {
         path: relative,
         children,
+        total: Some(total),
+        cursor,
         modified_at: None,
     };
     let dir_entity = match dir_data.to_entity() {
@@ -526,6 +512,100 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Err(e) => return bad_request("internal_error", &format!("create directory entity: {e}")),
     };
     HandlerResult::ok(dir_entity)
+}
+
+/// ⛔ **§4.2's page**, as normative as the bytes on the wire: the admitted entries ascending by
+/// the UTF-8 bytes of the name (a `str`'s own order), those strictly after `cursor`, at most
+/// `limit` of them; `total` counts every admitted entry, and the cursor — the last name returned —
+/// is present iff entries remain. A cursor is compared, never resolved, so one naming an entry
+/// since gone still pages.
+fn page_of(
+    mut admitted: Vec<DirectoryEntryData>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> (Vec<DirectoryEntryData>, u64, Option<String>) {
+    admitted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let total = admitted.len() as u64;
+    let mut after: Vec<DirectoryEntryData> = admitted
+        .into_iter()
+        .filter(|c| cursor.is_none_or(|k| c.name.as_bytes() > k.as_bytes()))
+        .collect();
+    let more = after.len() > limit;
+    after.truncate(limit);
+    let next = more.then(|| after.last().map(|c| c.name.clone())).flatten();
+    (after, total, next)
+}
+
+/// ⛔ **§4.0: what the operating system said, as this extension answers it.** *Absent* is the OS
+/// saying no such file (`ENOENT`, `ENOTDIR`) and nothing else: `404 {absent}`. A refusal of an
+/// access the grant covered (permission denied, operation not permitted, a read-only file system)
+/// is `403 filesystem_refused`, never `404` and never `read_only_root`. Everything else is
+/// `500 io_error`.
+#[derive(Debug, Clone)]
+pub(crate) struct FsRefusal {
+    pub(crate) status: u32,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl FsRefusal {
+    pub(crate) fn of(e: &std::io::Error, absent: &'static str, what: &str) -> Self {
+        use std::io::ErrorKind::*;
+        let (status, code) = match e.kind() {
+            NotFound | NotADirectory => (entity_handler::STATUS_NOT_FOUND, absent),
+            PermissionDenied | ReadOnlyFilesystem => {
+                (entity_handler::STATUS_FORBIDDEN, "filesystem_refused")
+            }
+            _ => (entity_handler::STATUS_INTERNAL_ERROR, "io_error"),
+        };
+        FsRefusal {
+            status,
+            code,
+            message: format!("{what}: {e}"),
+        }
+    }
+
+    /// A failure that is not the operating system's, with its own pair.
+    pub(crate) fn new(status: u32, code: &'static str, message: impl Into<String>) -> Self {
+        FsRefusal {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn answer(&self) -> HandlerResult {
+        HandlerResult::error(
+            self.status,
+            entity_handler::error_entity(self.code, &self.message),
+        )
+    }
+}
+
+/// A tree path that did not resolve under its root, answered: an escape (§8.3, §8.4) is
+/// `403 path_traversal_rejected`; the OS refusing the walk is §4.0's. The walk resolves on
+/// absence, so it never answers `404` itself.
+pub(crate) fn path_refused(e: &crate::config::PathRefusal) -> HandlerResult {
+    match e {
+        crate::config::PathRefusal::Escape(m) => forbidden("path_traversal_rejected", m),
+        crate::config::PathRefusal::Fs(err) => {
+            FsRefusal::of(err, "file_not_found", "path").answer()
+        }
+        // §8.5a (go `-14-j` readings 1 and 2, concurred).
+        crate::config::PathRefusal::NotNfc => bad_request("malformed_resource", &e.to_string()),
+        crate::config::PathRefusal::Collision(_) => HandlerResult::error(
+            entity_handler::STATUS_CONFLICT,
+            entity_handler::error_entity("conflict", &e.to_string()),
+        ),
+    }
+}
+
+/// `500 io_error` (§4.0): a failure that is neither absence nor a refusal.
+pub(crate) fn io_error(message: &str) -> HandlerResult {
+    HandlerResult::error(
+        entity_handler::STATUS_INTERNAL_ERROR,
+        entity_handler::error_entity("io_error", message),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -554,21 +634,28 @@ pub(crate) async fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -
     }
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
-        Err(e) => return forbidden("path_traversal_rejected", &e),
+        Err(e) => return path_refused(&e),
     };
 
-    // Single call: collapse exists()→remove_file TOCTOU. Map NotFound to
-    // existed=false; any other error surfaces as io_error.
+    // Single call: collapse exists()→remove_file TOCTOU. Absent (§4.0: ENOENT, ENOTDIR) is
+    // existed=false; a refusal is 403 filesystem_refused, the rest 500 io_error.
     let existed = match fs::remove_file(&fs_path) {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return bad_request("io_error", &format!("delete: {e}")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            false
+        }
+        Err(e) => return FsRefusal::of(&e, "file_not_found", "delete").answer(),
     };
     let qualified = h.qualified(&tree_path);
     // ⛔ An unbind that did not land is not a delete: the file is gone from
     // disk, its binding is not, and the answer says so with the pair.
     if let Err(cascade) = h.writes().unbind(&qualified).await {
-        return crate::writes::refused(&cascade, "local/files delete: the unbind");
+        return crate::writes::refused(&cascade, "host/filesystem delete: the unbind");
     }
 
     let deleted = DeletedData {
@@ -587,11 +674,24 @@ pub(crate) async fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) -> HandlerResult {
+    // ⛔ §4.5: the RESOURCE names the root, `host/filesystem/{root}`, resolved by §4.0 — so a
+    // grant admits `watch` on the roots its `resources` covers, as for every other operation.
+    // Anything but exactly one root's path is `400 invalid_request`.
+    let target = match resource_bare_path(ctx, &h.local_peer_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let root_name = match target
+        .strip_prefix(crate::types::HANDLER_PATTERN)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        Some(rest) if !rest.is_empty() && !rest.contains('/') => rest.to_string(),
+        _ => return bad_request("invalid_request", "watch names exactly one root"),
+    };
     let params = match WatchRequestData::from_params(&ctx.params) {
         Ok(p) => p,
         Err(e) => return bad_request("invalid_params", &format!("decode: {e}")),
     };
-    let root_name = params.root_name.clone();
     let action = params.action.as_deref().unwrap_or("start");
 
     {
@@ -604,14 +704,6 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         }
     }
 
-    let watcher_path = format!(
-        "/{}/{}{}/{}",
-        h.local_peer_id,
-        crate::handler::CONFIG_PATH_PREFIX,
-        "watch",
-        root_name
-    );
-
     if action == "stop" {
         let removed = h.watchers.write().unwrap().remove(&root_name);
         match removed {
@@ -623,20 +715,13 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 )
             }
         }
-        let wc = WatcherConfigData {
-            root_name: root_name.clone(),
-            status: "stopped".into(),
-            debounce_ms: None,
-            error_message: None,
-        };
-        let entity = match wc.to_entity() {
-            Ok(e) => e,
-            Err(e) => return bad_request("internal_error", &format!("create watcher config: {e}")),
-        };
-        if let Err(refused) = persist_at(h, &watcher_path, &entity).await {
-            return refused;
-        }
-        return HandlerResult::ok(entity);
+        return watcher_state_answer(
+            h.update_watcher_state(&root_name, |c| {
+                c.status = "stopped".into();
+                c.error_message = None;
+            })
+            .await,
+        );
     }
 
     let debounce_ms = params.debounce_ms.unwrap_or(2000);
@@ -656,17 +741,33 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     let watcher = match watcher_result {
         Ok(w) => w,
         Err(e) => {
-            let err_msg = format!("{e}");
-            let wc = WatcherConfigData {
-                root_name: root_name.clone(),
-                status: "error".into(),
-                debounce_ms: None,
-                error_message: Some(err_msg.clone()),
+            // ⛔ §4.5: a watch reports what it observed — `"error"` with the reason, and the
+            // answer §4.0 gives the failure: another directory at the root's path is
+            // `409 conflict` (§6.4), the OS refusing the walk `403 filesystem_refused`, the rest
+            // `500 io_error`.
+            let err_msg = e.to_string();
+            let _ = h
+                .update_watcher_state(&root_name, |c| {
+                    c.status = "error".into();
+                    c.error_message = Some(err_msg.clone());
+                })
+                .await;
+            return match e {
+                crate::watcher::WatcherError::IdentityChanged => HandlerResult::error(
+                    entity_handler::STATUS_CONFLICT,
+                    entity_handler::error_entity("conflict", "root_identity_changed"),
+                ),
+                // §4.5 has two answers for a root it could not enumerate: the OS refused, or
+                // anything else — an absent root included, which is not `404` here.
+                crate::watcher::WatcherError::Unenumerable(why, kind) => match kind {
+                    std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem => {
+                        forbidden("filesystem_refused", &format!("watch: {why}"))
+                    }
+                    _ => io_error(&format!("watch: {why}")),
+                },
+                other => io_error(&format!("start watcher: {other}")),
             };
-            if let Ok(entity) = wc.to_entity() {
-                let _ = persist_at(h, &watcher_path, &entity).await;
-            }
-            return bad_request("watcher_error", &format!("start watcher: {err_msg}"));
         }
     };
     {
@@ -677,20 +778,32 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         ws.insert(root_name.clone(), watcher);
     }
 
-    let wc = WatcherConfigData {
-        root_name: root_name.clone(),
-        status: "active".into(),
-        debounce_ms: Some(debounce_ms),
-        error_message: None,
-    };
-    let entity = match wc.to_entity() {
-        Ok(e) => e,
-        Err(e) => return bad_request("internal_error", &format!("create watcher config: {e}")),
-    };
-    if let Err(refused) = persist_at(h, &watcher_path, &entity).await {
-        return refused;
+    // §4.5: `"active"` only after the walk completed — and `"held"` when the start's own
+    // reconciliation held a mass unbind (§6.4), which this never overwrites.
+    let answer = watcher_state_answer(
+        h.update_watcher_state(&root_name, |c| {
+            if c.status != "held" {
+                c.status = "active".into();
+                c.error_message = None;
+            }
+            c.debounce_ms = Some(debounce_ms);
+        })
+        .await,
+    );
+    // §5.3: a refused or waiting reverse write is retried when the root's watcher starts.
+    crate::reverse::retry_pending(h, &root_name).await;
+    answer
+}
+
+/// `watch`'s answer: the watcher configuration as written, or the write's failure.
+fn watcher_state_answer(written: Result<Entity, String>) -> HandlerResult {
+    match written {
+        Ok(entity) => HandlerResult::ok(entity),
+        Err(e) => HandlerResult::error(
+            entity_handler::STATUS_INTERNAL_ERROR,
+            entity_handler::error_entity("io_error", &format!("watcher state: {e}")),
+        ),
     }
-    HandlerResult::ok(entity)
 }
 
 // ---------------------------------------------------------------------------
@@ -869,7 +982,7 @@ pub(crate) async fn admit_content_blob(
     }
     for entity in to_persist {
         h.content_store.put(entity).map_err(|e| {
-            entity_handler::store_refusal_result(&e, "local/files: storing supplied content")
+            entity_handler::store_refusal_result(&e, "host/filesystem: storing supplied content")
         })?;
     }
     Ok(())
@@ -893,7 +1006,7 @@ async fn bind_seen_file(
         &qualified,
     )
     .await
-    .map_err(|e| entity_handler::store_refusal_result(&e, "local/files: the bound entry"))?;
+    .map_err(|e| entity_handler::store_refusal_result(&e, "host/filesystem: the bound entry"))?;
     let entry = crate::entry::file_entry(seen, bound.as_ref(), bare_tree_path);
     let crate::types::BundleEntry::File { executable, .. } = entry else {
         unreachable!("file_entry builds a file entry")
@@ -919,7 +1032,7 @@ async fn bind_seen_file(
             bad_request("storage_error", &format!("store entity: {e}"))
         }
         crate::entry::BindError::Refused(cascade) => {
-            crate::writes::refused(&cascade, "local/files: the binding")
+            crate::writes::refused(&cascade, "host/filesystem: the binding")
         }
     })
 }
@@ -973,29 +1086,16 @@ async fn publish_descriptor(
         .map_err(|_| format!("the descriptor binding at {path} did not land"))
 }
 
-/// Store `entity` and bind it at `qualified_path` (see [`bind_unless_unchanged`]).
-async fn persist_at(
-    h: &LocalFilesHandler,
-    qualified_path: &str,
-    entity: &Entity,
-) -> Result<(), HandlerResult> {
-    let hash = h
-        .content_store
-        .put(entity.clone())
-        .map_err(|e| bad_request("storage_error", &format!("store entity: {e}")))?;
-    h.writes()
-        .bind(qualified_path, hash)
-        .await
-        .map_err(|cascade| crate::writes::refused(&cascade, "local/files: the binding"))
-}
-
-fn write_bytes_to_disk(fs_path: &Path, data: &[u8], create_dirs: bool) -> Result<(), String> {
+/// §4.3's write of `data` to `fs_path`, atomically; §4.0's answer when the disk does not take it.
+/// A parent that does not exist (no `create_dirs`) is `404 file_not_found`: the OS said ENOENT.
+fn write_bytes_to_disk(fs_path: &Path, data: &[u8], create_dirs: bool) -> Result<(), FsRefusal> {
     if create_dirs {
         if let Some(parent) = fs_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| FsRefusal::of(&e, "file_not_found", "mkdir"))?;
         }
     }
-    crate::atomic::atomic_write(fs_path, data).map_err(|e| format!("write: {e}"))
+    crate::atomic::atomic_write(fs_path, data)
+        .map_err(|e| FsRefusal::of(&e, "file_not_found", "write"))
 }
 
 fn file_mtime_ms(metadata: &fs::Metadata) -> Option<u64> {
@@ -1028,7 +1128,7 @@ async fn build_included(
     let refused = |e: &entity_store::StoreError| {
         Box::new(entity_handler::store_refusal_result(
             e,
-            "local/files: the file's blob",
+            "host/filesystem: the file's blob",
         ))
     };
     let mut included: HashMap<Hash, Entity> = HashMap::new();
@@ -1052,7 +1152,7 @@ async fn build_included(
                         entity_handler::STATUS_INTERNAL_ERROR,
                         entity_handler::error_entity(
                             "storage_error",
-                            &format!("local/files: the file's blob {hash}: {why}"),
+                            &format!("host/filesystem: the file's blob {hash}: {why}"),
                         ),
                     )))
                 }

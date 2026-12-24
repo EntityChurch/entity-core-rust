@@ -55,7 +55,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image toolchain test test-stack clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser test-workload-podman-native
+.PHONY: help build image toolchain test test-stack clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser test-workload-podman-native reclaim
 
 .DEFAULT_GOAL := help
 
@@ -71,7 +71,8 @@ help:
 	@echo "  lint     cargo clippy -D warnings + cargo fmt --check (read-only)"
 	@echo "  fmt      cargo fmt (writes)"
 	@echo "  check    lint + test + godot (the green gate)"
-	@echo "  clean    remove the build + toolchain images"
+	@echo "  clean    remove the images, this checkout's target caches and target/"
+	@echo "  reclaim  what our caches hold against their bounds (dry run; YES=1 removes)"
 	@echo "  clippy   clippy only · wasm   wasm32 cross-compile check"
 	@echo "  clippy-wasm   clippy on wasm32 for the browser store backends (part of lint)"
 	@echo "  test-browser  the store's browser-only tests in headless Firefox (part of check)"
@@ -102,10 +103,19 @@ toolchain:
 # (cargo locks it), and the target dir is keyed by the checkout's path, so two trees never fight over one.
 CHECKOUT_KEY := $(shell printf %s "$(CURDIR)" | sha256sum | cut -c1-12)
 TARGET_CACHE ?= $(HOME)/.cache/cargo-target-entity-core-rust-$(CHECKOUT_KEY)
+# ⛔ **The verb that grows a cache bounds it** (meta BND-1/3, 2026-12-14: we were ~440 GB of a shared 929 GiB disk).
+# Before every run, `scripts/reclaim.sh --auto` removes a key whose checkout is gone (read from the `.checkout` marker
+# written here), empties this key above `TARGET_CAP_GB`, and refuses to CREATE a key below the free-space floor.
+# Incremental is off: in a gate-only cache it was 41 of 103 GB and is never reused across the profiles we build.
+define PREP_TARGET
+	@scripts/reclaim.sh --auto $(1)
+	mkdir -p $(CARGO_CACHE) $(1)
+	@printf %s "$(CURDIR)" > $(1)/.checkout
+endef
 define RUN_TOOLCHAIN
-	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
+	$(call PREP_TARGET,$(TARGET_CACHE))
 	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) \
-		-e CARGO_TARGET_DIR=/target \
+		-e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
 		-v $(CURDIR):/work \
 		-v $(CARGO_CACHE):/usr/local/cargo/registry \
 		-v $(TARGET_CACHE):/target \
@@ -117,10 +127,10 @@ endef
 # Same, with an explicit memory ceiling as $(1) — for the one lane whose peak is
 # set by a dependency rather than by our own code (see GODOT_CAP_MEM).
 define RUN_TOOLCHAIN_MEM
-	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
+	$(call PREP_TARGET,$(TARGET_CACHE))
 	podman run --rm --security-opt label=disable --memory=$(1) --memory-swap=$(1) \
 		--pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp) \
-		-e CARGO_TARGET_DIR=/target \
+		-e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
 		-v $(CURDIR):/work \
 		-v $(CARGO_CACHE):/usr/local/cargo/registry \
 		-v $(TARGET_CACHE):/target \
@@ -177,7 +187,7 @@ lint: toolchain
 # joins this list (`grep -rl 'target_arch = "wasm32"' bindings/sdk-conventions/*/src`).
 # `entity-shell` and `entity-shell-port` join it too (`-09-h` step 4 C2): the shell's futures and a
 # session's `BoxAttempts` drop `Send` on wasm32, and the page's Worker arm runs the shell there.
-WASM_SDK_CLIPPY := -p entity-sdk-dispatch -p entity-sdk-feed -p entity-sdk-files -p entity-sdk-port \
+WASM_SDK_CLIPPY := -p entity-sdk-dispatch -p entity-sdk-feed -p entity-sdk-files -p entity-sdk-port -p entity-sdk-process \
                    -p entity-sdk-program -p entity-sdk-published -p entity-sdk-records -p entity-sdk-site \
                    -p entity-shell -p entity-shell-port
 WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
@@ -256,9 +266,16 @@ features: toolchain
 	  echo "--- all-features ---"; \
 	  cargo clippy -p entity-peer --all-features -- -D warnings)
 
-# Tier-1 clean = remove the build artifacts (the runtime + toolchain images).
+# Tier-1 clean = remove everything this checkout creates on the host (meta §3.3): the images, this checkout's two
+# target keys and the in-tree `target/`. The shared registry `$(CARGO_CACHE)` stays (cargo locks it; other checkouts
+# use it).
 clean:
-	-podman rmi $(IMAGE) $(IMAGE)-toolchain $(IMAGE)-wasm-test
+	-podman rmi $(IMAGE) $(IMAGE)-toolchain $(IMAGE)-wasm-test $(IMAGE)-webkit-probe
+	rm -rf $(TARGET_CACHE) $(NATIVE_TARGET_CACHE) $(CURDIR)/target
+
+# Every bound `scripts/reclaim.sh` holds, across every checkout of this repo. Dry run; `YES=1` acts.
+reclaim:
+	@scripts/reclaim.sh $(if $(YES),--act,)
 
 # wasm32 cross-compile check. Canonical feature set per CLAUDE.md (excludes
 # websocket — tokio-tungstenite doesn't compile for wasm32-unknown-unknown).
@@ -338,18 +355,21 @@ wasm-test-image:
 # `the_entity_binary_serves_host_workload.rs`), so the host needs
 # `cargo` and rootless podman as well. The image is `make build`'s, run by its manifest digest
 # (RUNNER 12.6), and must hold `/bin/sh`. Every container it starts is named `wl-*` and removed.
+# Host cargo's target, keyed like the container's so it dies with the checkout (it was `scratch/wl-target-native`, 53 GB).
+NATIVE_TARGET_CACHE := $(TARGET_CACHE)-native
 WORKLOAD_PODMAN_IMAGE ?= $(shell podman image inspect --format '{{index .RepoDigests 0}}' $(IMAGE):latest 2>/dev/null)
 test-workload-podman-native:
 	@test -n "$(WORKLOAD_PODMAN_IMAGE)" || { echo "no $(IMAGE):latest with a digest: run make build first"; exit 1; }
-	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(HOME)/.cache/scratch/wl-target-native \
+	$(call PREP_TARGET,$(NATIVE_TARGET_CACHE))
+	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(NATIVE_TARGET_CACHE) CARGO_INCREMENTAL=0 \
 		cargo test -p entity-sdk-workload --test podman --test end_to_end -- --include-ignored
-	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(HOME)/.cache/scratch/wl-target-native \
+	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(NATIVE_TARGET_CACHE) CARGO_INCREMENTAL=0 \
 		cargo test -p entity-cli --test the_entity_binary_serves_host_workload -- --include-ignored
 
 test-browser: wasm-test-image
-	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
+	$(call PREP_TARGET,$(TARGET_CACHE))
 	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) --shm-size=1g \
-		-e CARGO_TARGET_DIR=/target \
+		-e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
 		-e CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 		-v $(CURDIR):/work \
 		-v $(CARGO_CACHE):/usr/local/cargo/registry \

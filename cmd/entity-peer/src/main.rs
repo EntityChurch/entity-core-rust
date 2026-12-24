@@ -36,6 +36,18 @@ enum Commands {
         #[command(subcommand)]
         action: PeerAction,
     },
+    /// Run shell verbs (`ls`, `cat`, `put`, `exec`, `process`, …) as lines of text over a peer of
+    /// this process's own: from `-c`, or one per line on stdin. `connect` reaches a running peer.
+    /// Exits 1 when any line failed.
+    Shell {
+        /// Sign as this identity (`entity identity create`), so a running peer's grants can name
+        /// the shell; default: a fresh key
+        #[arg(long)]
+        identity: Option<String>,
+        /// A line to run; repeatable, in order. Without any, lines are read from stdin
+        #[arg(short = 'c', long = "command")]
+        commands: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -167,8 +179,11 @@ enum PeerAction {
         /// Enable history recording (format: pattern[:max_depth], e.g. "*" or "*:1000" or "project/*")
         #[arg(long)]
         history: Option<String>,
-        /// Expose a filesystem directory via the local/files handler.
-        /// Format: name:/fs/path:tree/prefix/ (matches Go peer's --files).
+        /// EXTENSION-HOST-FILESYSTEM: expose a directory as root `name`.
+        /// Format: `name:/fs/path`; its tree prefix is `host/filesystem/{name}/`
+        /// (§2.5, §8.1). A caller reaches it through any grant that covers it,
+        /// read as the core reads grants (§7.1); `--host-filesystem-grant` issues
+        /// one naming the root. Matches go peer's `-files`.
         #[arg(long)]
         files: Option<String>,
         /// Home `content_hash_format` this peer authors under and prefers
@@ -323,22 +338,27 @@ enum PeerAction {
         relay_max_storage_bytes: u64,
         /// EXTENSION-HOST-PROCESS at `host/process`: this peer starts
         /// programs, **as the account it runs as**, for a caller whose grant
-        /// names `host/process` and the program literally — `run`, and
+        /// covers `host/process/` and names the program, or `*`, in the
+        /// authorizing entry's `allowances.programs` — `run`, and
         /// `spawn` with pipes or a terminal, fed by `input`, `resize` and
         /// `signal`.
         ///
         /// ⛔ **That is remote code execution for every such grant**, and a
         /// shell is this peer's whole authority (its key is readable by the
         /// account). Off by default; installing is the owner's act (Am. 1).
-        /// A wildcard grant never reaches it, and the peer's own act starts
-        /// nothing. Matches Go peer's `-host-process`.
+        /// A grant means what it says (Am. 5): `{*, /*/*, *}` reaches every
+        /// process for `input`, `resize` and `signal`, and starts only what
+        /// its `allowances` name. The peer's own act starts nothing. Matches
+        /// Go peer's `-host-process`.
         #[arg(long)]
         host_process: bool,
         /// Grant one peer `host/process` on this peer, as
         /// `<PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]`: the five operations
-        /// over that peer's own processes, the programs named by absolute
-        /// path (13.3 `allowances.programs`), and `:terminal` to let `spawn`
-        /// open one. Repeatable; requires `--host-process`.
+        /// over every process on this peer, the programs named by absolute
+        /// path or `*` for any (16.4 `allowances.programs`), and `:terminal`
+        /// to let `spawn` open one. Repeatable, one entry per flag, in order
+        /// (the first entry covering a request is the one applied); requires
+        /// `--host-process`.
         ///
         /// A §6.9a seed entry, so it reaches the caller in the connection
         /// grant this peer signs at the handshake. The seed-policy FILE
@@ -361,6 +381,14 @@ enum PeerAction {
         /// `--host-process-grant` is, with the same caveat on a `sqlite` peer.
         #[arg(long = "workload-grant", value_name = "PEER_ID")]
         workload_grants: Vec<String>,
+        /// Grant one peer EXTENSION-HOST-FILESYSTEM over the named roots:
+        /// every operation over each root and beneath it, and `watch` (§4.5).
+        /// Any grant covering a root reaches it, as at any handler (§7.1);
+        /// this one names its roots. Repeatable. A §6.9a seed entry, merged with any
+        /// `--host-process-grant` for the same peer, with the same caveat on
+        /// a `sqlite` peer. Matches go peer's `-host-filesystem-grant`.
+        #[arg(long = "host-filesystem-grant", value_name = "PEER_ID=ROOTS")]
+        host_filesystem_grants: Vec<String>,
     },
     /// List all peers
     List,
@@ -447,6 +475,22 @@ async fn main() -> anyhow::Result<()> {
                 IdentityAction::Show { name } => commands::identity::show(&name)?,
             }
         }
+        Commands::Shell {
+            identity,
+            commands: lines,
+        } => {
+            // stdout is the verbs' output, so the peer's log goes to stderr, at `warn`.
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "warn".into()),
+                )
+                .with_writer(std::io::stderr)
+                .init();
+            if !commands::shell::run(identity.as_deref(), lines).await? {
+                std::process::exit(1);
+            }
+        }
         Commands::Peer {
             verbose,
             trace_entities,
@@ -497,6 +541,7 @@ async fn main() -> anyhow::Result<()> {
                     host_process_grants,
                     workload_runner,
                     workload_grants,
+                    host_filesystem_grants,
                 } => {
                     commands::peer::start(
                         &name,
@@ -544,6 +589,10 @@ async fn main() -> anyhow::Result<()> {
                                 .collect::<anyhow::Result<_>>()?,
                             workload_runner,
                             workload_grants,
+                            filesystem_grants: host_filesystem_grants
+                                .iter()
+                                .map(|g| commands::bridges::FilesystemGrant::parse(g))
+                                .collect::<anyhow::Result<_>>()?,
                         },
                     )
                     .await?

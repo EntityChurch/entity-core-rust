@@ -178,6 +178,18 @@ read the peer-side `§6.5 (direct): negotiation to …` console lines with times
 
 ---
 
+## Storage
+
+### No content-store sweep: unbound content is never collected (2026-12-13)
+A tree removal unbinds a path and the bytes stay in the content store (`remove_async_impl`, `core/store`). Every
+append-log page dropped below `oldest`, every rewritten head and record, every superseded version of any path, stays on
+disk for good. The only removal is `entity_sdk::content_remove_if_unbound`, one hash at a time, driven by an app
+(browser-rust's save-state ring). **Ours to build**: `GUIDE-GC` settles that collection is local (§1), defines the
+live set as seven root categories plus the closure over references (§2), and lists the pitfalls (§3: walk references,
+not paths; respect each extension's declared retention; a grace window). Trigger: periodic floor plus a manual verb
+(§5.3, §5.4). A tracing mark over the location index, `Retentions` and the history/revision windows, then a sweep.
+The tree half (records and logs an extension never removes) waits on arch `A-13m-1` (`-13-m`).
+
 ## Performance
 
 Closed during the per-put perf regression sweep. Per-put cost dropped from

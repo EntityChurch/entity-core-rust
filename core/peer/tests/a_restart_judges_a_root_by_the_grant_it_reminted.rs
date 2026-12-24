@@ -39,10 +39,13 @@ fn build(db: &Path) -> Peer {
 }
 
 fn grant_path(peer: &Peer) -> String {
-    format!("/{}/system/capability/grants/local/files", peer.peer_id())
+    format!(
+        "/{}/system/capability/grants/host/filesystem",
+        peer.peer_id()
+    )
 }
 
-/// A VALID self-grant for `local/files` over `grants`, installed as
+/// A VALID self-grant for `host/filesystem` over `grants`, installed as
 /// `create_handler_grant` installs one (signed, its issuance recorded), so a
 /// restart keeps it or mints it again by §14.4's rule alone.
 async fn install_grant(peer: &Peer, grants: Vec<GrantEntry>) -> entity_hash::Hash {
@@ -106,14 +109,13 @@ async fn a_restart_judges_a_root_by_the_grant_it_reminted() {
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("ok"), b"ok").unwrap();
 
-    // First start: a root at a person's folder, mounted under the default grant.
+    // First start: a root, mounted under the default grant.
     let stale = {
         let peer = build(&db);
         peer.local_files_handler()
             .add_root_async(
                 "f",
                 entity_local_files::RootConfigData {
-                    prefix: "files/f/".into(),
                     filesystem_root: root.to_string_lossy().into_owned(),
                     read_only: false,
                     exclude: vec![],
@@ -123,9 +125,9 @@ async fn a_restart_judges_a_root_by_the_grant_it_reminted() {
             )
             .await
             .expect("mounted under the default grant");
-        // The store's grant goes stale: a self-grant from before `files/*`
-        // was in the declared scope (a valid grant, covering only
-        // `local/files/*`).
+        // The store's grant goes stale: a self-grant from before the move to
+        // `host/filesystem` (a valid grant, covering only `local/files/*`),
+        // which is what a store written before 0.1 holds.
         let entry = |handler: &str, ops: &[&str]| GrantEntry {
             readable: true,
             handlers: PathScope::new(vec![handler.into()]),

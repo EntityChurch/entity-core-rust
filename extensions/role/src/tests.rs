@@ -167,6 +167,7 @@ fn build_ctx(
         execute_fn: None,
         included: HashMap::new(),
         matching_grant: None,
+        passing_grants: Vec::new(),
         capability_hash: None,
         handler_grant_hash: None,
         dispatching_grant: None,

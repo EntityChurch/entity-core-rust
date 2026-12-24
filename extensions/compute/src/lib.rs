@@ -21,8 +21,9 @@ use ciborium::Value;
 use entity_ecf::ValueExt;
 use entity_entity::{Entity, EntityUri};
 use entity_handler::{
-    Bounds, ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult,
-    STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
+    authorizing_entry, Authorizing, Bounds, EntryJudgement, ExecuteOptions, Handler,
+    HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
+    STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_store::{ContentStore, LocationIndex};
 
@@ -312,6 +313,15 @@ impl ComputeHandler {
 
         let params_data = decode_data(&ctx.params);
 
+        // ⛔ §5.2: the entry that authorized this `eval` is the first passing
+        // entry that admits what it asks (core `-P` DRAFT 4; companion DRAFT 3
+        // §2) — never dispatch's first. Its terms bound the budget and Tier 0.
+        let ask = EvaluationAsk::of_eval(params_data.as_ref(), ctx.bounds.as_ref());
+        let entry = match authorizing_compute_entry(ctx.passing(), &ask) {
+            Ok(entry) => entry,
+            Err(()) => return Ok(content_store_refused()),
+        };
+
         // Resource targets are peer-qualified by dispatch (connection.rs); the
         // call below is idempotent so it works for both qualified and bare.
         let qualified = eval::qualify_path(&expression_uri, &self.local_peer_id);
@@ -378,11 +388,7 @@ impl ComputeHandler {
                     let incomplete = || ra.incomplete();
                     let listing = |prefix: &str| ra.list(prefix);
                     let tree = tree.pass();
-                    let mut budget = init_budget(
-                        params_data.as_ref(),
-                        ctx.matching_grant.as_ref(),
-                        ctx.bounds.as_ref(),
-                    );
+                    let mut budget = ask.budget_under(entry);
                     let dispatch_execute = build_dispatch_execute(
                         ctx,
                         &self.local_peer_id,
@@ -400,9 +406,9 @@ impl ComputeHandler {
                         &self.local_peer_id,
                     )
                     .with_capability(ctx.caller_capability.as_ref())
-                    // §4.2 Tier 0: the allowance is a term of the entry that
-                    // authorized this `eval`, dispatch's matched entry (C1).
-                    .with_content_store_access(ctx.matching_grant.as_ref())
+                    // §4.2 Tier 0: named by the request, and carried by the
+                    // entry that authorized this `eval` (companion §2).
+                    .with_content_store_access(ask.content_store_tier(entry))
                     .with_subgraph_root(Some(expression_uri.clone()))
                     .with_dispatch_execute(dispatch_execute)
                     .with_bodies(Some(&bodies))
@@ -561,6 +567,18 @@ impl ComputeHandler {
 
         // Params is optional now — empty or absent means "no overrides".
         let params_data = decode_data(&ctx.params);
+
+        // ⛔ §5.2: install's authorizing entry is the first passing entry that
+        // admits what install asks — the content-store tier when it names
+        // `content_store_access: true`, the peer's default limits for the
+        // re-evaluations it arms (companion DRAFT 3 §2). Every re-evaluation
+        // re-derives the same entry from the same ask, which the subgraph
+        // records (Amendment 1; `engine::installation_entry`).
+        let ask = EvaluationAsk::of_installation(asks_content_store(params_data.as_ref()));
+        let install_entry = match authorizing_compute_entry(ctx.passing(), &ask) {
+            Ok(entry) => entry,
+            Err(()) => return Ok(content_store_refused()),
+        };
 
         let result_path = params_data
             .as_ref()
@@ -873,15 +891,17 @@ impl ComputeHandler {
                         return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                     }
                     authorized_data_hashes.push(hash.to_bytes().to_vec());
-                } else if eval::carries_content_store_access(ctx.matching_grant.as_ref()) {
-                    // ⛔ C2 (compute proposal *install admits what it allows*):
-                    // no path hint, but install's AUTHORIZING entry — the one
-                    // dispatch matched, which every re-evaluation re-derives
-                    // (`engine::installation_entry`) — carries the allowance,
-                    // so every evaluation of this installation resolves the
-                    // hash at Tier 0 (§4.2). Nothing to authorize here. An
-                    // allowance on any OTHER entry of the token carries
-                    // nothing (CR-4).
+                } else if ask.content_store_tier(install_entry) {
+                    // ⛔ C2 (compute proposal *install admits what it allows*),
+                    // as companion DRAFT 3 §2 asks it: no path hint, but
+                    // install NAMED `content_store_access` and its AUTHORIZING
+                    // entry — which every re-evaluation re-derives from the
+                    // recorded ask (`engine::installation_entry`) — carries
+                    // the allowance, so every evaluation of this installation
+                    // resolves the hash at Tier 0 (§4.2). Nothing to authorize
+                    // here. An install that did not name it is refused below,
+                    // whatever its entry carries; an allowance on an entry
+                    // that did not pass carries nothing (CR-4).
                     continue;
                 } else {
                     let err = make_error_entity(
@@ -926,6 +946,16 @@ impl ComputeHandler {
                         .map(Value::Bytes)
                         .collect(),
                 ),
+            ));
+        }
+        // ⛔ Install records its content-store ask (companion Amendment 1,
+        // `C-P-5`): a re-evaluation re-derives install's entry from it. An ask,
+        // never authority — it selects among the installation grant's entries.
+        // ABSENT when not asked, never `false`: one value, one encoding.
+        if ask.content_store {
+            metadata_fields.push((
+                Value::Text("content_store_access".into()),
+                Value::Bool(true),
             ));
         }
         metadata_fields.extend([
@@ -1559,9 +1589,15 @@ fn dispatch_entity_native_over(
         },
     );
 
-    // §7.1 verified by the caller; budget is constrained by the handler grant
-    // (its compute constraints, if any) plus request bounds.
-    let mut budget = init_budget(None, ctx.matching_grant.as_ref(), ctx.bounds.as_ref());
+    // §7.1 verified by the caller; the budget is the request's bounds, under
+    // the compute limits of the passing entry that admits them (core `-P`
+    // DRAFT 4 §5.2). An entity-native dispatch has no Tier 0 (§4.2), so it
+    // asks none and nothing refuses.
+    let ask = EvaluationAsk::of_eval(None, ctx.bounds.as_ref());
+    let entry = authorizing_compute_entry(ctx.passing(), &ask)
+        .ok()
+        .flatten();
+    let mut budget = ask.budget_under(entry);
 
     let dispatch_execute =
         build_dispatch_execute(ctx, local_peer_id, Arc::clone(content_store), memo);
@@ -1704,25 +1740,133 @@ pub fn extract_recorded_expression(handler_entity: &Entity) -> Option<entity_has
 // Budget initialization (§5.2)
 // ---------------------------------------------------------------------------
 
+/// §5.2's `init_budget` (COMPUTE 3.42, companion DRAFT 3 §2): the ask of `params` and `bounds`,
+/// bounded by `entry` — the grant entry that authorized the evaluation
+/// ([`authorizing_compute_entry`]). Under an entry that admits the ask, the budget IS the ask.
 pub fn init_budget(
     params_data: Option<&Value>,
-    matching_grant: Option<&entity_capability::GrantEntry>,
+    entry: Option<&entity_capability::GrantEntry>,
     bounds: Option<&Bounds>,
 ) -> Budget {
-    let request_budget = params_data
-        .and_then(|d| d.get("budget"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(u64::MAX);
+    EvaluationAsk::of_eval(params_data, bounds).budget_under(entry)
+}
 
-    let bounds_budget = bounds
-        .and_then(|b| b.budget)
-        .unwrap_or(PEER_DEFAULT_MAX_OPS);
+/// ⛔ **What an evaluation asks of a grant entry** (COMPUTE 3.42 §5.5 as companion DRAFT 3 §2
+/// states it; core `-P` DRAFT 4 §5.2): `asked_ops` operations, `asked_depth` depth, and the
+/// content-store tier only when the request NAMES `content_store_access: true`. The tier cannot
+/// be inferred from the expression: a helper reached by hash at run time holds lookups no
+/// reading of the root sees. One statement, read by `eval`, `install`, entity-native dispatch
+/// and the reactive road (`engine::installation_entry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvaluationAsk {
+    pub(crate) ops: u64,
+    pub(crate) depth: u64,
+    pub(crate) content_store: bool,
+}
 
-    let (cap_ops, cap_depth) = extract_compute_constraints(matching_grant);
+impl EvaluationAsk {
+    /// An explicit evaluation's ask: `asked_ops = min(params.budget or ∞, bounds.budget or
+    /// default, default)`, `asked_depth = min(params.max_depth or default, default)`.
+    ///
+    /// ⛔ `A-P-1` (built at go, `-14-f`): each read at most at the peer's default, as every entry's
+    /// limit is (§1a). Above it no entry admits the ask and order picks the narrowest
+    /// (`[{10 ops}, {}]` ran 10 steps, reversed 100,000). No budget moves — it is
+    /// `min(ask, limit)` and every limit is at most the default — only the entry selected.
+    pub(crate) fn of_eval(params: Option<&Value>, bounds: Option<&Bounds>) -> Self {
+        let request_budget = params
+            .and_then(|d| d.get("budget"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX);
+        let bounds_budget = bounds
+            .and_then(|b| b.budget)
+            .unwrap_or(PEER_DEFAULT_MAX_OPS);
+        Self {
+            ops: request_budget.min(bounds_budget).min(PEER_DEFAULT_MAX_OPS),
+            depth: params
+                .and_then(|d| d.get("max_depth"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(PEER_DEFAULT_MAX_DEPTH)
+                .min(PEER_DEFAULT_MAX_DEPTH),
+            content_store: asks_content_store(params),
+        }
+    }
 
-    let operations = request_budget.min(bounds_budget).min(cap_ops);
+    /// An installation's ask, and every re-evaluation's (§7.4): no request bounds it, so the
+    /// peer's defaults; the content-store tier as `install` named it, and later as its subgraph
+    /// record carries it (companion Amendment 1).
+    pub(crate) fn of_installation(content_store: bool) -> Self {
+        Self {
+            ops: PEER_DEFAULT_MAX_OPS,
+            depth: PEER_DEFAULT_MAX_DEPTH,
+            content_store,
+        }
+    }
 
-    Budget::new(operations, cap_depth)
+    /// §5.5: the content-store term REFUSES; the limits NARROW, each read as
+    /// [`extract_compute_constraints`] reads it (absent or above the default: the default).
+    fn judge(&self, entry: &entity_capability::GrantEntry) -> EntryJudgement<()> {
+        if self.content_store && !eval::carries_content_store_access(Some(entry)) {
+            return EntryJudgement::Refuses(());
+        }
+        let (ops, depth) = extract_compute_constraints(Some(entry));
+        if ops >= self.ops && depth >= self.depth {
+            EntryJudgement::AdmitsAsAsked
+        } else {
+            EntryJudgement::AdmitsNarrowing
+        }
+    }
+
+    /// The budget under the authorizing entry: the ask, bounded by the entry's limits (none: the
+    /// peer's defaults).
+    pub(crate) fn budget_under(&self, entry: Option<&entity_capability::GrantEntry>) -> Budget {
+        let (ops, depth) = extract_compute_constraints(entry);
+        Budget::new(self.ops.min(ops), self.depth.min(depth))
+    }
+
+    /// §4.2 Tier 0: asked, and the authorizing entry carries it. Never the entry alone: an
+    /// evaluation that does not name it gets no tier, whatever its entry carries.
+    pub(crate) fn content_store_tier(&self, entry: Option<&entity_capability::GrantEntry>) -> bool {
+        self.content_store && eval::carries_content_store_access(entry)
+    }
+}
+
+/// `content_store_access` is asked only by the value `true` (companion DRAFT 3 §2: absent,
+/// `false`), as the allowance is carried only by `true` (C1).
+pub(crate) fn asks_content_store(params: Option<&Value>) -> bool {
+    matches!(
+        params.and_then(|d| d.get("content_store_access")),
+        Some(Value::Bool(true))
+    )
+}
+
+/// The evaluation the ask names was refused: content-store access named, and no passing entry
+/// carries `allowances.content_store_access: true`. The caller's authority failed: §6.6 item 2.
+pub(crate) fn content_store_refused() -> HandlerResult {
+    HandlerResult::error(
+        STATUS_FORBIDDEN,
+        make_error_entity(
+            "capability_denied",
+            "content_store_access is named and no grant entry carries \
+             allowances.content_store_access true",
+        ),
+    )
+}
+
+/// ⛔ **The grant entry that authorizes an evaluation** (core `-P` DRAFT 4 §5.2 through
+/// [`authorizing_entry`]): the first passing entry that admits `ask`, else the first that admits
+/// all but a narrowing limit, whose limits then bound it below the ask. `Ok(None)`: nothing
+/// passed (the peer's own act, a context no dispatcher built), which holds no allowance and reads
+/// every limit as the peer's default. `Err`: content-store access named and no entry grants it.
+pub(crate) fn authorizing_compute_entry<'a>(
+    passing: &'a [entity_capability::GrantEntry],
+    ask: &EvaluationAsk,
+) -> Result<Option<&'a entity_capability::GrantEntry>, ()> {
+    match authorizing_entry(passing, |entry| ask.judge(entry)) {
+        Some(Authorizing::AsAsked(e) | Authorizing::Narrowing(e)) => Ok(Some(e)),
+        Some(Authorizing::Refused(())) => Err(()),
+        None if ask.content_store => Err(()),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn extract_compute_constraints(
@@ -1743,15 +1887,21 @@ pub(crate) fn extract_compute_constraints(
         None => return (PEER_DEFAULT_MAX_OPS, PEER_DEFAULT_MAX_DEPTH),
     };
 
+    // ⛔ **A present limit above the peer's default reads as the default** (core `-P` DRAFT 4 §1a;
+    // companion DRAFT 3 §2; B-566). Absent already meant the default, so a present larger value
+    // let a delegate that ADDED `max_compute_operations: 10^9` run longer than its holder. One
+    // reader, both consumers: `init_budget` (§5.2) and the reactive budget (§7.4).
     let ops = compute
         .get("max_compute_operations")
         .and_then(|v| v.as_u64())
-        .unwrap_or(PEER_DEFAULT_MAX_OPS);
+        .unwrap_or(PEER_DEFAULT_MAX_OPS)
+        .min(PEER_DEFAULT_MAX_OPS);
 
     let depth = compute
         .get("max_compute_depth")
         .and_then(|v| v.as_u64())
-        .unwrap_or(PEER_DEFAULT_MAX_DEPTH);
+        .unwrap_or(PEER_DEFAULT_MAX_DEPTH)
+        .min(PEER_DEFAULT_MAX_DEPTH);
 
     (ops, depth)
 }
@@ -2149,6 +2299,7 @@ mod entity_native_tests {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: Some(Hash::compute("test", b"cap")),
             handler_grant_hash: Some(Hash::compute("test", b"hgrant")),
             dispatching_grant: None,
@@ -3753,6 +3904,7 @@ mod entity_native_tests {
             execute_fn: Some(exec_fn),
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -3845,6 +3997,7 @@ mod entity_native_tests {
             execute_fn: Some(exec_fn),
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -3985,6 +4138,82 @@ mod entity_native_tests {
         });
         ctx.execute_fn = exec_fn;
         ctx
+    }
+
+    /// ⛔ **`C-P-4` / core `-P` P-10 (DRAFT 4 §1a; B-566): a limit a delegate ADDS never runs past
+    /// the peer's default.** An entry carrying `max_compute_operations: 10^9`, the shape a delegate
+    /// of `{eval}` may write under §5.6, and an `eval` asking 500,000 in both `params.budget` and
+    /// `bounds.budget`: `range(200_000)` needs 200,000 steps and is stopped at the default 100,000.
+    /// Landed COMPUTE gave it 500,000 and it completed. **Premise:** `range(90_000)` under the same
+    /// entry completes, so the stop is the clamp, not a budget too small for anything.
+    #[test]
+    fn c_p_4_an_entry_limit_above_the_default_reads_as_the_default() {
+        let cs = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let bind_range = |path: &str, n: i64| {
+            let lit = Entity::new(
+                TYPE_LITERAL,
+                entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(n) }),
+            )
+            .unwrap();
+            let n_hash = cs.put(lit).unwrap();
+            let apply = Entity::new(
+                TYPE_APPLY,
+                entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                    "args" => Value::Map(vec![(
+                        entity_ecf::text("n"),
+                        Value::Bytes(n_hash.to_bytes().to_vec()),
+                    )]),
+                    "operation" => entity_ecf::text("eval"),
+                    "path" => entity_ecf::text(crate::builtins::BUILTIN_RANGE)
+                }),
+            )
+            .unwrap();
+            let h = cs.put(apply).unwrap();
+            li.set(&format!("/{TEST_PID}/{path}"), h);
+            // The operand resolves through a path tier, as an evaluation that asks for no
+            // content-store access resolves it.
+            bind_program(li.as_ref(), &[n_hash]);
+        };
+        bind_range("app/work/big", 200_000);
+        bind_range("app/work/small", 90_000);
+        let handler = signed_handler(cs.clone(), li, TEST_PID.to_string());
+        let run = |path: &str| {
+            let mut ctx = eval_ctx_for(path, None);
+            ctx.params = Entity::new(
+                "primitive/map",
+                entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                    "budget" => entity_ecf::integer(500_000)
+                }),
+            )
+            .unwrap();
+            ctx.bounds = Some(entity_handler::Bounds {
+                budget: Some(500_000),
+                ..Default::default()
+            });
+            ctx.matching_grant = Some(entity_capability::GrantEntry {
+                constraints: Some(std::collections::BTreeMap::from([(
+                    "system/compute".to_string(),
+                    entity_ecf::cbor_map! {
+                        "max_compute_operations" => entity_ecf::integer(1_000_000_000)
+                    },
+                )])),
+                ..entity_capability::wildcard_handler_grant().remove(0)
+            });
+            let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
+            let code = decode_data(&result.result).and_then(|d| data_str(&d, "code"));
+            (result.result.entity_type.clone(), code)
+        };
+        let (premise_type, premise_code) = run("app/work/small");
+        assert_ne!(
+            premise_type, TYPE_ERROR,
+            "PREMISE: 90,000 steps complete under the default: {premise_code:?}"
+        );
+        assert_eq!(
+            run("app/work/big"),
+            (TYPE_ERROR.to_string(), Some("budget_exhausted".to_string())),
+            "an entry's 10^9 reads as the default 100,000"
+        );
     }
 
     fn status_and_code(result: &HandlerResult) -> (u32, Option<String>) {

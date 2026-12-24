@@ -67,6 +67,12 @@ with an independent lifecycle. You are working inside one of them; see its `AGEN
   is not your working directory.
 - **Commit every unit of work; push every session.** Work that is uncommitted or unpushed
   exists on one disk only.
+- **The operator is not a step in the pipeline.** Never hand the operator a `git` command,
+  a build or a gate to run for you or for another seat. If your rules forbid a step (a
+  sibling's git is read-only), your **tooling** is what needs fixing: resolve from your own
+  clone or mirror. Otherwise the seat that owns the tree runs the step, and you ask it by
+  packet. Hand the operator only what needs a person: a decision, a look at a display, a
+  `kill` you may not run.
 - **On the host, touch only what you created.** Do not end a process you did not start: hand
   the operator the exact command, ready to paste — `kill <pid>`, the PID found yourself, and
   what it is. Never a list of ports. No host-wide cleanup (`podman * prune`, `system

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use ciborium::Value;
+use entity_capability::{GrantEntry, IdScope, PathScope};
 use entity_hash::Hash;
 use entity_sdk::{PeerContext, PeerContextBuilder};
 use entity_sdk_workload::bundle;
@@ -296,11 +298,25 @@ fn request(
     }
 }
 
+/// A caller holding one passing entry whose `payload_kinds` are `kinds`.
 fn caller(kinds: &[&str], readable: BTreeMap<Hash, bool>) -> Authority {
+    let mut allowances = BTreeMap::new();
+    allowances.insert(
+        "payload_kinds".to_string(),
+        Value::Array(kinds.iter().map(|k| Value::Text(k.to_string())).collect()),
+    );
     Authority::Caller {
         peer_id: "remote".into(),
         capability: None,
-        payload_kinds: kinds.iter().map(|s| s.to_string()).collect(),
+        passing: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["host/workload".into()]),
+            resources: PathScope::new(vec!["/*/*".into()]),
+            operations: IdScope::new(vec!["apply".into()]),
+            peers: None,
+            constraints: None,
+            allowances: Some(allowances),
+        }],
         readable,
     }
 }
@@ -507,10 +523,11 @@ async fn a_repeated_key_starts_nothing_and_a_new_key_is_a_new_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_grant_admits_only_the_payload_kinds_it_names_literally() {
+async fn a_grant_admits_the_payload_kinds_it_names_or_every_kind_under_the_star() {
     let r = rig("kinds", Script::Exit(0), Resources::default(), None, true).await;
     let d = describe(&r.ctx, &stack(&[]), Resources::default()).await;
-    for kinds in [&[][..], &["*"][..], &["native-stack"][..]] {
+    // WL-1, WL-24: absent, or another kind.
+    for kinds in [&[][..], &["native-stack"][..]] {
         assert_refused(
             r.sup
                 .apply(
@@ -538,10 +555,20 @@ async fn a_grant_admits_only_the_payload_kinds_it_names_literally() {
     let instance = r.ctx.store().get(&r.sup.instance_path("job")).unwrap();
     let instance = entity_sdk_workload::records::Instance::from_entity(&instance).unwrap();
     assert_eq!(
-        (instance.owner.as_str(), instance.status.as_str()),
+        (instance.author.as_str(), instance.status.as_str()),
         ("remote", "succeeded")
     );
     assert_eq!(run.state, "ended");
+    // WL-24 (Am. 6 14.1): `"*"` admits every kind.
+    let star = r
+        .sup
+        .apply(
+            request("job2", d, "k2", BTreeMap::new()),
+            caller(&["*"], BTreeMap::new()),
+        )
+        .await
+        .expect("WL-24: `*` admits the kind");
+    assert_eq!(ended(&r.ctx, "job2", &star.run).await.state, "ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]

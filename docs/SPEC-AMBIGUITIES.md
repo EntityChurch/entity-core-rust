@@ -5437,6 +5437,13 @@ does — gets the cross-impl-visible wrong answer today. Found by `entity-core-g
 
 ---
 
+
+**Update 2026-12-14 (REVISION 3.18, routed `-14-l` R-14l-4): under the invariant, the branch is unreachable from a
+merge.** The candidate's parents are `{local_head, remote}`, and no ancestor of `local_head` can name `local_head` as
+a parent, so the full-identity comparison never fires there (go compares the same way). §4.4.4's `[MUST]` *"conflict
+entities for all divergent paths"* therefore governs a branch no peer reaches: we write none there and build none,
+and our default depth (8, the text's 4) is unobservable for the same reason. Asked of arch: retire the branch, or name
+the input it guards.
 ## ~~EXTENSION-REVISION §6.1 — auto-version adopts an unfiltered root; `commit` builds a filtered one (SA-PY-8)~~ RESOLVED
 
 **Spec:** `EXTENSION-REVISION` §2.4 (*"Exclude applies to trie building"*) and §6.1
@@ -8703,7 +8710,9 @@ be compared with go's when it has chosen its own (arch `-13-d` §4). Built in `b
 1. **The head of an append log with no page.** The head requires `current`, *"the highest page written"*, and a page
    requires one item, so an empty log has no true `current`. Interim: no head is bound until a page is; an empty log
    that ends binds `current: 0, oldest: 1`. The held range `oldest..=current` is then empty, so a reader is never sent
-   to a page 0 that was never written and never reads one as lost.
+   to a page 0 that was never written and never reads one as lost. **Ruled 2026-12-13 (append log Am. 1 rule 10), go's
+   reading, and we moved:** the head is bound when the log opens, `current: 0, oldest: 1`, before `run`/`spawn` answer
+   its path; a program the OS refuses to start ends its opened log with no page.
 2. **What `run` is addressed at, and where a grant is judged.** The bridge mints the process id, so a caller cannot
    name the process it is starting. Interim: `run` names no resource (or exactly `/{peer}/host/process`), and §4.1's
    literal check judges the caller at the path the record will be bound, `/{peer}/host/process/{id}`. A grant over
@@ -8747,6 +8756,129 @@ id: it was the connection's peer, which over a relay (§5.5) is the relay.
    a crash leaves, with no `ended_at` or `ended_by`, its log head left `open`.
 5. **`input` to an ended process answers `200 {accepted: false, next_seq, state}`** (§5.1: *"or the process's state if
    it has ended"*); `resize`/`signal` answer the record as it stands. go refuses `409 process_ended`, a code no
-   specification defines.
+   specification defines. **Ruled (Am. 4 15.4):** `next_seq` is that caller's own count, which we had echoed from the
+   request until 2026-12-13; it is now kept past the end (0 for a caller that sent none).
+
+**Items 1–6 ruled by Am. 4 §15 (arch `-13-f`), each as built here or at go.**
 6. **Names** (Band C): one answer type `host/process/result` for `run` and `spawn`; output tags `output-head`/`output-page`;
    `input-result` taken from go.
+
+## `A-P-1` — companion DRAFT 3 §2: an ask above the peer's default is admitted by no entry, so order picks the narrowest
+
+**Passage:** `PROPOSAL-EVERY-HANDLER-SAYS-WHAT-A-REQUEST-ASKS-OF-A-GRANT-ENTRY…` DRAFT 3 §2, `init_budget` and the
+§5.5 paragraph *"an entry admits that when its `constraints["system/compute"]` limits, each absent one read as the
+peer's default, are at least the ask … When none does, the first entry that admits everything else authorizes it and
+its limits bound it, below the ask."* `asked_ops = min(params.budget or ∞, bounds.budget or peer_default_max_ops)`;
+`asked_depth = params.max_depth or peer_default_max_depth`.
+
+**Ambiguity (a consequence, not a gap):** every entry's limit reads at most the default (§1a), but the ask is not
+clamped. An `eval` whose `bounds.budget` (or `max_depth`) exceeds the default is admitted as asked by **no** entry, so
+rule 2 picks the first passing entry. Under `[{eval, max_compute_operations: 10}, {eval}]` with `bounds.budget:
+500000` on a 100,000 peer it runs 10 steps; reversed, 100,000. The second entry grants the most this peer can give,
+and order hides it: the defect `-P` removes, reached through an ask nobody can grant.
+
+**Interim (built 2026-12-14, `-P` step c):** as written, so we answer as go does (`ext/compute/handler.go` `askOf`
+does not clamp either).
+
+**Recommendation, routed with the `-P` report:** read the ask at most at the default — `asked_ops = min(…,
+peer_default_max_ops)`, `asked_depth = min(params.max_depth or default, default)`. It changes no budget under any
+entry (the budget is `min(ask, limit)` and every limit is at most the default), only which entry is selected, and it
+is §1a's own reading applied to the other operand. Row: the example above, either order → 100,000.
+
+**Update 2026-12-14 (h): built as recommended**, after go built it (go `-14-f`, `askOf` and QUERY's count). Rust
+caps `asked_ops`/`asked_depth` at the default (`EvaluationAsk::of_eval`) and QUERY's asked count at
+`MAX_QUERY_LIMIT`. Rows `a_p_1_an_ask_above_the_default_reaches_the_entry_that_grants_the_default` (compute) and
+`a_p_1_a_limit_above_the_maximum_reaches_the_entry_that_admits_the_maximum` (query), each red with its cap removed.
+Two builds read it one way; arch's to fold.
+
+## `R318-1` — REVISION 3.18 §4.4.8: *"any `frontier` this peer sent"* reaches a client-mode `fetch` carrying the caller's own frontier
+
+**Passage:** §4.4.8's failure table, *"the remote answers any `frontier` this peer sent with `404 version_not_found`
+(each is a parent the remote's own versions declared) → `502 incomplete_walk`, carrying `missing_hash` and
+`declared_by`"*, and §4.4.6 *Client mode*: *"as `pull`'s fetch half does (§4.4.8: every page, the same answers on
+failure)"*.
+
+**Ambiguity:** `pull-params` excludes `frontier`, so on `pull` the parenthetical holds. Client-mode `fetch` takes
+`fetch-params`, which carries `frontier`, and §4.4.6 sends it to §4.4.8's answers. A caller's own frontier was
+declared by no version, so there is no `declared_by` to carry, and the parenthetical's premise is false there.
+
+**Interim (built, row `r4_a_declared_frontier_answered_404_is_an_incomplete_walk`, its control arm):** a `404` to a
+frontier a received version declared is `502 incomplete_walk`; a `404` to the caller's own frontier is the remote's
+refusal, `502 remote_refused` with `remote_status` 404 and `remote_code` `version_not_found`.
+
+**Recommendation (routed `-14-l`):** read the row as *"any `frontier` a received version declared"*. That is the
+parenthetical's own claim, and it leaves the refusal of a frontier nobody declared as the remote's.
+
+## `R318-2` — REVISION 3.18 §4.4.4: `conditional_bind` compares the live path with `from`'s trie value, and a marker is not a live value
+
+**Passage:** §4.4.4 `transcribe`: `from_trie = trie_bindings(from_head)` (not defined) and
+`conditional_bind(prefix + path, from_trie.get(path), hash)`; `conditional_bind` returns *"a live write: left
+alone"* when `current != read_value`. KEPT §3f.3: *"Bind path p only if p still holds the value the transcription read
+from `from`'s trie."*
+
+**Ambiguity:** where `from` binds the deletion marker, the live path is unbound (a marker translates to an unbind), so
+`current` is null and `read_value` is the marker's hash. Read literally, a target that binds the path again (a
+`revert` of a deletion, a merge restoring it) finds a "live write" and leaves the path unbound.
+
+**Interim (built; row `revert_of_a_deletion_binds_the_path_again`, red with the marker compared as a value):** the
+marker is read as unbound on both sides (`transcribe::steps`'s `live`).
+
+**Recommendation (routed `-14-l`):** define `trie_bindings` as the live projection (a marker reads as absent), or say
+so in `conditional_bind`.
+
+## `R318-3` — REVISION 3.18 §5.1: `resolve_leaf_conflict` has no delete-against-edit arm after the per-call value
+
+**Passage:** §5.1 `resolve_leaf_conflict`: step 0's no-match branch and step 3 both `return
+default_three_way(base_hash, local_hash, remote_hash, path)`, and `default_three_way` is `three_way_merge`, defined
+for two entities. Against: §2.3 Amendment 4 and §4.4.4 *Conflict resolution* (*"governed by
+`merge-config.deletion_resolution` … default `preserve-on-conflict`"*), and `REV-PULL-PER-CALL-RULE`, whose control
+arm needs a match-all config's `deletion_resolution` to decide.
+
+**Ambiguity:** on a delete-against-edit path with no per-call value, the pseudocode reaches a function that does not
+say what one side `null` means, and it never reads a config's `deletion_resolution` (steps 1 and 2 call
+`apply_strategy`).
+
+**Interim (built, unchanged):** the prose. Step 0 with a record and no matching entry takes §2.3's default; with no
+record, the config's `deletion_resolution`, else the default (`merge.rs` `deletion_resolution_for`,
+`find_deletion_resolution`).
+
+**Recommendation (routed `-14-l`):** give the pseudocode the arm: on `delete_vs_edit`, step 0's no-match and step 3
+call `apply_deletion_resolution(<config's or "preserve-on-conflict">, …)`.
+
+## `R318-4` — REVISION 3.18 §3.3: `find_merge_base` on a head this peer does not hold
+
+**Passage:** §3.3, `A = held_ancestors(head_a)` (*"every held version reachable from head_a, itself included"*).
+
+**Observation:** for an unheld head, `A` is empty, so the folded walk answers `null` (independent histories) or a
+boundary the other head's walk found. Ours (`dag::merge_base`) answers `Shallow(head)`. **No caller of ours reaches
+it**: `find-ancestor` admits both versions first (`404 version_not_found`) and a merge holds both heads' bindings
+before it asks. Nothing to change; recorded so the difference is known.
+
+## `A-HFS-1` — HOST-FILESYSTEM 0.4: six places the text is silent or meets itself, decided at the 0.3/0.4 build
+
+**Passages and readings** (each built as below; routed with the build, `-14-o`):
+
+1. **§8.5a names no code for a request naming a path that is not NFC, or a name the disk cannot hold apart.**
+   *Interim:* `400 malformed_resource` and `409 conflict`, go's two readings (`-14-j`), concurred and built the same
+   (`names.rs`, `operations::path_refused`). Normalizing the caller's path silently would answer for a path the caller
+   did not send.
+2. **§8.5a *"the file indexed first"* has no order when one walk meets both.** *Interim:* within one enumeration the
+   disk names in bytes order (`watcher::walk`, `plan_flush`); after that the record's collision entry decides, across
+   restarts. go's walk orders the same way. *Recommendation:* say *bytes order of the disk names* in §8.5a.
+3. **§6.4 *"a rescan reconciles both ways"* against §5.6 *"never unbind … while a pending write is recorded"* at a
+   restart, before any record of what reached the disk.** *Interim:* an enumeration unbinds only a path whose entity
+   this peer SAW on its own disk (in memory: bound from the disk by the watcher, or written there by a reverse write
+   that landed). A file deleted while the peer was down is not unbound by the first enumeration after it. go reads it
+   the same; arch `-14-m` ruled it conformant (*"unbinding nothing is never wrong under §6.4"*).
+4. **`HFS-9`'s control (*"a present, readable, empty root unbinds its files"*) against Am. 8's hold** (an enumeration
+   that would unbind every bound file holds). *Interim:* the empty root is counted as evidence and held; the owner's
+   `confirm_hold` releases it (`hfs_9_an_absent_root_is_an_error_and_an_empty_one_is_evidence`). *Recommendation:*
+   reword the control to *"is positive evidence: its unbinds are held (§6.4)"*.
+5. **§5.3 *"whatever fetches a file's bytes … signals the handler"*: this peer has no fetcher of its own.** Nothing in
+   the kernel fetches a synced file's chunks; an application does (`entity_content::ensure_closure`). *Interim:* the
+   signal is `LocalFilesHandler::bytes_held(path)`, for the fetcher to call; a pending write also runs at the root's
+   next watcher start and on the next change at the path. A pending write's writer is kept in memory only, so after
+   a restart it stays pending (visible) until the path changes.
+6. **§5.4's trash has no place.** *Interim:* `{root}/.host-filesystem-trash/`, each file under `{millis}-{path with
+   / as %2F}`, pruned past the retention (default 30 days, `with_trash_retention`), refused like the exclusion list
+   (`403 path_traversal_rejected`), omitted from `list`, never watched.

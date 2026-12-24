@@ -6,7 +6,7 @@
 //! ⛔ **Every walk reads through `load` and answers `Err` when a version this
 //! peer holds cannot be read** (PLAN-2026-11-18-a step 3, K-41). Skipping one
 //! changes the answer: a shorter history, a different merge base, *diverged*
-//! where the truth is *behind*, an oscillation not seen. A version that is not
+//! where the truth is *behind*. A version that is not
 //! held is skipped, as before.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -178,7 +178,8 @@ pub async fn walk_history(
 /// What one `fetch` walk reached ([`fetch_walk`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchWalk {
-    /// The versions, in walk order: breadth-first from the starts.
+    /// The versions, in walk order: each after every walked version that names it as a parent
+    /// (R18-1), breadth-first in Kahn's order.
     pub versions: Vec<Hash>,
     /// ⛔ **Exact** (KEPT §3f.4): a version reachable from the walk's start, held, and not at or
     /// behind `since`, was not returned. A parent this peer does not hold is no such version: it
@@ -187,8 +188,16 @@ pub struct FetchWalk {
 }
 
 /// ⛔ **`fetch`'s walk** (EXTENSION-REVISION §4.4.6; KEPT H-12 §3f.4, §3g.1, H-15): every version
-/// reachable from `starts` through held entries **and not `since` or behind it**, breadth-first,
-/// at most `limit` of them.
+/// reachable from `starts` through held entries **and not `since` or behind it**, at most
+/// `limit` of them.
+///
+/// - ⛔ **Each version comes after every walked version that names it as a parent** (FOLLOWING
+///   Am. 8 R18-1, `[MUST]`; Kahn's order over the walked set, breadth-first among the ready). So
+///   no returned version is an ancestor of an unreturned one, and no `frontier` page repeats a
+///   version. Plain breadth-first did: `H → {A, B}`, `A → C`, `B → D → C`, cut after `C`, left `D`
+///   in the next frontier, whose page returned `C` again. The whole walked set is read before
+///   the first version is returned, since a version is ready only once all its walked children
+///   are.
 ///
 /// - **Behind `since` is every ancestor of `since`, by any parent** (§3g.1). [`walk_history`]
 ///   ended the WHOLE walk at `since`, so a history with a merge returned less than it should, and
@@ -206,7 +215,8 @@ pub async fn fetch_walk(
         Some(s) => ancestors_inclusive(store, s).await?,
         None => HashSet::new(),
     };
-    let mut versions = Vec::new();
+    // The walked set, in breadth-first discovery order (the tie-break among the ready).
+    let mut walked: Vec<(Hash, Vec<Hash>)> = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut queue: VecDeque<Hash> = VecDeque::new();
     for s in starts {
@@ -222,6 +232,29 @@ pub async fn fetch_walk(
         else {
             continue;
         };
+        for p in &entry.parents {
+            if !behind.contains(p) && seen.insert(*p) {
+                queue.push_back(*p);
+            }
+        }
+        walked.push((current, entry.parents));
+    }
+    // Kahn: a version is ready once every walked version naming it as a parent is returned.
+    let held: HashSet<Hash> = walked.iter().map(|(v, _)| *v).collect();
+    let mut children: HashMap<Hash, usize> = HashMap::new();
+    for (_, parents) in &walked {
+        for p in parents.iter().filter(|p| held.contains(p)) {
+            *children.entry(*p).or_default() += 1;
+        }
+    }
+    let parents_of: HashMap<Hash, &Vec<Hash>> = walked.iter().map(|(v, ps)| (*v, ps)).collect();
+    let mut ready: VecDeque<Hash> = walked
+        .iter()
+        .map(|(v, _)| *v)
+        .filter(|v| !children.contains_key(v))
+        .collect();
+    let mut versions = Vec::new();
+    while let Some(current) = ready.pop_front() {
         if versions.len() >= limit {
             return Ok(FetchWalk {
                 versions,
@@ -229,9 +262,12 @@ pub async fn fetch_walk(
             });
         }
         versions.push(current);
-        for p in entry.parents {
-            if !behind.contains(&p) && seen.insert(p) {
-                queue.push_back(p);
+        for p in parents_of[&current].iter() {
+            if let Some(n) = children.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    ready.push_back(*p);
+                }
             }
         }
     }
@@ -565,49 +601,6 @@ async fn walk_toward(
 // Oscillation detection (EXTENSION-REVISION §4.4.4)
 // ---------------------------------------------------------------------------
 
-/// Detect oscillation: check whether the proposed version's **full identity**
-/// — `{root, sorted_parents}` — appeared in recent ancestry of `head`, up to
-/// `depth_limit` versions back. Returns true if oscillation detected.
-///
-/// The comparison is the full identity, not the root alone, per §4.4.4
-/// version-transcription invariant (3) (v3.2, A.3): *"implementations MUST
-/// compare the candidate's full identity — `{root, sorted_parents}` — against
-/// recent ancestors, not just the root hash."* Same root with different
-/// parents is a legitimate cross-link version — the two peers reached the
-/// same content state by different lineage — and treating it as oscillation
-/// aborts the merge and leaves both heads stuck at divergent terminals.
-///
-/// The root-only comparison in §4.4.4's `detect_oscillation` pseudocode is
-/// narrower than the invariant it sits beside; the normative MUST governs.
-/// Logged as SPEC-AMBIGUITIES R-OSC-1.
-pub async fn detect_oscillation(
-    store: &dyn ContentStore,
-    proposed_root: Hash,
-    proposed_parents: &[Hash],
-    head: Hash,
-    depth_limit: usize,
-) -> Result<bool, StoreError> {
-    let mut proposed = proposed_parents.to_vec();
-    entity_tree::trie::sorted_parents(&mut proposed);
-
-    let versions = walk_history(store, head, depth_limit, None).await?;
-    for version_hash in &versions {
-        if let Some(entity) = store.load(version_hash).await? {
-            if let Some(entry) = decode_revision_entry(&entity) {
-                if entry.root != proposed_root {
-                    continue;
-                }
-                let mut ancestor_parents = entry.parents.clone();
-                entity_tree::trie::sorted_parents(&mut ancestor_parents);
-                if ancestor_parents == proposed {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -666,6 +659,71 @@ mod tests {
         bindings.insert(format!("__unique_{}", n), Hash::zero());
         let root = trie::build_trie(store, &bindings).unwrap();
         make_revision_entry(store, root, parents)
+    }
+
+    /// ⛔ **R18-1 over random merge histories** (FOLLOWING Am. 8 `[MUST]`): a follower paging
+    /// with `frontier` (every parent it was told of and not sent) at any page size gets every
+    /// version once. go measured 301 repeats in 300 histories under breadth-first, py 20 in 40;
+    /// one fixed history picks one order, so the order rule is driven over many.
+    ///
+    /// Mutation: `fetch_walk` back to breadth-first order → RED.
+    #[test]
+    fn r18_1_no_frontier_page_repeats_a_version_over_random_merge_histories() {
+        let store = make_store();
+        let mut seed: u64 = 0x5eed_1814;
+        let mut next = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut repeats = 0;
+        for _ in 0..300 {
+            let mut versions = vec![make_version(&store, vec![])];
+            for _ in 0..(4 + next(12)) {
+                let one = versions[next(versions.len() as u64) as usize];
+                let mut parents = vec![one];
+                if next(3) == 0 {
+                    let two = versions[next(versions.len() as u64) as usize];
+                    if two != one {
+                        parents.push(two);
+                    }
+                }
+                versions.push(make_version(&store, parents));
+            }
+            // Every version not yet named as a parent is a head; one merge of them all.
+            let head = make_version(&store, versions.clone());
+            let limit = 1 + next(4) as usize;
+            let mut returned: Vec<Hash> = Vec::new();
+            let mut starts = vec![head];
+            loop {
+                let page = run(fetch_walk(&store, &starts, None, limit));
+                for v in &page.versions {
+                    if returned.contains(v) {
+                        repeats += 1;
+                    } else {
+                        returned.push(*v);
+                    }
+                }
+                if !page.more {
+                    break;
+                }
+                starts = Vec::new();
+                for v in &returned {
+                    let e = run(store.load(v)).unwrap();
+                    for p in decode_revision_entry(&e).unwrap().parents {
+                        if !returned.contains(&p) && !starts.contains(&p) {
+                            starts.push(p);
+                        }
+                    }
+                }
+            }
+            assert_eq!(returned.len(), versions.len() + 1, "every version, once");
+        }
+        assert_eq!(
+            repeats, 0,
+            "⛔ R18-1: a frontier page returned a version again"
+        );
     }
 
     #[test]
@@ -822,64 +880,5 @@ mod tests {
             run(check_relationship(&store, left, right)),
             RelationshipAnswer::Found(Relationship::Diverged)
         );
-    }
-
-    #[test]
-    fn test_detect_oscillation() {
-        let store = make_store();
-        let mut bindings = BTreeMap::new();
-        bindings.insert("a".to_string(), Hash::zero());
-        let root_a = trie::build_trie(&store, &bindings).unwrap();
-
-        let v1 = make_revision_entry(&store, root_a, vec![]);
-
-        // v2 has different root
-        let mut bindings2 = BTreeMap::new();
-        bindings2.insert("b".to_string(), Hash::zero());
-        let root_b = trie::build_trie(&store, &bindings2).unwrap();
-        let v2 = make_revision_entry(&store, root_b, vec![v1]);
-
-        // Re-proposing v1's full identity — same root AND same parents — is
-        // the cycle the check exists to stop.
-        assert!(run(detect_oscillation(&store, root_a, &[], v2, 4)));
-        // Proposing a novel root should not
-        let mut bindings3 = BTreeMap::new();
-        bindings3.insert("c".to_string(), Hash::zero());
-        let root_c = trie::build_trie(&store, &bindings3).unwrap();
-        assert!(!run(detect_oscillation(&store, root_c, &[], v2, 4)));
-    }
-
-    /// §4.4.4 version-transcription invariant (3): same root, different
-    /// parents is a legitimate cross-link version and MUST NOT be treated as
-    /// oscillation. Root-only comparison fails this test — which is how a
-    /// conflict-only merge (every conflicted path keeps local, so the merged
-    /// root equals the local head's root) was aborted as a false cycle.
-    #[test]
-    fn test_cross_link_same_root_different_parents_is_not_oscillation() {
-        let store = make_store();
-        let mut bindings = BTreeMap::new();
-        bindings.insert("a".to_string(), Hash::zero());
-        let root_a = trie::build_trie(&store, &bindings).unwrap();
-
-        let base = make_revision_entry(&store, root_a, vec![]);
-        let local = make_revision_entry(&store, root_a, vec![base]);
-        let remote = make_revision_entry(&store, root_a, vec![base]);
-
-        // The merge candidate keeps the local content — same root as every
-        // version in ancestry — but its parents are {local, remote}, a
-        // lineage no ancestor has. Committing it is what converges the DAG.
-        let mut merge_parents = vec![local, remote];
-        trie::sorted_parents(&mut merge_parents);
-        assert!(!run(detect_oscillation(
-            &store,
-            root_a,
-            &merge_parents,
-            local,
-            8
-        )));
-
-        // The same root re-proposed under the local head's OWN parent set is
-        // still a cycle, and still caught.
-        assert!(run(detect_oscillation(&store, root_a, &[base], local, 8)));
     }
 }

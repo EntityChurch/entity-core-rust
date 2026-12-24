@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ciborium::Value;
-use entity_capability::{CapabilityToken, GrantEntry, IdScope, PathScope};
+use entity_capability::{GrantEntry, IdScope, PathScope};
 use entity_entity::Entity;
 use entity_handler::{error_entity, ActAuthority, HandlerContext, HandlerResult};
 use entity_hash::Hash;
@@ -171,7 +171,6 @@ fn authority_of(
     match ctx.act_authority() {
         ActAuthority::PeerOwnAct => Ok(Authority::PeerOwnAct),
         ActAuthority::Caller { hash, .. } => {
-            let payload_kinds = admitted_kinds(ctx, pid);
             // Row 1: could this caller already `get` the held bundle it binds?
             let readable = req
                 .inputs
@@ -184,8 +183,8 @@ fn authority_of(
                 })
                 .collect::<BTreeMap<Hash, bool>>();
             Ok(Authority::Caller {
-                // §3.5's owner: the peer whose capability applied it — the request's AUTHOR,
-                // never the connection that carried it (over a relay, the relay: R-13i-5).
+                // Am. 6 14.2's `author`: the request's AUTHOR, never the connection that carried it
+                // (over a relay, the relay: R-13i-5). It records who applied and authorizes nothing.
                 peer_id: ctx.author_peer_id(lookup).ok_or_else(|| {
                     refused(
                         403,
@@ -194,7 +193,9 @@ fn authority_of(
                     )
                 })?,
                 capability: hash,
-                payload_kinds,
+                // Core `-P` §5.2: every entry dispatch passed; the supervisor selects the one that
+                // names the kind the description asks for, which is not known here.
+                passing: ctx.passing().to_vec(),
                 readable,
             })
         }
@@ -204,63 +205,6 @@ fn authority_of(
             "host/workload: an apply needs a caller or the peer's own act",
         )),
     }
-}
-
-/// ⛔ **13.1's `payload_kinds`, from EVERY entry of the presented capability that admits this
-/// `apply` here — never only the one dispatch selected.** Dispatch hands the handler the first entry
-/// that covers the request (`matching_grant`), so under a grant whose wildcard entry comes first (go's
-/// `--debug-grants` harness posture) the literal entry naming the kind was never read and a grant that
-/// names the kind in words was refused. `allowances` expand (absent is the most restricted mode), so
-/// reading one entry is a selection before the check, failing closed on a grant that admits.
-///
-/// Each entry is judged **alone** by dispatch's own predicate (`check_permission_with_grant`), with
-/// this handler's declaration — it declares no constraint key, so an entry carrying one admits nothing,
-/// as dispatch would rule. A wildcard entry still names no kind: §4.2's rule is the kind word's.
-fn admitted_kinds(ctx: &HandlerContext, pid: &str) -> Vec<String> {
-    let Some(presented) = ctx.principal_capability.as_ref() else {
-        return Vec::new();
-    };
-    let Some(granter) = entity_capability::resolve_granter_peer_id(&presented.granter, pid, |h| {
-        ctx.included.get(h)
-    }) else {
-        return Vec::new();
-    };
-    let declared: [String; 0] = [];
-    let understood = |_: &str, _: &Value| false;
-    let mut kinds = Vec::new();
-    for entry in &presented.grants {
-        let one = CapabilityToken {
-            grants: vec![entry.clone()],
-            ..presented.clone()
-        };
-        let admits = entity_capability::check_permission_with_grant(
-            &ctx.operation,
-            PATTERN,
-            pid,
-            ctx.resource_target.as_ref(),
-            &one,
-            pid,
-            &granter,
-            entity_capability::ConstraintDeclaration::new(&declared, &understood),
-        )
-        .is_some();
-        if !admits {
-            continue;
-        }
-        let named = entry
-            .allowances
-            .as_ref()
-            .and_then(|a| a.get("payload_kinds"))
-            .and_then(|v| v.as_array());
-        for k in named.into_iter().flatten() {
-            if let Some(k) = k.as_text() {
-                if !kinds.iter().any(|have: &String| have == k) {
-                    kinds.push(k.to_string());
-                }
-            }
-        }
-    }
-    kinds
 }
 
 fn decode_apply(params: &Entity, name: &str) -> Result<ApplyRequest, String> {

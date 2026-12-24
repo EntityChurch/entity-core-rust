@@ -42,6 +42,8 @@ pub use issuance_record::{
 };
 /// Binding-admission §20.1: a stored record arms only while this peer signed
 /// it at its path and still holds it armed — see [`armed`].
+pub mod authorizing;
+pub use authorizing::{authorizing_entry, Authorizing, EntryJudgement};
 pub mod armed;
 pub use armed::{
     arm_record_async, armed_record_path, armed_statement, disarm_record_async, is_armed_async,
@@ -758,10 +760,17 @@ pub struct HandlerContext {
     pub execute_fn: Option<ExecuteFn>,
     /// Entities included in the envelope (hash → entity).
     pub included: HashMap<Hash, Entity>,
-    /// The specific grant entry that authorized this request.
-    /// Handlers needing grant-level constraints (e.g., query handler)
-    /// inspect this to access `constraints` field.
+    /// The FIRST grant entry the dispatch check passed: what admission ran on.
+    /// ⛔ **Not the entry whose terms apply** (core `-P` DRAFT 4 §5.2): a handler
+    /// that reads `allowances` or `constraints` selects from [`Self::passing`]
+    /// through [`authorizing_entry`]. Reading this one is first-entry-wins,
+    /// which hides a later entry that grants the access.
     pub matching_grant: Option<entity_capability::GrantEntry>,
+    /// Every grant entry the dispatch check passed, in order
+    /// (`entity_capability::check_permission_passing`). Read it through
+    /// [`Self::passing`], which also covers a context built with
+    /// `matching_grant` alone.
+    pub passing_grants: Vec<entity_capability::GrantEntry>,
     /// Content hash of the caller's capability token entity.
     /// Used by extensions (e.g., history) to record authorization provenance.
     pub capability_hash: Option<Hash>,
@@ -1088,6 +1097,18 @@ impl<'a> ActAuthority<'a> {
 }
 
 impl HandlerContext {
+    /// ⛔ **The grant entries this access passed, in order** — what a handler
+    /// that reads `allowances` or `constraints` selects from through
+    /// [`authorizing_entry`] (core `-P` DRAFT 4 §5.2). A context built with
+    /// `matching_grant` alone reads as that one entry; nothing passed, as none.
+    pub fn passing(&self) -> &[entity_capability::GrantEntry] {
+        if !self.passing_grants.is_empty() {
+            &self.passing_grants
+        } else {
+            self.matching_grant.as_slice()
+        }
+    }
+
     /// ⛔ **The one reading of [`ActAuthority`]** — every site that decides
     /// whether an act is the peer's own, or under what authority it is bounded,
     /// asks here (gate `core/handler/tests/own_act_is_never_read_from_the_author.rs`).
@@ -1405,6 +1426,7 @@ impl HandlerContext {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -1438,6 +1460,7 @@ pub struct HandlerContextBuilder {
     execute_fn: Option<ExecuteFn>,
     included: HashMap<Hash, Entity>,
     matching_grant: Option<entity_capability::GrantEntry>,
+    passing_grants: Vec<entity_capability::GrantEntry>,
     capability_hash: Option<Hash>,
     handler_grant_hash: Option<Hash>,
     dispatching_grant: Option<(CapabilityToken, Hash)>,
@@ -1512,6 +1535,13 @@ impl HandlerContextBuilder {
         self.matching_grant = Some(v);
         self
     }
+    /// The dispatch check's passing entries, in order; `matching_grant` is set
+    /// to the first, so the two can never name different entries.
+    pub fn passing_grants(mut self, v: Vec<entity_capability::GrantEntry>) -> Self {
+        self.matching_grant = v.first().cloned();
+        self.passing_grants = v;
+        self
+    }
     pub fn capability_hash(mut self, v: Hash) -> Self {
         self.capability_hash = Some(v);
         self
@@ -1580,6 +1610,7 @@ impl HandlerContextBuilder {
             execute_fn: self.execute_fn,
             included: self.included,
             matching_grant: self.matching_grant,
+            passing_grants: self.passing_grants,
             capability_hash: self.capability_hash,
             handler_grant_hash: self.handler_grant_hash,
             dispatching_grant: self.dispatching_grant,

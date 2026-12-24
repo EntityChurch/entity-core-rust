@@ -763,24 +763,19 @@ async fn d_subscription_a_lost_marker_outside_subscriptions_grant_is_not_written
 /// seed flush binds both. Returns the two file records' paths.
 #[cfg(feature = "local-files")]
 async fn watcher_fixture(w: &World, dir: &std::path::Path) -> (String, String) {
-    watcher_fixture_at(w, dir, "r", "local/files/r/").await
+    watcher_fixture_at(w, dir, "r").await
 }
 
-/// [`watcher_fixture`] with the root's name and tree prefix named.
+/// [`watcher_fixture`] with the root named; its prefix is `host/filesystem/{name}/` (§8.1).
 #[cfg(feature = "local-files")]
-async fn watcher_fixture_at(
-    w: &World,
-    dir: &std::path::Path,
-    name: &str,
-    prefix: &str,
-) -> (String, String) {
+async fn watcher_fixture_at(w: &World, dir: &std::path::Path, name: &str) -> (String, String) {
+    let prefix = entity_local_files::config::root_prefix(name);
     std::fs::write(dir.join("ok"), b"ok").unwrap();
     std::fs::write(dir.join("f"), b"f").unwrap();
     let lf = w.peer.local_files_handler();
     lf.add_root_async(
         name,
         entity_local_files::RootConfigData {
-            prefix: prefix.into(),
             filesystem_root: dir.to_string_lossy().into_owned(),
             read_only: false,
             exclude: vec![],
@@ -809,7 +804,7 @@ async fn eventually_bound(w: &World, path: &str) -> bool {
 #[tokio::test]
 async fn d_local_files_the_watcher_flushes_under_local_files_grant() {
     let w = World::new(57);
-    let grant = w.grant_of("local/files").await;
+    let grant = w.grant_of("host/filesystem").await;
     let dir = tempfile::tempdir().unwrap();
     let (ok, f) = watcher_fixture(&w, &dir.path().canonicalize().unwrap()).await;
     assert!(eventually_bound(&w, &ok).await && eventually_bound(&w, &f).await);
@@ -839,18 +834,18 @@ async fn d_local_files_a_flush_outside_local_files_grant_binds_nothing() {
         "mounted under the default grant"
     );
     w.install_grant(
-        "local/files",
-        vec![entry("system/tree", &["local/files/r/ok2"], &["put"])],
+        "host/filesystem",
+        vec![entry("system/tree", &["host/filesystem/r/ok2"], &["put"])],
     )
     .await;
     std::fs::write(root.join("ok2"), b"ok2").unwrap();
     std::fs::write(root.join("g"), b"g").unwrap();
     assert!(
-        eventually_bound(&w, &w.p("local/files/r/ok2")).await,
+        eventually_bound(&w, &w.p("host/filesystem/r/ok2")).await,
         "the barrier: the covered file bound"
     );
     assert!(
-        w.lookup(&w.p("local/files/r/g")).await.is_none(),
+        w.lookup(&w.p("host/filesystem/r/g")).await.is_none(),
         "a file record LOCAL-FILES' grant does not cover is not written"
     );
 }
@@ -861,12 +856,12 @@ async fn d_local_files_a_flush_outside_local_files_grant_binds_nothing() {
 /// first-index declaration written beside each entry (A14-7).
 #[cfg(feature = "local-files")]
 #[tokio::test]
+#[ignore = "withdrawn row: a folder is never a root (arch -13-n; HOST-FILESYSTEM proposal Am. 4 §15.1, FILES Am. 19). Held, not deleted, for the root-folder link (G-13q-1, §15.3) to re-take or retire"]
 async fn d_local_files_a_root_at_a_persons_folder_flushes_under_local_files_grant() {
     let w = World::new(60);
-    let grant = w.grant_of("local/files").await;
+    let grant = w.grant_of("host/filesystem").await;
     let dir = tempfile::tempdir().unwrap();
-    let (ok, f) =
-        watcher_fixture_at(&w, &dir.path().canonicalize().unwrap(), "f1", "files/f1/").await;
+    let (ok, f) = watcher_fixture_at(&w, &dir.path().canonicalize().unwrap(), "f1").await;
     assert!(
         eventually_bound(&w, &ok).await && eventually_bound(&w, &f).await,
         "a root at files/{{id}}/ binds its files under the default grant"
@@ -896,35 +891,61 @@ async fn d_local_files_a_root_at_a_persons_folder_flushes_under_local_files_gran
     );
 }
 
-/// ⛔ `LF-ROOT-COVER-1` (LOCAL-FILES LF-2 `[MUST]`), on the peer's real grant:
-/// **a root whose prefix the handler's grant does not cover is not mounted.** A
-/// root at `notes/o/`, outside both `local/files/` and `files/`, under the
-/// default grant: adding it answers `Err` naming the prefix; it has no watcher;
-/// nothing under it is bound; its watcher configuration reads `status:
-/// "error"` naming the prefix; and a reload (the restart road) still does not
-/// mount it. ⚠ An absence, so its barrier is a covered root started after it
-/// binding, then more windows. The disk half (a `put` under an
-/// unmounted root reaches no disk) is `a_tree_write_names_a_hash.rs`'s.
+/// ⛔ `LF-ROOT-COVER-1` (LF-2 `[MUST]`), on the peer's real grant: **a root whose prefix the
+/// handler's grant does not cover is not mounted.** Under 0.1 every root is `host/filesystem/{root}/`
+/// (§8.1), which the DEFAULT grant covers, so the uncovered case is a grant NARROWED to some roots (a
+/// stored grant from before a root existed, or an operator's). Under a grant covering `c` only: adding
+/// `o` answers `Err` naming its prefix; it has no watcher; nothing under it is bound; its watcher
+/// configuration reads `status: "error"` naming the prefix; and a reload still does not mount it.
+/// ⚠ An absence, so its barrier is the covered root binding, then more windows. The disk half is
+/// `a_tree_write_names_a_hash.rs`'s.
 ///
-/// CONTROL: the grant extended to `notes/*` and the roots reloaded → mounted,
-/// and its file binds.
+/// CONTROL: the grant extended to `host/filesystem/*` and the roots reloaded → mounted, and its file
+/// binds.
 ///
-/// Mutation: `mount_refusal` answering `None` → RED (mounted, bound). The
-/// reload inserting without the overlap check → RED (`o2` mounted inside `o`).
+/// Mutation: `mount_refusal` answering `None` → RED (mounted, bound). Re-taken from `local/files`'s
+/// `notes/o/` row: the nested-root half (`o2` inside `o`) is gone, since two roots cannot nest.
 #[cfg(feature = "local-files")]
 #[tokio::test]
 async fn d_local_files_a_root_outside_the_grant_is_not_mounted() {
     let w = World::new(61);
     let lf = w.peer.local_files_handler().clone();
-    let outside = tempfile::tempdir().unwrap();
+    let narrowed = |roots: &[&str]| {
+        let paths: Vec<String> = roots
+            .iter()
+            .map(|r| format!("host/filesystem/{r}/*"))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        vec![
+            entry("system/tree", &paths, &["get", "put"]),
+            entry("system/subscription", &paths, &["subscribe", "unsubscribe"]),
+            entry(
+                "system/tree",
+                &["system/config/host/filesystem/root/*"],
+                &["get"],
+            ),
+            entry(
+                "system/tree",
+                &["system/config/host/filesystem/watch/*"],
+                &["get", "put"],
+            ),
+        ]
+    };
+    w.install_grant("host/filesystem", narrowed(&["c"])).await;
     let covered = tempfile::tempdir().unwrap();
+    let (c_ok, _) = watcher_fixture_at(&w, &covered.path().canonicalize().unwrap(), "c").await;
+    assert!(
+        eventually_bound(&w, &c_ok).await,
+        "the barrier: the covered root bound"
+    );
+
+    let outside = tempfile::tempdir().unwrap();
     let o_dir = outside.path().canonicalize().unwrap();
     std::fs::write(o_dir.join("ok"), b"ok").unwrap();
     let refused = lf
         .add_root_async(
             "o",
             entity_local_files::RootConfigData {
-                prefix: "notes/o/".into(),
                 filesystem_root: o_dir.to_string_lossy().into_owned(),
                 read_only: false,
                 exclude: vec![],
@@ -935,27 +956,20 @@ async fn d_local_files_a_root_outside_the_grant_is_not_mounted() {
         .await
         .expect_err("a root outside the grant is not mounted");
     assert!(
-        refused.contains("\"notes/o/\""),
+        refused.contains("\"host/filesystem/o/\""),
         "names the prefix: {refused}"
     );
     assert!(
         lf.start_watcher("o", 10).await.is_err(),
         "an unmounted root has no watcher to start"
     );
-
-    let (c_ok, _) =
-        watcher_fixture_at(&w, &covered.path().canonicalize().unwrap(), "c", "files/c/").await;
-    assert!(
-        eventually_bound(&w, &c_ok).await,
-        "the barrier: the covered root bound"
-    );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
-        w.lookup(&w.p("notes/o/ok")).await.is_none(),
+        w.lookup(&w.p("host/filesystem/o/ok")).await.is_none(),
         "nothing under an unmounted root is bound"
     );
     let status = w
-        .lookup(&w.p("system/config/local/files/watch/o"))
+        .lookup(&w.p("system/config/host/filesystem/watch/o"))
         .await
         .expect("the watcher configuration says why");
     let status = w
@@ -976,60 +990,27 @@ async fn d_local_files_a_root_outside_the_grant_is_not_mounted() {
     };
     assert_eq!(field("status").as_deref(), Some("error"));
     assert!(
-        field("error_message").is_some_and(|m| m.contains("\"notes/o/\"")),
+        field("error_message").is_some_and(|m| m.contains("\"host/filesystem/o/\"")),
         "the status names the prefix: {:?}",
         field("error_message")
     );
 
-    // The restart road: its config is kept, and a reload under the same grant
-    // still does not mount it. ⚠ Not observed by `ok` staying unbound: a
-    // mounted root's flush would be refused per write by the same grant, so
-    // that absence holds either way. The mount itself is the observation.
+    // The restart road: its config is kept, and a reload under the same grant still does not
+    // mount it. The mount itself is the observation (a mounted root's flush would be refused per
+    // write by the same grant, so `ok` staying unbound holds either way).
     lf.load_async().await.unwrap();
     assert!(
         lf.start_watcher("o", 10).await.is_err(),
         "a reload mounts no root the grant does not cover"
     );
 
-    // A second root inside the first, refused for its cover too, so its
-    // config is stored without the overlap check `add_root_async` runs.
-    let inner = tempfile::tempdir().unwrap();
-    lf.add_root_async(
-        "o2",
-        entity_local_files::RootConfigData {
-            prefix: "notes/o/sub/".into(),
-            filesystem_root: inner
-                .path()
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-            read_only: false,
-            exclude: vec![],
-            include: vec![],
-            publish_descriptors: false,
-        },
-    )
-    .await
-    .expect_err("outside the grant too");
-
-    // CONTROL: the grant extended to the prefix, the roots reloaded.
-    let mut grants = entity_handler::Handler::internal_scope(lf.as_ref()).unwrap();
-    grants.push(entry("system/tree", &["notes/*"], &["get", "put"]));
-    grants.push(entry(
-        "system/subscription",
-        &["notes/*"],
-        &["subscribe", "unsubscribe"],
-    ));
-    w.install_grant("local/files", grants).await;
+    // CONTROL: the handler's declared scope, which covers every root, and the roots reloaded.
+    let grants = entity_handler::Handler::internal_scope(lf.as_ref()).unwrap();
+    w.install_grant("host/filesystem", grants).await;
     lf.load_async().await.unwrap();
     assert!(
-        eventually_bound(&w, &w.p("notes/o/ok")).await,
+        eventually_bound(&w, &w.p("host/filesystem/o/ok")).await,
         "control: under a grant that covers it, the root is mounted and its file binds"
-    );
-    assert!(
-        lf.start_watcher("o2", 10).await.is_err(),
-        "a reload mounts no root over another: `o2` lies inside `o`"
     );
 }
 

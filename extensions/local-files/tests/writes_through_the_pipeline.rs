@@ -6,6 +6,8 @@
 // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::sync::Arc;
 
 use ciborium::Value;
@@ -37,7 +39,6 @@ fn piped(
 
 fn root_cfg(dir: &std::path::Path) -> RootConfigData {
     RootConfigData {
-        prefix: "local/files/shared/".into(),
         filesystem_root: dir.to_string_lossy().to_string(),
         ..Default::default()
     }
@@ -49,15 +50,20 @@ fn read_ctx(resource: &str) -> HandlerContext {
         entity_ecf::to_ecf(&Value::Map(vec![])),
     )
     .unwrap();
-    let params = Entity::new("local/files/empty", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
-    HandlerContext::builder(execute, params)
+    let params = Entity::new(
+        "host/filesystem/empty",
+        entity_ecf::to_ecf(&Value::Map(vec![])),
+    )
+    .unwrap();
+    let ctx = HandlerContext::builder(execute, params)
         .operation("read")
-        .pattern(format!("/{TEST_PEER}/local/files"))
+        .pattern(format!("/{TEST_PEER}/host/filesystem"))
         .resource_target(ResourceTarget {
             targets: vec![resource.to_string()],
             exclude: vec![],
         })
-        .build()
+        .build();
+    common::literal_as(ctx, TEST_PEER)
 }
 
 fn pair(r: &HandlerResult) -> (u32, Option<String>) {
@@ -81,7 +87,7 @@ async fn a_read_whose_binding_is_refused_answers_500_storage_error() {
     std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
     let (h, _) = piped(
         Arc::new(entity_store::testing::UnreadableUnder::new(format!(
-            "/{TEST_PEER}/local/files/shared/"
+            "/{TEST_PEER}/host/filesystem/shared/"
         ))),
         Arc::new(MemoryContentStore::new()),
     );
@@ -89,7 +95,7 @@ async fn a_read_whose_binding_is_refused_answers_500_storage_error() {
         .await
         .expect("the config binds outside the unreadable root");
     let res = h
-        .handle(&read_ctx("local/files/shared/a.txt"))
+        .handle(&read_ctx("host/filesystem/shared/a.txt"))
         .await
         .unwrap();
     assert_eq!(pair(&res), (500, Some("storage_error".to_string())));
@@ -108,12 +114,12 @@ async fn a_read_through_the_pipeline_binds_the_file_entity() {
         .await
         .unwrap();
     let res = h
-        .handle(&read_ctx("local/files/shared/a.txt"))
+        .handle(&read_ctx("host/filesystem/shared/a.txt"))
         .await
         .unwrap();
     assert_eq!(res.status, 200, "{:?}", pair(&res));
     assert!(pipeline
-        .lookup(&format!("/{TEST_PEER}/local/files/shared/a.txt"))
+        .lookup(&format!("/{TEST_PEER}/host/filesystem/shared/a.txt"))
         .await
         .unwrap()
         .is_some());
@@ -141,7 +147,7 @@ async fn a_root_whose_config_binding_is_refused_is_not_added() {
         .await
         .is_err());
     let res = h
-        .handle(&read_ctx("local/files/shared/a.txt"))
+        .handle(&read_ctx("host/filesystem/shared/a.txt"))
         .await
         .unwrap();
     assert_eq!(
@@ -179,7 +185,7 @@ async fn an_unreadable_root_config_fails_load_async() {
     );
     assert_eq!(readable.load_async().await.unwrap(), 1, "control: it loads");
 
-    let config = index.list(&format!("/{TEST_PEER}/system/config/local/files/"));
+    let config = index.list(&format!("/{TEST_PEER}/system/config/host/filesystem/root/"));
     assert_eq!(config.len(), 1);
     store.make_unreadable(config[0].hash);
     let unreadable = LocalFilesHandler::new(

@@ -16,26 +16,28 @@ use entity_hash::Hash;
 /// implementation, so it lives in the vocabulary half and compiles on every
 /// target: a wasm32 host addressing `entity://{peer}/local/files` spells it
 /// from here rather than as a literal. The handler itself is native-only.
-pub const HANDLER_PATTERN: &str = "local/files";
+pub const HANDLER_PATTERN: &str = "host/filesystem";
 
 /// v1.5's file record. Since DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §11a L-1 it is
 /// the shape of a `read` and `write` **result** only, and this handler never
 /// binds it. A replica still reads it, from a peer that has not built L-1.
-pub const TYPE_FILE: &str = "local/files/file";
+pub const TYPE_FILE: &str = "host/filesystem/file";
 /// The record bound at every path under a mapped prefix (§11a L-1,
 /// APP-CONVENTION-FILES F-2). ⛔ Retired by FILES Amendment 14: read, never
 /// written. See [`BundleEntry`].
 pub const TYPE_APP_FILE: &str = "app/files/file";
-pub const TYPE_DIRECTORY: &str = "local/files/directory";
-pub const TYPE_DIRECTORY_ENTRY: &str = "local/files/directory/entry";
-pub const TYPE_DELETED: &str = "local/files/deleted";
-pub const TYPE_ROOT_CONFIG: &str = "local/files/root-config";
-pub const TYPE_WATCHER_CONFIG: &str = "local/files/watcher-config";
-pub const TYPE_WRITE_REQUEST: &str = "local/files/write-request";
-pub const TYPE_WATCH_REQUEST: &str = "local/files/watch-request";
+pub const TYPE_DIRECTORY: &str = "host/filesystem/directory";
+pub const TYPE_DIRECTORY_ENTRY: &str = "host/filesystem/directory/entry";
+pub const TYPE_DELETED: &str = "host/filesystem/deleted";
+pub const TYPE_ROOT_CONFIG: &str = "host/filesystem/root-config";
+pub const TYPE_WATCHER_CONFIG: &str = "host/filesystem/watcher-config";
+pub const TYPE_WRITE_REQUEST: &str = "host/filesystem/write-request";
+pub const TYPE_WATCH_REQUEST: &str = "host/filesystem/watch-request";
+/// §3.4: `list`'s optional params, one page. See [`ListRequestData`].
+pub const TYPE_LIST_REQUEST: &str = "host/filesystem/list-request";
 /// `get-request`'s input (EXTENSION-CONTENT §4.2's convention; DOMAIN-LOCAL-FILES
 /// v1.6 DRAFT 4 §3.2 item 1). See [`GetRequestData`].
-pub const TYPE_GET_REQUEST: &str = "local/files/get-request";
+pub const TYPE_GET_REQUEST: &str = "host/filesystem/get-request";
 
 /// §2.1 — file entity.
 #[derive(Debug, Clone)]
@@ -151,11 +153,23 @@ pub fn file_record_content(e: &Entity) -> Option<(Hash, u64)> {
 }
 
 /// §2.2 — directory listing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DirectoryData {
     pub path: String,
+    /// One page (§4.2), ascending by the UTF-8 bytes of the name.
     pub children: Vec<DirectoryEntryData>,
+    /// On `list`: the admitted entries when the page was read.
+    pub total: Option<u64>,
+    /// On `list`: present iff entries remain after this page — the last name returned.
+    pub cursor: Option<String>,
     pub modified_at: Option<u64>,
+}
+
+/// One `children` row [`DirectoryData::from_entity`] could not decode: its index on the wire and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedEntry {
+    pub index: usize,
+    pub reason: String,
 }
 
 impl DirectoryData {
@@ -166,6 +180,12 @@ impl DirectoryData {
             let arr = Value::Array(self.children.iter().map(directory_entry_to_value).collect());
             entries.push((text("children"), arr));
         }
+        if let Some(t) = self.total {
+            entries.push((text("total"), Value::Integer(t.into())));
+        }
+        if let Some(ref c) = self.cursor {
+            entries.push((text("cursor"), text(c.clone())));
+        }
         if let Some(m) = self.modified_at {
             entries.push((text("modified_at"), Value::Integer(m.into())));
         }
@@ -173,30 +193,39 @@ impl DirectoryData {
         Entity::new(TYPE_DIRECTORY, data).map_err(|e| e.to_string())
     }
 
-    /// Decode a `local/files/directory` entity, `children` included and in
-    /// wire order. Absent `children` decodes to an empty list, which is the
-    /// one spelling the encoder writes for none.
+    /// Decode a `host/filesystem/directory` entity, `children` in wire order. Absent `children`
+    /// decodes to an empty list, which is the one spelling the encoder writes for none.
     ///
-    /// ⚠ **All-or-nothing on `children`, deliberately**: one row missing a
-    /// required member makes the whole directory an `Err`. A replica syncing
-    /// the tree wants that answer. A listing with a person in front of it
-    /// usually does not — decode the rows yourself with
-    /// [`DirectoryEntryData::from_value`] and choose what a bad row costs.
-    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+    /// ⛔ **One malformed entry costs that entry** (§2.2 `[MUST]`): every other row is returned,
+    /// and each row that does not decode is reported beside them, never dropped silently — a
+    /// person cannot tell an empty listing from a failed one. A malformed `path`, `total`,
+    /// `cursor` or `children` itself is still an `Err`.
+    pub fn from_entity(e: &Entity) -> Result<(Self, Vec<MalformedEntry>), String> {
         let v = decode_record(e, TYPE_DIRECTORY)?;
+        let mut malformed = Vec::new();
         let children = match v.get("children") {
             None => Vec::new(),
             Some(Value::Array(items)) => items
                 .iter()
-                .map(DirectoryEntryData::from_value)
-                .collect::<Result<_, _>>()?,
+                .enumerate()
+                .filter_map(|(index, row)| match DirectoryEntryData::from_value(row) {
+                    Ok(entry) => Some(entry),
+                    Err(reason) => {
+                        malformed.push(MalformedEntry { index, reason });
+                        None
+                    }
+                })
+                .collect(),
             Some(_) => return Err("children: not an array".into()),
         };
-        Ok(DirectoryData {
+        let directory = DirectoryData {
             path: required_text(&v, "path")?,
             children,
+            total: optional_u64(&v, "total")?,
+            cursor: optional_text(&v, "cursor")?,
             modified_at: optional_u64(&v, "modified_at")?,
-        })
+        };
+        Ok((directory, malformed))
     }
 }
 
@@ -273,10 +302,11 @@ impl DeletedData {
     }
 }
 
-/// §2.5 — root mapping configuration.
+/// §2.5 — root mapping configuration, at `system/config/host/filesystem/{root}`. **No `prefix`:** a
+/// root's tree prefix is `host/filesystem/{root}/` by construction, so a stored `prefix` (written
+/// for `local/files`) is an unknown member and ignored.
 #[derive(Debug, Clone, Default)]
 pub struct RootConfigData {
-    pub prefix: String,
     pub filesystem_root: String,
     pub read_only: bool,
     pub exclude: Vec<String>,
@@ -286,8 +316,7 @@ pub struct RootConfigData {
 
 impl RootConfigData {
     pub fn to_entity(&self) -> Result<Entity, String> {
-        let mut entries: Vec<(Value, Value)> = Vec::with_capacity(6);
-        entries.push((text("prefix"), text(self.prefix.clone())));
+        let mut entries: Vec<(Value, Value)> = Vec::with_capacity(5);
         entries.push((text("filesystem_root"), text(self.filesystem_root.clone())));
         if self.read_only {
             entries.push((text("read_only"), Value::Bool(true)));
@@ -316,10 +345,6 @@ impl RootConfigData {
         let v: Value =
             ciborium::from_reader(e.data.as_slice()).map_err(|err| format!("cbor: {err}"))?;
         let mut out = RootConfigData::default();
-        out.prefix = v
-            .get("prefix")
-            .and_then(|x| x.as_text().map(String::from))
-            .unwrap_or_default();
         out.filesystem_root = v
             .get("filesystem_root")
             .and_then(|x| x.as_text().map(String::from))
@@ -339,13 +364,25 @@ impl RootConfigData {
 }
 
 /// §2.6 — file watcher configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WatcherConfigData {
     pub root_name: String,
+    /// `"active"`, `"stopped"`, `"error"` or `"held"` (§2.6).
     pub status: String,
     pub debounce_ms: Option<u64>,
     pub error_message: Option<String>,
+    /// Written by the handler: the current held enumeration's identifier (§6.4).
+    pub hold: Option<String>,
+    /// Written by the handler: how many unbinds the hold holds.
+    pub held_unbinds: Option<u64>,
+    /// Written by the owner: releases the hold it names.
+    pub confirm_hold: Option<String>,
+    /// Written by the owner: a fraction in (0, 1]; [`DEFAULT_MAX_UNBIND_FRACTION`] otherwise.
+    pub max_unbind_fraction: Option<f64>,
 }
+
+/// §2.6's default `max_unbind_fraction`.
+pub const DEFAULT_MAX_UNBIND_FRACTION: f64 = 0.5;
 
 impl WatcherConfigData {
     pub fn to_entity(&self) -> Result<Entity, String> {
@@ -358,8 +395,49 @@ impl WatcherConfigData {
         if let Some(ref msg) = self.error_message {
             entries.push((text("error_message"), text(msg.clone())));
         }
+        if let Some(ref h) = self.hold {
+            entries.push((text("hold"), text(h.clone())));
+        }
+        if let Some(n) = self.held_unbinds {
+            entries.push((text("held_unbinds"), Value::Integer(n.into())));
+        }
+        if let Some(ref c) = self.confirm_hold {
+            entries.push((text("confirm_hold"), text(c.clone())));
+        }
+        if let Some(f) = self.max_unbind_fraction {
+            entries.push((text("max_unbind_fraction"), Value::Float(f)));
+        }
         let data = to_ecf(&Value::Map(entries));
         Entity::new(TYPE_WATCHER_CONFIG, data).map_err(|e| e.to_string())
+    }
+
+    /// Decode a watcher configuration — the handler's own, with the fields the owner writes beside
+    /// it (§2.6). A missing or mistyped `root_name` or `status` is an error.
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_WATCHER_CONFIG)?;
+        let max_unbind_fraction = match v.get("max_unbind_fraction") {
+            None => None,
+            Some(Value::Float(f)) => Some(*f),
+            Some(Value::Integer(i)) => Some(i128::from(*i) as f64),
+            Some(_) => return Err("max_unbind_fraction: not a number".into()),
+        };
+        Ok(WatcherConfigData {
+            root_name: required_text(&v, "root_name")?,
+            status: required_text(&v, "status")?,
+            debounce_ms: optional_u64(&v, "debounce_ms")?,
+            error_message: optional_text(&v, "error_message")?,
+            hold: optional_text(&v, "hold")?,
+            held_unbinds: optional_u64(&v, "held_unbinds")?,
+            confirm_hold: optional_text(&v, "confirm_hold")?,
+            max_unbind_fraction,
+        })
+    }
+
+    /// The owner's fraction when it is in (0, 1], the default otherwise (§2.6).
+    pub fn unbind_fraction(&self) -> f64 {
+        self.max_unbind_fraction
+            .filter(|f| *f > 0.0 && *f <= 1.0)
+            .unwrap_or(DEFAULT_MAX_UNBIND_FRACTION)
     }
 }
 
@@ -441,7 +519,6 @@ impl GetRequestData {
 /// §3.3 — watch-request params.
 #[derive(Debug, Clone, Default)]
 pub struct WatchRequestData {
-    pub root_name: String,
     pub action: Option<String>,
     pub debounce_ms: Option<u64>,
 }
@@ -452,13 +529,51 @@ impl WatchRequestData {
         let v: Value =
             ciborium::from_reader(e.data.as_slice()).map_err(|err| format!("cbor: {err}"))?;
         let mut out = WatchRequestData::default();
-        out.root_name = v
-            .get("root_name")
-            .and_then(|x| x.as_text().map(String::from))
-            .unwrap_or_default();
         out.action = v.get("action").and_then(|x| x.as_text().map(String::from));
         out.debounce_ms = v.get("debounce_ms").and_then(value_to_u64);
         Ok(out)
+    }
+}
+
+/// §3.4 — `list`'s params: one page. Absent params are the first page at
+/// [`LIST_DEFAULT_LIMIT`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListRequestData {
+    /// The name of the last entry of the previous page; absent, the first page.
+    pub cursor: Option<String>,
+    /// Entries per page; absent, [`LIST_DEFAULT_LIMIT`]; above [`LIST_MAX_LIMIT`], that.
+    pub limit: Option<u64>,
+}
+
+/// §4.2's `LIST_DEFAULT_LIMIT`.
+pub const LIST_DEFAULT_LIMIT: u64 = 256;
+/// §4.2's `LIST_MAX_LIMIT`.
+pub const LIST_MAX_LIMIT: u64 = 1000;
+
+impl ListRequestData {
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut entries: Vec<(Value, Value)> = Vec::with_capacity(2);
+        if let Some(ref c) = self.cursor {
+            entries.push((text("cursor"), text(c.clone())));
+        }
+        if let Some(l) = self.limit {
+            entries.push((text("limit"), Value::Integer(l.into())));
+        }
+        Entity::new(TYPE_LIST_REQUEST, to_ecf(&Value::Map(entries))).map_err(|e| e.to_string())
+    }
+
+    /// Decode `list`'s params (§3.4). A mistyped `cursor` or `limit` is an error. The type is not
+    /// checked: `list` takes absent params, and a caller's wrapper type is the caller's.
+    pub fn from_params(e: &Entity) -> Result<Self, String> {
+        let v: Value =
+            ciborium::from_reader(e.data.as_slice()).map_err(|err| format!("cbor: {err}"))?;
+        if v.as_map().is_none() {
+            return Ok(Self::default());
+        }
+        Ok(ListRequestData {
+            cursor: optional_text(&v, "cursor")?,
+            limit: optional_u64(&v, "limit")?,
+        })
     }
 }
 
@@ -850,7 +965,7 @@ mod tests {
 
         let entry = |n: &str, t: &str, size| DirectoryEntryData {
             name: n.into(),
-            entity_path: format!("/p/local/files/{n}"),
+            entity_path: format!("/p/host/filesystem/{n}"),
             entry_type: t.into(),
             size,
             modified_at: None,
@@ -861,25 +976,33 @@ mod tests {
                 entry("b.rs", "file", Some(3)),
                 entry("a", "directory", None),
             ],
+            total: Some(7),
+            cursor: Some("b.rs".into()),
             modified_at: Some(5),
         };
-        let back = DirectoryData::from_entity(&d.to_entity().unwrap()).unwrap();
+        let (back, malformed) = DirectoryData::from_entity(&d.to_entity().unwrap()).unwrap();
+        assert!(malformed.is_empty());
         assert_eq!(back.path, "src");
         assert_eq!(back.modified_at, Some(5));
+        assert_eq!(
+            (back.total, back.cursor.as_deref()),
+            (Some(7), Some("b.rs"))
+        );
         let names: Vec<_> = back.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["b.rs", "a"], "wire order, not re-sorted");
         assert_eq!(back.children[0].size, Some(3));
         assert_eq!(back.children[1].size, None);
         assert_eq!(back.children[1].entry_type, "directory");
-        assert_eq!(back.children[0].entity_path, "/p/local/files/b.rs");
+        assert_eq!(back.children[0].entity_path, "/p/host/filesystem/b.rs");
 
-        let empty = DirectoryData {
-            path: "".into(),
-            children: vec![],
-            modified_at: None,
-        };
-        let back = DirectoryData::from_entity(&empty.to_entity().unwrap()).unwrap();
+        let empty = DirectoryData::default();
+        let (back, _) = DirectoryData::from_entity(&empty.to_entity().unwrap()).unwrap();
         assert!(back.children.is_empty());
+        assert_eq!(
+            (back.total, back.cursor),
+            (None, None),
+            "absent, never 0 or \"\""
+        );
 
         for existed in [true, false] {
             let del = DeletedData {
@@ -915,18 +1038,43 @@ mod tests {
         )
         .unwrap();
         assert!(DeletedData::from_entity(&no_existed).is_err());
-        let bad_child = Entity::new(
+    }
+
+    /// ⛔ §2.2 `[MUST]`: **one malformed entry costs that entry** — a row missing a required
+    /// member between two good ones: both good rows come back, in wire order, and the bad one is
+    /// reported at its index. Re-taken from the all-or-nothing row 0.4 withdrew.
+    #[test]
+    fn one_malformed_directory_entry_costs_that_entry() {
+        let row = |name: &str| {
+            Value::Map(vec![
+                (text("name"), text(name)),
+                (
+                    text("entity_path"),
+                    text(format!("host/filesystem/r/{name}")),
+                ),
+                (text("entry_type"), text("file")),
+            ])
+        };
+        let listing = Entity::new(
             TYPE_DIRECTORY,
             to_ecf(&Value::Map(vec![
                 (text("path"), text("d")),
                 (
                     text("children"),
-                    Value::Array(vec![Value::Map(vec![(text("name"), text("n"))])]),
+                    Value::Array(vec![
+                        row("a"),
+                        Value::Map(vec![(text("name"), text("n"))]),
+                        row("c"),
+                    ]),
                 ),
             ])),
         )
         .unwrap();
-        assert!(DirectoryData::from_entity(&bad_child).is_err());
+        let (dir, malformed) = DirectoryData::from_entity(&listing).unwrap();
+        let names: Vec<_> = dir.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"], "every other entry is returned");
+        assert_eq!(malformed.len(), 1, "and the bad one is reported");
+        assert_eq!(malformed[0].index, 1);
     }
 
     /// A decoder asked to read the wrong type says so, rather than reading a
@@ -935,8 +1083,7 @@ mod tests {
     fn a_decoder_refuses_another_records_type() {
         let dir = DirectoryData {
             path: "d".into(),
-            children: vec![],
-            modified_at: None,
+            ..Default::default()
         }
         .to_entity()
         .unwrap();

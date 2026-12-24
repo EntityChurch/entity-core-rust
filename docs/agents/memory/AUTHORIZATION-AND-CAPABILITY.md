@@ -2628,27 +2628,34 @@ completing row (the control) saw it.
 to write `readable: false` (*"refusing to re-encode an unreadable grant"*). Every grant this tree constructs is
 `readable: true` (`core/capability/src/lib.rs`, the field's doc).
 
-## ⛔ A rule a handler adds ON TOP of dispatch reads the whole capability, never `ctx.matching_grant` — and an op naming no resource was never judged on one (`host/process` §4.1, 2026-12-13)
+## ⛔ A handler APPLIES the entry that authorized the request and re-decides NOTHING from the caller's grants (core §5.2; arch `-13-k`, 2026-12-13)
 
-**What would have shipped wrong.** `host/process` §4.1: *"a wildcard never reaches this bridge … the bridge checks
-which entry authorized the request."* The obvious build reads `ctx.matching_grant`. Two defects hide in that:
-- **`matching_grant` is the FIRST entry that matched** (`check_permission_with_grant` loops `capability.grants` in
-  order and returns the first). A capability holding `[{*, /*/*, *}, {host/process, …/host/process/*, run}]` hands the
-  handler the wildcard, and a literal-only rule refuses a caller who holds the literal grant. That is *"something
-  SELECTED before the verify"* again, in a handler.
-- **`run` names no resource, and with no resource target dispatch never reads the resource dimension**: a `*`
-  handler entry passes dispatch on handler and operation alone. So the resource half of the rule exists only in the
-  handler.
+**Two entries here said the opposite for one day and are WITHDRAWN** (*"a rule a handler adds on top of dispatch reads
+the whole capability, never `ctx.matching_grant`"*, and *"a handler-level literal rule holds at every link of the
+presented chain"*). Both served process §4.1 / 15.1 and WORKLOAD 13.1's "consent" rule — a wildcard never reaching the
+bridge, checked per entry and at every link, plus an owner rule. **Arch withdrew all of it** (process Am. 5 16.1,
+WORKLOAD Am. 6 14.1, HOST-FILESYSTEM 0.2 §7.1): core §5.2 says a handler *"applies the terms of the grant entry that
+authorized the access"* — the FIRST entry that passed — and *"any further decision … is made by `check_permission` …
+never by matching grant fields itself"*. A grant that reaches too far is fixed in the grant. Arch's word for the shape:
+**a second permission system** (AP-28), the same line browser-rust's operator ruled on 11-22 for every extension.
 
-**What we built.** `entity-sdk-process::authority` cuts the PRINCIPAL capability down to its literal patterns, entry
-by entry, and judges each surviving entry alone with the core's `entity_capability::check_caller_path` at the path the
-record will be bound. One predicate, no selection, and an entry's `allowances` are read only from the entries that
-admitted (one entry never lends another its program list). **Rows** (over the wire, real signed capabilities):
-`a_wildcard_never_reaches_the_bridge.rs`, including `a_literal_entry_behind_a_wildcard_admits_and_the_wildcard_lends_no_program`.
-Falsified: filter off, programs borrowed across entries, program list ignored, each red.
+**What it means here.** `ctx.matching_grant` IS the authorizing entry (dispatch's `check_permission_with_grant`, first
+passing entry, cloned whole with `allowances`). Read `allowances`/`constraints` from it, nothing else. A program or kind
+only a LATER entry names is never reached (go G-13i-1 inverted); a broad entry with no `allowances` first authorizes and
+starts nothing (A-13l-2 — and our handshake grant is floor-first, as go's). ⚠ The in-process road
+(`Peer::execute_with_options` with an armed capability) carries no `matching_grant`, so it applies no allowances —
+fail-closed, and go's reading; core would have to produce the entry there before an embedder could start a program
+locally under a capability.
 
-**Grep before adding a handler-level authority rule:** `matching_grant` in the handler. Reading it for a rule that
-NARROWS dispatch is selection; read the principal capability.
+**Gate:** `core/handler/tests/a_handler_applies_the_entry_that_authorized_it.rs` — every `.matching_grant` reader named
+with the term it applies, and every production call of `check_permission_with_grant` / `chain_of_held` pinned (dispatch,
+compute's `installation_entry`), so a handler that starts re-deciding fails the build. Rows:
+`a_grant_is_read_as_the_core_reads_it.rs` (process), `an_apply_applies_the_entry_that_authorized_it.rs` (workload);
+each removed rule's mutation is red on its own row.
+
+**What to carry (candidate, bit once here in two bridges and once at go):** when a draft tells a handler to judge grant
+fields itself — a literal entry, an owner, consent, "every link" — read core §5.2 before building it. We built it
+faithfully, rowed it, and ratified a memory entry and a gate for it; every one of those had to be re-taken.
 
 ## ⛔ An owner is the request's AUTHOR — `session_peer_id` is the connection, which over a relay is the relay (2026-12-13)
 
@@ -2665,3 +2672,40 @@ with why the CONNECTION is what it means (relay's `put_by`, network's per-reques
 the build. Falsified by restoring workload's old read.
 
 **Not witnessed by a row:** no row here drives a relayed request into either bridge. The gate holds the shape.
+
+## ⛔ A term's PRESENCE never admits more than its ABSENCE — *absent means the default, present means what it says* is the hole (core `-P` DRAFT 4 §1a, 2026-12-14)
+
+§5.6 lets a delegate **add** a `constraints` key its parent lacks and **drop** an `allowances` key. So delegation stays
+inside the holder's authority only if (a) a `constraints` key present admits nothing it would refuse absent, and (b) an
+`allowances` key absent admits nothing it would refuse present. Formalization's model found it (B-566), and three of our
+readings broke (a). All three were live in `v0.11.0`:
+
+- **QUERY opened the content store on `type_scope`'s presence**: a holder refused it delegated `+ type_scope:
+  {include: ["*"]}` and read every type. The content store is now opened by `allowances.content_store_types`.
+- **QUERY's `max_results`** and **COMPUTE's `max_compute_operations`/`max_compute_depth`**: absent read as the default,
+  a present value had no ceiling, so `+ max_compute_operations: 10^9` ran longer than the holder. Now
+  `.unwrap_or(DEFAULT).min(DEFAULT)` (`extract_compute_constraints`; QUERY step 8's `cap`).
+
+**The grep before adding or touching a term reader:** a `constraints` read ending `.unwrap_or(DEFAULT)` with no
+`.min(DEFAULT)`, and any branch keyed on a constraint's `is_some()`/`is_none()` that **opens** something. An allowance
+whose value cannot be read should read as **absent**, which is the fail-closed direction for an allowance
+(`parse_content_store_types`; go makes the whole entry unreadable, and both fail closed). Rows: `Q-P-7` on the wire
+(`q_p_7_a_constraint_a_delegate_adds_never_opens_the_content_store.rs`), `q_p_8_…` and `c_p_4_…` at the handlers,
+each red under its mutation. **Candidate check, not yet built:** a scan for the `.unwrap_or(PEER_DEFAULT…)`-without-`min`
+shape over every `constraints` reader.
+
+## ⛔ The entry whose terms apply is the first that ADMITS the request, never the first that passed (core `-P` DRAFT 4 §5.2, 2026-12-14)
+
+**Symptom:** a capability `[{broad, no allowances}, {narrow, allowances: X}]` is refused something its second entry
+grants, or a query's answer changes when a grant's entries are reordered. `ctx.matching_grant` is the FIRST entry
+dispatch passed; reading a term from it is first-entry-wins, which `-P` withdraws. **Dispatch hands every passing entry
+(`ctx.passing()`); a term-reading handler selects through `entity_handler::authorizing_entry`**, judging each entry
+`AdmitsAsAsked` / `AdmitsNarrowing` (a limit it clamps, results it filters) / `Refuses(answer)`, and the refusal is the
+first entry's. Terms apply whole from the one entry. **The request names every choice of meaning** (QUERY's `scope`),
+because an entry that chooses one makes the answer order-dependent.
+
+Gate: `a_handler_applies_the_entry_that_authorized_it.rs` (closed tables: `authorizing_entry` callers, `.matching_grant`
+readers with the OWED ones named, admission-check callers). Wire row: `every_entry_dispatch_passed_reaches_the_handler.rs`.
+⚠ Its first run showed the old census's matcher had lost dispatch outright when the call moved to
+`check_permission_passing`: a false GONE, the ratified *"a new carrier is invisible"*.
+

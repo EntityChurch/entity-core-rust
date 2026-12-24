@@ -15,10 +15,14 @@
 //!    marker and `from` a value (invariant (1): absence is not deletion, and
 //!    the live tree is never the diff baseline);
 //! 3. head advances ONCE, after the last binding, by a compare-and-swap from
-//!    `from` (invariant (2)). A head that moved answers `200
-//!    stale_local_head_retry`: before anything is applied when it moved
-//!    before the apply began, and after it otherwise — the bindings already
-//!    landed are the conditional ones (§3n.3).
+//!    `from`, and ⛔ **every head writer is serialized against every other,
+//!    from its read of head to its advance** ([`Transcribing::head_section`];
+//!    invariant (2) as FOLLOWING Am. 8 R18-2 restates it). So a transcription
+//!    checks head is `from` BEFORE its first binding, and a head that moved
+//!    answers `200 stale_local_head_retry` having applied NOTHING. R18-2
+//!    reverses §3n.3's *"land, then swap"*: a swap that lost after the
+//!    bindings left them live under no version, and the next write's
+//!    auto-version took them into history as someone else's act.
 //!
 //! Item 3 — the `applying` record and the completion of an apply that did
 //! not finish — is not built here yet.
@@ -36,8 +40,23 @@ use entity_hash::Hash;
 ///
 /// Keyed by the ABSOLUTE prefix (`root_tracker::absolute_prefix`), the form
 /// the engine matches a config by.
+///
+/// It also carries the peer's ONE head-writer section
+/// ([`Transcribing::head_section`]), since every head writer (the engine and
+/// the handler) already shares this value.
 #[derive(Clone, Default)]
-pub struct Transcribing(Arc<Mutex<HashMap<String, usize>>>);
+pub struct Transcribing(
+    Arc<Mutex<HashMap<String, usize>>>,
+    Arc<tokio::sync::Mutex<()>>,
+);
+
+tokio::task_local! {
+    /// Set on a task that is inside [`Transcribing::head_section`]. Hooks run
+    /// INLINE in the writer's task, so a section's own writes (checkout's
+    /// snapshot, a covering config's emit) enter a section again on the same
+    /// task: it is already serialized, and waiting would deadlock on itself.
+    static IN_HEAD_SECTION: ();
+}
 
 impl Transcribing {
     /// Hold `abs_prefix` until the guard drops.
@@ -60,6 +79,42 @@ impl Transcribing {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(abs_prefix)
+    }
+
+    /// ⛔ **Run `section` as a head writer: from its read of head to its
+    /// advance, no other head writer runs** (`EXTENSION-REVISION` §4.4.4
+    /// invariant (2), FOLLOWING Am. 8 R18-2: *"every writer of a prefix's
+    /// head is serialized against every other writer of that head"*; the
+    /// writers are the enumeration's: auto-version, merge and fast-forward,
+    /// cherry-pick, revert, checkout, commit, and a completed apply).
+    ///
+    /// **One section per PEER, not per prefix.** Per-prefix locks deadlock
+    /// across nested prefixes: a transcription of `/` writes under
+    /// `data/sub/` and fires that config's emit, while one of `data/sub/`
+    /// fires `/`'s, each holding the lock the other waits on. A section holds
+    /// only local work (bindings, a trie build, the head write), never a
+    /// network wait: `fetch`'s transfer runs under the HANDLER's prefix lock,
+    /// which the engine never takes, so a live write's emit never waits on a
+    /// remote (CONCURRENCY-AND-STATE: a shared wait waits on its worst
+    /// member). Re-entered on the same task, it runs at once.
+    pub(crate) async fn head_section<F: std::future::Future>(&self, section: F) -> F::Output {
+        if IN_HEAD_SECTION.try_with(|_| ()).is_ok() {
+            return section.await;
+        }
+        let _serialized = self.1.lock().await;
+        IN_HEAD_SECTION.scope((), section).await
+    }
+
+    /// ⛔ **Whether a write to `abs_prefix` is a transcription's OWN** — the
+    /// only write §6.1's carve-out leaves unversioned. A hold is taken only
+    /// inside the head section, and the section is one per peer, so a held
+    /// prefix seen from a task inside the section is that task's own
+    /// transcription. Another task's write to it is a live edit: it waits for
+    /// the section and the next emit versions it from the new head. It was
+    /// skipped outright, so an edit made during a merge was never versioned
+    /// until some later write.
+    pub(crate) fn own_transcription(&self, abs_prefix: &str) -> bool {
+        self.holds(abs_prefix) && IN_HEAD_SECTION.try_with(|_| ()).is_ok()
     }
 }
 

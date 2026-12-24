@@ -3412,19 +3412,20 @@ impl PeerBuilder {
             boot_bind(pipeline.as_ref(), &format!("/{}/system/content", pid), hh).await?;
         }
 
-        // DOMAIN-LOCAL-FILES v1.2 — optional `local/files` handler. Maps
-        // host filesystem subtrees into the entity tree via the CONTENT
-        // v3.5 substrate. Root mappings are configured via
-        // `system/config/local/files/{name}` entities; the handler's
+        // EXTENSION-HOST-FILESYSTEM 0.4 — optional `host/filesystem` handler
+        // (it supersedes DOMAIN-LOCAL-FILES). Maps host filesystem subtrees
+        // into the entity tree via the CONTENT v3.5 substrate. Roots are
+        // configured via `system/config/host/filesystem/root/{root}`; the handler's
         // `load()` rebuilds in-memory state at startup. Reverse-write
         // (tree → filesystem) is wired by `start_engines` against the
         // peer's tree-change broadcast.
         #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
         let local_files_handler = {
-            // The watcher is LOCAL-FILES' own code: it flushes under
-            // LOCAL-FILES' grant (-C Am. 8 §14). ⛔ And a root that grant does
+            // The watcher is the bridge's own code: it flushes under the
+            // bridge's grant (-C Am. 8 §14). ⛔ And a root that grant does
             // not cover is not mounted (LF-2), judged by that same pipeline.
-            let own = own_grant_pipeline("local/files");
+            // Spelled as a literal: `every_hook_writes_under_its_handlers_grant.rs` reads it.
+            let own = own_grant_pipeline("host/filesystem");
             let h = Arc::new(
                 entity_local_files::LocalFilesHandler::new(
                     pid.clone(),
@@ -3441,8 +3442,8 @@ impl PeerBuilder {
                 &content_store,
                 &pipeline,
                 &pid,
-                "local-files",
-                "local/files",
+                "host-filesystem",
+                entity_local_files::HANDLER_PATTERN,
                 // The manifest names the handler's own operation set, never a
                 // second list of it (one value, every consumer).
                 entity_handler::Handler::operations(h.as_ref()),
@@ -3544,7 +3545,16 @@ impl PeerBuilder {
                 owner_identity.to_hex(),
                 entity_capability::owner_self_grant(&pid),
             )];
-            seed_entries.extend(self.seed_policy.iter().cloned());
+            // ⛔ **One entry per key, every supply's grants merged into it.** An entry is
+            // install-once (`write_seed_policy_entry` skips a bound path), so a key supplied twice
+            // (a policy file and a CLI flag, or the owner's own hash in a file) would keep its first
+            // entry and drop the rest with no error.
+            for (key, grants) in &self.seed_policy {
+                match seed_entries.iter_mut().find(|(k, _)| k == key) {
+                    Some((_, held)) => held.extend(grants.iter().cloned()),
+                    None => seed_entries.push((key.clone(), grants.clone())),
+                }
+            }
             for (key, grants) in &seed_entries {
                 write_seed_policy_entry(&content_store, &pipeline, &pid, key, grants).await?;
             }
@@ -5448,6 +5458,7 @@ mod tests {
                 execute_fn: None,
                 included: std::collections::HashMap::new(),
                 matching_grant: None,
+                passing_grants: Vec::new(),
                 capability_hash: None,
                 handler_grant_hash: None,
                 dispatching_grant: None,
@@ -7855,6 +7866,62 @@ mod tests {
         assert!(
             peer.shared().location_index.get(&default_path).is_none(),
             "an admin-only file must not seed a `default` fallback"
+        );
+    }
+
+    /// ⛔ A key supplied twice (a policy file and a CLI flag) is ONE entry holding both supplies'
+    /// grants. An entry is install-once, so before the merge the second supply was dropped with no
+    /// error: `entity peer start --seed-policy` naming a peer also given `--host-process-grant`
+    /// kept the file's grant and lost the flag's.
+    #[tokio::test]
+    async fn a_key_supplied_twice_is_one_entry_holding_both_grants() {
+        use entity_capability::{IdScope, PathScope};
+        let key = entity_hash::Hash::compute("system/peer", b"twice").to_hex();
+        let grant = |handler: &str| GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec![handler.to_string()]),
+            resources: PathScope::new(vec!["*".to_string()]),
+            operations: IdScope::new(vec!["get".to_string()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let peer = PeerBuilder::new()
+            .keypair(test_keypair())
+            .with_seed_policy(vec![(key.clone(), vec![grant("system/tree")])])
+            .with_seed_policy(vec![(key.clone(), vec![grant("host/process")])])
+            .build()
+            .unwrap();
+        let pid = peer.shared().keypair.peer_id().to_string();
+        let h = peer
+            .shared()
+            .location_index
+            .get(&format!("/{pid}/system/capability/policy/{key}"))
+            .expect("the entry is materialized");
+        let entity = peer.shared().content_store.load(&h).await.unwrap().unwrap();
+        let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).unwrap();
+        let grants: Vec<Vec<String>> = val
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("grants"))
+            .map(|(_, v)| v.as_array().unwrap().clone())
+            .expect("grants")
+            .iter()
+            .map(|g| {
+                entity_capability::decode_grant_entry(g)
+                    .unwrap()
+                    .handlers
+                    .include
+            })
+            .collect();
+        assert_eq!(
+            grants,
+            vec![
+                vec!["system/tree".to_string()],
+                vec!["host/process".to_string()]
+            ],
+            "both supplies' grants, in supply order"
         );
     }
 

@@ -119,7 +119,11 @@ async fn run(s: &Served, seed: u8, program: &str, args: &[&str]) -> (u32, Option
         &s.pid,
         "run",
         &params,
-        None,
+        // Am. 5 16.2: `run` names the namespace with its slash.
+        Some(&entity_core::capability::ResourceTarget {
+            targets: vec![format!("/{}/host/process/", s.pid)],
+            exclude: vec![],
+        }),
         None,
         None,
         entity_core::hash::default_hash_format(),
@@ -190,7 +194,7 @@ async fn a_peer_granted_a_program_runs_it_and_nothing_else_does() {
         (record.state.as_str(), record.exit_code),
         ("exited", Some(0))
     );
-    assert_eq!(record.owner, granted, "§5.1: the owner is the author");
+    assert_eq!(record.author, granted, "16.3: the request's author");
 
     let (status, code, _) = run(&s, 0x51, "/bin/sh", &["-c", "echo no"]).await;
     assert_eq!(

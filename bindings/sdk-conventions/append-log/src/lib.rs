@@ -10,11 +10,10 @@
 //! what the head says. [`bind`] writes one [`Flush`] through the peer's store in the rules' order —
 //! the page, then the head naming it, then the pages dropped below the new `oldest`.
 //!
-//! **An empty log** (interim, `docs/SPEC-AMBIGUITIES.md`): the draft's head requires `current`, the
-//! highest page written, and a page requires one item, so a log with no page has no true `current`. Its
-//! head is not bound until a page is; an empty log that ends binds `current: 0, oldest: 1` — the held
-//! range `oldest..=current` is empty, so a reader fetches nothing and never reads a missing page 0 as
-//! lost.
+//! **A log has a head from the moment it opens** (Am. 1 rule 10): [`Log::open`] is the first thing an
+//! instance binds, `current: 0, oldest: 1`. The held range `oldest..=current` is then empty, so a reader
+//! handed the path finds a head, fetches nothing, and never reads a missing page 0 as lost. Binding page
+//! 0 sets `oldest` to 0; a log that ends with no page ends with the same two values.
 
 use std::collections::VecDeque;
 
@@ -138,9 +137,19 @@ impl Log {
         self.end.is_some()
     }
 
-    /// Whether any page has been bound — before one is, no head is bound either.
+    /// Whether any page has been bound.
     pub fn has_page(&self) -> bool {
         self.next > 0
+    }
+
+    /// Open the log (Am. 1 rule 10): the head, bound before anything else and before the instance
+    /// hands a reader the path — `current: 0, oldest: 1`, `open`, its cut and retain.
+    pub fn open(&self, now_ms: u64) -> Flush {
+        Flush {
+            page: None,
+            head: self.head(now_ms),
+            dropped: Vec::new(),
+        }
     }
 
     /// Append `item`. Returns the pages the push closed, each with the head that follows it: a page
@@ -192,6 +201,13 @@ impl Log {
         }
     }
 
+    /// ⭐ **Close the page being filled now, before its deadline** (Am. 2 §10.1: rule 4's limits are upper
+    /// bounds, and a writer MAY close a page sooner — when its source has gone quiet). `None` when
+    /// nothing is being filled.
+    pub fn close_now(&mut self, now_ms: u64) -> Option<Flush> {
+        (!self.filling.is_empty()).then(|| self.close(now_ms))
+    }
+
     /// End the log (rule 6): the page being filled is closed, then one head write says `ended`, names
     /// the last page, and carries the instance's `end` record. Nothing is taken afterwards.
     pub fn end(&mut self, end: Value, now_ms: u64) -> Result<Vec<Flush>, Ended> {
@@ -232,8 +248,7 @@ impl Log {
         })
     }
 
-    /// The head as of now (§2). Before the first page there is none to bind; see the module note for
-    /// an empty log that ends.
+    /// The head as of now (§2). Before the first page, `current: 0, oldest: 1` (rule 10).
     pub fn head(&self, now_ms: u64) -> Value {
         let (current, oldest) = if self.next == 0 {
             (0, 1)

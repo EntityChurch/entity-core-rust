@@ -89,6 +89,14 @@ container, against a fresh `CARGO_TARGET_DIR` — rather than asserting the crat
   `Compiling` line as the tell — it is the in-tree twin of the charter's *"check the build line or
   you have mutated a binary nobody re-made."*
 
+## ⛔ A backgrounded gate's exit code is its WRAPPER's, so read the gate's own line (2026-12-13)
+
+`(make test && make lint && …) >> log; echo "GATE EXIT $?" >> log` exits **0 whatever the gate did**, because the
+last command is the `echo`. On 2026-12-13 the task notice said exit 0, a grep for `FAILED` found nothing (a clippy
+error prints `error:`), and `0bfd5c60` was pushed with `make lint` red. Fixed forward in the next commit. **The wrapper
+must exit with the gate's code:** `( … ) >> log 2>&1; rc=$?; echo "GATE EXIT $rc" >> log; exit $rc`. **Before
+pushing, read the `GATE EXIT` line itself**, never the notice and never a grep for one failure word.
+
 ## SDK `'static` futures
 
 - **SDK '`static` futures:** any `pub async fn(&self, ...)` on borrowed accessors
@@ -429,7 +437,7 @@ and every `builder = builder.x(..)` temporary, its own slot in the poll frame: *
 
 **Fix shape:** `connection.rs::in_own_frame` builds a large future in a frame of its own and keeps only the box; the
 handler context is built in an immediately-called closure. **Measure, don't guess:** run the overflowing binary under
-host `gdb` and rank frames by `sp` delta (`~/.cache/scratch/k86/frames.py` was the script: walk `newest_frame().older()`
+host `gdb` and rank frames by `sp` delta (`~/.cache/scratch/entity-core-rust-k86/frames.py` was the script: walk `newest_frame().older()`
 reading `sp`). Named locals were all small; the cost is anonymous temporaries.
 
 **Enforcement:** `make test` now runs `make test-stack` after the release suite:
@@ -458,10 +466,10 @@ red: a scratch worktree, copy the lock, `cargo update --offline -p <crate> --pre
 
 - ⛔ **The Agent tool's `isolation: "worktree"` cuts from the DEFAULT branch (`origin/HEAD` → `master`), not `dev`.** On
   2026-12-09 five agents started on `master` (the 0.11.0 release era, 70 commits behind). Create the worktrees yourself
-  (`git worktree add -b <branch> ~/.cache/scratch/<run>/wt-<name> <dev sha>`), have each brief state the path and the
+  (`git worktree add -b <branch> ~/.cache/scratch/entity-core-rust-<run>/wt-<name> <dev sha>`), have each brief state the path and the
   expected `git log -1`, and tell agents to work only there.
 - ⭐ **A warm target per worktree costs five seconds:** `~` is btrfs, so `cp -a --reflink=always target
-  ~/.cache/scratch/<run>/target-<name>` shares every block until written. Native builds embed the worktree path, so
+  ~/.cache/scratch/entity-core-rust-<run>/target-<name>` shares every block until written. Native builds embed the worktree path, so
   workspace crates rebuild once and third-party deps do not. Each agent's first `entity` build took ~35 s, against 25–53
   minutes cold the round before. Never share one target dir between worktrees (the entry above).
 - Name `scripts/mutate.sh` in the brief (`TESTING-AND-EVIDENCE.md`).
@@ -522,8 +530,8 @@ revert `133ae713` → reapply `9036ea41`, 25 minutes, 12-09). The design has two
 
 | lane | writes |
 |---|---|
-| `core/*`, `extensions/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{shell,shell-port,godot,ffi}` | **core-rust** |
-| `bindings/sdk-conventions/*` except `port`; `bindings/wasm-worker-*` | **browser-rust** |
+| `core/*`, `extensions/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{godot,ffi}` | **core-rust** |
+| `bindings/sdk-conventions/*` except `port`; `bindings/wasm-worker-*`; `bindings/{shell,shell-port}` (the operator, 2026-12-14, browser-rust `-14-c` CR-14c-1) | **browser-rust** |
 | **seams:** `bindings/sdk` (`entity_sdk`), `bindings/sdk-conventions/port` | **the seat that has CLAIMED it** |
 
 - **Outside your lane, send a patch; the owner lands it.** One exception: a **mechanical call-site follow-on of your own
@@ -556,6 +564,15 @@ A `-p entity-sdk` run does not.
 
 **Do.** Run `cargo test -p entity-sdk --features identity`, and read the pass count against the rows you expect.
 **Enforcement:** `make test` covers it; this is about ad-hoc runs only.
+
+## ⚠ `make test` stops at the first failing test BINARY, so one red hides the rest (2026-12-13)
+
+`cargo test` without `--no-fail-fast` stops after the first test binary that fails. A change that trips a
+source-scanning gate in `entity-handler` therefore never reaches `entity-peer`'s gates in that run: the host/filesystem
+move needed **two** gate runs (~40 min each) to find two pinned lists, one behind the other. **After any red in
+`make test`, run the workspace once with `cargo test --release --no-fail-fast`** in the toolchain container (the same
+`podman run` `make -n test` prints, with that command), fix everything it lists, and only then re-run the gate. It is
+the same time as one gate run and finds every red at once.
 
 ## The one host-native lane: `make test-workload-podman-native` (2026-12-13, G10)
 

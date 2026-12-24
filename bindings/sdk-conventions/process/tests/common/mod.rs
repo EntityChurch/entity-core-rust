@@ -213,7 +213,12 @@ impl Server {
         format!("/{}/host/process", self.pid)
     }
 
-    /// `/{peer}/host/process/*`: a literal grant over every process.
+    /// `/{peer}/host/process/`: the resource `run` and `spawn` name (Am. 5 16.2).
+    pub fn start(&self) -> String {
+        format!("{}/", self.ns())
+    }
+
+    /// `/{peer}/host/process/*`: a grant over every process.
     pub fn mine(&self) -> String {
         format!("{}/*", self.ns())
     }
@@ -269,6 +274,76 @@ impl Server {
         ] {
             included.insert(e.content_hash, e);
         }
+        self.send(client, &cap, &included, operation, resource, params)
+            .await
+    }
+
+    /// As [`Self::call`], under a CHAIN: a root this server signs and records holding `root_grants`,
+    /// and beneath it a leaf the client delegates to itself holding `leaf_grants`, presented as the
+    /// leaf. What a holder can manufacture from what it was given (G-13f-1).
+    pub async fn call_delegated(
+        &self,
+        client: &Client,
+        root_grants: Vec<GrantEntry>,
+        leaf_grants: Vec<GrantEntry>,
+        operation: &str,
+        resource: Option<&str>,
+        params: &Entity,
+    ) -> Reply {
+        let server_identity = self.kp.peer_entity().unwrap();
+        let client_identity = client.kp.peer_entity().unwrap();
+        let parent = root(
+            server_identity.content_hash,
+            client_identity.content_hash,
+            root_grants,
+        );
+        let shared = self.ctx.peer().shared();
+        entity_handler::record_issuance_async(
+            &self.pid,
+            &parent,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .unwrap();
+        let parent_token = CapabilityToken::from_entity(&parent).unwrap();
+        let leaf = CapabilityToken {
+            minted_under: None,
+            grants: leaf_grants,
+            granter: Granter::Single(client_identity.content_hash),
+            grantee: client_identity.content_hash,
+            parent: Some(parent.content_hash),
+            created_at: parent_token.created_at + 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: Some(entity_capability::Nonce::fresh()),
+        }
+        .to_entity()
+        .unwrap();
+        let mut included = client.link.auth_included.clone();
+        for e in [
+            sign(&self.kp, &parent.content_hash),
+            sign(&client.kp, &leaf.content_hash),
+            parent,
+            server_identity,
+            client_identity,
+        ] {
+            included.insert(e.content_hash, e);
+        }
+        self.send(client, &leaf, &included, operation, resource, params)
+            .await
+    }
+
+    async fn send(
+        &self,
+        client: &Client,
+        cap: &Entity,
+        included: &HashMap<Hash, Entity>,
+        operation: &str,
+        resource: Option<&str>,
+        params: &Entity,
+    ) -> Reply {
         let rid = format!("r{}", self.seq.fetch_add(1, Ordering::SeqCst));
         let target = resource.map(|r| entity_capability::ResourceTarget {
             targets: vec![r.to_string()],
@@ -276,8 +351,8 @@ impl Server {
         });
         let envelope = remote::build_authenticated_execute(
             &client.kp,
-            &cap,
-            &included,
+            cap,
+            included,
             &HashMap::new(),
             &rid,
             &self.ns(),

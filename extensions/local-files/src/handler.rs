@@ -20,7 +20,25 @@ use crate::own_state::OwnState;
 use crate::types::RootConfigData;
 
 pub use crate::types::HANDLER_PATTERN;
-pub(crate) const CONFIG_PATH_PREFIX: &str = "system/config/local/files/";
+/// §2.5: a root's configuration, written by whoever administers the peer, at `{ROOT_CONFIG_PREFIX}{root}`.
+pub(crate) const ROOT_CONFIG_PREFIX: &str = "system/config/host/filesystem/root/";
+/// §2.6: a root's watcher state, written by this handler, at `{WATCH_PREFIX}{root}`. ⛔ A subtree apart
+/// from [`ROOT_CONFIG_PREFIX`], so this handler's grant to write one never writes the other.
+pub(crate) const WATCH_PREFIX: &str = "system/config/host/filesystem/watch/";
+
+/// Every operation this extension serves, each judged by §7.1 before it runs.
+const OPERATIONS: &[&str] = &["read", "write", "list", "delete", "watch", "get-request"];
+
+/// §2.6: a root's watcher configuration, at `system/config/host/filesystem/watch/{root}`. The one
+/// place the path is spelled.
+pub(crate) fn watcher_config_path(peer_id: &str, root: &str) -> String {
+    format!("/{peer_id}/{WATCH_PREFIX}{root}")
+}
+
+/// §2.5: where a root's configuration is bound. The one place the path is spelled.
+pub(crate) fn root_config_path(peer_id: &str, root: &str) -> String {
+    format!("/{peer_id}/{ROOT_CONFIG_PREFIX}{root}")
+}
 
 /// `local/files` handler. Owns the in-memory `RootMapping` map and a
 /// reference to the watcher registry. The handler is constructed once
@@ -61,6 +79,10 @@ pub struct LocalFilesHandler {
     /// ⛔ **L-10** (DOMAIN-LOCAL-FILES §11c): where this peer's own state lives,
     /// outside every root. [`OwnState::Undetermined`]: no root is configured.
     pub(crate) own_state: OwnState,
+    /// §5.6's record and §6.4's evidence, one per root name, for this handler's life.
+    pub(crate) disks: Arc<crate::diskstate::DiskStates>,
+    /// §5.4: how long a file a deletion moved to a root's trash is kept.
+    pub(crate) trash_retention: std::time::Duration,
 }
 
 /// ⛔ **What this handler's grant MUST cover for a root at `prefix` to be
@@ -119,7 +141,15 @@ impl LocalFilesHandler {
             modes: Arc::new(crate::modes::ModeProbe::new()),
             root_cover: None,
             own_state,
+            disks: Default::default(),
+            trash_retention: crate::reverse::DEFAULT_TRASH_RETENTION,
         }
+    }
+
+    /// §5.4: how long a root's trash keeps a file a deletion moved there (default 30 days).
+    pub fn with_trash_retention(mut self, retention: std::time::Duration) -> Self {
+        self.trash_retention = retention;
+        self
     }
 
     /// ⛔ **A root this handler's grant does not cover is not mounted** (LF-2):
@@ -138,11 +168,11 @@ impl LocalFilesHandler {
         match cover.covers(root_cover_entries(prefix)).await {
             Ok(true) => None,
             Ok(false) => Some(format!(
-                "not mounted: the local/files handler's grant does not cover the prefix {prefix:?} \
+                "not mounted: the host/filesystem handler's grant does not cover the prefix {prefix:?} \
                  (system/tree get and put, system/subscription subscribe and unsubscribe on {prefix}*)"
             )),
             Err(e) => Some(format!(
-                "not mounted: the local/files handler's grant could not be read to judge the prefix \
+                "not mounted: the host/filesystem handler's grant could not be read to judge the prefix \
                  {prefix:?}: {e}"
             )),
         }
@@ -150,35 +180,44 @@ impl LocalFilesHandler {
 
     /// LF-2: a root not mounted says so where its watcher configuration is,
     /// `status: "error"` naming the prefix, under this handler's own grant
-    /// (LF-3's `put` on `system/config/local/files/watch/*`). Best effort: the
+    /// (§2.6, at [`watcher_config_path`]). Best effort: the
     /// refusal is the answer either way, and a status write refused is logged.
     async fn report_not_mounted(&self, name: &str, why: &str) {
-        tracing::warn!(root = name, reason = why, "local-files: root not mounted");
-        let wc = crate::types::WatcherConfigData {
-            root_name: name.to_string(),
-            status: "error".into(),
-            debounce_ms: None,
-            error_message: Some(why.to_string()),
-        };
-        let path = format!(
-            "/{}/{}watch/{}",
-            self.local_peer_id, CONFIG_PATH_PREFIX, name
+        tracing::warn!(
+            root = name,
+            reason = why,
+            "host-filesystem: root not mounted"
         );
-        let written = async {
-            let entity = wc.to_entity()?;
-            let hash = self
-                .content_store
-                .put(entity)
-                .map_err(|e| format!("store watcher config: {e}"))?;
-            self.watcher_writes()
-                .bind(&path, hash)
-                .await
-                .map_err(|cascade| refusal_of(&cascade))
-        }
-        .await;
+        let written = self
+            .update_watcher_state(name, |c| {
+                c.status = "error".into();
+                c.error_message = Some(why.to_string());
+            })
+            .await;
         if let Err(e) = written {
-            tracing::warn!(root = name, error = %e, "local-files: the not-mounted status was not written");
+            tracing::warn!(root = name, error = %e, "host-filesystem: the not-mounted status was not written");
         }
+    }
+
+    /// ⛔ **§2.6: rewrite `root`'s watcher configuration through `f`, keeping every field `f`
+    /// leaves** — the owner's `confirm_hold`, `max_unbind_fraction` and `debounce_ms` above all,
+    /// which a status write must never drop. On the watcher's road: §9 makes every watcher-state
+    /// write this handler's own. A binding that does not decode starts from nothing; one that
+    /// cannot be read is `Err`, and nothing is written over it.
+    pub(crate) async fn update_watcher_state(
+        &self,
+        root: &str,
+        f: impl FnOnce(&mut crate::types::WatcherConfigData),
+    ) -> Result<entity_entity::Entity, String> {
+        crate::watcher::update_watcher_state(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.watcher_writes(),
+            &self.local_peer_id,
+            root,
+            f,
+        )
+        .await
     }
 
     /// Which file systems keep modes: probed per file system by default
@@ -257,6 +296,15 @@ impl LocalFilesHandler {
         }
         let previous = self.insert_root(name, &cfg)?;
         let persisted = self.persist_root_config(name, &cfg).await;
+        if persisted.is_ok() {
+            // ⛔ §2.5: writing a root's configuration records the root's identity — anew, which
+            // is also what ends a halt for a changed one (§6.4).
+            let disk = self.disk_of(name);
+            disk.record_identity(
+                &RootMapping::from_config(name.into(), &cfg, &self.own_state)?.fs_root,
+            )
+            .await;
+        }
         if persisted.is_err() {
             // The tree does not hold this config: the roots go back to what
             // they were, so a restart and this session agree.
@@ -269,14 +317,14 @@ impl LocalFilesHandler {
         persisted
     }
 
-    /// Store `cfg` and bind it at `system/config/local/files/{name}`.
+    /// Store `cfg` and bind it at `system/config/host/filesystem/root/{name}` (§2.5).
     async fn persist_root_config(&self, name: &str, cfg: &RootConfigData) -> Result<(), String> {
         let entity = cfg.to_entity()?;
         let hash = self
             .content_store
             .put(entity)
             .map_err(|e| format!("store config entity: {e}"))?;
-        let path = format!("/{}/{}{}", self.local_peer_id, CONFIG_PATH_PREFIX, name);
+        let path = root_config_path(&self.local_peer_id, name);
         self.writes()
             .bind(&path, hash)
             .await
@@ -292,36 +340,33 @@ impl LocalFilesHandler {
         }
     }
 
-    /// Insert the mapping `cfg` describes, refused when its prefix overlaps
-    /// another root's; the mapping it replaced, if any.
+    /// Insert the mapping `cfg` describes; the mapping it replaced, if any. Two roots cannot
+    /// overlap: each is `host/filesystem/{name}/` (§8.1), so one name replaces itself.
     fn insert_root(&self, name: &str, cfg: &RootConfigData) -> Result<Option<RootMapping>, String> {
-        self.insert_mapping(
-            name,
-            RootMapping::from_config(name.to_string(), cfg, &self.own_state)?,
-        )
+        let mapping = RootMapping::from_config(name.to_string(), cfg, &self.own_state)?;
+        Ok(self.insert_mapping(name, mapping))
     }
 
-    /// [`Self::insert_root`] for a mapping already built (the reload).
-    fn insert_mapping(
-        &self,
-        name: &str,
-        mapping: RootMapping,
-    ) -> Result<Option<RootMapping>, String> {
-        let mut roots = self.roots.write().unwrap();
-        for (_, existing) in roots.iter() {
-            if existing.name == name {
-                continue;
-            }
-            if mapping.prefix.starts_with(&existing.prefix)
-                || existing.prefix.starts_with(&mapping.prefix)
-            {
-                return Err(format!(
-                    "prefix {:?} overlaps with existing root {:?} ({:?})",
-                    mapping.prefix, existing.name, existing.prefix
-                ));
-            }
-        }
-        Ok(roots.insert(name.to_string(), mapping))
+    /// [`Self::insert_root`] for a mapping already built (the reload). The mapping takes the
+    /// root's disk state, which outlives any one mapping of it.
+    fn insert_mapping(&self, name: &str, mut mapping: RootMapping) -> Option<RootMapping> {
+        mapping.disk = self.disk_of(name);
+        self.roots
+            .write()
+            .unwrap()
+            .insert(name.to_string(), mapping)
+    }
+
+    /// `root`'s disk state, read and written on this handler's own road (§9).
+    pub(crate) fn disk_of(&self, root: &str) -> Arc<crate::diskstate::RootDisk> {
+        let disk = self.disks.of(root);
+        disk.attach(crate::diskstate::Persist {
+            content_store: self.content_store.clone(),
+            index: self.location_index.clone(),
+            writes: self.watcher_writes(),
+            path: crate::diskstate::disk_state_path(&self.local_peer_id, root),
+        });
+        disk
     }
 
     /// Start the filesystem watcher for `root_name`. Idempotent — replaces
@@ -341,19 +386,60 @@ impl LocalFilesHandler {
             .cloned()
             .ok_or_else(|| format!("root {root_name:?} not registered"))?;
         let watcher =
-            crate::watcher::Watcher::start_writes(root, debounce_ms, self.watcher_bridge())
+            match crate::watcher::Watcher::start_writes(root, debounce_ms, self.watcher_bridge())
                 .await
-                .map_err(|e| format!("start watcher: {e}"))?;
-        let mut ws = self.watchers.write().unwrap();
-        if let Some(old) = ws.remove(root_name) {
-            old.stop();
+            {
+                Ok(w) => w,
+                // ⛔ §4.5: what it observed, never a running empty folder.
+                Err(e) => {
+                    let why = e.to_string();
+                    let _ = self
+                        .update_watcher_state(root_name, |c| {
+                            c.status = "error".into();
+                            c.error_message = Some(why.clone());
+                        })
+                        .await;
+                    return Err(format!("start watcher: {why}"));
+                }
+            };
+        {
+            let mut ws = self.watchers.write().unwrap();
+            if let Some(old) = ws.remove(root_name) {
+                old.stop();
+            }
+            ws.insert(root_name.to_string(), watcher);
         }
-        ws.insert(root_name.to_string(), watcher);
+        let _ = self
+            .update_watcher_state(root_name, |c| {
+                if c.status != "held" {
+                    c.status = "active".into();
+                    c.error_message = None;
+                }
+                c.debounce_ms = Some(debounce_ms);
+            })
+            .await;
+        crate::reverse::retry_pending(self, root_name).await;
         Ok(())
     }
 
+    /// ⛔ **Rescan `root_name` now** (§6.4, §10.2): its identity read again, the whole root walked,
+    /// what the walk found flushed, and — only when the walk completed on a root of the recorded
+    /// identity — every file bound under the root and positively gone unbound, under §6.4's hold.
+    /// Whoever runs the peer may ask for it; the watcher runs one itself after an overflow. A
+    /// running watcher is not needed.
+    pub async fn rescan_root(&self, root_name: &str) -> Result<(), String> {
+        let root = self
+            .roots
+            .read()
+            .unwrap()
+            .get(root_name)
+            .cloned()
+            .ok_or_else(|| format!("root {root_name:?} not registered"))?;
+        crate::watcher::rescan_now(&root, &self.watcher_bridge()).await
+    }
+
     /// Rebuild root-mapping in-memory state from tree configs at
-    /// `system/config/local/files/*`. Idempotent. Called once at peer
+    /// `system/config/host/filesystem/root/*`. Idempotent. Called once at peer
     /// startup after the content store and location index are populated
     /// (`GUIDE-RESTART-AND-PERSISTENCE.md` §3 RE-1).
     ///
@@ -372,7 +458,7 @@ impl LocalFilesHandler {
     /// read before the failure stay loaded; the caller refuses the startup or
     /// retries.
     pub async fn load_async(&self) -> Result<usize, StoreError> {
-        let prefix = format!("/{}/{}", self.local_peer_id, CONFIG_PATH_PREFIX);
+        let prefix = format!("/{}/{}", self.local_peer_id, ROOT_CONFIG_PREFIX);
         let mut loaded = 0;
         for entry in entity_store::scan_all(self.location_index.as_ref(), &prefix).await? {
             if config_name(&prefix, &entry.path).is_none() {
@@ -389,15 +475,7 @@ impl LocalFilesHandler {
                 self.report_not_mounted(&name, &why).await;
                 continue;
             }
-            // ⛔ And not over another root: a config refused for its cover
-            // is stored without `add_root_async`'s overlap check, so a reload
-            // under a widened grant must ask it (first by name wins).
-            if let Err(why) = self.insert_mapping(&name, mapping) {
-                self.unmount(&name);
-                self.report_not_mounted(&name, &format!("not mounted: {why}"))
-                    .await;
-                continue;
-            }
+            self.insert_mapping(&name, mapping);
             loaded += 1;
         }
         self.after_load(loaded).await;
@@ -435,7 +513,7 @@ impl LocalFilesHandler {
 
     async fn after_load(&self, loaded: usize) {
         if loaded > 0 {
-            tracing::info!(loaded, "local-files: rehydrated roots from tree");
+            tracing::info!(loaded, "host-filesystem: rehydrated roots from tree");
             // v1.3 §10.2 auto-start SHOULD. Snapshot names then start
             // watchers — start_watcher takes its own lock.
             let names: Vec<String> = self.roots.read().unwrap().keys().cloned().collect();
@@ -448,19 +526,14 @@ impl LocalFilesHandler {
         }
     }
 
-    /// Look up the root mapping that owns `bare_tree_path` — longest-prefix
-    /// match across the configured roots.
+    /// §8.1 `find_root_mapping`: the root that owns `bare_tree_path` is the **first segment** under
+    /// `host/filesystem/`. One lookup, no prefix search: roots cannot overlap.
     pub(crate) fn find_root_mapping(&self, bare_tree_path: &str) -> Option<RootMapping> {
-        let roots = self.roots.read().unwrap();
-        let mut best: Option<&RootMapping> = None;
-        for (_, m) in roots.iter() {
-            if bare_tree_path.starts_with(&m.prefix)
-                && best.is_none_or(|b| m.prefix.len() > b.prefix.len())
-            {
-                best = Some(m);
-            }
-        }
-        best.cloned()
+        let rest = bare_tree_path
+            .strip_prefix(crate::types::HANDLER_PATTERN)?
+            .strip_prefix('/')?;
+        let name = rest.split('/').next().filter(|n| !n.is_empty())?;
+        self.roots.read().unwrap().get(name).cloned()
     }
 
     pub(crate) fn qualified(&self, bare_path: &str) -> String {
@@ -468,8 +541,6 @@ impl LocalFilesHandler {
     }
 }
 
-/// The root name a binding under the config prefix names, or `None` for the
-/// watcher-config subnamespace (`system/config/local/files/watch/*`).
 /// A refused binding's first halt or error, as `message (code)`.
 fn refusal_of(cascade: &entity_store::CascadeResult) -> String {
     cascade
@@ -480,6 +551,7 @@ fn refusal_of(cascade: &entity_store::CascadeResult) -> String {
         .unwrap_or_else(|| "refused".to_string())
 }
 
+/// The root name a binding under [`ROOT_CONFIG_PREFIX`] names, or `None` for anything deeper.
 fn config_name<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
     let rel = path.strip_prefix(prefix)?;
     (!rel.is_empty() && !rel.contains('/')).then_some(rel)
@@ -489,6 +561,9 @@ fn config_name<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl Handler for LocalFilesHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        // Admission is dispatch's (core §5.2): the first entry that covers the request applies, and
+        // nothing here re-judges the grant (HOST-FILESYSTEM 0.2 §7.1, withdrawing 0.1's every-link
+        // literal check).
         match ctx.operation.as_str() {
             "read" => Ok(handle_read(self, ctx).await),
             "write" => Ok(handle_write(self, ctx).await),
@@ -497,7 +572,7 @@ impl Handler for LocalFilesHandler {
             "watch" => Ok(handle_watch(self, ctx).await),
             "get-request" => Ok(crate::get_request::handle_get_request(self, ctx).await),
             other => Ok(unsupported_operation(&format!(
-                "local/files does not support {other}"
+                "host/filesystem does not support {other}"
             ))),
         }
     }
@@ -507,47 +582,46 @@ impl Handler for LocalFilesHandler {
     }
 
     fn name(&self) -> &str {
-        "local-files"
+        "host-filesystem"
     }
 
     fn operations(&self) -> &[&str] {
-        &["read", "write", "list", "delete", "watch", "get-request"]
+        OPERATIONS
+    }
+
+    /// §6.3's serve bound for §7.1's row-1 judgement: a ceiling naming this handler and its
+    /// operations, authorizing nothing by itself (`serve_bound_scope`). Without it the bound is this
+    /// handler's own grant, which names `system/tree`, and no caller's literal entry could pass.
+    fn max_scope(&self) -> Option<Vec<GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &[crate::types::HANDLER_PATTERN],
+            OPERATIONS,
+        ))
     }
 
     fn internal_scope(&self) -> Option<Vec<GrantEntry>> {
-        // §3.1: four grants — tree get/put on local/files/*, subscription
+        // §3.1: six grants — tree get/put on host/filesystem/*, subscription
         // subscribe/unsubscribe, content ingest/get, tree put on
-        // system/content/descriptor/* (gated per-root by publish_descriptors).
+        // system/content/descriptor/* (gated per-root by publish_descriptors),
+        // and the two configuration subtrees below.
         //
-        // ⛔ Plus tree get/put on `files/*`, FILES' person folders (Am. 14
-        // A14-7 mounts there; our `-10-s` R-10s-1, built ahead of the ruling).
-        // The watcher's flush and its declarations are this handler's own
-        // writes (core `-C` Am. 8 §14), so without it a root mounted at
-        // `files/{id}/` binds nothing. A fixed tree, not one entry per
-        // configured root: this grant is minted at start, so a root added
-        // while running would be refused until a restart; the bridge writes
-        // only under a configured root either way. Changing this scope
-        // re-mints the stored grant at the next start (§14.4).
+        // ⚠ No `files/*`: `local/files` had it for FILES Am. 14's person-folder
+        // mount (A14-7, our R-10s-1), a root whose prefix IS `files/{id}/`.
+        // 0.1 fixes every root at `host/filesystem/{root}/` (§2.5, §8.1), so
+        // that mount cannot be configured here and the grant would be
+        // authority with nothing to do. A folder is never a root (arch
+        // `-13-n`, HOST-FILESYSTEM proposal Am. 4 §15.1); how the two are
+        // linked is G-13q-1, undesigned.
         //
         // ⛔ LF-2: the grant MUST cover every root it serves —
-        // `root_cover_entries` — or the root is not mounted. So subscription
-        // names `files/*` as tree does. LF-3: reading the root configurations
-        // at start, and the watcher configuration `watch` and a not-mounted
-        // root's status write.
+        // `root_cover_entries` — or the root is not mounted. §3.1's last two:
+        // `get` on the root configurations, `get`/`put` on the watcher state —
+        // two subtrees, so this grant never writes a root's configuration.
         Some(vec![
             GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
-                resources: PathScope::new(vec!["local/files/*".into()]),
-                operations: IdScope::new(vec!["get".into(), "put".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            },
-            GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["system/tree".into()]),
-                resources: PathScope::new(vec!["files/*".into()]),
+                resources: PathScope::new(vec!["host/filesystem/*".into()]),
                 operations: IdScope::new(vec!["get".into(), "put".into()]),
                 peers: None,
                 constraints: None,
@@ -556,7 +630,7 @@ impl Handler for LocalFilesHandler {
             GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/subscription".into()]),
-                resources: PathScope::new(vec!["local/files/*".into(), "files/*".into()]),
+                resources: PathScope::new(vec!["host/filesystem/*".into()]),
                 operations: IdScope::new(vec!["subscribe".into(), "unsubscribe".into()]),
                 peers: None,
                 constraints: None,
@@ -583,7 +657,7 @@ impl Handler for LocalFilesHandler {
             GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
-                resources: PathScope::new(vec![format!("{CONFIG_PATH_PREFIX}*")]),
+                resources: PathScope::new(vec![format!("{ROOT_CONFIG_PREFIX}*")]),
                 operations: IdScope::new(vec!["get".into()]),
                 peers: None,
                 constraints: None,
@@ -592,8 +666,8 @@ impl Handler for LocalFilesHandler {
             GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
-                resources: PathScope::new(vec![format!("{CONFIG_PATH_PREFIX}watch/*")]),
-                operations: IdScope::new(vec!["put".into()]),
+                resources: PathScope::new(vec![format!("{WATCH_PREFIX}*")]),
+                operations: IdScope::new(vec!["get".into(), "put".into()]),
                 peers: None,
                 constraints: None,
                 allowances: None,
@@ -644,7 +718,7 @@ pub(crate) fn resource_bare_path(
     let target = entity_handler::require_single_resource_path(
         ctx.resource_target.as_ref(),
         local_peer_id,
-        "system/local-files (the file path)",
+        "system/host-filesystem (the file path)",
     )?;
     Ok(EntityUri::strip_peer_prefix(&target).to_string())
 }
@@ -660,7 +734,49 @@ pub(crate) fn resource_listing_path(
     let target = entity_handler::require_single_listing_path(
         ctx.resource_target.as_ref(),
         local_peer_id,
-        "system/local-files:list (the directory)",
+        "system/host-filesystem:list (the directory)",
     )?;
     Ok(EntityUri::strip_peer_prefix(&target).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⛔ §3.1 / §2.6: **this handler's grant reads a root's configuration and never writes it**;
+    /// it reads and writes the watcher state, a subtree apart. Judged with the core's matcher
+    /// over the declared `internal_scope`. Falsified: the `put` grant back on
+    /// `system/config/host/filesystem/*` (0.1's layout) → RED on the root-config arm.
+    #[test]
+    fn the_handler_grant_writes_watcher_state_and_never_a_root_configuration() {
+        let h = LocalFilesHandler::new(
+            "p",
+            Arc::new(entity_store::MemoryContentStore::new()),
+            Arc::new(entity_store::MemoryLocationIndex::new()),
+            OwnState::nothing_on_disk(),
+        );
+        let scope = h.internal_scope().unwrap();
+        let covers = |path: &str, op: &str| {
+            scope.iter().any(|e| {
+                e.handlers.include.iter().any(|x| x == "system/tree")
+                    && e.resources
+                        .include
+                        .iter()
+                        .any(|p| entity_capability::matches_pattern(path, p))
+                    && e.operations.include.iter().any(|o| o == op)
+            })
+        };
+        let root = format!("{ROOT_CONFIG_PREFIX}shared");
+        let watch = format!("{WATCH_PREFIX}shared");
+        assert!(covers(&root, "get"), "reads a root's configuration");
+        assert!(
+            !covers(&root, "put"),
+            "⛔ never writes one: exposing a root is the owner's act (§2.5)"
+        );
+        assert!(
+            covers(&watch, "get") && covers(&watch, "put"),
+            "the watcher state"
+        );
+        assert_eq!(scope.len(), 6, "§3.1's six grants");
+    }
 }

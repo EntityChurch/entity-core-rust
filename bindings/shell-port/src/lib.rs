@@ -154,10 +154,14 @@ fn body(entity_type: &str, params_text: Option<String>) -> Result<Entity, String
     Entity::new(entity_type, data).map_err(|e| format!("entity construction failed: {e}"))
 }
 
-/// The session half: the host's, forwarded.
-impl<S: PeerSession> PeerSession for ShellBinding<S> {
+/// The session half: the host's, forwarded — and the typed road to each peer, from its port.
+impl<S: PeerSession + HostPeers> PeerSession for ShellBinding<S> {
     fn peer_id(&self) -> &str {
         PeerSession::peer_id(&self.session)
+    }
+
+    fn dispatch_handle(&self, peer_id: &str) -> Result<DispatchHandle, String> {
+        self.handle(peer_id)
     }
 
     fn primary_peer_id(&self) -> String {
@@ -607,6 +611,7 @@ impl<S: PeerSession + HostPeers> PeerData for ShellBinding<S> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

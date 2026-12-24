@@ -8,8 +8,11 @@
 //! background; `apply` answers `202`.
 //!
 //! **Ruled** (WORKLOAD Am. 5 13.1–13.4, RUNNER Am. 9 20.1–20.4; first decided here, R-13a-1…6):
-//! - a grant names the payload kinds it admits in **`allowances.payload_kinds`** (13.1); `*` is
-//!   not a kind word and admits none (WL-1, WL-24). The peer's own act needs no grant entry;
+//! - a grant names the payload kinds it admits in **`allowances.payload_kinds`** of the entry that
+//!   authorized the request (13.1); `"*"` admits every kind (Am. 6 14.1, WL-24), and absent admits
+//!   none (WL-1). ⛔ **The authorizing entry is the first passing entry that names the kind asked**
+//!   (core `-P` DRAFT 4 §5.2, WORKLOAD Am. 7 §15): an earlier entry naming none does not hide it.
+//!   The peer's own act needs no grant entry;
 //! - the runner's `offered` entry is at `host/workload/offered/{kind}` (13.2);
 //! - a run's `runner.container` is the hash of a `host/workload/oci-image` entity `{oci}` (20.1);
 //! - a job is a **build step** only when `apply` names its request and source ([`BuildStep`],
@@ -26,7 +29,9 @@ use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ciborium::Value;
+use entity_capability::GrantEntry;
 use entity_entity::Entity;
+use entity_handler::{authorizing_entry, Authorizing, EntryJudgement};
 use entity_hash::Hash;
 use entity_local_files::BundleEntry;
 use entity_sdk::PeerContext;
@@ -78,8 +83,9 @@ pub enum Authority {
     Caller {
         peer_id: String,
         capability: Option<Hash>,
-        /// `allowances.payload_kinds` of the grant entry that authorized the request.
-        payload_kinds: Vec<String>,
+        /// Every grant entry dispatch passed, in order (core `-P` DRAFT 4 §5.2). The entry whose
+        /// `allowances.payload_kinds` apply is selected once the kind is known ([`Self::admits_kind`]).
+        passing: Vec<GrantEntry>,
         /// Per input bundle name: whether the caller may read its held prefix (§4.2, WL-7),
         /// decided by the handler at the call site (row 1).
         readable: BTreeMap<Hash, bool>,
@@ -90,8 +96,18 @@ impl Authority {
     fn admits_kind(&self, kind: &str) -> bool {
         match self {
             Authority::PeerOwnAct => true,
-            // A wildcard admits none (§4.2): only the literal kind word.
-            Authority::Caller { payload_kinds, .. } => payload_kinds.iter().any(|k| k == kind),
+            // Am. 7 §15: some passing entry names the kind word, or `"*"` for every kind (Am. 6
+            // 14.1); its terms apply whole. None does: the first entry's refusal, the same `403`.
+            Authority::Caller { passing, .. } => matches!(
+                authorizing_entry(passing, |e| {
+                    if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind) {
+                        EntryJudgement::AdmitsAsAsked
+                    } else {
+                        EntryJudgement::Refuses(())
+                    }
+                }),
+                Some(Authorizing::AsAsked(_))
+            ),
         }
     }
 
@@ -102,7 +118,7 @@ impl Authority {
         }
     }
 
-    fn owner(&self, local: &str) -> String {
+    fn author(&self, local: &str) -> String {
         match self {
             Authority::PeerOwnAct => local.to_string(),
             Authority::Caller { peer_id, .. } => peer_id.clone(),
@@ -115,6 +131,18 @@ impl Authority {
             Authority::Caller { capability, .. } => *capability,
         }
     }
+}
+
+/// 13.1's `allowances.payload_kinds` of one entry. Absent is the most restricted mode (core §3.6):
+/// no kind.
+fn payload_kinds(entry: &GrantEntry) -> Vec<&str> {
+    entry
+        .allowances
+        .as_ref()
+        .and_then(|a| a.get("payload_kinds"))
+        .and_then(|v| v.as_array())
+        .map(|ks| ks.iter().filter_map(|k| k.as_text()).collect())
+        .unwrap_or_default()
 }
 
 /// Which inputs a build step's request and source are (PACKAGE A3-3: the plan's to say).
@@ -398,13 +426,14 @@ impl Supervisor {
             })?;
         let description = Description::from_entity(&description_entity)
             .map_err(|e| refused(400, CODE_INVALID_PARAMS, e))?;
-        // WL-1: the authority names the kind, literally.
+        // WL-1, WL-24: the authorizing entry names the kind, or `"*"`.
         if !authority.admits_kind(&description.payload_kind) {
             return Err(refused(
                 403,
                 CODE_CAPABILITY_DENIED,
                 format!(
-                    "the grant does not name payload kind `{}` in allowances.payload_kinds",
+                    "no grant entry that authorized this apply names payload kind `{}` (or `*`) \
+                     in allowances.payload_kinds",
                     description.payload_kind
                 ),
             ));
@@ -648,7 +677,7 @@ impl Supervisor {
         let instance = Instance {
             description: request.description,
             lifecycle: request.lifecycle.clone(),
-            owner: authority.owner(&self.peer_id),
+            author: authority.author(&self.peer_id),
             capability: authority.capability(),
             status: "starting".into(),
             reason: None,

@@ -447,12 +447,15 @@ impl SubscriptionHandler {
                 .await;
         }
 
-        // Generate subscription ID
+        // Generate subscription ID. ⛔ Not the clock alone: on wasm32 it reads
+        // milliseconds, and a second subscribe in the same one bound the first's
+        // record path and replaced it as a renewal (browser-rust CR-13l-3, the
+        // serving half).
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let subscription_id = format!("sub-{}", now_ms);
+        let subscription_id = new_subscription_id(now_ms);
 
         // Build subscription data
         let sub_data = SubscriptionData {
@@ -1558,8 +1561,19 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
     }
 }
 
+/// The per-process half of a subscription id (`handle_subscribe`).
+static NEXT_SUBSCRIPTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A new subscription's id: the clock at `now_nanos`, and a counter so two subscribes on one
+/// clock reading never name one record.
+fn new_subscription_id(now_nanos: u64) -> String {
+    let n = NEXT_SUBSCRIPTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("sub-{now_nanos}-{n}")
+}
+
 // Declared here, not at the top: the `*_sites` scanners stop at a file's first
 // `#[cfg(test)]`, so a test module declared above production code blinds every gate to it.
+
 #[cfg(test)]
 #[path = "tests/reload.rs"]
 mod reload_tests;
@@ -1573,6 +1587,14 @@ mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them.
     #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    /// browser-rust CR-13l-3, the serving half: a wasm32 clock reads milliseconds, so two
+    /// subscribes in one millisecond read one clock value. They must still name two records.
+    #[test]
+    fn two_subscribes_on_one_clock_reading_name_two_records() {
+        let now = 1_765_000_000_000_000_000u64;
+        assert_ne!(new_subscription_id(now), new_subscription_id(now));
+    }
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
     /// ⚠ **MUST decode as a peer-id** — 0.8.2.29 / 0.8.3.20 canonicalize both
@@ -1795,6 +1817,7 @@ mod tests {
             execute_fn: None,
             included: std::collections::HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -1863,6 +1886,7 @@ mod tests {
             execute_fn: None,
             included: std::collections::HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -2335,6 +2359,7 @@ mod tests {
             execute_fn: None,
             included,
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -3090,6 +3115,7 @@ mod tests {
             execute_fn: None,
             included: std::collections::HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -3193,6 +3219,7 @@ mod tests {
             execute_fn: None,
             included: std::collections::HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,

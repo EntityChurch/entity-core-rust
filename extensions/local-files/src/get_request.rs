@@ -17,8 +17,6 @@
 //! §4.6's cut of a chunk from the disk: every index persists its chunks, so a
 //! chunk the store does not hold is `missing`.
 
-use std::io::ErrorKind;
-
 use entity_content::{blob_entity_chunk_hashes, blob_hash_of, content_response, create_blob};
 use entity_handler::response_budget::{included_entry_cost, plan, Placement};
 use entity_handler::{error_entity, HandlerContext, HandlerResult, DEFAULT_RESPONSE_FRAME_BUDGET};
@@ -27,6 +25,7 @@ use entity_types::TYPE_CONTENT_BLOB;
 
 use crate::config::resolve_fs_path;
 use crate::handler::{bad_request, resource_bare_path, LocalFilesHandler};
+use crate::operations::FsRefusal;
 use crate::types::GetRequestData;
 
 // ⚠ Every refusal here is spelled `refuse(_, error_entity(CODE, ..))` or
@@ -68,23 +67,15 @@ pub(crate) async fn handle_get_request(
     };
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
-        Err(e) => return refuse(403, error_entity("path_traversal_rejected", &e)),
+        Err(e) => return crate::operations::path_refused(&e),
     };
+    // §4.0, through the one statement of it (`FsRefusal`).
     let metadata = match std::fs::metadata(&fs_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return refuse(
-                404,
-                error_entity("file_not_found", &format!("file not found: {relative}")),
-            )
+        Err(e) => {
+            let r = FsRefusal::of(&e, "file_not_found", &format!("stat {relative}"));
+            return refuse(r.status, error_entity(r.code, &r.message));
         }
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            return refuse(
-                403,
-                error_entity("filesystem_refused", &format!("stat: {e}")),
-            )
-        }
-        Err(e) => return refuse(500, error_entity("io_error", &format!("stat: {e}"))),
     };
     if metadata.is_dir() {
         return bad_request(
@@ -113,13 +104,10 @@ pub(crate) async fn handle_get_request(
             // Another blob, or one this peer cannot chunk at (the chunk-size
             // proposal's C3: could-not-compute answers *differs*).
             Ok(Ok(_)) => return hash_mismatch("this path's content is not that blob"),
-            Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
-                return refuse(
-                    403,
-                    error_entity("filesystem_refused", &format!("read: {e}")),
-                )
+            Ok(Err(e)) => {
+                let r = FsRefusal::of(&e, "file_not_found", "read");
+                return refuse(r.status, error_entity(r.code, &r.message));
             }
-            Ok(Err(e)) => return refuse(500, error_entity("io_error", &format!("read: {e}"))),
             Err(e) => {
                 return refuse(
                     500,
@@ -144,7 +132,10 @@ pub(crate) async fn handle_get_request(
             )
         }
         Err(e) => {
-            return entity_handler::store_refusal_result(&e, "local/files get-request: the blob")
+            return entity_handler::store_refusal_result(
+                &e,
+                "host/filesystem get-request: the blob",
+            )
         }
         Ok(None) => {
             let cs = h.content_store.clone();
@@ -179,7 +170,7 @@ pub(crate) async fn handle_get_request(
                 Err(e) => {
                     return entity_handler::store_refusal_result(
                         &e,
-                        "local/files get-request: the blob",
+                        "host/filesystem get-request: the blob",
                     )
                 }
             }
@@ -231,7 +222,7 @@ pub(crate) async fn handle_get_request(
                 Err(e) => {
                     return entity_handler::store_refusal_result(
                         &e,
-                        "local/files get-request: a chunk",
+                        "host/filesystem get-request: a chunk",
                     )
                 }
             },

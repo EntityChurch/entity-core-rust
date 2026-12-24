@@ -314,9 +314,11 @@ impl ComputeEngine {
                 )
                 .await;
         }
-        // ⛔ -G Am. 1 G4: the entry whose constraints bound this evaluation's
-        // budget is the one dispatch matched at install, asked of
-        // `check_permission_with_grant`, never chosen by matching grant fields.
+        // ⛔ -G Am. 1 G4, as core `-P` DRAFT 4 §5.2 restates it: the entry
+        // whose terms bound this evaluation is install's authorizing entry,
+        // re-derived from install's recorded ask among the entries that pass
+        // install's check — never chosen by matching grant fields.
+        let ask = crate::EvaluationAsk::of_installation(installed.content_store_access);
         let granter = match grant_token.granter.as_single() {
             Some(h) => self.read_body(h).await?,
             None => None,
@@ -332,6 +334,7 @@ impl ComputeEngine {
                 &installed.root_path,
                 &self.local_peer_id,
                 &granter_peer_id,
+                &ask,
             )
         });
         // The audited expression, `root_expression` (equal to the binding).
@@ -358,7 +361,7 @@ impl ComputeEngine {
                         &expression,
                         &installed,
                         Some(&grant_token),
-                        budget_entry.as_ref(),
+                        (&ask, budget_entry.as_ref()),
                         (&bodies, &incomplete, &tree, &listing),
                     )
                 },
@@ -396,7 +399,10 @@ impl ComputeEngine {
         expression: &Entity,
         installed: &Installed,
         grant_token: Option<&entity_capability::CapabilityToken>,
-        budget_entry: Option<&entity_capability::GrantEntry>,
+        (ask, budget_entry): (
+            &crate::EvaluationAsk,
+            Option<&entity_capability::GrantEntry>,
+        ),
         read_ahead: (
             eval::BodyResolver<'_>,
             &dyn Fn() -> bool,
@@ -405,7 +411,7 @@ impl ComputeEngine {
         ),
     ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
-        let mut budget = reactive_budget(budget_entry);
+        let mut budget = ask.budget_under(budget_entry);
 
         // v3.7 D5: Load authorized data hashes from subgraph metadata
         let authorized_hashes = load_authorized_hashes(&installed.data);
@@ -418,9 +424,10 @@ impl ComputeEngine {
             &self.local_peer_id,
         )
         .with_capability(grant_token)
-        // §4.2 Tier 0 / §7.2: the allowance is read from install's
-        // authorizing entry, the one the budget is (C1: `true` only).
-        .with_content_store_access(budget_entry)
+        // §4.2 Tier 0 / §7.2: install asked for it (the record) and install's
+        // authorizing entry, the one the budget is, carries it (C1: `true`
+        // only; companion Amendment 1).
+        .with_content_store_access(ask.content_store_tier(budget_entry))
         .with_authorized_hashes(authorized_hashes)
         .with_subgraph_root(Some(installed.root_path.clone()))
         .with_bodies(Some(read_ahead.0))
@@ -596,6 +603,10 @@ struct Installed {
     root_expression: Option<Hash>,
     result_path: String,
     grant_hash: Option<Hash>,
+    /// What install asked of the content store (companion Amendment 1): the
+    /// ask every re-evaluation re-derives install's entry from. `true` only
+    /// for the value `true`; absent reads `false`.
+    content_store_access: bool,
 }
 
 impl Installed {
@@ -608,12 +619,14 @@ impl Installed {
         let root_expression = data_hash(&data, "root_expression");
         let result_path = data_str(&data, "result_path")?;
         let grant_hash = data_hash(&data, "installation_grant");
+        let content_store_access = crate::asks_content_store(Some(&data));
         Some(Self {
             data,
             root_path,
             root_expression,
             result_path,
             grant_hash,
+            content_store_access,
         })
     }
 
@@ -701,31 +714,36 @@ fn load_authorized_hashes(subgraph_data: &ciborium::Value) -> HashSet<Hash> {
     set
 }
 
-/// ⛔ **-G Am. 1 G4: the installation grant's entry that dispatch matched at
-/// install** — the first entry of `grants`, in order, that passes
-/// `check_permission_with_grant` for what the install request was: handler
-/// `system/compute`, operation `install`, this peer, the qualified root
-/// expression path as its resource, under this handler's own constraint
-/// declaration. `grants` is signed and every input is fixed by the subgraph,
-/// so it is the entry dispatch handed install as `matching_grant`.
+/// ⛔ **-G Am. 1 G4: install's authorizing entry, re-derived** (core `-P`
+/// DRAFT 4 §5.2; companion DRAFT 3 §2 and Amendment 1): among the entries of
+/// `grants` that pass `check_permission_passing` for what the install request
+/// was — handler `system/compute`, operation `install`, this peer, the
+/// qualified root expression path as its resource, under this handler's own
+/// constraint declaration — the first that admits `ask`, install's recorded
+/// ask, as [`crate::authorizing_compute_entry`] selects it at install.
+/// `grants` is signed and every input is fixed by the subgraph, so it is the
+/// entry install selected.
 ///
-/// A reactive re-evaluation has no dispatch of its own. Its budget is bound by
-/// the authority install recorded. This replaced a walk that took the FIRST
-/// entry carrying `system/compute` constraints, whatever its `handlers`,
-/// `operations`, `peers` or `resources`. With -G §1's split (an entry scoped
-/// to another peer first in `grants`, its budget looser), that walk applied
-/// the entry dispatch never matched: the escalation §7.4 names, *"honored on
-/// explicit eval but silently bypassed on reactive re-evaluation"*.
+/// A reactive re-evaluation has no dispatch of its own. Its terms are the
+/// authority install recorded. This replaced a walk that took the FIRST entry
+/// carrying `system/compute` constraints, whatever its `handlers`,
+/// `operations`, `peers` or `resources` (the escalation §7.4 names), and then
+/// dispatch's FIRST passing entry, which hid a later entry that admits the ask
+/// (`-P`).
 ///
 /// `None` when no entry passes, or the granter's frame does not resolve: the
 /// budget then falls back to the peer defaults, as `init_budget` does with no
-/// matching grant on the explicit road (§5.2, §9.3). That is never wider than
-/// what an explicit evaluation under this peer's defaults may spend.
+/// entry on the explicit road (§5.2, §9.3), and no Tier 0. That is never wider
+/// than what an explicit evaluation under this peer's defaults may spend.
+/// ⚠ A record asking a content-store tier no passing entry carries is not one
+/// install wrote (install refuses that ask): it is answered as the ask without
+/// the tier, so the tier stays shut.
 fn installation_entry(
     token: &entity_capability::CapabilityToken,
     root_path: &str,
     local_peer_id: &str,
     granter_peer_id: &str,
+    ask: &crate::EvaluationAsk,
 ) -> Option<entity_capability::GrantEntry> {
     let resource = entity_capability::ResourceTarget {
         targets: vec![qualify_path(root_path, local_peer_id)],
@@ -738,7 +756,7 @@ fn installation_entry(
     let understood = |key: &str, value: &ciborium::Value| -> bool {
         crate::compute_constraint_understood(key, value)
     };
-    entity_capability::check_permission_with_grant(
+    let passing = entity_capability::check_permission_passing(
         "install",
         &format!("/{local_peer_id}/system/compute"),
         local_peer_id,
@@ -747,16 +765,16 @@ fn installation_entry(
         local_peer_id,
         granter_peer_id,
         entity_capability::ConstraintDeclaration::new(&keys, &understood),
-    )
-}
-
-/// The reactive budget (§7.4): the constraints of the entry install matched
-/// ([`installation_entry`]), read by `init_budget`'s own reader, *"same rule as
-/// init_budget (§5.2)"*. §7.4's pseudocode takes no `min` with the peer
-/// default, and neither does this.
-fn reactive_budget(entry: Option<&entity_capability::GrantEntry>) -> Budget {
-    let (ops, depth) = crate::extract_compute_constraints(entry);
-    Budget::new(ops, depth)
+    );
+    let without_tier = crate::EvaluationAsk {
+        content_store: false,
+        ..*ask
+    };
+    crate::authorizing_compute_entry(&passing, ask)
+        .or_else(|()| crate::authorizing_compute_entry(&passing, &without_tier))
+        .ok()
+        .flatten()
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------

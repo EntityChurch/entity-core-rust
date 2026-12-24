@@ -35,9 +35,9 @@ claim*).
 requests now answer with a refusal where they were served. Three public structs gained a field
 (`ExecuteOptions`, `HandlerContext`, `entity_relay::ForwardCtx`), which breaks a caller that builds one
 with a struct literal and no `..Default::default()`. `PeerError` gained a variant (`RecvTimeout`), which breaks
-an exhaustive `match`. Two public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
-takes the handler's recorded expression hash, and `entity_handler::write_revocation_marker_async` no longer takes a
-revoker or an expiry. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
+an exhaustive `match`. Three public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
+takes the handler's recorded expression hash, `entity_handler::write_revocation_marker_async` no longer takes a
+revoker or an expiry, and `entity_revision::merge::store_conflict_async` takes the merge's order. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
 at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
@@ -46,7 +46,168 @@ request under the resumer's capability, so a resume its caller's capability does
 gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `entity_peer::remote::PendingEntry`
 (`audience`). `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
-so entities it called valid can now be invalid.
+so entities it called valid can now be invalid. `entity_sdk_process::authority::Authority` changed shape (`author`,
+an optional `capability`, `allowances`; `Admitting` is removed) and `authority()` no longer takes an operation or a
+path. `host/process`'s record and `host/workload`'s instance name their requester `author` where they named it
+`owner`, on the wire too (a record stored as `owner` still reads). `host/process` now refuses a `run` or `spawn` whose
+resource is not `host/process/` with `400 invalid_request`, where an absent resource was served.
+The host filesystem moved from `local/files` to `host/filesystem` (below), so its handler, its types, its
+configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed.
+
+**The host filesystem is `EXTENSION-HOST-FILESYSTEM` 0.4 at `host/filesystem`, which supersedes `local/files`.** Its
+handler, its types (`host/filesystem/file`, `…/directory`, `…/root-config` and the rest) and its paths move with it.
+**A root is a name:** its configuration is `system/config/host/filesystem/root/{root}`, its tree prefix is
+`host/filesystem/{root}/` by construction, and `RootConfigData` no longer has a `prefix` field (a stored one is
+ignored). A root's name is one lowercase path segment; any other name is not configured, and every operation under it
+is `404 root_mapping_not_found`. A root's watcher state is at `system/config/host/filesystem/watch/{root}`, a subtree
+apart, and the handler's own grant reads root configurations and writes only watcher state. **A grant reaches a root
+as it reaches any handler:** dispatch admits the request on the first entry that covers it, and the handler adds no
+check of its own. **`watch` names its root by its resource**, `host/filesystem/{root}`; `WatchRequestData` has no
+`root_name`, and any other target is `400 invalid_request`. A status write keeps the fields the owner wrote
+(`confirm_hold`, `max_unbind_fraction`, `debounce_ms`); `WatcherConfigData` gains `hold`, `held_unbinds`,
+`confirm_hold` and `max_unbind_fraction`. **`list` pages:** it takes an optional `host/filesystem/list-request`
+(`ListRequestData {cursor, limit}`, default 256, at most 1000, `0` is `400 invalid_params`), orders entries by the
+bytes of their names, and `DirectoryData` gains `total` and `cursor`. `DirectoryData::from_entity` returns every entry
+that decodes with a report of each that does not (`MalformedEntry`), where one bad entry failed the whole listing. **An operation the operating system refuses answers `403 filesystem_refused`** (§4.0), on `read`, `write`, `list`,
+`delete` and `get-request`, from the operation or from the path walk before it; `404` only where the OS said no such
+file or not a directory (a path through a file is `404 file_not_found`, where it was `403 path_traversal_rejected`);
+anything else `500 io_error`, where these were `400 io_error`. `resolve_fs_path` returns a `PathRefusal`
+(`Escape`, `Fs`, `NotNfc` or `Collision`) in place of a `String`.
+
+**The host filesystem keeps a record of its disk, and unbinds only on positive evidence** (HOST-FILESYSTEM 0.3–0.4
+§2.5, §5.3–§5.6, §6.4, §8.5a). Each root has a disk-state record at
+`system/config/host/filesystem/watch/{root}/disk-state`, written under the handler's own grant: the root's identity,
+pending reverse writes, the last refusal, name collisions, names that are not UTF-8, and conflicts. It is bounded and
+never evicts; a full record stops the root with `"error"`. **A watch starts only after the whole root was walked**:
+an absent or unreadable root, a walk that fails anywhere, or another directory at the root's path answers `watch`
+with `500 io_error`, `403 filesystem_refused` or `409 conflict` (`root_identity_changed`) and writes `"error"`, where
+it answered `400 watcher_error`. `WatcherError` gains `IdentityChanged`, `Unenumerable` and `Record`. **A completed
+rescan unbinds what is gone**, only a path whose entity this peer saw on its own disk and with no pending write the
+disk still matches; one that would unbind every file, or more than `max_unbind_fraction` (default 0.5) of them,
+holds instead (`"held"`, `held_unbinds`, `hold`) until the owner writes `confirm_hold` equal to `hold`. A rescan can
+be asked for with `LocalFilesHandler::rescan_root`. **A deletion that arrives from elsewhere never unlinks**: the file
+moves to the root's trash (`.host-filesystem-trash`, never served, listed or watched; `with_trash_retention`, default
+30 days) only when the disk holds what the tree deleted, and otherwise stays as a recorded conflict and is bound
+again. **A reverse write that cannot land is pending**: one waiting for its bytes runs when
+`LocalFilesHandler::bytes_held` is called for its path, at the root's next watcher start, or on the next change at the
+path; one the filesystem refused is recorded. **Names are bound NFC**: a disk name in another form is bound and served
+under its NFC form and a write reaches that file; a request naming a path that is not NFC is `400
+malformed_resource`; a name the disk cannot hold apart from another entry is `409 conflict`; two disk names with one
+NFC form bind the first by bytes order, the other kept and recorded; a name that is not UTF-8 is recorded and not
+bound or listed.
+A root can no longer be mounted at a person's folder (`files/{id}/`). The CLI's `--files` takes `name:/fs/path`, and
+`--host-filesystem-grant <PEER_ID>=<ROOT>[,<ROOT>…]` grants one peer every operation, `watch` included, over the named
+roots, in one entry.
+
+**A delegate can no longer be answered more than its holder by adding a constraint** (core `-P` DRAFT 4 §1a and the
+companion draft *every handler says what a request asks of a grant entry*, DRAFT 3). Core §5.6 lets a delegated entry
+add a `constraints` key its parent lacks, which is sound only if a key's presence never admits more. Three readings
+broke that, and each now answers differently for an existing grant:
+- `system/query` opens the content store only to an entry carrying **`allowances.content_store_types`**, an id-scope of
+  the types it may return without a path. An entry with `allowances.scope: "content_store"` and no
+  `content_store_types` is refused `403 content_store_requires_types`, whatever its `type_scope`. The code
+  `content_store_requires_type_scope` is no longer emitted. A pathless result is returned only for a type
+  `content_store_types` covers. The `system/query/allowances` type descriptor gains the member, and the open grant
+  `entity_capability::debug_open_grants` carries `content_store_types: {include: ["*"]}`.
+- `system/query`'s `constraints.max_results` above `MAX_QUERY_LIMIT` (10,000) reads as 10,000.
+- `system/compute`'s `max_compute_operations` and `max_compute_depth` above the peer's defaults (100,000 and 1,024) read
+  as the defaults, for an `eval` and for a reactive re-evaluation. A peer that wants larger evaluations raises its
+  default; no grant raises it.
+
+**A grant grants what each of its entries grants** (core `-P` DRAFT 4 §5.2 and the companion draft *every handler says
+what a request asks of a grant entry*, DRAFT 3 §1). A handler that reads an entry's `allowances` or `constraints` now
+applies the first entry that admits the request as asked, where it applied the first entry that passed dispatch, so an
+earlier entry that grants less no longer hides a later one that grants the access. `HandlerContext` gains
+`passing_grants` (every entry dispatch passed, in order, read through `HandlerContext::passing`), which breaks a caller
+that builds one with a struct literal; `entity_handler::authorizing_entry` states the selection and
+`entity_capability::check_permission_passing` returns the entries. For `system/query`:
+- **A query names its scope.** `system/query/expression` gains `scope`: `"tree"` (the default) or `"content_store"`;
+  anything else is refused `400 invalid_scope`. An entry's `allowances.scope` no longer makes a query a content-store
+  query, so **a query naming no `scope` is a tree query whatever the grant**, answered with tree-bound results only
+  (the open grant `debug_open_grants` included). A content-store query no passing entry opens is refused
+  `403 scope_not_authorized`, or `403 content_store_requires_types` when the first entry opens it without types.
+- A named glob `type_filter` that `type_scope` covers only in part, or for a content-store query that
+  `content_store_types` covers only in part, is refused `403 type_not_authorized`, where it was filtered.
+- **`host/process` and `host/workload` select the same way.** A start runs a program only if some passing entry names
+  it (or `"*"`) in `allowances.programs`, with `terminal` read from that same entry, and an `apply` is admitted only if
+  some passing entry names its payload kind (or `"*"`) in `allowances.payload_kinds`. An earlier entry with no
+  `allowances`, such as a broad connection grant, no longer hides one that names the program or the kind.
+  `entity_sdk_process::authority::Authority` replaces `allowances` with `passing`, and
+  `entity_sdk_workload::supervisor::Authority::Caller` replaces `payload_kinds` with `passing`.
+
+For `system/compute` (companion §2 and Amendment 1):
+- **An evaluation names the content store.** `eval` and `install` params gain `content_store_access` (`true` asks;
+  anything else asks nothing). An evaluation that does not name it has no content-store tier, whatever its entry
+  carries: a pathless `compute/lookup/hash` answers `not_found` at `eval`, and `install` refuses one with
+  `400 no_authorization_path`, **where both were served under an entry carrying `allowances.content_store_access`**.
+  One that names it and that no passing entry grants is refused `403 capability_denied`. The
+  `system/compute/install-request` descriptor gains the member.
+- **`eval` params gain `max_depth`**, the depth the evaluation asks for (absent: the peer's default). The budget is
+  bounded at the ask: `entity_compute::init_budget` now applies `params.max_depth`, so an evaluation that names a
+  smaller depth than its entry allows gets the smaller one.
+- An entry whose limits are below the ask no longer hides a later one that admits it. When no entry admits the ask,
+  the first passing entry's limits bound the evaluation below it.
+- **`install` records its ask.** `system/compute/subgraph` gains `content_store_access` (`true`, or absent; its
+  descriptor gains the member), and a re-evaluation re-derives install's entry from it, so the content-store tier a
+  re-evaluation runs with is the one install asked for.
+- Entity-native dispatch takes its compute limits from the passing entry that admits the request's bounds.
+
+For the substitute chain (SUBSTITUTE §8, companion §2a): the consult declares `source_peer_id` (a `system/hash`) and
+`substitute_types` (`[tstr]`) and applies them per source. **A consult entry carrying either key was refused before;
+it now admits the sources it names**, and a grant for two publishers is two entries. A source no passing entry admits
+is not consulted. Any other key, or either key in another shape, still makes the entry unreadable for the consult.
+`entity_storage_substitute_sources::CONSULT_CONSTRAINT_KEYS` names the keys.
+
+**An ask above the peer's default is read at the default when an entry is selected.** A `system/compute` `eval`
+whose `bounds.budget` or `max_depth` exceeds the peer's default, and a `system/query` `find` whose `limit` exceeds
+the maximum, were admitted by no grant entry, so the first passing entry, however narrow, answered:
+`[{eval, max_compute_operations: 10}, {eval}]` ran 10 steps, reversed 100,000. The ask is now capped at the default
+before selection, so the entry granting the default answers in either order. No budget or result limit changes under
+any one entry.
+
+**A tracked root leaves out the same bindings however it was built.** The root tracker skipped the published-root
+publisher's and history's writes by their handler tag, which a full build (at startup, or when a tracking config is
+written) cannot see. After a rebuild, history's heads and the published root sat in the trie at stale values, so a
+peer tracking `system/` or `/` could publish a root that did not match its tree. Both roads now leave out, by path in
+every namespace: `system/tree/root` and under, `system/history/` and under, `system/peer/published-root`, and a
+signature over a published-root entity (`entity_tree::root_tracker::summary_excludes`). A history write made by
+another handler is now left out, and a tracking-config write is now summarized on the incremental road as the full
+build always did, so **the root a peer tracking `system/` publishes changes once**.
+
+**A revision conflict names the caller's side** (`EXTENSION-REVISION` 3.18 §2.2, §4.4.4). `system/revision/conflict`
+gains the required `caller_side` (`"local"` or `"remote"`; its descriptor gains the member), and its `version_local`
+and `version_remote` are now the merge's ordered versions, as its `local` and `remote` already were. Before, they
+were the caller's head and the version merged in, so **an entity a `merge` or a fast-forward wrote under
+`merge_order: "deterministic"` from the higher of the two heads now carries the two versions the other way round**.
+`entity_sdk::RevisionConflict::decode` reads `caller_side`, so its `version_local` is still the caller's head for an
+entity written either way. `entity_revision::merge::store_conflict_async` takes the merge's order after the two
+versions, and `entity_revision::merge::sides_swapped` is the one statement of when a merge swaps its sides.
+
+**A stale `merge`, `cherry-pick` or `revert` applies nothing, and every writer of a revision head waits for the
+others** (`EXTENSION-REVISION` §4.4.4 invariant (2), as the amendment folding as 3.19 restates it). Auto-version, a
+transcription (`merge`, a fast-forward, `cherry-pick`, `revert`, the completion of an interrupted apply), `checkout`
+and `commit` now each run from their read of head to their advance with no other head writer between, one at a time
+per peer. A transcription checks that head is still the version it read before its first binding, so
+`200 stale_local_head_retry` now means nothing was applied. Before, an auto-version that had read head first could
+advance it after the check: the answer was `stale_local_head_retry` while the bindings stayed live, and the next
+write's version took them into history. **A write made to a prefix while it is being merged is now versioned once the
+merge ends**, descending from the merge's version; before, it was left unversioned until a later write. `commit`'s
+head write could orphan a concurrent auto-version's version, and no longer can.
+
+**`fetch` returns each version after every version it returns that names it as a parent** (`EXTENSION-REVISION`
+§4.4.6, as the amendment folding as 3.19 restates it). The walk was breadth-first, so over a history with merges a
+page could return a version while one of its descendants stayed unreturned; a follower continuing with `frontier`
+from that descendant was sent the version again. The order within a page changes for a history with merges; the set
+of versions does not. `entity_revision::dag::fetch_walk` reads the whole walked set before it returns the first.
+
+**`merge` no longer answers `oscillation_detected`, and a revision config's `oscillation_depth` is not read**
+(`EXTENSION-REVISION` §4.4.4, the amendment folding as 3.19 retires the branch). A merge candidate names the local
+head as a parent, and a version is named by the hash of content that includes its parents, so no ancestor of the head
+can share its identity: the check could not fire. A result with an existing version's root and other parents is a
+cross-link and is committed, as before. Removed: `entity_revision::dag::detect_oscillation`,
+`entity_revision::engine::RevisionConfig::oscillation_depth`, and the `400 config/oscillation-depth-below-minimum`
+a config `set` answered for a depth below 2. A config carrying `oscillation_depth` is stored as before; the member is
+not read.
 
 **A continuation, a join or a `network` reconnect graph advances only if this peer's own operation stored it** (the
 binding-admission draft §20.1, §22.1 and §22.2). `system/continuation:install`, each rebind of a continuation's
@@ -244,6 +405,14 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   - `entity_shell_port::execute_with` takes the `ExecuteOptions` it sends on every attempt.
   - `entity_sdk_port::port::HostPeer::header` has no default; an implementor reads its store's header or delegates to
     the port it wraps. The default read the body, so a cold body was *not found*.
+- **A `host/process` client call answers a typed error** (`entity-sdk-process`, `entity-sdk-dispatch`; browser-rust
+  `CR-14e-2`). Every operation in `entity_sdk_process::client` returns `entity_sdk_dispatch::op_error::OpError`
+  where it returned `String`: `Answered { status, code, message }` when the host refused, `Dispatch` when no answer
+  came, `Invalid` when nothing was sent, `Malformed` when the answer could not be read. `OpError::status` and
+  `OpError::code` are what to branch on, and `From<OpError> for String` keeps `?` working for a caller whose error is
+  still text. The text reads `403 capability_denied (…)` where it read `403 (…)`, so the `process` verb's `✗` line now
+  names the code. `read_record` and `read_output` on a path holding nothing answer the host's `404` (they answered
+  `no such process` and `no output log`).
 - **A disk file named `.merge-rule` at a person's folder's top is not a file** (REVISION DRAFT 2 R-4 §4.3 item 1).
   The `local/files` bridge reserves it as it reserves `.folder`: a disk entry of that name is reported and never bound,
   so it cannot replace the folder's rule record, and `read`, `write` and `delete` at it answer `400 invalid_params`.
@@ -674,48 +843,93 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **`entity shell` runs the shell's verbs as lines of text, with no window.** `ls`, `cat`, `put`, `query`, `exec`,
+  `compute`, `process` and the rest run over a peer of the command's own, from `-c '<line>'` (repeatable) or one line
+  per line of stdin, and exit 1 when any line failed, with the reason on stderr. The peer is in memory, under a fresh
+  key or `--identity <name>`'s, so a running peer's grants can name it; `connect tcp://…` or `ws://…` reaches a
+  running peer, and `process` drives a terminal there across separate invocations. These are the same verbs, over the
+  same code, that the Godot and browser shells run.
+
 - **The `entity` peer can serve `host/process` and `host/workload`, each only when its operator says so.**
   `entity peer start --host-process` installs the process bridge (off by default: it starts programs as the account the
   peer runs as). `--workload-runner <repository>@sha256:<digest>` installs `host/workload` on rootless podman, probes
   the runner with a no-op job before admitting any `apply`, and prints that job's description hash, which needs no
   inputs and can be applied under another name. A peer started with neither flag is built and served exactly as
   before.
-  - `--host-process-grant <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]` grants one peer the five operations over its
-    own processes, for the programs named by absolute path, and optionally a terminal.
+  - `--host-process-grant <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]` grants one peer the five operations over every
+    process on the peer, for the programs named by absolute path or `*` for any, and optionally a terminal. Repeated
+    for one peer, each flag is one grant entry, in order.
   - `--workload-grant <PEER_ID>` grants one peer `apply` and `stop` of a `container-stack` job.
 
   Both are §6.9a seed entries, so the grant reaches the caller in the connection grant the peer signs at the handshake.
   The seed-policy file cannot express them, because `allowances` has no agreed JSON form. Like any seed entry, they
   are written only where none is stored, so on a `sqlite` peer a changed grant does not replace a stored one. A grant
   flag without its bridge's flag refuses to start the peer.
+- **`entity-sdk-process`'s wire builds for `wasm32`, with a caller's half**, so a browser peer can drive a native
+  peer's process (a terminal pane over `spawn`, `input`, `resize`, `signal`) from the same code as the bridge. The
+  bridge and the handler stay native. Added for the caller: `Answer` (what `run` and `spawn` answer), `InputAnswer`,
+  `decode_output_item`, `decode_output_page`, the operation names at the crate root (`handler::OP_*` still resolves)
+  and the signal names (`SIGNAL_INTERRUPT` …). The crate joins `make clippy-wasm`.
+- **`entity_sdk_process::caller`: a process's caller as two state machines, so a pane and a command line drive the
+  same logic.** `InputQueue` numbers input in the caller's own sequence and sends up to a window without waiting for
+  answers (§5.3, 15.4); a request with no answer is sent again under the same `seq`, and a caller that gave up recovers
+  its count with the 15.4 no-op. `OutputFollower` shows a page that arrives inside its notification and asks for a read
+  on anything else (a bare ring, a gap, a head past what is held); a page at or below what is held is dropped, so a page
+  is never shown twice. No I/O and no clock; builds for `wasm32`.
+- **`entity_sdk_process::client`: a process's caller over dispatch, so every client runs one code.** Start a terminal
+  (`spawn_terminal`, cut for interactive use, `INTERACTIVE_CUT`), `send_input`, `resize`, `signal`/`hang_up`,
+  `read_record`, `read_output`, and `next_output`, the step every client repeats to follow the output with an
+  `OutputFollower`; each answers the host's refusal in its own words. Over `entity_sdk_dispatch::DispatchHandle`, so a
+  native peer and a page call the same functions; it holds no state and starts no task. Moved out of browser-rust's
+  terminal pane, where a command line could not reach it.
+- **`process`: the `host/process` shell verb, so a terminal is reachable by a line of text** (`GUIDE-SHELL-FRAMING`
+  §4.2, Tier E). `process spawn <prefix/> <program> [args…]`, `input <path> [-n] <text…>`, `resize`, `signal`
+  (`interrupt`, `terminate`, `hangup`, `kill`), and the reads `show` and `output`. Every sub-op names the process by
+  path, so the host is the path's peer and `cd`, relative paths and `@alias` work as for any verb. `entity-shell`
+  gains `PeerData::process_*` (each defaulting to *not supported*) and the result types `ProcessStarted` and
+  `ProcessOutput`; `entity-shell-port`'s `ShellBinding` implements them once over `entity_sdk_process::client`, so
+  Godot, a page and a command line over a `DirectPeer` run one code. The client gains what a one-shot caller needs:
+  `spawn_terminal_at` (a start under a named prefix, with arguments, per process Am. 7 §18.2), `send_input_once`
+  (learns its `seq` as 15.4 says), `host_of`, `output_log`, `fresh_key` and `IDLE_HANGUP_MS`.
+- **A terminal's output page closes when the output goes quiet, not at the time cut** (append log Am. 2 §10.1: the
+  cut's limits are upper bounds). `Log::close_now` (`entity-sdk-append-log`) closes the page being filled; the
+  process bridge calls it once a terminal's output has been quiet for `BridgeConfig::terminal_quiet_ms` (2 ms by
+  default; `None` keeps close-at-the-cut), so a keystroke's echo is bound when its burst ends. Pipes and `run` are
+  unchanged.
+- **`HostPeer::subscribe_remote_payload` (`entity-sdk-port`)**: a remote subscribe with `include_payload`, the changed
+  entity handed to a `PayloadRing` with its path. The default is `None` (the caller keeps `subscribe_remote`), so no
+  implementor changes; `DirectPeer` and `WithBytes` implement it. Measured on a terminal's echo from a native caller over
+  WebSocket: ≈ 50 ms less per keystroke than a ring followed by reads.
 - **`PeerContext::from_peer`** (`kernel-access`): an SDK context over a kernel `Peer` its host built itself, finished
   exactly as `PeerContextBuilder::build` finishes one. Refused for an Ed448 peer.
 
 - **`entity-sdk-process`: `host/process`, a host's processes reached by grant — first build, `run`** (the
-  `host/process` draft DRAFT 1 + Amendments 1–3). Only a grant entry that names the handler `host/process`, a resource
-  under `host/process` and the operation literally starts a process; a wildcard handler, resource or operation never
-  does, even where dispatch admitted the request on it, and a literal entry behind a wildcard one still counts. A `*`
-  in the peer segment (`/*/host/process/*`) still names the bridge and counts. **The peer's own act starts nothing:**
-  every run presents a grant. The grant names the programs it admits in `allowances.programs`, matched literally; a
-  grant naming none starts none. `program` runs directly with `args` as its argument vector, never through a shell,
+  `host/process` draft DRAFT 1 + Amendments 1–5). A grant is read as the core reads it: dispatch admits the request on
+  the first grant entry that passes, and the bridge applies that entry's `allowances` and adds no rule of its own. The
+  entry names the programs it starts in `allowances.programs`, each the exact string or `*` for any; an entry naming
+  none starts none, so `{*, /*/*, *}` with no `allowances` starts nothing, and a program only a later entry names is
+  refused. `run` and `spawn` name `host/process/` as their resource. **The peer's own act starts nothing**: it holds no
+  grant entry. `program` runs directly with `args` as its argument vector, never through a shell,
   in its own process group, with a cleared environment holding only the request's variables plus `PATH`, `HOME`,
   `USER` and `LANG`, in `cwd` or else the host account's home directory, never the peer's working directory. The
-  record's `owner` is the request's author, never the connection that carried it. The process record
+  record's `author` is the request's author, never the connection that carried it; it authorizes nothing. The process record
   at `host/process/{id}` (128 random bits) is written before the start and ended from what the OS reports; a program
   the OS refuses to start is `403 os_refused`, never a capability denial. Both pipes are drained concurrently as bytes,
   into an append log at `host/process/{id}/output`. `timeout_ms` is required and bounded by the peer; at the timeout the
   process group is terminated, then killed, and the record says `ended_by: "timeout"`. A repeated `idempotency_key`
   starts nothing and answers the record it caused; different parameters under it are `400 invalid_params`. Native
   hosts only.
+  A `run`'s output log keeps at most the peer's `run_retain_bytes` (64 MiB by default), dropping its oldest
+  pages, and a `max_output_bytes` above the peer's bound (1 MiB by default) is `400 invalid_params` before any record.
 - **`entity-sdk-process`: `spawn`, `input`, `resize` and `signal` — a long-lived process, with pipes or a terminal.**
   `spawn` answers at once with the record `running` and its output log, and supervises the process to its end. With
   `terminal: {cols, rows, term}` (all three required) the program runs on a pseudo-terminal in a session of its own,
-  given `TERM`; its output is one `terminal` channel. A terminal needs `allowances.terminal: true` in the same grant
-  entry that names the program. `input` carries bytes, or the end of standard input for pipes (never for a
+  given `TERM`; its output is one `terminal` channel. A terminal needs `allowances.terminal: true` in the grant entry
+  that authorized the request, beside the program. `input` carries bytes, or the end of standard input for pipes (never for a
   terminal); each caller numbers its own input from 0, a repeated `seq` is accepted and not applied again, and one
   ahead of the caller's next is held for a bounded time, then refused `409 input_gap`. `input`, `resize` and `signal`
-  are admitted for the process's owner, or for a caller whose grant names that process's own path; a grant over the
-  namespace alone does not. `signal` (`interrupt`, `terminate`, `hangup`, `kill`) reaches the process group; one
+  reach a process for whoever's grant covers its path, whoever started it: a grant over `host/process/*` reaches every
+  process, and a grant naming one process's path shares that one. `signal` (`interrupt`, `terminate`, `hangup`, `kill`) reaches the process group; one
   that ends the process is recorded `ended_by: "caller"`. A spawn with `idle_hangup_ms` that has neither input nor a
   live subscription on its output for that long is hung up (`ended_by: "hangup"`). Output is retained with
   `drop-oldest`; `pause` is refused on a spawn. A bridge that starts over records it does not hold marks them
@@ -736,7 +950,7 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 - **`entity-sdk-workload`: `host/workload`, a job run under a supervisor, with its run and build records** (the
   `host/workload` draft DRAFT 1 + Amendments 1–5, the runner draft's Amendments 1–9, `EXTENSION-PACKAGE` §2 and A3-3).
   A job is applied by description hash and admitted before any run record is written, in this order: the payload kind
-  the grant names in `allowances.payload_kinds` (a wildcard admits none); the runner this host offers for the
+  the authorizing grant entry names in `allowances.payload_kinds` (`*` admits every kind, and none named admits none); the runner this host offers for the
   stack's environment, by identity; the idempotency key; the runner's ceilings; and every input bound, held and
   readable by the caller. The run record is written before the attempt. The ended run is kept at
   `app/builds/runs/{run_hex}`, and a build step mints one signed `build-provenance` attestation per output at
@@ -751,6 +965,34 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   exited non-zero ended at the limit (`limit: "processes"`), counted from the container's `pids.events` while it runs.
   `make test-workload-podman-native` runs the rows that start real containers. Not in it yet: the `service`
   lifecycle, `deliver_to`, restart policies, devices, slots, reach and secrets, each refused rather than ignored.
+- **`entity-sdk-repos`: committing a directory, and reading any peer's repository live** (`APP-CONVENTION-REPOS`
+  §2.2, §3.2, §4.1, §7; CONTENT §4.1; browser-rust `B-374`). `bundle::bind_bundle` binds a file bundle under a
+  repository's prefix exactly: each entry at its path, and every other path unbound, so the next commit records it as
+  deleted. `bundle::version_files` reads a version this peer holds as the bundle it holds and computes its bundle name
+  with the deletion markers removed. `dir::create_from_dir` and `dir::commit_dir` (native) lift a directory on the host
+  that holds the peer, bind it and commit, signed by the peer itself. `read` gives a publisher's catalog, a
+  repository's head on its default branch and its log, each commit attributed or not, through `read::Records`:
+  `live::Live` reads them from the publisher over the link (`system/tree` `get`, the read a feed makes), and
+  `read::Tree` adapts any `TreeSource`. `live::fetch_version` reads a version from its author with `revision/fetch`
+  (from the version, `frontier`) and `fetch-entities`, and recomputes its bundle name; `live::file_bytes` reads a file's
+  bytes through the file. `serve` is a handler at `app/repos` answering `get-request` on a repository file's own path,
+  and `serve::read_grants` names what a reader needs. The committed version's bundle name is the lift's, at the author
+  and at a reader; the same files after a deletion are one bundle name and two versions (C14); a reader not granted is
+  refused, never told there is nothing. **Breaking for a caller of `create`, `commit`, `mint_commit` or
+  `mint_listing`**: each takes a `commit::Signer` (an `IdentityKeypair` or a `PeerContext`) where it took an
+  `IdentityKeypair`, and `RepoActError` gains `Bundle` and `Lift`.
+- **`entity-sdk-repos::dir::sync_dir`: keep a repository in step with a directory** (browser-rust `B-374`): created
+  from the directory when absent, a new version when its files are not the head version's, and nothing when they are,
+  judged by bundle name against the head version recomputed, never by what is bound under the prefix. What a host that
+  versions a directory on every start calls, so a restart adds no version.
+- **`entity-sdk-process::caller::ReadPacing`: when a caller reads a process's output without a ring** (browser-rust
+  `B-375`). After an `input` is answered the caller reads at 15, 30, 60, 120, 250 and 500 ms, starting over while a read
+  finds output, and stops when the doorbell delivers. A silent subscription then costs one read per keystroke, not the
+  caller's slow safety read. No clock and no I/O; the host arms the timer.
+- **`entity-shell`: the `repo` verb** (`list [peer]`, `log [peer/]<id>`, `ls [peer/]<id> [version]`, `create`,
+  `commit`) calls the same `entity-sdk-repos` ops a window calls, reading any peer's repositories live. `create` and
+  `commit` read a directory on the host that holds the peer, and refuse on any other handle. It has rows in
+  `every_shell_verb_runs_headless`.
 - **`entity-sdk-repos` follows REPOS Amendment 5**: `commits`, `listings` and `catalog` are never a `repo_id`. A writer
   refuses one, and a reader reads one as no repository: no catalog row, and a record naming one is refused.
 - **`entity-sdk-file-bundle`: a file bundle's name and checks, in a crate the page links** (FILE-BUNDLE §2.1, §2.2;
@@ -971,6 +1213,31 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+- **A grantee named twice in a peer's seed policy keeps every grant.** A policy entry is written once per grantee, so
+  when two supplies named the same grantee (a `--seed-policy` file and a `--host-process-grant` flag, or a file entry
+  keyed by the owner's own identity), the first was kept and the rest were dropped with no error. Supplies for one
+  grantee are now merged into its one entry, in the order given.
+
+- **Two subscriptions made in one millisecond in a browser no longer collide.** The SDK named each subscription's
+  delivery handler, and the subscription handler named each subscription's record, from the clock alone, which reads
+  milliseconds on `wasm32`. A second subscriber's handler was the first's, so ending either removed both; a second
+  `subscribe` at a browser peer replaced the first as if renewing it. Both names now carry a per-process counter beside
+  the clock, so a subscription id reads `sub-{clock}-{n}`. The same holds for the subscription engine's local name for
+  each notification it delivers, and for the network extension's backoff request ids.
+- **A fresh dependency resolve no longer turns `make lint` red in `entity-sdk-process`**: tokio 1.54 deprecates
+  `AsyncFd::new` (tokio-rs/tokio#8587), so the terminal's master is registered with `AsyncFd::register`, and the crate
+  requires tokio 1.54.
+- **`host/process`: an `input` carrying only its `seq` is accepted** as a sequenced no-op, where it was refused
+  `400 invalid_params`. The draft makes `bytes` and `close` both optional. So an `input` to an id that names no
+  process now answers `404 not_found` whatever it carries.
+- **`host/process`: the output log has a head from the moment it opens** (the append log's Amendment 1, rule 10).
+  The head (`current: 0, oldest: 1`, `open`) is bound before the program starts, so the `log` path that `run` and
+  `spawn` answer always holds a head. Before this fix, a reader that arrived before the first output found nothing
+  there, which looks the same as a wrong path. When the OS refuses to start a program, its log ends with no page. New
+  `entity_sdk_append_log::Log::open`.
+- **`host/process`: `input` to an ended process answers the caller's own `next_seq`** (Amendment 4, 15.4). Until now it
+  echoed back the `seq` the request carried.
 
 - **`host/workload`: `allowances.payload_kinds` is read from every entry of the caller's capability that admits the
   `apply`, not only the entry dispatch selected.** Dispatch hands a handler the first entry that covers a request. So

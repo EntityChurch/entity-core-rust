@@ -133,20 +133,20 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
         1,
         "`host/workload:apply`'s authority (WORKLOAD §4.2): the peer's own act applies any \
          payload kind under its own authority (Am. 4 12.3's last bullet); a caller's request is \
-         admitted only for the kinds its matching grant names in `allowances.payload_kinds`, \
-         and binds only inputs row 1 lets it `get`; no authority is refused `403`. Rows \
-         `a_grant_admits_only_the_payload_kinds_it_names_literally` and \
-         `the_handler_answers_202_on_the_peers_own_apply_*` (G10, 2026-12-13).",
+         admitted for a kind by the first passing entry whose `allowances.payload_kinds` names it \
+         (core -P §5.2, selected in `supervisor.rs`), and binds only inputs row 1 lets it `get`; \
+         no authority is refused `403`. Rows \
+         `a_grant_admits_the_payload_kinds_it_names_or_every_kind_under_the_star`, \
+         `every_passing_entry_admits_the_kind_it_names_in_either_order` and \
+         `the_handler_answers_202_on_the_peers_own_apply_*` (G10, 2026-12-13; BR-14g-1).",
     ),
     (
         "bindings/sdk-conventions/process/src/authority.rs",
         1,
-        "`host/process:run`'s authority (§4.1, 13.3): the peer's own act starts any program \
-         under its own authority; a caller's request is admitted only by a grant entry naming \
-         `host/process`, a path under it and the operation literally (a wildcard never), judged \
-         by row 1 at the record's path, and runs only a program that entry names in \
-         `allowances.programs`; no authority is refused `403`. Rows in \
-         `a_wildcard_never_reaches_the_bridge.rs` (2026-12-13).",
+        "`host/process`'s authority (Am. 5 16.2–16.4): dispatch admits; a caller's request runs \
+         the programs its authorizing entry names in `allowances.programs`; the peer's own act \
+         holds no entry and starts none; an absent authority is refused `403`. Rows in \
+         `a_grant_is_read_as_the_core_reads_it.rs` (2026-12-13).",
     ),
 ];
 

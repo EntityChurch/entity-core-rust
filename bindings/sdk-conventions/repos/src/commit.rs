@@ -13,6 +13,45 @@ use entity_sdk_records::attribution::{attribute, Attribution, Unattributed};
 
 use crate::records::{commit_key, listing_key, signature_key, Commit, Listing, RepoError};
 
+/// **Who signs a record**: a peer's id, its `system/peer` hash and its signature over a hash.
+///
+/// Implemented for an [`IdentityKeypair`] and for the [`entity_sdk::PeerContext`] that holds one, so the
+/// host that holds the peer signs as it, and a verb or a window handed only that peer never holds a
+/// raw key.
+pub trait Signer {
+    fn peer_id(&self) -> String;
+    fn peer_identity_hash(&self) -> Result<Hash, String>;
+    fn sign(&self, message: &[u8]) -> Vec<u8>;
+}
+
+impl Signer for IdentityKeypair {
+    fn peer_id(&self) -> String {
+        IdentityKeypair::peer_id(self).to_string()
+    }
+    fn peer_identity_hash(&self) -> Result<Hash, String> {
+        Ok(IdentityKeypair::peer_identity_hash(self))
+    }
+    fn sign(&self, message: &[u8]) -> Vec<u8> {
+        IdentityKeypair::sign(self, message)
+    }
+}
+
+impl Signer for entity_sdk::PeerContext {
+    fn peer_id(&self) -> String {
+        entity_sdk::PeerContext::peer_id(self).to_string()
+    }
+    fn peer_identity_hash(&self) -> Result<Hash, String> {
+        let key: [u8; 32] = self
+            .public_key_bytes()
+            .try_into()
+            .map_err(|_| "this peer's key is not an Ed25519 key".to_string())?;
+        entity_crypto::peer_identity_hash(&key).map_err(|e| e.to_string())
+    }
+    fn sign(&self, message: &[u8]) -> Vec<u8> {
+        entity_sdk::PeerContext::sign(self, message)
+    }
+}
+
 /// A record, minted and signed: its hash and the two `(peer-relative key, entity)` writes that bind it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Minted {
@@ -25,8 +64,8 @@ pub struct Minted {
 /// ⛔ §3.3.1: `author` must equal the signer, so a commit naming anyone else is refused here, where
 /// the person who can fix it is standing. And §3.3: a peer that *imported* a version is not its
 /// author and writes no commit record for it — that is the caller's to know; this cannot tell.
-pub fn mint_commit(signer: &IdentityKeypair, commit: &Commit) -> Result<Minted, RepoError> {
-    let me = signer.peer_id().to_string();
+pub fn mint_commit(signer: &(impl Signer + ?Sized), commit: &Commit) -> Result<Minted, RepoError> {
+    let me = signer.peer_id();
     if commit.author != me {
         return Err(RepoError::AuthorIsNotTheSigner {
             author: commit.author.clone(),
@@ -38,17 +77,25 @@ pub fn mint_commit(signer: &IdentityKeypair, commit: &Commit) -> Result<Minted, 
 }
 
 /// Mint a listing record for `listing.version`, signed by `signer` — whoever computed it (§13a.1).
-pub fn mint_listing(signer: &IdentityKeypair, listing: &Listing) -> Result<Minted, RepoError> {
-    let me = signer.peer_id().to_string();
+pub fn mint_listing(
+    signer: &(impl Signer + ?Sized),
+    listing: &Listing,
+) -> Result<Minted, RepoError> {
+    let me = signer.peer_id();
     let e = listing.to_entity()?;
     mint(signer, &me, listing_key(&listing.version), e)
 }
 
-fn mint(signer: &IdentityKeypair, me: &str, key: String, e: Entity) -> Result<Minted, RepoError> {
+fn mint(
+    signer: &(impl Signer + ?Sized),
+    me: &str,
+    key: String,
+    e: Entity,
+) -> Result<Minted, RepoError> {
     let hash = e.content_hash;
     let sig = entity_types::SignatureData {
         target: hash,
-        signer: signer.peer_identity_hash(),
+        signer: signer.peer_identity_hash().map_err(RepoError::Encoding)?,
         signature: signer.sign(&hash.to_bytes()),
     }
     .to_entity()

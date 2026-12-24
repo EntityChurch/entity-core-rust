@@ -27,7 +27,7 @@ pub const LISTING_TYPE: &str = "app/repos/listing";
 /// not a type tag — the feed's `INDEX_HEAD_REL` explains why the analyzer needs that.
 const REPOS_REL: &str = "/app/repos";
 
-fn repos_key() -> &'static str {
+pub fn repos_key() -> &'static str {
     REPOS_REL.trim_start_matches('/')
 }
 

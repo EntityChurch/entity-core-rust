@@ -3,9 +3,10 @@
 //! The crate is consumed by:
 //! - `egui-entity-core-rust` (DOM window adapter — primary consumer)
 //! - `godot-entity-core-rust` (palette + window adapters)
-//! - `entity-core-rust/cmd/entity-shell` (standalone REPL binary —
-//!   forcing function for crate shape; Phase 5 of the shell-extraction
-//!   plan)
+//! - `entity shell` in `cmd/entity-peer` (the headless command line —
+//!   forcing function for crate shape; its gate,
+//!   `cmd/entity-peer/tests/every_shell_verb_runs_headless.rs`, runs
+//!   every verb on a real native peer)
 //!
 //! Builds against `GUIDE-SHELL-FRAMING.md` §3.3 (verb-result variant
 //! set) and §3.7 (verbs are pure functions of `(Shell, args, ...) →

@@ -22,8 +22,8 @@ use entity_capability::GrantEntry;
 use entity_ecf::Value;
 use entity_entity::Entity;
 use entity_handler::{
-    Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
-    STATUS_NOT_SUPPORTED,
+    authorizing_entry, Authorizing, EntryJudgement, Handler, HandlerContext, HandlerError,
+    HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
@@ -51,6 +51,9 @@ struct QueryExpression {
     limit: Option<u64>,
     cursor: Option<String>,
     include_entities: bool,
+    /// `expression.scope` (companion DRAFT 3 §1.1). A value that is not text is kept as `""`, so
+    /// step 1 answers it `400 invalid_scope` rather than reading it as absent.
+    scope: Option<String>,
 }
 
 /// A single query match result.
@@ -66,37 +69,191 @@ struct QueryMatch {
 // ---------------------------------------------------------------------------
 
 struct QueryConstraints {
-    scope: String, // "tree" or "content_store"
+    /// The scope the QUERY ASKED (`expression.scope`, else `"tree"`), set once step 1 selected
+    /// the entry. Never read from the entry: an entry's terms admit or refuse a scope, they do not
+    /// choose it (core `-P` DRAFT 4 §5.2; companion §1.6).
+    scope: String,
+    /// `allowances.scope == "content_store"` on this entry.
+    allows_content_store: bool,
     max_results: Option<u64>,
     type_scope_include: Option<Vec<String>>,
     type_scope_exclude: Option<Vec<String>>,
+    /// `allowances.content_store_types` (companion DRAFT 3 §1.2, §5.5.1): the types a content-store
+    /// query may return **without a path**, as `(include, exclude)`. `None` when absent or when its
+    /// value is not an id-scope this handler reads whole (see [`parse_content_store_types`]).
+    content_store_types: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl Default for QueryConstraints {
     fn default() -> Self {
         Self {
             scope: "tree".to_string(),
+            allows_content_store: false,
             max_results: None,
             type_scope_include: None,
             type_scope_exclude: None,
+            content_store_types: None,
         }
     }
 }
 
-fn parse_constraints(grant: &Option<GrantEntry>) -> QueryConstraints {
-    let grant = match grant {
-        Some(g) => g,
-        None => return QueryConstraints::default(),
-    };
+/// `allowances.content_store_types`, an id-scope `{include, exclude}`, read whole or not at all.
+///
+/// ⛔ **Unreadable reads as ABSENT, which is the fail-closed direction for an allowance** (core `-P`
+/// DRAFT 4 §1a: an `allowances` key absent admits nothing it would refuse present). A field this
+/// handler does not know might narrow what the allowance opens, so the allowance is not honoured at
+/// all and a content-store query is refused `content_store_requires_types`. The rest of the entry
+/// still grants what it grants. (go makes the whole entry unreadable; both fail closed.)
+fn parse_content_store_types(value: &ciborium::Value) -> Option<(Vec<String>, Vec<String>)> {
+    let map = value.as_map()?;
+    let mut include = None;
+    let mut exclude = Vec::new();
+    for (k, v) in map {
+        let strings = || -> Option<Vec<String>> {
+            v.as_array()?
+                .iter()
+                .map(|e| e.as_text().map(String::from))
+                .collect()
+        };
+        match k.as_text() {
+            Some("include") => include = Some(strings()?),
+            Some("exclude") => exclude = strings()?,
+            _ => return None,
+        }
+    }
+    Some((include?, exclude))
+}
 
+/// ⛔ **§5.2 step 1: the authorizing entry** (companion DRAFT 3 §1.2–§1.3, core `-P` DRAFT 4
+/// §5.2). The query asks for its scope, its types and (for `find`) its count; each passing entry is
+/// judged on all three, and [`authorizing_entry`] picks: the first that admits as asked, else the
+/// first a narrowing term bounds (types when none are named, the count), else the FIRST entry's
+/// refusal in §5.5's order. The selected entry's terms then apply whole (steps 6a, 6b, 8).
+fn authorizing_constraints(
+    ctx: &HandlerContext,
+    expr: &QueryExpression,
+    count_asked: bool,
+) -> Result<QueryConstraints, Box<HandlerResult>> {
+    let scope = expr.scope.as_deref().unwrap_or("tree");
+    if scope != "tree" && scope != "content_store" {
+        return Err(Box::new(HandlerResult::error(
+            STATUS_BAD_REQUEST,
+            make_error_entity("invalid_scope", "scope is \"tree\" or \"content_store\""),
+        )));
+    }
+    // ⛔ `A-P-1` (built at go, `-14-f`): the count asked is read at most at `MAX_QUERY_LIMIT`, as
+    // each entry's `max_results` is (§1a). Above it no entry admits the ask and order picks the
+    // narrowest; capped, the entry granting the maximum admits it. No limit moves (step 8 is
+    // `min(limit, cap)`, every cap at most the maximum), only the entry selected.
+    let asked_count = expr
+        .limit
+        .unwrap_or(DEFAULT_QUERY_LIMIT)
+        .min(MAX_QUERY_LIMIT);
+    let judged = authorizing_entry(ctx.passing(), |entry| {
+        let c = parse_constraints(entry);
+        let admits_scope =
+            scope == "tree" || (c.allows_content_store && c.content_store_types.is_some());
+        if !admits_scope {
+            let code = if c.allows_content_store {
+                "content_store_requires_types"
+            } else {
+                "scope_not_authorized"
+            };
+            return EntryJudgement::Refuses(code);
+        }
+        let admits_types = c.admits_types(scope, expr.type_filter.as_deref());
+        if !admits_types && expr.type_filter.is_some() {
+            return EntryJudgement::Refuses("type_not_authorized");
+        }
+        if !admits_types || (count_asked && asked_count > c.cap()) {
+            return EntryJudgement::AdmitsNarrowing;
+        }
+        EntryJudgement::AdmitsAsAsked
+    });
+    let mut constraints = match judged {
+        Some(Authorizing::AsAsked(e) | Authorizing::Narrowing(e)) => parse_constraints(e),
+        Some(Authorizing::Refused(code)) => {
+            return Err(Box::new(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                make_error_entity(code, refusal_message(code)),
+            )))
+        }
+        // No entry: the peer's own act, or a context no dispatcher built. It holds no allowance,
+        // so it asks the tree and nothing narrows it.
+        None if scope == "tree" => QueryConstraints::default(),
+        None => {
+            return Err(Box::new(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                make_error_entity(
+                    "scope_not_authorized",
+                    refusal_message("scope_not_authorized"),
+                ),
+            )))
+        }
+    };
+    constraints.scope = scope.to_string();
+    Ok(constraints)
+}
+
+fn refusal_message(code: &str) -> &'static str {
+    match code {
+        "scope_not_authorized" => {
+            "a content-store query needs an entry carrying allowances.scope \"content_store\""
+        }
+        "content_store_requires_types" => {
+            "a content-store query needs allowances.content_store_types on the grant entry"
+        }
+        _ => "type_filter is not covered by the grant entry's type scope",
+    }
+}
+
+/// `filter` (a type, `prefix/*` or `*`; absent = `*`) is covered by an id-scope when its include
+/// matches the filter's text and no exclude matches it or falls inside the filter's glob — a named
+/// glob that the scope covers only in part is not covered (companion §1.2, `Q-P-9`).
+fn covers_filter(filter: Option<&str>, include: &[String], exclude: &[String]) -> bool {
+    let filter = filter.unwrap_or("*");
+    entity_capability::matches_id_scope(filter, include, &[])
+        && !exclude.iter().any(|ex| {
+            entity_capability::matches_id_scope(filter, std::slice::from_ref(ex), &[])
+                || pending::type_matches(filter, ex)
+        })
+}
+
+impl QueryConstraints {
+    /// `max_results` as step 8 reads it: `MAX_QUERY_LIMIT` when absent or larger (core `-P` §1a).
+    fn cap(&self) -> u64 {
+        std::cmp::min(self.max_results.unwrap_or(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT)
+    }
+
+    /// The `types` row: `type_scope` covers what the filter matches; for a content-store query,
+    /// `content_store_types` must too (Amendment 1, `Q-P-10`).
+    fn admits_types(&self, scope: &str, filter: Option<&str>) -> bool {
+        if let Some(include) = &self.type_scope_include {
+            let exclude = self.type_scope_exclude.as_deref().unwrap_or(&[]);
+            if !covers_filter(filter, include, exclude) {
+                return false;
+            }
+        }
+        if scope == "content_store" {
+            match &self.content_store_types {
+                Some((include, exclude)) => return covers_filter(filter, include, exclude),
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+fn parse_constraints(grant: &GrantEntry) -> QueryConstraints {
     let mut result = QueryConstraints::default();
 
-    // Read scope from allowances (expanding field — absent = tree-only)
+    // `allowances.scope` admits a content-store query; it never makes one (companion §1.6).
     if let Some(ref allowances) = grant.allowances {
         if let Some(scope_val) = allowances.get("scope") {
-            if let Some(s) = scope_val.as_text() {
-                result.scope = s.to_string();
-            }
+            result.allows_content_store = scope_val.as_text() == Some("content_store");
+        }
+        if let Some(types) = allowances.get("content_store_types") {
+            result.content_store_types = parse_content_store_types(types);
         }
     }
 
@@ -187,35 +344,10 @@ impl QueryHandler {
 
     async fn handle_find(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let expr = parse_expression(&ctx.params)?;
-        let constraints = parse_constraints(&ctx.matching_grant);
-
-        // Validate content_store scope requires type_scope (spec §5.5.2)
-        if constraints.scope == "content_store" && constraints.type_scope_include.is_none() {
-            return Ok(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                make_error_entity(
-                    "content_store_requires_type_scope",
-                    "content_store scope requires type_scope on grant constraints",
-                ),
-            ));
-        }
-
-        // Validate type_filter against type_scope (spec §5.2 step 3).
-        // `matches_id_scope`, not `matches_scope`: the subject is a TYPE NAME and
-        // `type_scope` is a `system/capability/id-scope` (§5.5.1), so it matches
-        // literally with the two id wildcards and carries no peer-id frame — see
-        // `filter_by_capability`, which had the same confusion at step 6a.
-        if let (Some(ref type_filter), Some(ref type_scope)) =
-            (&expr.type_filter, &constraints.type_scope_include)
-        {
-            let exclude = constraints.type_scope_exclude.as_deref().unwrap_or(&[]);
-            if !entity_capability::matches_id_scope(type_filter, type_scope, exclude) {
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    make_error_entity("type_not_authorized", "type_filter not in type_scope"),
-                ));
-            }
-        }
+        let constraints = match authorizing_constraints(ctx, &expr, true) {
+            Ok(c) => c,
+            Err(refusal) => return Ok(*refusal),
+        };
 
         // Validate: empty query → 400
         if expr.type_filter.is_none()
@@ -239,11 +371,11 @@ impl QueryHandler {
         let mut sorted = filtered;
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
-        // Effective limit
-        let effective_limit = std::cmp::min(
-            expr.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
-            constraints.max_results.unwrap_or(MAX_QUERY_LIMIT),
-        );
+        // Effective limit (§5.2 step 8). ⛔ A present `max_results` above `MAX_QUERY_LIMIT` reads as
+        // `MAX_QUERY_LIMIT` (core `-P` DRAFT 4 §1a; companion DRAFT 3 §1.3): absent already meant
+        // it, so a present larger value let a delegate that ADDED the key exceed its holder.
+        let cap = constraints.cap();
+        let effective_limit = std::cmp::min(expr.limit.unwrap_or(DEFAULT_QUERY_LIMIT), cap);
 
         // Pagination
         let total = sorted.len() as u64;
@@ -332,17 +464,11 @@ impl QueryHandler {
 
     fn handle_count(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let expr = parse_expression(&ctx.params)?;
-        let constraints = parse_constraints(&ctx.matching_grant);
-
-        if constraints.scope == "content_store" && constraints.type_scope_include.is_none() {
-            return Ok(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                make_error_entity(
-                    "content_store_requires_type_scope",
-                    "content_store scope requires type_scope on grant constraints",
-                ),
-            ));
-        }
+        // `count` asks no count (companion §1.2): `max_results` neither admits nor narrows it.
+        let constraints = match authorizing_constraints(ctx, &expr, false) {
+            Ok(c) => c,
+            Err(refusal) => return Ok(*refusal),
+        };
 
         if expr.type_filter.is_none()
             && expr.ref_filter.is_none()
@@ -601,10 +727,20 @@ impl QueryHandler {
                 // 6b — per-result path permission (§6.3).
                 if candidate.path.is_empty() {
                     // Pathless: reachable only under the `content_store`
-                    // allowance, where §5.2's algorithm authorizes it by
-                    // `type_scope` above. Under tree scope every result MUST
-                    // have a path, so a pathless one is dropped.
-                    return constraints.scope == "content_store";
+                    // allowance, and only for a type the entry's
+                    // `allowances.content_store_types` covers (companion
+                    // DRAFT 3 §1.3, step 6a). Under tree scope every result
+                    // MUST have a path, so a pathless one is dropped.
+                    return constraints.scope == "content_store"
+                        && constraints.content_store_types.as_ref().is_some_and(
+                            |(include, exclude)| {
+                                entity_capability::matches_id_scope(
+                                    &candidate.entity_type,
+                                    include,
+                                    exclude,
+                                )
+                            },
+                        );
                 }
                 // §6.8 row 3 — the peer acting as tree owner takes no check.
                 if ctx.peer_root {
@@ -765,6 +901,7 @@ fn parse_expression(params: &Entity) -> Result<QueryExpression, HandlerError> {
         limit: None,
         cursor: None,
         include_entities: false,
+        scope: None,
     };
 
     for (k, v) in map {
@@ -796,6 +933,9 @@ fn parse_expression(params: &Entity) -> Result<QueryExpression, HandlerError> {
             }
             Some("include_entities") => {
                 expr.include_entities = v.as_bool().unwrap_or(false);
+            }
+            Some("scope") => {
+                expr.scope = Some(v.as_text().unwrap_or_default().to_string());
             }
             // Silently ignore Level 2 fields (field_filters, order_by, descending)
             _ => {}
@@ -903,6 +1043,16 @@ mod tests {
         hash
     }
 
+    /// The `code` of an error result: the status alone cannot tell two `403`s apart.
+    fn error_code(result: &HandlerResult) -> String {
+        let v: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        v.as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("code")))
+            .and_then(|(_, c)| c.as_text())
+            .unwrap_or_default()
+            .to_string()
+    }
+
     fn make_find_ctx(expr_data: Value) -> HandlerContext {
         let params =
             Entity::new("system/query/expression", entity_ecf::to_ecf(&expr_data)).unwrap();
@@ -929,6 +1079,7 @@ mod tests {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,
@@ -1846,11 +1997,123 @@ mod tests {
         assert!(has_more);
     }
 
+    /// A content-store entry whose `content_store_types` is absent, or is not an id-scope read
+    /// whole, is refused `403 content_store_requires_types`, with or without a `type_scope`
+    /// (companion DRAFT 3 §1.2; B-566). The `type_scope` arm is `Q-P-7`'s delegate entry.
     #[tokio::test]
-    async fn test_query_content_store_scope_requires_type_scope() {
+    async fn a_content_store_entry_needs_content_store_types_whatever_its_type_scope() {
         let (_indexes, _cs, _li, handler) = setup();
+        let entry = |types: Option<Value>, type_scope: bool| {
+            let mut allowances = std::collections::BTreeMap::from([(
+                "scope".to_string(),
+                Value::Text("content_store".into()),
+            )]);
+            if let Some(t) = types {
+                allowances.insert("content_store_types".to_string(), t);
+            }
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec!["*".into()]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: type_scope.then(|| {
+                    std::collections::BTreeMap::from([(
+                        "type_scope".to_string(),
+                        entity_ecf::cbor_map! {
+                            "include" => Value::Array(vec![entity_ecf::text("*")])
+                        },
+                    )])
+                }),
+                allowances: Some(allowances),
+            }
+        };
+        let star =
+            || entity_ecf::cbor_map! { "include" => Value::Array(vec![entity_ecf::text("*")]) };
+        let refused = [
+            ("absent", entry(None, false)),
+            ("absent, type_scope added", entry(None, true)),
+            (
+                "an unknown field",
+                entry(
+                    Some(entity_ecf::cbor_map! {
+                        "include" => Value::Array(vec![entity_ecf::text("*")]),
+                        "unless" => entity_ecf::text("app/secret")
+                    }),
+                    false,
+                ),
+            ),
+            ("not an id-scope", entry(Some(entity_ecf::text("*")), false)),
+        ];
+        for (why, grant) in refused {
+            let mut ctx = make_find_ctx(entity_ecf::cbor_map! {
+                "type_filter" => entity_ecf::text("app/user"),
+                "scope" => entity_ecf::text("content_store")
+            });
+            ctx.matching_grant = Some(grant.clone());
+            let result = handler.handle(&ctx).await.unwrap();
+            assert_eq!(result.status, STATUS_FORBIDDEN, "{why}");
+            assert_eq!(error_code(&result), "content_store_requires_types", "{why}");
+            // Companion §1.6: the entry admits or refuses a scope, it never chooses one. The same
+            // entry under a query naming no scope is a tree query, and is answered.
+            let mut ctx = make_find_ctx(entity_ecf::cbor_map! {
+                "type_filter" => entity_ecf::text("app/user")
+            });
+            ctx.matching_grant = Some(grant);
+            assert_eq!(
+                handler.handle(&ctx).await.unwrap().status,
+                STATUS_OK,
+                "{why}, tree"
+            );
+        }
 
-        // Grant with content_store scope (allowance) but no type_scope → should be 403
+        let mut ctx = make_find_ctx(entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/user"),
+            "scope" => entity_ecf::text("content_store")
+        });
+        ctx.matching_grant = Some(entry(Some(star()), false));
+        assert_eq!(handler.handle(&ctx).await.unwrap().status, STATUS_OK);
+    }
+
+    fn matched_types(result: &HandlerResult) -> Vec<(String, String)> {
+        let v: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let map = v.as_map().unwrap();
+        let matches = map
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("matches"))
+            .unwrap()
+            .1
+            .as_array()
+            .unwrap();
+        matches
+            .iter()
+            .map(|m| {
+                let f = |name: &str| {
+                    m.as_map()
+                        .unwrap()
+                        .iter()
+                        .find(|(k, _)| k.as_text() == Some(name))
+                        .and_then(|(_, v)| v.as_text())
+                        .unwrap()
+                        .to_string()
+                };
+                (f("path"), f("type"))
+            })
+            .collect()
+    }
+
+    /// A pathless result comes back only for a type `allowances.content_store_types` covers
+    /// (companion DRAFT 3 §1.3 step 6a), whatever `type_scope` says: no `type_scope` here at all.
+    /// ⚠ **Re-taken for Amendment 1 (`Q-P-10`)**: a NAMED glob the allowance covers only in part is
+    /// refused, no longer filtered — the caller named the types it asks for.
+    #[tokio::test]
+    async fn a_pathless_result_needs_its_type_in_content_store_types() {
+        let (indexes, cs, _li, handler) = setup();
+        for t in ["app/user", "app/secret"] {
+            let e = Entity::new(t, entity_ecf::to_ecf(&entity_ecf::text(t))).unwrap();
+            cs.put(e.clone()).unwrap();
+            indexes.add_entries_for_entity("", &e);
+        }
         let grant = entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
@@ -1858,19 +2121,519 @@ mod tests {
             operations: entity_capability::IdScope::new(vec!["*".into()]),
             peers: None,
             constraints: None,
-            allowances: Some(std::collections::BTreeMap::from([(
-                "scope".to_string(),
-                ciborium::Value::Text("content_store".into()),
-            )])),
+            allowances: Some(std::collections::BTreeMap::from([
+                ("scope".to_string(), Value::Text("content_store".into())),
+                (
+                    "content_store_types".to_string(),
+                    entity_ecf::cbor_map! {
+                        "include" => Value::Array(vec![entity_ecf::text("app/*")]),
+                        "exclude" => Value::Array(vec![entity_ecf::text("app/secret")])
+                    },
+                ),
+            ])),
         };
+        let find = |filter: &str, scope: Option<&str>| {
+            let mut ctx = make_find_ctx(match scope {
+                Some(s) => entity_ecf::cbor_map! {
+                    "type_filter" => entity_ecf::text(filter),
+                    "scope" => entity_ecf::text(s)
+                },
+                None => entity_ecf::cbor_map! { "type_filter" => entity_ecf::text(filter) },
+            });
+            ctx.matching_grant = Some(grant.clone());
+            ctx
+        };
+        let result = handler
+            .handle(&find("app/user", Some("content_store")))
+            .await
+            .unwrap();
+        assert_eq!(result.status, STATUS_OK);
+        assert_eq!(
+            matched_types(&result),
+            vec![(String::new(), "app/user".to_string())],
+            "the covered type's pathless result is returned"
+        );
+        for refused in ["app/secret", "app/*"] {
+            let result = handler
+                .handle(&find(refused, Some("content_store")))
+                .await
+                .unwrap();
+            assert_eq!(
+                (result.status, error_code(&result).as_str()),
+                (STATUS_FORBIDDEN, "type_not_authorized"),
+                "{refused}: a named type the allowance does not cover whole is refused"
+            );
+        }
+        // §1.6: a query naming no scope is a tree query; a pathless result is never in it.
+        let result = handler.handle(&find("app/user", None)).await.unwrap();
+        assert_eq!(result.status, STATUS_OK);
+        assert!(
+            matched_types(&result).is_empty(),
+            "tree scope: no pathless result"
+        );
+    }
 
+    // -----------------------------------------------------------------------
+    // core `-P` DRAFT 4 §5.2 + companion DRAFT 3 §1: a grant grants what each of its entries
+    // grants. Every row hands the handler SEVERAL passing entries (`passing_grants`, as dispatch
+    // does), and a row asserting order-independence runs both orders.
+    // -----------------------------------------------------------------------
+
+    const PEER: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
+
+    fn qentry(constraints: Vec<(&str, Value)>, allowances: Vec<(&str, Value)>) -> GrantEntry {
+        let map = |kv: Vec<(&str, Value)>| {
+            (!kv.is_empty()).then(|| {
+                kv.into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+        };
+        GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["*".into()]),
+            resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["*".into()]),
+            peers: None,
+            constraints: map(constraints),
+            allowances: map(allowances),
+        }
+    }
+
+    fn ids(include: &[&str], exclude: &[&str]) -> Value {
+        let arr = |v: &[&str]| Value::Array(v.iter().map(|t| entity_ecf::text(*t)).collect());
+        if exclude.is_empty() {
+            entity_ecf::cbor_map! { "include" => arr(include) }
+        } else {
+            entity_ecf::cbor_map! { "include" => arr(include), "exclude" => arr(exclude) }
+        }
+    }
+
+    fn content_store(types: &[&str]) -> Vec<(&'static str, Value)> {
+        vec![
+            ("scope", entity_ecf::text("content_store")),
+            ("content_store_types", ids(types, &[])),
+        ]
+    }
+
+    /// `n` tree-bound entities of `ty` under `/{PEER}/d/{ty}/`.
+    fn seed(
+        cs: &Arc<MemoryContentStore>,
+        li: &Arc<MemoryLocationIndex>,
+        ix: &Arc<QueryIndexes>,
+        ty: &str,
+        n: usize,
+    ) {
+        for i in 0..n {
+            let path = format!("/{PEER}/d/{ty}/{i}");
+            put_entity(cs, li, ix, &path, ty, &format!("{ty}-{i}"));
+        }
+    }
+
+    fn pathless(cs: &Arc<MemoryContentStore>, ix: &Arc<QueryIndexes>, ty: &str) {
+        let e = Entity::new(ty, entity_ecf::to_ecf(&entity_ecf::text(ty))).unwrap();
+        cs.put(e.clone()).unwrap();
+        ix.add_entries_for_entity("", &e);
+    }
+
+    async fn run(handler: &QueryHandler, expr: Value, passing: Vec<GrantEntry>) -> HandlerResult {
+        let mut ctx = make_find_ctx(expr);
+        ctx.passing_grants = passing;
+        handler.handle(&ctx).await.unwrap()
+    }
+
+    fn types_of(result: &HandlerResult) -> std::collections::BTreeSet<String> {
+        matched_types(result).into_iter().map(|(_, t)| t).collect()
+    }
+
+    fn by_prefix(limit: Option<i64>) -> Value {
+        match limit {
+            Some(n) => entity_ecf::cbor_map! {
+                "path_prefix" => entity_ecf::text("d/"), "limit" => entity_ecf::integer(n)
+            },
+            None => entity_ecf::cbor_map! { "path_prefix" => entity_ecf::text("d/") },
+        }
+    }
+
+    /// `Q-P-1` / `-P` P-5: a query naming no types asks every type, so an entry that narrows the
+    /// types does not hide a later one that admits them all.
+    #[tokio::test]
+    async fn q_p_1_a_query_naming_no_types_reaches_the_entry_that_admits_every_type() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/user", 1);
+        seed(&cs, &li, &ix, "app/note", 1);
+        let narrow = qentry(vec![("type_scope", ids(&["app/user"], &[]))], vec![]);
+        let open = qentry(vec![], vec![]);
+        for passing in [
+            vec![narrow.clone(), open.clone()],
+            vec![open, narrow.clone()],
+        ] {
+            let r = run(&handler, by_prefix(None), passing).await;
+            assert_eq!(
+                types_of(&r),
+                ["app/note", "app/user"].map(String::from).into()
+            );
+        }
+        // CONTROL: the open entry removed → the first narrows.
+        let r = run(&handler, by_prefix(None), vec![narrow]).await;
+        assert_eq!(types_of(&r), ["app/user"].map(String::from).into());
+    }
+
+    /// ⛔ **`Q-P-11`**, `A-P-1` (our reading, built at go `-14-f`; ruled, companion DRAFT 3 Am. 2): a `limit` above `MAX_QUERY_LIMIT` is asked at
+    /// the maximum, so the entry granting the maximum admits it in either order; uncapped, no entry
+    /// admitted it and the first, narrowest, answered.
+    ///
+    /// Mutation: `asked_count`'s `.min(MAX_QUERY_LIMIT)` removed → RED (small first: 10).
+    #[tokio::test]
+    async fn a_p_1_a_limit_above_the_maximum_reaches_the_entry_that_admits_the_maximum() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/user", 60);
+        let ten = qentry(vec![("max_results", entity_ecf::integer(10))], vec![]);
+        let open = qentry(vec![], vec![]);
+        for passing in [vec![ten.clone(), open.clone()], vec![open, ten.clone()]] {
+            let r = run(&handler, by_prefix(Some(50_000)), passing).await;
+            assert_eq!(matched_types(&r).len(), 60);
+        }
+        let r = run(&handler, by_prefix(Some(50_000)), vec![ten]).await;
+        assert_eq!(
+            matched_types(&r).len(),
+            10,
+            "CONTROL: the small entry alone"
+        );
+    }
+
+    /// `Q-P-2` / `-P` P-6: the count reaches the entry that admits it as asked.
+    #[tokio::test]
+    async fn q_p_2_a_count_reaches_the_entry_that_admits_it() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/user", 60);
+        let ten = qentry(vec![("max_results", entity_ecf::integer(10))], vec![]);
+        let thousand = qentry(vec![("max_results", entity_ecf::integer(1000))], vec![]);
+        for passing in [
+            vec![ten.clone(), thousand.clone()],
+            vec![thousand, ten.clone()],
+        ] {
+            let r = run(&handler, by_prefix(Some(50)), passing).await;
+            assert_eq!(matched_types(&r).len(), 50);
+        }
+        let r = run(&handler, by_prefix(Some(50)), vec![ten]).await;
+        assert_eq!(
+            matched_types(&r).len(),
+            10,
+            "CONTROL: the first entry alone clamps"
+        );
+    }
+
+    /// `Q-P-3` / `-P` P-4, and `Q-P-6` / P-8: the authorizing entry's terms apply whole, never one
+    /// entry's `type_scope` and another's `max_results`. Named types: order cannot change the
+    /// answer. No types named: order decides which entry narrows, and both answers are the rule.
+    #[tokio::test]
+    async fn q_p_3_and_6_one_entrys_terms_whole_and_order_only_picks_the_narrowing_entry() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/secret", 3);
+        seed(&cs, &li, &ix, "app/user", 3);
+        let secret = qentry(
+            vec![
+                ("max_results", entity_ecf::integer(1)),
+                ("type_scope", ids(&["app/secret"], &[])),
+            ],
+            vec![],
+        );
+        let user = qentry(
+            vec![
+                ("max_results", entity_ecf::integer(1000)),
+                ("type_scope", ids(&["app/user"], &[])),
+            ],
+            vec![],
+        );
+        let named = entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/secret"), "limit" => entity_ecf::integer(500)
+        };
+        for passing in [
+            vec![secret.clone(), user.clone()],
+            vec![user.clone(), secret.clone()],
+        ] {
+            let r = run(&handler, named.clone(), passing).await;
+            assert_eq!(
+                matched_types(&r),
+                vec![(format!("/{PEER}/d/app/secret/0"), "app/secret".into())],
+                "Q-P-3: at most 1, every one app/secret, in either order"
+            );
+        }
+        // Q-P-6: no type named — the first entry admits everything else and narrows.
+        let r = run(
+            &handler,
+            by_prefix(Some(500)),
+            vec![secret.clone(), user.clone()],
+        )
+        .await;
+        assert_eq!(matched_types(&r).len(), 1);
+        assert_eq!(types_of(&r), ["app/secret"].map(String::from).into());
+        let r = run(&handler, by_prefix(Some(500)), vec![user, secret]).await;
+        assert_eq!(matched_types(&r).len(), 3);
+        assert_eq!(types_of(&r), ["app/user"].map(String::from).into());
+    }
+
+    /// `Q-P-4`: a content-store query is admitted by whichever entry carries both allowances.
+    #[tokio::test]
+    async fn q_p_4_a_content_store_query_reaches_the_entry_that_opens_it() {
+        let (ix, cs, _li, handler) = setup();
+        pathless(&cs, &ix, "app/user");
+        let plain = qentry(vec![], vec![]);
+        let cs_entry = qentry(vec![], content_store(&["*"]));
+        let expr = entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/user"),
+            "scope" => entity_ecf::text("content_store")
+        };
+        for passing in [
+            vec![plain.clone(), cs_entry.clone()],
+            vec![cs_entry.clone(), plain],
+        ] {
+            let r = run(&handler, expr.clone(), passing).await;
+            assert_eq!(r.status, STATUS_OK);
+            assert_eq!(matched_types(&r), vec![(String::new(), "app/user".into())]);
+        }
+        // A query naming no scope against the content-store entry alone: tree results only.
+        let expr = entity_ecf::cbor_map! { "type_filter" => entity_ecf::text("app/user") };
+        let r = run(&handler, expr, vec![cs_entry]).await;
+        assert_eq!(r.status, STATUS_OK);
+        assert!(matched_types(&r).is_empty());
+    }
+
+    /// `Q-P-5`: the scope is the request's. Unlisted → `400 invalid_scope`; no entry opening the
+    /// content store → `403 scope_not_authorized`. The pair, not the status (two 403s, two 400s).
+    #[tokio::test]
+    async fn q_p_5_the_scope_is_named_by_the_query_and_refused_by_the_entry() {
+        let (_ix, _cs, _li, handler) = setup();
+        let find = |scope: Value| {
+            entity_ecf::cbor_map! { "type_filter" => entity_ecf::text("app/user"), "scope" => scope }
+        };
+        let r = run(
+            &handler,
+            find(entity_ecf::text("content_store")),
+            vec![qentry(vec![], vec![])],
+        )
+        .await;
+        assert_eq!(
+            (r.status, error_code(&r).as_str()),
+            (STATUS_FORBIDDEN, "scope_not_authorized")
+        );
+        for bad in [entity_ecf::text("disk"), entity_ecf::integer(1)] {
+            let r = run(&handler, find(bad), vec![qentry(vec![], vec![])]).await;
+            assert_eq!(
+                (r.status, error_code(&r).as_str()),
+                (STATUS_BAD_REQUEST, "invalid_scope")
+            );
+        }
+        // A content-store entry missing its types: the first entry's answer, in §5.5's order.
+        let half = qentry(vec![], vec![("scope", entity_ecf::text("content_store"))]);
+        let r = run(
+            &handler,
+            find(entity_ecf::text("content_store")),
+            vec![half, qentry(vec![], vec![])],
+        )
+        .await;
+        assert_eq!(
+            (r.status, error_code(&r).as_str()),
+            (STATUS_FORBIDDEN, "content_store_requires_types"),
+            "the FIRST passing entry's refusal, not the second's scope_not_authorized"
+        );
+    }
+
+    /// `Q-P-9`: a named glob that `type_scope` covers only in part is refused; naming none is
+    /// admitted and filtered; `count` asks no count.
+    #[tokio::test]
+    async fn q_p_9_a_named_glob_covered_in_part_is_refused_and_count_asks_no_count() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/user", 1);
+        seed(&cs, &li, &ix, "app/secret", 1);
+        let entry = qentry(
+            vec![("type_scope", ids(&["app/*"], &["app/secret"]))],
+            vec![],
+        );
+        let r = run(
+            &handler,
+            entity_ecf::cbor_map! { "type_filter" => entity_ecf::text("app/*") },
+            vec![entry.clone()],
+        )
+        .await;
+        assert_eq!(
+            (r.status, error_code(&r).as_str()),
+            (STATUS_FORBIDDEN, "type_not_authorized")
+        );
+        let r = run(&handler, by_prefix(None), vec![entry]).await;
+        assert_eq!(types_of(&r), ["app/user"].map(String::from).into());
+
+        seed(&cs, &li, &ix, "app/note", 3);
         let mut ctx = make_find_ctx(entity_ecf::cbor_map! {
-            "type_filter" => entity_ecf::text("app/user")
+            "type_filter" => entity_ecf::text("app/note"), "limit" => entity_ecf::integer(5)
         });
-        ctx.matching_grant = Some(grant);
+        ctx.operation = "count".to_string();
+        ctx.passing_grants = vec![qentry(
+            vec![("max_results", entity_ecf::integer(1))],
+            vec![],
+        )];
+        let r = handler.handle(&ctx).await.unwrap();
+        let n: Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+        let n: i128 = n.as_integer().unwrap().into();
+        assert_eq!(
+            n, 3,
+            "count returns the number; max_results does not cap it"
+        );
+    }
 
+    /// `Q-P-10` (Amendment 1): a content-store query's named types are admitted by
+    /// `content_store_types` too, so an entry that omits them does not answer for one that covers
+    /// them — whatever the order.
+    #[tokio::test]
+    async fn q_p_10_content_store_types_admit_the_named_types_in_either_order() {
+        let (ix, cs, _li, handler) = setup();
+        pathless(&cs, &ix, "app/secret");
+        let users = qentry(vec![], content_store(&["app/user"]));
+        let all = qentry(vec![], content_store(&["*"]));
+        let expr = |filter: &str| {
+            entity_ecf::cbor_map! {
+                "type_filter" => entity_ecf::text(filter),
+                "scope" => entity_ecf::text("content_store")
+            }
+        };
+        for passing in [vec![users.clone(), all.clone()], vec![all, users.clone()]] {
+            let r = run(&handler, expr("app/secret"), passing).await;
+            assert_eq!(
+                matched_types(&r),
+                vec![(String::new(), "app/secret".into())]
+            );
+        }
+        for filter in ["app/secret", "app/*"] {
+            let r = run(&handler, expr(filter), vec![users.clone()]).await;
+            assert_eq!(
+                (r.status, error_code(&r).as_str()),
+                (STATUS_FORBIDDEN, "type_not_authorized"),
+                "CONTROL {filter}: the first entry alone refuses"
+            );
+        }
+    }
+
+    /// `P-11` (core `-P` DRAFT 4 Amendment 1; arch `-14-p`): an `allowances` value QUERY cannot
+    /// read is ABSENT for its key, and the entry's other terms stand. Under
+    /// `{allowances: {scope: "content_store", content_store_types: {include: ["*"], frobnicate: 1}}}`
+    /// a content-store `find` → `403 content_store_requires_types`; a `find` naming no scope is
+    /// admitted with its tree results. Control: the same unknown field inside `constraints.type_scope`
+    /// makes the entry unreadable for QUERY — admission's check (under QUERY's own declaration)
+    /// passes it for neither `find`.
+    #[tokio::test]
+    async fn p_11_an_unreadable_allowance_is_absent_and_an_unreadable_constraint_is_not() {
+        let (ix, cs, li, handler) = setup();
+        seed(&cs, &li, &ix, "app/user", 1);
+        pathless(&cs, &ix, "app/user");
+        let odd = entity_ecf::cbor_map! {
+            "include" => Value::Array(vec![entity_ecf::text("*")]),
+            "frobnicate" => entity_ecf::integer(1)
+        };
+        let entry = qentry(
+            vec![],
+            vec![
+                ("scope", entity_ecf::text("content_store")),
+                ("content_store_types", odd.clone()),
+            ],
+        );
+        let named = entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/user"),
+            "scope" => entity_ecf::text("content_store")
+        };
+        let r = run(&handler, named, vec![entry.clone()]).await;
+        assert_eq!(
+            (r.status, error_code(&r).as_str()),
+            (STATUS_FORBIDDEN, "content_store_requires_types"),
+            "the unreadable content_store_types was read"
+        );
+        let tree = entity_ecf::cbor_map! { "type_filter" => entity_ecf::text("app/user") };
+        let r = run(&handler, tree, vec![entry]).await;
+        assert_eq!(r.status, STATUS_OK, "{:?}", error_code(&r));
+        assert_eq!(
+            matched_types(&r),
+            vec![(format!("/{PEER}/d/app/user/0"), "app/user".into())],
+            "the entry's other terms stand: the tree query is answered"
+        );
+
+        let keys: Vec<String> = handler
+            .constraint_keys()
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let understood = |k: &str, v: &Value| handler.constraint_value_understood(k, v);
+        let passes = |entry: GrantEntry| {
+            let token = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![entry],
+                granter: entity_capability::Granter::Single(entity_hash::Hash::compute("x", b"")),
+                grantee: entity_hash::Hash::compute("x", b""),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            };
+            !entity_capability::check_permission_passing(
+                "find",
+                &format!("/{PEER}/system/query"),
+                PEER,
+                None,
+                &token,
+                PEER,
+                PEER,
+                entity_capability::ConstraintDeclaration::new(&keys, &understood),
+            )
+            .is_empty()
+        };
+        assert!(
+            passes(qentry(vec![("type_scope", ids(&["*"], &[]))], vec![])),
+            "control premise: a readable type_scope passes"
+        );
+        assert!(
+            !passes(qentry(vec![("type_scope", odd)], vec![])),
+            "an unreadable constraint left the entry readable for QUERY"
+        );
+    }
+
+    /// `Q-P-8` (core `-P` DRAFT 4 §1a): a `max_results` above `MAX_QUERY_LIMIT` reads as it.
+    /// Landed QUERY answered the 50,000 asked.
+    #[tokio::test]
+    async fn q_p_8_a_max_results_above_the_maximum_reads_as_the_maximum() {
+        let (indexes, cs, li, handler) = setup();
+        let n = MAX_QUERY_LIMIT as usize + 50;
+        for i in 0..n {
+            let e = Entity::new(
+                "app/user",
+                entity_ecf::to_ecf(&entity_ecf::integer(i as i64)),
+            )
+            .unwrap();
+            let path = format!("users/{i:06}");
+            let h = cs.put(e.clone()).unwrap();
+            li.set(&path, h);
+            indexes.add_entries_for_entity(&path, &e);
+        }
+        let mut ctx = make_find_ctx(entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/user"),
+            "limit" => entity_ecf::integer(50_000)
+        });
+        ctx.peer_root = true;
+        ctx.matching_grant = Some(entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["*".into()]),
+            resources: entity_capability::PathScope::new(vec!["*".into()]),
+            operations: entity_capability::IdScope::new(vec!["*".into()]),
+            peers: None,
+            constraints: Some(std::collections::BTreeMap::from([(
+                "max_results".to_string(),
+                entity_ecf::integer(1_000_000),
+            )])),
+            allowances: None,
+        });
         let result = handler.handle(&ctx).await.unwrap();
-        assert_eq!(result.status, STATUS_FORBIDDEN);
+        assert_eq!(result.status, STATUS_OK);
+        assert_eq!(matched_types(&result).len(), MAX_QUERY_LIMIT as usize);
     }
 
     // --- Multi-filter intersection tests ---
@@ -2102,6 +2865,7 @@ mod sqlite_handler_tests {
             execute_fn: None,
             included: HashMap::new(),
             matching_grant: None,
+            passing_grants: Vec::new(),
             capability_hash: None,
             handler_grant_hash: None,
             dispatching_grant: None,

@@ -261,6 +261,15 @@ pub fn debug_open_grants() -> Vec<GrantEntry> {
         "scope".to_string(),
         ciborium::Value::Text("content_store".into()),
     );
+    // Companion DRAFT 3 §1.2 (B-566): the content store is opened by this allowance, never by
+    // `type_scope`'s presence. go's open-access grant carries the same (`core/peer/builder.go`).
+    allowances.insert(
+        "content_store_types".to_string(),
+        ciborium::Value::Map(vec![(
+            ciborium::Value::Text("include".into()),
+            ciborium::Value::Array(vec![ciborium::Value::Text("*".into())]),
+        )]),
+    );
 
     vec![
         // Query grant with content_store scope + wildcard type_scope
@@ -1668,11 +1677,43 @@ fn check_permission_inner(
     false
 }
 
-/// Check permission and return the matching grant entry (§5.4).
+/// Check permission and return the first passing grant entry (§5.4).
 ///
-/// Same logic as `check_permission`, but returns a clone of the first
-/// matching grant entry. This is needed by handlers that inspect the
-/// grant's `constraints` field (e.g., the query handler).
+/// [`check_permission_passing`]'s first element: what dispatch admits on. A
+/// handler that reads an entry's terms does NOT take this one — core `-P`
+/// §5.2 gives it the first entry that ADMITS the request, from all of them.
+#[allow(clippy::too_many_arguments)]
+pub fn check_permission_with_grant(
+    operation: &str,
+    handler_pattern: &str,
+    target_peer: &str,
+    resource_target: Option<&ResourceTarget>,
+    capability: &CapabilityToken,
+    local_peer_id: &str,
+    granter_peer_id: &str,
+    declared: ConstraintDeclaration<'_>,
+) -> Option<GrantEntry> {
+    check_permission_passing(
+        operation,
+        handler_pattern,
+        target_peer,
+        resource_target,
+        capability,
+        local_peer_id,
+        granter_peer_id,
+        declared,
+    )
+    .into_iter()
+    .next()
+}
+
+/// ⛔ **Every entry of the capability that passes the dispatch check, in
+/// order** (core `-P` DRAFT 4 §5.2: *"a grant grants what each of its entries
+/// grants"*). An entry *passes* on handler, operation, peer and resource; it
+/// *admits* only when its `allowances` and `constraints`, as the handler reads
+/// them, admit what the request asks — which only the handler can judge, so the
+/// handler gets them all (`HandlerContext::passing_grants`) and selects through
+/// `entity_handler::authorizing_entry`. Empty = refused.
 ///
 /// `granter_peer_id` is the namespace frame for the cap's peer-relative
 /// resource patterns (V7 §5.5 / PR-8) — resolve it from the cap's `granter`
@@ -1680,7 +1721,7 @@ fn check_permission_inner(
 /// boundary; pass the real granter so a foreign-granted bare-`*` cap cannot
 /// reach the verifier's namespace.
 #[allow(clippy::too_many_arguments)]
-pub fn check_permission_with_grant(
+pub fn check_permission_passing(
     operation: &str,
     handler_pattern: &str,
     target_peer: &str,
@@ -1691,7 +1732,8 @@ pub fn check_permission_with_grant(
     // S-13 — the target handler's declaration: its `constraint_keys` and its
     // own shape predicate for a structured value (rev 6).
     declared: ConstraintDeclaration<'_>,
-) -> Option<GrantEntry> {
+) -> Vec<GrantEntry> {
+    let mut passing = Vec::new();
     for grant in &capability.grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
         if !grant_readable(grant) {
@@ -1739,9 +1781,9 @@ pub fn check_permission_with_grant(
                 continue;
             }
         }
-        return Some(grant.clone());
+        passing.push(grant.clone());
     }
-    None
+    passing
 }
 
 /// Resolve the peer_id whose namespace a capability's peer-relative resource

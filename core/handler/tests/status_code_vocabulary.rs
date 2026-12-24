@@ -235,6 +235,9 @@ const FROZEN: &[&str] = &[
     "chain_depth_exceeded",
     "chain_unreachable",
     "checkout_denied_under_auto_version",
+    // HOST-FILESYSTEM Appendix A (`watch`: another directory at the root's path, §4.5, §6.4) and
+    // §8.5a's collision (go `-14-j` reading 2); core §3.3 enumerates `409 conflict`.
+    "conflict",
     "connection_already_established",
     // §6.12's two per-request transport codes, on the wire since a failed
     // send over an established session answers them, marked or not (G-08j-2,
@@ -243,11 +246,17 @@ const FROZEN: &[&str] = &[
     "connection_failed",
     // DOMAIN-LOCAL-FILES Appendix A (`write`, content mode, §4.3); seen once the scan read the local-files helpers (2026-12-09).
     "content_not_found",
-    "content_store_requires_type_scope",
+    // Companion DRAFT 3 §1.4 (QUERY 1.13 §5.4; B-566): replaces `content_store_requires_type_scope`,
+    // which keyed the content store on a constraint a delegate may add (core `-P` DRAFT 4 §1a).
+    "content_store_requires_types",
     "delegate_excluded",
     "delegator_does_not_hold_role",
     "delegator_must_be_local_peer",
     "deliver_token_insufficient",
+    // HOST-FILESYSTEM Appendix A (`list`, §4.2): emitted since `local/files`, through a
+    // `(404, "directory_not_found".to_string(), ..)` tuple no carrier read; first seen when the
+    // eighth carrier (`FsRefusal::of`) took the site over (2026-12-14).
+    "directory_not_found",
     // `EXTENSION-CONTINUATION` §3.2 step 4's `404`, defined there since
     // install's pseudocode was written and never emitted here: an unresolvable
     // leaf fell into the chain walk and answered `chain_unreachable`. Emitted
@@ -325,7 +334,6 @@ const FROZEN: &[&str] = &[
     "invalid_target_mode",
     "invalid_transform_args",
     "io_error",
-    "join_error",
     "join_requires_slot_path",
     "linkage_decode_failed",
     "malformed_resource",
@@ -405,6 +413,9 @@ const FROZEN: &[&str] = &[
     "scope_exceeds_authority",
     "scope_exceeds_delegator_authority",
     "scope_must_be_literal",
+    // Companion DRAFT 3 §1.4 (QUERY 1.13 §5.4): a query naming `scope: "content_store"` whose first
+    // passing entry carries no `allowances.scope: "content_store"` (core `-P` DRAFT 4 §5.2).
+    "scope_not_authorized",
     // ⛔ **§3.3's 503 DEFAULT.** Reached from `handshake_error_envelope`'s
     // §4.0-step-3 arm — a `NotAdmitted`/`ConnectionBroken` is a caller-side
     // fact and cannot arrive there, but the arm maps it honestly rather than
@@ -456,7 +467,6 @@ const FROZEN: &[&str] = &[
     // not-held code per object) and KEPT §3f.4: an inadmissible version and a
     // version not held, at every REVISION version row.
     "version_not_found",
-    "watcher_error",
     // DOMAIN-LOCAL-FILES Appendix A (`watch` stop, §4.5); seen once the scan read the local-files helpers (2026-12-09).
     "watcher_not_found",
     "wrong_entry_type",
@@ -706,6 +716,28 @@ fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<
                 }
             }
         }
+        // ⛔ **THE EIGHTH CARRIER — a refusal BUILDER whose code is not its first argument**
+        // (found landing HOST-FILESYSTEM 0.3's §4.0, 2026-12-14). `FsRefusal::of(&e, "file_not_found",
+        // "stat")` answers `404 file_not_found` only when the OS said ENOENT, so the call names
+        // the operation's absent code second; `FsRefusal::new(400, "code", ..)` puts it after a
+        // literal status; `SeeError::refusal("file_not_found")` passes it on. The scan printed
+        // **GONE: ["file_not_found"]** over a code still on the wire — the false-GONE face of the
+        // carrier rule, the sixth time it bit.
+        for (needle, at) in [
+            ("FsRefusal::of(", 1usize),
+            ("FsRefusal::new(", 1),
+            (".refusal(", 0),
+        ] {
+            for (idx, _) in s.match_indices(needle) {
+                let Some(arg) = nth_arg(&s[idx + needle.len()..], at) else {
+                    continue;
+                };
+                if let Some(code) = first_arg_code(arg, consts) {
+                    codes.insert(code);
+                    sites += 1;
+                }
+            }
+        }
         for (idx, _) in s.match_indices("=> Some(\"") {
             let after = &s[idx + "=> Some(\"".len()..];
             let Some(end) = after.find('"') else { continue };
@@ -717,6 +749,32 @@ fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<
         }
     }
     (codes, sites)
+}
+
+/// The text from the `n`th argument on (0 = the first), counting only top-level commas, so a
+/// nested call or a literal holding a comma does not move it. `None` past the closing paren.
+fn nth_arg(after: &str, n: usize) -> Option<&str> {
+    let (mut depth, mut seen, mut in_str) = (0i32, 0usize, false);
+    if n == 0 {
+        return Some(after);
+    }
+    for (i, c) in after.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            _ if in_str => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return None,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                seen += 1;
+                if seen == n {
+                    return Some(&after[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The next argument, as a code: a bare `"lowercase_literal"` or a `CODE_*`

@@ -65,7 +65,10 @@ fn params(fields: Vec<(&str, entity_ecf::Value)>) -> Entity {
         .into_iter()
         .map(|(k, v)| (entity_ecf::text(k), v))
         .collect();
-    fields.push((entity_ecf::text("prefix"), entity_ecf::text("files/f1/")));
+    fields.push((
+        entity_ecf::text("prefix"),
+        entity_ecf::text("host/filesystem/f1/"),
+    ));
     Entity::new(
         "system/revision/params",
         entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
@@ -109,11 +112,11 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     .to_entity()
     .unwrap();
 
-    // The remote: the record committed under `files/f1/`.
+    // The remote: the record committed under `host/filesystem/f1/`.
     let rs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let rl: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let h = rs.put(record.clone()).unwrap();
-    rl.set(&format!("/{pid}/files/f1/a.txt"), h);
+    rl.set(&format!("/{pid}/host/filesystem/f1/a.txt"), h);
     let remote = Arc::new(RevisionHandler::new(
         rs,
         entity_store::Unhooked::over(rl),
@@ -127,7 +130,7 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     )
     .await;
 
-    // The local peer: a mount over `files/f1/`, fed by the pipeline's events.
+    // The local peer: a mount over `host/filesystem/f1/`, fed by the pipeline's events.
     let ls: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let (tx, rx) = broadcast::channel::<TreeChangeEvent>(256);
@@ -151,7 +154,6 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
         .add_root_async(
             "f1",
             RootConfigData {
-                prefix: "files/f1/".into(),
                 filesystem_root: tmp.path().to_string_lossy().to_string(),
                 ..Default::default()
             },
@@ -172,7 +174,7 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     let own = ls
         .put(Entity::new("app/files/folder", b"\xa0".to_vec()).unwrap())
         .unwrap();
-    inner.set(&format!("/{pid}/files/f1/.folder"), own);
+    inner.set(&format!("/{pid}/host/filesystem/f1/.folder"), own);
     let local = RevisionHandler::new(ls, pipeline.clone(), pid.clone());
     ok(
         local
@@ -204,7 +206,7 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     pull.execute_fn = Some(execute_fn);
     ok(local.handle(&pull).await, "the pull").await;
     assert_eq!(
-        inner.get(&format!("/{pid}/files/f1/a.txt")),
+        inner.get(&format!("/{pid}/host/filesystem/f1/a.txt")),
         Some(record.content_hash),
         "control: the pull bound the record"
     );

@@ -759,6 +759,37 @@ behind the row was itself moving.
 
 ---
 
+## ⛔ A cross-peer run needs no meeting: start the counterpart's peer yourself (2026-12-13)
+
+**Symptom you arrive with:** a handoff or packet reads *"the joint run waits on <seat>: a port, a time, a tracker
+id"*. The handoff after `-13-k` said exactly that, and a round trip was spent on it. Meanwhile go had already
+measured us alone, 19 · 19 P.
+
+**Fact.** go's `peer-manager` starts **any** type (`--type go|rust|python`) in the posture flags you give it, and
+builds from the checkout it runs in: go's binary into `~/.entity/bin/<tree key>` (never into go's tree), our image at
+our HEAD. So **each direction is one seat's act**: go runs `peer-manager start --type rust …` and its validator
+against us. We run `peer-manager start --type go …` from go's checkout, then our rows, then `peer-manager stop
+<name>`. **A packet hands over the command and the grants, never a meeting.** A port is only a courtesy against
+fixed-port collisions.
+
+**The instrument for our direction:** `cmd/entity-peer/tests/host_process_rows_against_a_served_peer.rs`. Its rows
+present **only the handshake grant, or a leaf delegated under it**, and read through `system/tree` `get`. So they run
+against a peer whose key we never hold: by default our own binary, and with `HOST_PROCESS_PEER=<addr>` anyone's.
+**The test container needs `--network host`** to reach a host peer. ⚠ A row file built on `common::Server::call`
+mints with the *server's* key and cannot cross. Write cross-peer rows against the handshake grant from the start.
+
+⛔ **Since process Am. 5 these rows present a LEAF, not the handshake grant** (go `-13-l` A-13l-1): under
+`--debug-grants` that grant is the floor `{*, /*/*, *}` first, with no `allowances`, so it is the first covering entry
+and starts nothing at either peer. The leaf copies the grant's own `host/process` entries, and ⚠ **a copied entry's
+`resources` must be canonicalized against the PARENT's granter before the client signs it** (PR-8: patterns read
+against their own capability's granter). Copied verbatim, go's peer-relative `host/process/*` meant the CLIENT's
+namespace: go refused every row `403` *"not properly attenuated"*, correctly, while our own peer, which writes the
+entry absolute, passed all nine. A same-side green says nothing about a delegation's bytes.
+
+⚠ **Read a value where the program sees it, not where you assume a record keeps it.** A first draft asserted that
+`resize` rewrites the record's `terminal`. Neither build does, and the draft does not say so. go's row reads `stty
+size` inside the terminal, and so does ours now.
+
 ## Measuring against go without the full harness — the A/B recipe (2026-10-16)
 
 **Symptom you arrive with:** you changed a wire shape, `validate-complete.sh` wants fixed
@@ -768,18 +799,18 @@ defend in a packet.
 ### The recipe
 
 ```bash
-cd ../entity-core-go && go build -o ~/.cache/scratch/ab/validate-peer ./cmd/validate-peer   # builds OFFLINE
+cd ../entity-core-go && go build -o ~/.cache/scratch/entity-core-rust-ab/validate-peer ./cmd/validate-peer   # builds OFFLINE
 
 # your build, and your commit's PARENT, on two ports
-ENTITY_HOME=~/.cache/scratch/ab/new  ./target/debug/entity peer init new  && \
+ENTITY_HOME=~/.cache/scratch/entity-core-rust-ab/new  ./target/debug/entity peer init new  && \
   ./target/debug/entity peer start new  -l 127.0.0.1:19777 --debug-grants --history '*' &
 git stash -u && cargo build -q -p entity-cli                 # the parent's binary
-ENTITY_HOME=~/.cache/scratch/ab/base ./target/debug/entity peer init base && \
+ENTITY_HOME=~/.cache/scratch/entity-core-rust-ab/base ./target/debug/entity peer init base && \
   ./target/debug/entity peer start base -l 127.0.0.1:19778 --debug-grants --history '*' &
 git stash pop
 
 for c in session_layer security connectivity type_system; do
-  ~/.cache/scratch/ab/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
+  ~/.cache/scratch/entity-core-rust-ab/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
 done
 ```
 
@@ -796,7 +827,7 @@ arm with the gate's flags reproduces it** — read the flags in `cmd/peer-manage
 has no `stop`), and sessions left peers listening three times (2026-11-21, -22 (b), -25 (b)).
 `peer-manager` can stop what it starts, but it runs the image at HEAD, so it cannot serve the
 parent arm. **Whatever is still up at the end, hand the operator `kill <pid>` per process with
-what it is** (`AGENTS.md`). ⚠ **Build under `~/.cache/scratch/<name>`, never `/tmp`** — `/tmp` is
+what it is** (`AGENTS.md`). ⚠ **Build under `~/.cache/scratch/entity-core-rust-<name>`, never `/tmp`** — `/tmp` is
 RAM on this box, and two release binaries are half a gigabyte. The parent arm builds cleanly from
 `git worktree add --detach <scratch>/parent-src <parent>`, with no stash of a dirty tree.
 
@@ -811,6 +842,17 @@ oracle; go's own checkout stays untouched. `validate-peer` alone still builds fr
 ⚠ **`go build ./cmd/validate-peer` succeeds with no network** (module cache), where the
 `validate-complete.sh` image build does not. Offline is not a reason to ship a wire change
 unmeasured.
+
+⚠ **A WARN that appears only in your arm may be one go HOLDS, not drift** (2026-12-14, `-P` (c)): go's
+`type_system_*_match` reports a member built ahead of its fold as *"held, the spec's reading is open: … built ahead of
+the fold"* — its own descriptor carries the member too. Read the WARN's text before calling it a descriptor defect;
+a held WARN clears at the fold, a plain hash mismatch against go's descriptor is ours to fix (gate
+`connect_types_match_3_8.rs`).
+
+⚠ **Stopping a backgrounded `make` chain does not stop its container** (2026-12-14): `TaskStop` ends the shell, and
+the `podman run` it had started keeps running (and the next verb in an `a; b; c` chain may start). Check
+`podman ps` for `entity-core-rust-toolchain` and `podman stop <id>` the ones you started. **Never edit the tree
+while a gate runs on it** — restart the gate instead, so the numbers you report are for the tree you commit.
 
 ### ⛔ Why A/B and not a single reading
 
@@ -849,8 +891,8 @@ measurement outlives your turn.** So: pick unusual ports, use a throwaway `ENTIT
 a git checkout. To measure at go's tip without running anything in go's checkout:
 
 ```bash
-cd ../entity-core-go && git fetch -q origin && git archive origin/dev | tar -x -C ~/.cache/scratch/go-X
-cd ~/.cache/scratch/go-X && git init -q && git add -A && git -c user.name=s -c user.email=s@l commit -qm export
+cd ../entity-core-go && git fetch -q origin && git archive origin/dev | tar -x -C ~/.cache/scratch/entity-core-rust-go-X
+cd ~/.cache/scratch/entity-core-rust-go-X && git init -q && git add -A && git -c user.name=s -c user.email=s@l commit -qm export
 ln -s <church>/entity-core-protocol <church>/entity-system-architecture ~/.cache/scratch/   # else passes 0/0b NOT RUN
 ENTITY_RUST_DIR=<this repo> POLL_PORT=14451 PI_PORT=14401 ./scripts/validate-complete.sh rust
 ```
@@ -867,10 +909,10 @@ When go's rows are multi-peer (`-peers a,b,c`), measure them in the shape the ha
 only because two rust peers agree with each other cannot pass.
 
 ```bash
-cd ../entity-core-go && go build -o ~/.cache/scratch/X/validate-peer ./cmd/validate-peer && go build -o ~/.cache/scratch/X/go-peer ./cmd/entity-peer
-ENTITY_HOME=~/.cache/scratch/X/home-a ./entity peer init a && ./entity peer start a -l 127.0.0.1:<pA> --debug-grants &
-~/.cache/scratch/X/go-peer -addr 127.0.0.1:<pB> -debug -open-access &        # and <pC>
-~/.cache/scratch/X/validate-peer -peers 127.0.0.1:<pA>,…<pB>,…<pC> -identity framework-admin -only "convergence.<row>,…"
+cd ../entity-core-go && go build -o ~/.cache/scratch/entity-core-rust-X/validate-peer ./cmd/validate-peer && go build -o ~/.cache/scratch/entity-core-rust-X/go-peer ./cmd/entity-peer
+ENTITY_HOME=~/.cache/scratch/entity-core-rust-X/home-a ./entity peer init a && ./entity peer start a -l 127.0.0.1:<pA> --debug-grants &
+~/.cache/scratch/entity-core-rust-X/go-peer -addr 127.0.0.1:<pB> -debug -open-access &        # and <pC>
+~/.cache/scratch/entity-core-rust-X/validate-peer -peers 127.0.0.1:<pA>,…<pB>,…<pC> -identity framework-admin -only "convergence.<row>,…"
 # pass 7b (ROLE gating): ours `--seed-policy ~/.entity/seed-policies/entity-seed-policy-framework-admin.json`,
 # go `-seed-policy-file <same>`, no -open-access, two peers
 ```
@@ -911,10 +953,10 @@ not reach the root. **Both are green at go's posture at the same commit.**
 and diff the failure *names*:
 
 ```
-git worktree add ~/.cache/scratch/ecr-parent <parent-sha> && (cd ~/.cache/scratch/ecr-parent && cargo build --release --bin entity)
+git worktree add ~/.cache/scratch/entity-core-rust-ecr-parent <parent-sha> && (cd ~/.cache/scratch/entity-core-rust-ecr-parent && cargo build --release --bin entity)
 ENTITY_HOME=<fresh> ./target/release/entity peer init <name>          # per peer
 ENTITY_HOME=<fresh> ./target/release/entity peer start <name> --listen 127.0.0.1:284NN
-~/.cache/scratch/validate-peer -addr 127.0.0.1:284NN -failures-only | grep '^  FAIL' | sed 's/ \+ENTITY-CORE.*//' | sort > fails-NN
+~/.cache/scratch/entity-core-rust-validate-peer -addr 127.0.0.1:284NN -failures-only | grep '^  FAIL' | sed 's/ \+ENTITY-CORE.*//' | sort > fails-NN
 comm -23 fails-parent fails-head   # fixed
 comm -13 fails-parent fails-head   # REGRESSIONS — the column that matters
 ```
@@ -944,10 +986,10 @@ build — and it is what to reach for before the full harness, which binds fixed
 blocks other seats.
 
 ```
-go build -o ~/.cache/scratch/validate-peer ./cmd/validate-peer          # in entity-core-go
+go build -o ~/.cache/scratch/entity-core-rust-validate-peer ./cmd/validate-peer          # in entity-core-go
 entity peer start <name> --listen 127.0.0.1:<port> --accept-plain --debug-grants
-~/.cache/scratch/validate-peer -channel plain -addr 127.0.0.1:<port> -category session_layer
-~/.cache/scratch/validate-peer -plain-refused -addr <a peer started WITHOUT --accept-plain>
+~/.cache/scratch/entity-core-rust-validate-peer -channel plain -addr 127.0.0.1:<port> -category session_layer
+~/.cache/scratch/entity-core-rust-validate-peer -plain-refused -addr <a peer started WITHOUT --accept-plain>
 ```
 
 ⭐ **The claim worth making is not the total; it is that the FAILING SET is identical across
@@ -1039,6 +1081,16 @@ whole sequence; the full run afterwards ran it twice on dirty state (two false r
 **Start a fresh peer home for every full run, on both arms.** And arm the multi-sig rows: `ENTITY_VALIDATE_PEER_KEY=
 <home>/peers/<name>/keypair`, else `keytype_multi_granter_*` SKIPs on posture. Under `timeout <s> entity peer start …`
 the peer stops itself — no `kill`, no task to stop.
+
+## ⚠ `-category compute` ALONE reads COMPUTE §7.2 as broken on every build (2026-12-14 (j))
+
+**Symptom.** `validate-peer -category compute` (fresh peer, gate flags, with or without `-identity framework-admin`):
+10 F, every reactive row (`reactive_*`, `d8_reeval_*`, `v38_dynamic_handler*`, `v38_cascade_chain`), the result path
+holding `compute/error {code: installation_grant_invalid}`. **Not a defect:** the same rows FAIL at every build back to
+`v0.11.0`, with go's validator at `d16562bb` and at `ad778edf`, and **PASS in the full check set** (no `-category`) on the
+same binary. Something an earlier category sets up is what the installation's grant verifies against. **Before calling
+a per-category red a regression, bisect it to a build that passed, or re-run it in the full sequence.** Cost: ~20
+minutes and four bisect builds.
 
 ## ⛔ A WARN that says NOT MEASURED is a row that never ran here — diff our WARN set against go's own run (2026-12-12)
 
