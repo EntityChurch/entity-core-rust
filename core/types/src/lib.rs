@@ -224,6 +224,8 @@ pub const TYPE_TREE_SNAPSHOT_NODE: &str = "system/tree/snapshot/node";
 // Revision
 pub const TYPE_REVISION_ENTRY: &str = "system/revision/entry";
 pub const TYPE_REVISION_CONFLICT: &str = "system/revision/conflict";
+/// KEPT §3g.4: the record of an apply in progress, at `system/revision/{H}/applying`.
+pub const TYPE_REVISION_APPLYING: &str = "system/revision/applying";
 pub const TYPE_REVISION_MERGE_CONFIG: &str = "system/revision/merge-config";
 pub const TYPE_REVISION_MERGE_RULE: &str = "system/revision/merge-rule";
 pub const TYPE_REVISION_CONFIG: &str = "system/revision/config";

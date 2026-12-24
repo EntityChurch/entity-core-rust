@@ -255,6 +255,20 @@ pub struct ContinuationHandler {
     identity: Option<Hash>,
     /// Who began each chain this handler advanced on ([`ChainAuthors`]).
     chain_authors: std::sync::Mutex<ChainAuthors>,
+    /// ⛔ **What CONTINUATION's own code writes through** (binding-admits
+    /// §23.6; core `-C` Am. 8): the sweeps, marker collection and every
+    /// lost-error marker, judged against this handler's own grant. Set by
+    /// [`Self::with_own_code_pipeline`]; `None` writes them through the
+    /// request road's pipeline (a handler built bare).
+    own_code: Option<Arc<dyn entity_store::WritePipeline>>,
+}
+
+/// Which pipeline a join-round write goes through: the request it serves, or
+/// CONTINUATION's own code (a sweep reaping a join no request touched).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Road {
+    Caller,
+    OwnCode,
 }
 
 /// How many chains [`ChainAuthors`] remembers. A chain is begun per trigger, so
@@ -446,11 +460,31 @@ impl ContinuationHandler {
             retentions: registered(Arc::new(entity_store::Retentions::new())),
             identity: None,
             chain_authors: std::sync::Mutex::new(ChainAuthors::default()),
+            own_code: None,
         }
     }
 
     /// This peer's identity hash, which a suspension names as `original_author`
     /// when the peer's own act began the chain (§2.4; Am. 1 §9.3).
+    /// ⛔ **The pipeline CONTINUATION's own code writes through** — the
+    /// peer's own-grant pipeline for `system/continuation` (binding-admits
+    /// §23.6). The request road keeps the pipeline [`Self::new`] took.
+    pub fn with_own_code_pipeline(
+        mut self,
+        pipeline: Arc<dyn entity_store::WritePipeline>,
+    ) -> Self {
+        self.own_code = Some(pipeline);
+        self
+    }
+
+    /// The pipeline `road` writes through.
+    fn index_for(&self, road: Road) -> &dyn entity_store::WritePipeline {
+        match (road, &self.own_code) {
+            (Road::OwnCode, Some(own)) => own.as_ref(),
+            _ => self.location_index.as_ref(),
+        }
+    }
+
     pub fn with_identity(mut self, identity: Hash) -> Self {
         self.identity = Some(identity);
         self
@@ -589,7 +623,7 @@ impl ContinuationHandler {
         }
         match marker_collect::collect_expired_markers_async(
             self.content_store.as_ref(),
-            self.location_index.as_ref(),
+            self.index_for(Road::OwnCode),
             &self.local_peer_id,
             retention,
             now_ms,
@@ -686,7 +720,7 @@ impl ContinuationHandler {
             return;
         }
         if join_round_incomplete(&join, now_ms) {
-            self.reap_join_round(execute_fn, path, join, chain_err, now_ms)
+            self.reap_join_round(execute_fn, path, join, chain_err, now_ms, Road::OwnCode)
                 .await;
         }
     }
@@ -1193,8 +1227,10 @@ impl ContinuationHandler {
                 // Best-effort, as the failure it records is the answer the
                 // caller gives: a marker that did not bind is logged at
                 // error, never reported written.
+                // ⛔ CONTINUATION's own code (§23.6): judged against its own
+                // grant on every road, as the attribution above says.
                 let cascade = self
-                    .location_index
+                    .index_for(Road::OwnCode)
                     .set_async(&marker_path, h, bind_ctx)
                     .await;
                 if let Err(e) = entity_handler::refused_as_store_error(&cascade, &marker_path) {
@@ -1897,8 +1933,15 @@ impl ContinuationHandler {
         // so a standing join that goes silent still self-heals off somebody
         // else's traffic.
         if join_round_incomplete(&join, now_ms) {
-            self.reap_join_round(execute_fn, parent_path, join.clone(), chain_err, now_ms)
-                .await;
+            self.reap_join_round(
+                execute_fn,
+                parent_path,
+                join.clone(),
+                chain_err,
+                now_ms,
+                Road::Caller,
+            )
+            .await;
             // Re-read: the reap rebound (or deleted) the join.
             let join_hash2 = match self.location_index.lookup(parent_path).await {
                 Ok(Some(h)) => h,
@@ -2078,7 +2121,7 @@ impl ContinuationHandler {
             .await
             {
                 Ok(_) => {
-                    self.finish_join_round(parent_path, join_before_reset)
+                    self.finish_join_round(parent_path, join_before_reset, Road::Caller)
                         .await?;
                     Ok(advancement_result(true))
                 }
@@ -2141,7 +2184,7 @@ impl ContinuationHandler {
                             )
                             .await;
                         }
-                        self.finish_join_round(parent_path, join_before_reset)
+                        self.finish_join_round(parent_path, join_before_reset, Road::Caller)
                             .await?;
                         Ok(advancement_result(true))
                     } else {
@@ -2193,6 +2236,7 @@ impl ContinuationHandler {
         &self,
         parent_path: &str,
         join: JoinData,
+        road: Road,
     ) -> Result<(), HandlerError> {
         match join.remaining_executions {
             Some(n) if n <= 1 => {
@@ -2202,7 +2246,7 @@ impl ContinuationHandler {
                     .await
                     .map_err(|e| join_storage_error(parent_path, &e))?;
                 let (_, cascade) = self
-                    .location_index
+                    .index_for(road)
                     .remove_async(parent_path, entity_store::ExecutionContext::default())
                     .await;
                 entity_handler::refused_as_store_error(&cascade, parent_path)
@@ -2216,11 +2260,11 @@ impl ContinuationHandler {
             Some(n) => {
                 let mut updated = reset_join_round(join);
                 updated.remaining_executions = Some(n - 1);
-                self.store_join(parent_path, &updated).await?;
+                self.store_join_on(parent_path, &updated, road).await?;
             }
             None => {
                 let updated = reset_join_round(join);
-                self.store_join(parent_path, &updated).await?;
+                self.store_join_on(parent_path, &updated, road).await?;
             }
         }
         Ok(())
@@ -2236,10 +2280,11 @@ impl ContinuationHandler {
         join: JoinData,
         chain_err: &ChainErr,
         now_ms: u64,
+        road: Road,
     ) {
         let missing = join_missing_slots(&join);
         if join.on_incomplete.as_deref() == Some("fire-partial") {
-            self.fire_partial_round(execute_fn, parent_path, join, &missing, chain_err)
+            self.fire_partial_round(execute_fn, parent_path, join, &missing, chain_err, road)
                 .await;
             return;
         }
@@ -2255,7 +2300,7 @@ impl ContinuationHandler {
             &missing,
         )
         .await;
-        if let Err(e) = self.finish_join_round(parent_path, join).await {
+        if let Err(e) = self.finish_join_round(parent_path, join, road).await {
             tracing::warn!(
                 parent_path = %parent_path,
                 error = %e,
@@ -2278,6 +2323,7 @@ impl ContinuationHandler {
         join: JoinData,
         missing: &[String],
         chain_err: &ChainErr,
+        road: Road,
     ) {
         let aggregated =
             encode_received_map_with_incomplete(&join.received, missing, &join.expected);
@@ -2337,7 +2383,7 @@ impl ContinuationHandler {
                 tracing::warn!(parent_path = %parent_path, error = %e, "STANDING-MODEL §4: fire-partial params assembly FAILED");
             }
         }
-        if let Err(e) = self.finish_join_round(parent_path, join).await {
+        if let Err(e) = self.finish_join_round(parent_path, join, road).await {
             tracing::warn!(
                 parent_path = %parent_path,
                 error = %e,
@@ -2456,6 +2502,16 @@ impl ContinuationHandler {
     /// Bind `join` at `path` through the awaited write. ⛔ A bind the
     /// pipeline refused is `Err`, never a join round recorded that is not.
     async fn store_join(&self, path: &str, join: &JoinData) -> Result<(), HandlerError> {
+        self.store_join_on(path, join, Road::Caller).await
+    }
+
+    /// [`Self::store_join`] through `road`'s pipeline.
+    async fn store_join_on(
+        &self,
+        path: &str,
+        join: &JoinData,
+        road: Road,
+    ) -> Result<(), HandlerError> {
         let data = encode_join(join);
         let entity = Entity::new("system/continuation/join", data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -2464,7 +2520,7 @@ impl ContinuationHandler {
             .put(entity)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let cascade = self
-            .location_index
+            .index_for(road)
             .set_async(path, hash, entity_store::ExecutionContext::default())
             .await;
         entity_handler::refused_as_store_error(&cascade, path)
@@ -10663,6 +10719,67 @@ mod tests {
         assert!(
             dispatched.lock().unwrap().is_empty(),
             "neither A (abandoned) nor B (still short y) should have fired"
+        );
+    }
+
+    /// ⛔ **binding-admits §23.6: the join sweep and every lost-error marker
+    /// are CONTINUATION's own code**, written through the own-code pipeline —
+    /// the one the peer builds over this handler's own grant. Here that
+    /// pipeline is a SEPARATE index, so where a write lands says which road
+    /// wrote it: A's reaped round (reset and marker) is the sweep's; B's slot
+    /// is the request's.
+    ///
+    /// Falsified: the sweep reaping on the caller's road → RED (A's reset in
+    /// the request index); the marker bind on the caller's road → RED.
+    #[tokio::test]
+    async fn the_sweep_and_its_markers_write_through_the_own_code_pipeline() {
+        let own = Arc::new(MemoryLocationIndex::new());
+        let h = make_handler().with_own_code_pipeline(entity_store::Unhooked::over(own.clone()));
+        let path_a = format!("/{}/system/continuation/own-sweep-a", test_peer_id());
+        let path_b = format!("/{}/system/continuation/own-sweep-b", test_peer_id());
+        let mock = capturing_params_mock(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let author_a = install_join(&h, &path_a, "app/sink-a", &["a", "b"], Some(50), None).await;
+        let author_b = install_join(&h, &path_b, "app/sink-b", &["x", "y"], Some(50), None).await;
+        let ctx = join_slot_advance_ctx(
+            author_a,
+            &format!("{path_a}/a"),
+            200,
+            None,
+            entity_ecf::text("a-arrives"),
+            mock.clone(),
+        );
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        backdate_join_round(&h, &path_a, 5_000).await;
+        *h.last_join_sweep.lock().await = None;
+        let installed_b = h.location_index.get(&path_b);
+        let ctx = join_slot_advance_ctx(
+            author_b,
+            &format!("{path_b}/x"),
+            200,
+            None,
+            entity_ecf::text("x-arrives"),
+            mock.clone(),
+        );
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+
+        let lost = format!("/{}/system/runtime/chain-errors/lost/", test_peer_id());
+        assert_eq!(own.list(&lost).len(), 1, "the reap's marker is own code");
+        assert!(
+            h.location_index.list(&lost).is_empty(),
+            "no marker went through the request road"
+        );
+        assert!(
+            own.get(&path_a).is_some(),
+            "A's reset round is the sweep's write"
+        );
+        assert!(
+            own.get(&path_b).is_none(),
+            "B's slot is the request's write"
+        );
+        assert_ne!(
+            h.location_index.get(&path_b),
+            installed_b,
+            "B's slot was recorded on the request road"
         );
     }
 

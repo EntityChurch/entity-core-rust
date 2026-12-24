@@ -207,6 +207,15 @@ const SITES: &[(&str, usize, At, &str)] = &[
          (`s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing`).",
     ),
     (
+        "extensions/revision/src/applying.rs",
+        1,
+        At::PeerOwn,
+        "`arm_apply`'s standing root for a PEER-ROOT apply (KEPT §3n.1, §3o.2): `handlers` \
+         and `operations` are the constants `system/tree` and `put`, and `resources` is the \
+         prefix the peer's own act is applying. A principal's apply arms nothing: its record \
+         names the principal's own capability.",
+    ),
+    (
         "extensions/role/src/handler.rs",
         3,
         At::Caller("n_rule4_role_assign_is_judged_as_a_delegation_from_the_callers_leaf"),

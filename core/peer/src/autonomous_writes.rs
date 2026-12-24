@@ -150,6 +150,23 @@ impl HandlerGrantPipeline {
         }
     }
 
+    /// The handler's grant as the dispatcher would load it, now.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    async fn grant(&self) -> Result<Option<entity_capability::CapabilityToken>, String> {
+        crate::connection::load_local_handler_grant(
+            &self.bare_pattern,
+            self.inner.as_ref(),
+            self.content_store.as_ref(),
+            &self.local_pid,
+            self.identity_hash,
+            self.key_type,
+            &self.public_key,
+        )
+        .await
+        .map(|(grant, _, _)| grant)
+        .map_err(|e| format!("the {} handler grant: {e}", self.bare_pattern))
+    }
+
     fn refusal(&self, status: u32, code: &str, message: String) -> CascadeResult {
         tracing::warn!(
             handler = %self.bare_pattern,
@@ -392,5 +409,29 @@ impl WritePipeline for HandlerGrantPipeline {
                 Err(refused) => Err(CasError::Refused(Box::new(refused))),
             }
         })
+    }
+}
+
+/// ⛔ **LOCAL-FILES LF-2: a root is mounted only where this grant covers it**,
+/// judged by the grant this pipeline judges each write by, so a root is
+/// mounted exactly when its writes would land. Covered means CONTAINED: the
+/// entries LF-2 requires, read as a token of this grant's shape, attenuate
+/// from it (`is_attenuated`, the containment every chain link is judged by),
+/// so an `exclude` inside the prefix leaves the root uncovered rather than
+/// half-mounted. No valid grant covers nothing.
+#[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl entity_local_files::RootCover for HandlerGrantPipeline {
+    async fn covers(&self, entries: Vec<entity_capability::GrantEntry>) -> Result<bool, String> {
+        let Some(grant) = self.grant().await? else {
+            return Ok(false);
+        };
+        let mut wanted = grant.clone();
+        wanted.grants = entries;
+        Ok(entity_capability::is_attenuated(
+            &wanted,
+            &grant,
+            &self.local_pid,
+        ))
     }
 }

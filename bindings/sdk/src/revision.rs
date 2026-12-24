@@ -468,6 +468,22 @@ pub struct RevisionFetchDiff {
 pub struct PerCallMergeRule {
     pub strategy: Option<String>,
     pub deletion_resolution: Option<String>,
+    /// H-8 (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+    /// §3d.3 item 2): under `keep-both`, the fields both sides are kept for;
+    /// it outranks the merge base's rule record's list. `None` or empty: the
+    /// record's, else every field.
+    pub keep_both_fields: Option<Vec<String>>,
+    /// H-8 item 3: under `keep-both`, the field whose greater unsigned value
+    /// keeps the path (FILES passes `modified_at`); where either side lacks
+    /// it, the smaller version hash.
+    pub keep_both_order: Option<String>,
+    /// KEPT §3r.1: where `keep_both_order`'s field is read — beside the entry,
+    /// under `{prefix}{beside}{entry_hex}/` in each side's head — rather than
+    /// from the entry itself. A path relative to the prefix ending in `/`;
+    /// any other value is read as absent. ⚠ A folder carries this in its
+    /// `.merge-rule` record (FOLLOWING Am. 5): a host passes neither order
+    /// field per call there, or two hosts split one pair of heads.
+    pub keep_both_order_beside: Option<String>,
 }
 
 impl PerCallMergeRule {
@@ -479,6 +495,21 @@ impl PerCallMergeRule {
             fields.push((
                 entity_ecf::text("deletion_resolution"),
                 entity_ecf::text(dr),
+            ));
+        }
+        if let Some(names) = &self.keep_both_fields {
+            fields.push((
+                entity_ecf::text("keep_both_fields"),
+                ciborium::Value::Array(names.iter().map(entity_ecf::text).collect()),
+            ));
+        }
+        if let Some(order) = &self.keep_both_order {
+            fields.push((entity_ecf::text("keep_both_order"), entity_ecf::text(order)));
+        }
+        if let Some(beside) = &self.keep_both_order_beside {
+            fields.push((
+                entity_ecf::text("keep_both_order_beside"),
+                entity_ecf::text(beside),
             ));
         }
     }
@@ -1085,9 +1116,11 @@ impl<'a> RevisionOps<'a> {
     /// Fetch the version chain + root trie nodes under `prefix` from
     /// HEAD backwards. Per `EXTENSION-REVISION §4.4.7`.
     ///
-    /// `depth` caps the walk (unlimited when `None`, §4.4.6);
-    /// `since` stops the walk at a known anchor (use the last hash
-    /// from a prior `fetch` to paginate).
+    /// `depth` caps the walk (unlimited when `None`, §4.4.6); `since` is
+    /// a watermark: the walk returns nothing that is `since` or behind it,
+    /// by any parent (KEPT §3g.1). It is not a cursor: a page answered with
+    /// `has_more` continues with H-12's `frontier` (§3f.4), which `pull`
+    /// drives itself. To follow another peer, use [`Self::fetch_from`].
     ///
     /// Returns the version list + the included trie/version entities
     /// — typically followed by `fetch_entities` to fill in any missing
@@ -1124,6 +1157,68 @@ impl<'a> RevisionOps<'a> {
         since: Option<Hash>,
     ) -> impl std::future::Future<Output = Result<RevisionFetch, SdkError>> + 'static {
         let params = build_fetch_params(prefix.into(), depth, since);
+        let fut = self.ctx.execute(
+            "system/revision",
+            "fetch",
+            params,
+            ExecuteOptions::default(),
+        );
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:fetch") {
+                return Err(err);
+            }
+            decode_fetch_result(&result.result)
+        }
+    }
+
+    /// ⭐ **Follow `remote`: client-mode `fetch`** (REVISION DRAFT 2 R-1). This
+    /// peer fetches `remote`'s versions of `remote_prefix` (or `prefix`), takes
+    /// every trie they name, and writes its pointer
+    /// `system/revision/{H}/remotes/{remote}` — **and binds nothing in the
+    /// live tree and does not move head**. Going in is a later
+    /// [`Self::merge`] of the pointer's version, when the caller chooses.
+    /// Authorized as `pull` is (A-67 §14.1). One page: `has_more` says the
+    /// remote holds more than it sent; [`Self::pull`] reads every page.
+    ///
+    /// Params are `system/revision/fetch-params` with `remote`
+    /// ([`build_pull_params`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn fetch_from(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<RevisionFetch, SdkError>> + Send + 'static {
+        let params = build_pull_params(prefix.into(), remote.into(), remote_prefix, depth, since);
+        let fut = self.ctx.execute(
+            "system/revision",
+            "fetch",
+            params,
+            ExecuteOptions::default(),
+        );
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:fetch") {
+                return Err(err);
+            }
+            decode_fetch_result(&result.result)
+        }
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn fetch_from(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<RevisionFetch, SdkError>> + 'static {
+        let params = build_pull_params(prefix.into(), remote.into(), remote_prefix, depth, since);
         let fut = self.ctx.execute(
             "system/revision",
             "fetch",
@@ -1576,11 +1671,10 @@ pub fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Ha
 /// `merge` into the local DAG.
 ///
 /// ⚠ **The entity type is `fetch-params`, deliberately.** §4.1 gives `fetch` and
-/// `pull` one params type, and the handler's own decoder says so: *"both `fetch`
-/// and `pull` consume this type. The `remote` field is consumed by `pull`
-/// (§4.4.8) to identify the peer to pull from; `fetch` itself ignores it."* So
-/// this is not a second shape — it is the same shape carrying the two fields
-/// only `pull` reads. (H-7 declares `system/revision/pull-params` for `pull`;
+/// `pull` one params type. `remote` names the peer to follow: `pull` follows
+/// and goes in, and `fetch` with it is the follow alone (REVISION DRAFT 2 R-1;
+/// [`RevisionOps::fetch_from`]). So this is not a second shape — it is the same
+/// shape carrying `remote` and `remote_prefix`. (H-7 declares `system/revision/pull-params` for `pull`;
 /// to carry a per-call merge rule use [`build_pull_params_with_rule`], which
 /// emits that tag. This builder's output stays valid: it is a pull-params with
 /// both rule halves absent.)
@@ -2551,13 +2645,16 @@ mod tests {
     /// `decode_pull_params` / `decode_merge_params` read, absent when `None`,
     /// and `pull`'s carries the `pull-params` tag.
     ///
-    /// **The falsifier:** drop either push from `PerCallMergeRule::push_fields`
+    /// **The falsifier:** drop any push from `PerCallMergeRule::push_fields`
     /// and this test reds.
     #[test]
     fn the_with_rule_builders_carry_both_halves_and_omit_an_absent_one() {
         let rule = PerCallMergeRule {
             strategy: Some("three-way".into()),
             deletion_resolution: Some("deletion-wins".into()),
+            keep_both_fields: Some(vec!["content".into()]),
+            keep_both_order: Some("modified_at".into()),
+            keep_both_order_beside: Some(".folder/declared/".into()),
         };
         let pull = build_pull_params_with_rule(
             "/me/files/abc/".into(),
@@ -2570,7 +2667,23 @@ mod tests {
         assert_eq!(pull.entity_type, "system/revision/pull-params");
         assert_eq!(
             param_keys(&pull),
-            vec!["deletion_resolution", "prefix", "remote", "strategy"]
+            vec![
+                "deletion_resolution",
+                "keep_both_fields",
+                "keep_both_order",
+                "keep_both_order_beside",
+                "prefix",
+                "remote",
+                "strategy"
+            ]
+        );
+        assert_eq!(
+            param_text(&pull, "keep_both_order_beside").as_deref(),
+            Some(".folder/declared/")
+        );
+        assert_eq!(
+            param_text(&pull, "keep_both_order").as_deref(),
+            Some("modified_at")
         );
         assert_eq!(
             param_text(&pull, "deletion_resolution").as_deref(),
@@ -2585,6 +2698,9 @@ mod tests {
             param_keys(&merge),
             vec![
                 "deletion_resolution",
+                "keep_both_fields",
+                "keep_both_order",
+                "keep_both_order_beside",
                 "prefix",
                 "remote_version",
                 "strategy"
@@ -2696,7 +2812,9 @@ mod tests {
         // `403 capability_denied`, and the pull reports it as the remote's
         // answer. It used to find nothing (`remote_empty`). The answer still
         // takes a decoded `remote` AND a dispatched `fetch` to produce — the
-        // remote's own code is in it — which is what this arm is for.
+        // remote's own code is in it — which is what this arm is for. Since
+        // R4 it is H-14's `502 remote_refused` (KEPT §3k.1), which retired the
+        // undefined `remote_fetch_failed`.
         let refused = ctx
             .revision()
             .pull(prefix, pid, None, None, None)
@@ -2707,7 +2825,7 @@ mod tests {
                 status: 502,
                 code: Some(code),
                 message,
-            } if code == "remote_fetch_failed" => assert!(
+            } if code == "remote_refused" => assert!(
                 message.contains("revision/fetch") && message.contains("403 capability_denied"),
                 "the pull dispatched its fetch and reports that fetch's own answer: {message}"
             ),
@@ -2719,7 +2837,7 @@ mod tests {
     /// above cannot see this: it pulls from itself, and a `502` there reads
     /// the same whether the route is missing or the authority is.
     ///
-    /// It failed `502 remote_fetch_failed` (inner `403`) for two reasons, and
+    /// It failed `502 remote_fetch_failed` (inner `403`; `remote_refused` since R4) for two reasons, and
     /// each one alone is enough to make it fail:
     /// 1. `system/revision` declared no `internal_scope()`, so its outbound
     ///    `fetch` ran under `DispatchCeiling::Handler(None)`;
@@ -2732,7 +2850,7 @@ mod tests {
     /// The follower runs the default config: its handler grant is exactly
     /// what `revision` declares. **Mutations RUN:** delete `internal_scope`,
     /// or the `keep_the_held_connection_grant` call in `connect_and_pool` —
-    /// each reds this row with `502 remote_fetch_failed`.
+    /// each reds this row with a `502` (`remote_fetch_failed` then, `remote_refused` since R4).
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records() {

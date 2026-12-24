@@ -113,6 +113,11 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::new_with(None).await
+    }
+
+    /// [`Rig::new`] with the handler's LF-2 root cover set.
+    async fn new_with(cover: Option<Arc<dyn entity_local_files::RootCover>>) -> Self {
         let kp = entity_crypto::Keypair::generate();
         let peer = kp.peer_id().to_string();
         let granter = kp.peer_entity().unwrap();
@@ -126,10 +131,12 @@ impl Rig {
             }),
         ));
         let tmp = tempfile::tempdir().unwrap();
-        let files = Arc::new(
-            LocalFilesHandler::new(peer.clone(), cs.clone(), pipeline.clone())
-                .with_pipeline(pipeline.clone()),
-        );
+        let mut files = LocalFilesHandler::new(peer.clone(), cs.clone(), pipeline.clone())
+            .with_pipeline(pipeline.clone());
+        if let Some(cover) = cover {
+            files = files.with_root_cover(cover);
+        }
+        let files = Arc::new(files);
         files
             .add_root_async(
                 "shared",
@@ -1032,5 +1039,65 @@ async fn an_entry_in_a_folders_reservation_never_reaches_the_disk() {
     assert!(
         !folder.path().join(".folder").exists(),
         "an entry in the folder's reservation was written to the disk"
+    );
+}
+
+/// A grant that covers every prefix but `notes/` (LF-2's question, answered
+/// without a peer).
+struct AllButNotes;
+
+#[async_trait::async_trait]
+impl entity_local_files::RootCover for AllButNotes {
+    async fn covers(&self, entries: Vec<entity_capability::GrantEntry>) -> Result<bool, String> {
+        Ok(entries
+            .iter()
+            .all(|e| e.resources.include.iter().all(|r| !r.starts_with("notes/"))))
+    }
+}
+
+/// ⛔ `LF-ROOT-COVER-1`'s disk half (LOCAL-FILES LF-2 `[MUST]`): **a `put`
+/// under a root the handler's grant does not cover writes nothing to its host
+/// directory** — the root is not mounted, so the reverse write has no root to
+/// write it into. The grant half (refused, unbound, its status) is
+/// `row64_d_a_hooks_write_is_its_handlers.rs`'s, on a real peer's grant.
+///
+/// **Mutation:** `mount_refusal` answering `None` — the root mounts, the put
+/// lands at `o/x`, and this goes red.
+#[tokio::test]
+async fn a_put_under_a_root_the_grant_does_not_cover_reaches_no_disk() {
+    use entity_local_files::BundleEntry;
+    let rig = Rig::new_with(Some(Arc::new(AllButNotes))).await;
+    let outside = tempfile::tempdir().unwrap();
+    let refused = rig
+        .files
+        .add_root_async(
+            "o",
+            RootConfigData {
+                prefix: "notes/o/".into(),
+                filesystem_root: outside.path().to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("not mounted");
+    assert!(refused.contains("\"notes/o/\""), "{refused}");
+    let mut caller = rig.caller(&[]);
+    caller.grants[0].resources = PathScope::new(vec![format!("/{}/notes/o/*", rig.peer)]);
+    let raw = payload(0x5EED_0F20);
+    let (blob, all) = blob_of(&raw).await;
+    rig.put_at(
+        &caller,
+        &format!("/{}/notes/o/x", rig.peer),
+        entry(BundleEntry::File {
+            content: blob,
+            executable: false,
+        }),
+        &supplied_all(&all),
+    )
+    .await;
+    rig.barrier().await;
+    assert!(
+        !outside.path().join("x").exists(),
+        "a put under an unmounted root reached its disk"
     );
 }

@@ -2142,17 +2142,18 @@ impl PeerBuilder {
         // writes is a finding about the grant (§14.2), declared in that
         // handler's `internal_scope`; it is never a reason to hand the hook
         // the peer's pipeline.
-        let own_grant_pipeline = |bare_pattern: &str| -> Arc<dyn entity_store::WritePipeline> {
-            autonomous_writes::HandlerGrantPipeline::new(
-                pipeline.clone(),
-                content_store.clone(),
-                bare_pattern,
-                &pid,
-                identity_hash,
-                keypair.key_type(),
-                keypair.public_key_bytes(),
-            )
-        };
+        let own_grant_pipeline =
+            |bare_pattern: &str| -> Arc<autonomous_writes::HandlerGrantPipeline> {
+                autonomous_writes::HandlerGrantPipeline::new(
+                    pipeline.clone(),
+                    content_store.clone(),
+                    bare_pattern,
+                    &pid,
+                    identity_hash,
+                    keypair.key_type(),
+                    keypair.public_key_bytes(),
+                )
+            };
 
         // RE-2: announce the local peer's runtime status to the tree.
         // `starting` is written early so any observer reading the tree
@@ -2246,7 +2247,10 @@ impl PeerBuilder {
                 .with_retentions(retentions.clone())
                 // `original_author` when the peer's own act began a chain
                 // (CONTINUATION §2.4; the resume draft's Am. 1 §9.3).
-                .with_identity(identity_hash),
+                .with_identity(identity_hash)
+                // ⛔ binding-admits §23.6: its sweeps, marker collection and
+                // lost-error markers are its own code, under its own grant.
+                .with_own_code_pipeline(own_grant_pipeline("system/continuation")),
             );
             handler_registry.register(continuation.clone());
             bootstrap_registered(
@@ -2342,13 +2346,25 @@ impl PeerBuilder {
             .await?;
         }
 
+        // H-11 item 1: ONE set, read by the auto-version engine below and held
+        // by the handler's transcriptions.
         #[cfg(feature = "revision")]
-        {
-            let revision_handler = Arc::new(entity_revision::RevisionHandler::new(
+        let revision_transcribing = entity_revision::Transcribing::default();
+        #[cfg(feature = "revision")]
+        let revision_handler = Arc::new(
+            entity_revision::RevisionHandler::new(
                 content_store.clone(),
                 pipeline.clone(),
                 pid.clone(),
-            ));
+            )
+            .with_transcribing(revision_transcribing.clone())
+            // H-11 item 3: the record is signed here and its capability's
+            // chain held in the peer's one retention set.
+            .with_signer(keypair.clone_identity())
+            .with_retentions(retentions.clone()),
+        );
+        #[cfg(feature = "revision")]
+        {
             handler_registry.register(revision_handler.clone());
             bootstrap_registered(
                 &content_store,
@@ -3319,6 +3335,10 @@ impl PeerBuilder {
         // peer's tree-change broadcast.
         #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
         let local_files_handler = {
+            // The watcher is LOCAL-FILES' own code: it flushes under
+            // LOCAL-FILES' grant (-C Am. 8 §14). ⛔ And a root that grant does
+            // not cover is not mounted (LF-2), judged by that same pipeline.
+            let own = own_grant_pipeline("local/files");
             let h = Arc::new(
                 entity_local_files::LocalFilesHandler::new(
                     pid.clone(),
@@ -3326,9 +3346,8 @@ impl PeerBuilder {
                     notifying_li.clone(),
                 )
                 .with_pipeline(pipeline.clone())
-                // The watcher is LOCAL-FILES' own code: it flushes under
-                // LOCAL-FILES' grant (-C Am. 8 §14).
-                .with_own_code_pipeline(own_grant_pipeline("local/files")),
+                .with_own_code_pipeline(own.clone())
+                .with_root_cover(own),
             );
             handler_registry.register(h.clone());
             bootstrap_handler(
@@ -3353,9 +3372,8 @@ impl PeerBuilder {
                     .map_err(|e| PeerError::BuildError(e.to_string()))?;
                 boot_bind(pipeline.as_ref(), &qualified_path, hash).await?;
             }
-            // Rehydrate root mappings from configs already in the tree
-            // (GUIDE-RESTART-AND-PERSISTENCE.md §3 RE-1).
-            h.load_async().await?;
+            // Root mappings are rehydrated after the handler grants below:
+            // LF-2 judges each root by that grant.
             h
         };
 
@@ -3408,6 +3426,16 @@ impl PeerBuilder {
             .await?;
         }
 
+        // Rehydrate root mappings from configs already in the tree
+        // (GUIDE-RESTART-AND-PERSISTENCE.md §3 RE-1). ⛔ **Only after the grant
+        // loop above** (LF-2): each root is judged by LOCAL-FILES' grant, and a
+        // stored grant that no longer matches the declared scope is minted
+        // again there (§14.4). Rehydrated before it, a root the NEW scope
+        // covers was judged by the stale grant and stayed unmounted until the
+        // next restart. Row `a_restart_judges_a_root_by_the_grant_it_reminted`.
+        #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+        local_files_handler.load_async().await?;
+
         // F27 §6.9a peer-authority-bootstrap: materialize the principal-level
         // self-owner seed capability at L0, in ADDITION to the per-handler
         // self-grants above (§6.9a.4 coexistence — the per-handler grants stay
@@ -3452,7 +3480,15 @@ impl PeerBuilder {
                 own_grant_pipeline("system/revision"),
                 pid.clone(),
             )
-            .with_own_roots(own_roots.clone()),
+            .with_own_roots(own_roots.clone())
+            .with_transcribing(revision_transcribing.clone())
+            // H-11 item 3: the identity the handler signs applying records
+            // with, so only a record it would arm suppresses a version.
+            .with_identity(
+                keypair
+                    .peer_entity()
+                    .map_err(|e| PeerError::BuildError(e.to_string()))?,
+            ),
         );
 
         #[cfg(feature = "history")]
@@ -3664,6 +3700,46 @@ impl PeerBuilder {
         let policy_grant_resolver: Option<PolicyGrantResolver> = None;
         #[cfg(all(feature = "identity", not(feature = "role")))]
         drop(identity_for_role);
+
+        // ⛔ H-11 item 3 (KEPT §3f.3, §3j): an apply a previous process left
+        // unfinished is completed — or withdrawn — before the peer serves
+        // anything, under REVISION's own grant and serve bound as the
+        // dispatcher would load them. Every hook is registered by now.
+        #[cfg(feature = "revision")]
+        {
+            let (grant, _, _) = connection::load_local_handler_grant(
+                "system/revision",
+                pipeline.as_ref(),
+                content_store.as_ref(),
+                &pid,
+                identity_hash,
+                keypair.key_type(),
+                &keypair.public_key_bytes(),
+            )
+            .await?;
+            if let Some(handler_grant) = grant {
+                let manifest = match pipeline.lookup(&format!("/{pid}/system/revision")).await? {
+                    Some(h) => content_store.load(&h).await?,
+                    None => None,
+                };
+                let serve_bound = entity_capability::ServeBound::from_manifest_or_declared(
+                    manifest.as_ref(),
+                    revision_handler.max_scope(),
+                    &handler_grant,
+                );
+                revision_handler
+                    .complete_every_pending(&entity_revision::OwnAuthority {
+                        handler_grant,
+                        serve_bound,
+                    })
+                    .await
+                    .map_err(|e| {
+                        PeerError::BuildError(format!(
+                            "an unfinished revision apply could not be completed: {e}"
+                        ))
+                    })?;
+            }
+        }
 
         // RE-2: all engines wired, rebuilds complete. Transition the
         // local-status entity from `starting` to `ready`. For library

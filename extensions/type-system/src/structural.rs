@@ -187,7 +187,7 @@ fn shape_of(name: &str, graph: &TypeGraph, level: usize) -> Result<(Shape, usize
 /// A whole value against a named type — the top level's check for a type that
 /// is (or extends) a primitive, whose `data` is that primitive.
 pub(crate) fn check_named(value: &Value, name: &str, graph: &TypeGraph) -> Result<(), String> {
-    check_type_ref(value, name, graph, 0)
+    check_shape(value, name, graph, 0)
 }
 
 /// The merged fields of a record type, for the top level's per-member pass
@@ -229,8 +229,9 @@ pub(crate) fn check_member(
 }
 
 /// A value against a field spec (NTS §7.3), `level` levels deep. Only a
-/// `type_ref` into a record adds a level (§10.3): an array element, a map key
-/// or value and a union variant are checked at the level they are under.
+/// `type_ref` adds a level (§10.3, §12), whatever it reaches: an array
+/// element, a map key or value and a union variant are checked at the level
+/// they are under.
 fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, level: usize) -> Result<(), String> {
     if let Some(name) = spec.get("type_ref").and_then(|v| v.as_text()) {
         return check_type_ref(value, name, graph, level);
@@ -294,20 +295,30 @@ fn check_key(key: &Value, key_type: &str, graph: &TypeGraph, level: usize) -> Re
     }
 }
 
+/// A value reached by following a `type_ref`. ⛔ **The `type_ref` itself is a
+/// level, whatever it reaches** (`-M` Am. 4 §12, Am. 5 §13): a member declared
+/// with a type `N` `extends` links above a primitive takes `1 + N` levels, so
+/// 63 links is exactly 64 and 64 links is one past (VIOLATION-FIELD-6). It
+/// was counted only into a record, so a primitive-derived type got one free.
 fn check_type_ref(
     value: &Value,
     name: &str,
     graph: &TypeGraph,
     level: usize,
 ) -> Result<(), String> {
+    let level = level + 1;
+    if level > MAX_DEPTH {
+        return Err(format!("declared {name}: {}", too_deep()));
+    }
+    check_shape(value, name, graph, level)
+}
+
+/// `value` against `name`'s shape, `level` levels deep, the type's `extends`
+/// links counted on from there.
+fn check_shape(value: &Value, name: &str, graph: &TypeGraph, level: usize) -> Result<(), String> {
     match shape_of(name, graph, level)? {
         (Shape::Primitive(p), _) => check_primitive(value, &p),
         (Shape::Record(fields), level) => {
-            // The descent into the record's value is a level (§10.3).
-            let level = level + 1;
-            if level > MAX_DEPTH {
-                return Err(format!("declared {name}: {}", too_deep()));
-            }
             let Value::Map(entries) = value else {
                 return Err(format!(
                     "declared {name}, a record, but the value is not a map"

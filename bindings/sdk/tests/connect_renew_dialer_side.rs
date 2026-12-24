@@ -37,11 +37,11 @@
 //!
 //! | mutation | red | measured |
 //! |---|---|---|
-//! | `send_execute` ships `auth_included`, not `originating_included()` | 1, 2, 3 | `403 capability_denied`; row 3 `502 remote_fetch_failed` (inner 403) |
+//! | `send_execute` ships `auth_included`, not `originating_included()` | 1, 2, 3 | `403 capability_denied`; row 3 `502 remote_refused` (inner 403) |
 //! | `RemoteConnection::install_renewed_grant` stores nothing | 1, 3 | `403 capability_denied`; row 3 as above |
 //! | `renew_held_grant` drops the `get_inbound` fallback | 2 | `connect:renew: no connection to …` |
 //! | `InboundReentryEndpoint::install_renewed_grant` drops `renewed_included` | 2 | `403 capability_denied` |
-//! | `rewrite_held_session_capability` not called | 3 only | renew `Ok`, pull `502 remote_fetch_failed` (inner 403) — K-32 |
+//! | `rewrite_held_session_capability` not called | 3 only | renew `Ok`, pull `502 remote_refused` (inner 403) — K-32 |
 //! | no endpoint returns `Ok(Hash::zero())` | 4 | `Ok` |
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -444,7 +444,7 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
     let refused = within("pull before renew", pull()).await;
     let msg = format!("{refused:?}");
     assert!(
-        refused.is_err() && msg.contains("remote_fetch_failed") && msg.contains("403"),
+        refused.is_err() && msg.contains("remote_refused") && msg.contains("403"),
         "before a renew B's standing credential is the handshake's, which does not \
          cover revision:fetch — the pull must be refused (inner 403). Got {msg}"
     );

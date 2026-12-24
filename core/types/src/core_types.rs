@@ -1904,6 +1904,17 @@ fn system_revision_conflict() -> TypeDefinition {
         .build()
 }
 
+/// KEPT §3g.4 / §3f.3 / §3j.2: the record of an apply in progress. `from` and
+/// `capability` are absent rather than empty (one value, one encoding).
+fn system_revision_applying() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/applying")
+        .field("capability", opt("system/hash"))
+        .field("from", opt("system/hash"))
+        .field("prefix", t("system/tree/path"))
+        .field("version", t("system/hash"))
+        .build()
+}
+
 fn system_revision_config_params() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/config-params")
         .field("name", t("primitive/string"))
@@ -1980,6 +1991,9 @@ fn system_revision_merge_rule() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/merge-rule")
         .field("rules", arr(t("system/revision/merge-config")))
         .field("keep_both_fields", opt_arr(t("primitive/string")))
+        // FOLLOWING Am. 5 (KEPT §3r.1): the order rides the record again.
+        .field("keep_both_order", opt("primitive/string"))
+        .field("keep_both_order_beside", opt("primitive/string"))
         .build()
 }
 
@@ -1995,6 +2009,11 @@ fn system_revision_merge_params() -> TypeDefinition {
         .field("dry_run", opt("primitive/bool"))
         // REVISION 3.17 DRAFT 4 H-7 (§3c.3 item 2).
         .field("deletion_resolution", opt("primitive/string"))
+        // KEPT H-8 (§3d.3 item 2): per call, never written.
+        .field("keep_both_fields", opt_arr(t("primitive/string")))
+        .field("keep_both_order", opt("primitive/string"))
+        // KEPT §3r.1: where the order's field is read, per call.
+        .field("keep_both_order_beside", opt("primitive/string"))
         .build()
 }
 
@@ -2002,10 +2021,9 @@ fn system_revision_merge_params() -> TypeDefinition {
 /// `fetch-params` (§4.4.6) with the same meaning, plus the two halves of a
 /// per-call merge rule that `pull` forwards unchanged to its `merge`.
 ///
-/// ⚠ **`remote` is declared and the draft does not list it.** `pull` cannot run
-/// without naming the peer it pulls from (`400 invalid_params` here and at go),
-/// and §4.4.6's `fetch-params` — which pull-params copies — has no such member.
-/// Reported to arch as a draft that does not build as written.
+/// `remote` is one of those fields: A-67 §14.1 gives `fetch-params` its `remote`
+/// (the client half), and §3g.2 makes pull-params every fetch field except
+/// `frontier`, the cursor `pull` drives itself.
 // EXTENSION-REVISION §4.4.7, plus the `deferred` proposal's two lists (DRAFT 2,
 // D-1 and D-5), written by the responder since K1 step 2.
 fn system_revision_fetch_entities_result() -> TypeDefinition {
@@ -2014,6 +2032,32 @@ fn system_revision_fetch_entities_result() -> TypeDefinition {
         .field("missing", opt_arr(t("system/hash")))
         .field("deferred", opt_arr(t("system/hash")))
         .field("too_large", opt_arr(t("system/hash")))
+        .build()
+}
+
+/// `system/revision/fetch-params` (EXTENSION-REVISION §4.4.6): `prefix`, `remote_prefix`,
+/// `since`, `depth`; **`remote`**, which selects the client half (REVISION DRAFT 2 R-1; A-67
+/// §14.1, the client-mode row); and **`frontier`**, H-12's cursor (KEPT §3f.4: the walk begins
+/// at each listed version). `pull-params` takes every one of these except `frontier` (§3g.2).
+fn system_revision_fetch_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/fetch-params")
+        .field("prefix", t("system/tree/path"))
+        .field("remote_prefix", opt("system/tree/path"))
+        .field("remote", opt("primitive/string"))
+        .field("since", opt("system/hash"))
+        .field("depth", opt("primitive/uint"))
+        .field("frontier", opt_arr(t("system/hash")))
+        .build()
+}
+
+/// `system/revision/fetch-result` (EXTENSION-REVISION §4.4.6; Am. 1 §11.3, which makes it
+/// client-mode `fetch`'s answer too). `head` is absent where the prefix has none and `versions`
+/// where none is returned — one value, one encoding; `has_more` is exact (KEPT §3f.4).
+fn system_revision_fetch_result() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/fetch-result")
+        .field("head", opt("system/hash"))
+        .field("versions", opt_arr(t("system/hash")))
+        .field("has_more", opt("primitive/bool"))
         .build()
 }
 
@@ -2026,6 +2070,11 @@ fn system_revision_pull_params() -> TypeDefinition {
         .field("remote", opt("primitive/string"))
         .field("strategy", opt("primitive/string"))
         .field("deletion_resolution", opt("primitive/string"))
+        // KEPT H-8 (§3d.3 item 2), forwarded to the merge like H-7's two.
+        .field("keep_both_fields", opt_arr(t("primitive/string")))
+        .field("keep_both_order", opt("primitive/string"))
+        // KEPT §3r.1: where the order's field is read, per call.
+        .field("keep_both_order_beside", opt("primitive/string"))
         .build()
 }
 
@@ -3137,9 +3186,10 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_clock_tick(),
         // Tree snapshot node (trie)
         system_tree_snapshot_node(),
-        // Revision extension (14 types)
+        // Revision extension (20 types)
         system_revision_entry(),
         system_revision_conflict(),
+        system_revision_applying(),
         system_revision_config_params(),
         system_revision_config_result(),
         system_revision_cascade_warning(),
@@ -3149,6 +3199,8 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_merge_rule(),
         system_revision_merge_params(),
         system_revision_merge_result(),
+        system_revision_fetch_params(),
+        system_revision_fetch_result(),
         system_revision_fetch_entities_result(),
         system_revision_pull_params(),
         system_revision_ancestor_params(),

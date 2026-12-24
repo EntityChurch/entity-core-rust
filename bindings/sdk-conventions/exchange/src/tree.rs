@@ -228,7 +228,7 @@ impl From<SourceError> for String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobMiss {
     /// **Ours.** This source does not resolve blobs at all — the defaulted
-    /// [`TreeSource::blob`](entity_sdk_exchange::tree::TreeSource::blob) arm. Nobody
+    /// [`TreeSource::blob_closure`](entity_sdk_exchange::tree::TreeSource::blob_closure) arm. Nobody
     /// looked, so nothing is known about the origin.
     SourceCannot,
     /// **Theirs.** The origin answered and has no such blob. The publisher
@@ -292,7 +292,10 @@ pub trait TreeSource {
         Box::pin(std::future::ready(Ok(None)))
     }
 
-    /// Reassemble the `system/content` blob a **pointer body** names.
+    /// The `system/content` blob a **pointer body** names, **and every chunk it names**, as this
+    /// source holds or served them. The reader reassembles them (one rule, in the reader), and a
+    /// host that keeps what it read holds these entities by hash (`B-338`): bytes alone cannot be
+    /// held under the author's blob hash.
     ///
     /// **`Ok(None)` means this source cannot resolve blobs at all** — *nobody
     /// looked* — which is a different fact from `Err(BlobMiss::Absent)` (*the
@@ -313,7 +316,10 @@ pub trait TreeSource {
     /// bytes sat published and verified at the origin. See
     /// [`BodyBlob`](crate::body::BodyBlob) for the corpus measurement.
     #[allow(clippy::type_complexity)] // the boxed-future shape of a dyn-compatible async trait method; implementors spell the same type
-    fn blob(&self, blob: Hash) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, BlobMiss>>>> {
+    fn blob_closure(
+        &self,
+        blob: Hash,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<Entity>>, BlobMiss>>>> {
         let _ = blob;
         Box::pin(std::future::ready(Ok(None)))
     }

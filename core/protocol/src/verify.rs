@@ -401,8 +401,14 @@ pub fn verify_request_judging(
         return Err(ProtocolError::Invalid("author is not system/peer".into()));
     }
 
-    let author_identity =
-        PeerData::from_entity(author_entity).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+    // ⛔ **An author identity that does not decode is `401`** (`-C` Am. 9 row
+    // 69): one that names no `key_type` (absent, or not text) is no identity
+    // this peer could verify under any algorithm, so the request has no
+    // verified signer — the signature step's answer, as a single-sig granter's
+    // is the chain step's `403`. `ProtocolError::Invalid` here answered `400
+    // verification_failed`, a code no specification defines.
+    let author_identity = PeerData::from_entity(author_entity)
+        .map_err(|_| ProtocolError::AuthenticationFailed("author identity does not decode"))?;
 
     // ⛔ **An `author` whose `key_type` this peer does not VERIFY is `400
     // unsupported_key_type`, after it resolves and before its signature is

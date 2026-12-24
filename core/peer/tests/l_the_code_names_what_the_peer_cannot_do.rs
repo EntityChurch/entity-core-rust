@@ -519,6 +519,136 @@ async fn keytype_author_1_an_unverifiable_author_is_400_unsupported_key_type() {
     server.task.abort();
 }
 
+/// A `system/peer` whose `data` is `members`, raw: an identity no
+/// `PeerData` would author.
+fn raw_identity(members: Vec<(&str, ciborium::Value)>) -> Entity {
+    let map = ciborium::Value::Map(
+        members
+            .into_iter()
+            .map(|(k, v)| (ciborium::Value::Text(k.into()), v))
+            .collect(),
+    );
+    Entity::new("system/peer", entity_ecf::to_ecf(&map)).unwrap()
+}
+
+/// ⛔ **`-C` Am. 9 row 69** (§5.2 step 2; arch `-10-s`: *never `400
+/// unsupported_key_type`*). The request's `author` is a `system/peer` with no
+/// `key_type`: it names no algorithm, so it is no identity this peer could
+/// verify under any, and the request has no verified signer — **`401
+/// authentication_failed`**, the signature step's answer. **Control:**
+/// `key_type: "no-such-algorithm"` names one this peer does not run, `400
+/// unsupported_key_type`. **Failed before this commit** as `400
+/// verification_failed`, a code no specification defines.
+#[tokio::test]
+async fn c_row_69_an_author_with_no_key_type_is_401_never_a_400() {
+    let server = start(0xd1).await;
+    let me = client(0xd2);
+    let link = connect(&server, &me).await;
+    let (root, root_sig) = own_root(&server, &me).await;
+    let honest = build(
+        &server,
+        &me,
+        &link,
+        &root,
+        vec![root_sig],
+        &get_params(),
+        "k69",
+    );
+    let expires = cbor(&ciborium::Value::Integer(
+        (entity_capability::wall_clock_ms() + 300_000).into(),
+    ));
+    let key = ciborium::Value::Bytes(vec![0x21; 32]);
+    for (label, author, want) in [
+        (
+            "no key_type",
+            raw_identity(vec![("public_key", key.clone())]),
+            pair(401, "authentication_failed"),
+        ),
+        (
+            "key_type not text",
+            raw_identity(vec![
+                ("key_type", ciborium::Value::Integer(7.into())),
+                ("public_key", key.clone()),
+            ]),
+            pair(401, "authentication_failed"),
+        ),
+        (
+            "CONTROL: an algorithm this peer does not run",
+            raw_identity(vec![
+                (
+                    "key_type",
+                    ciborium::Value::Text("no-such-algorithm".into()),
+                ),
+                ("public_key", key.clone()),
+            ]),
+            pair(400, "unsupported_key_type"),
+        ),
+    ] {
+        let env = reroot(
+            &honest,
+            &[
+                (
+                    "author",
+                    cbor(&ciborium::Value::Bytes(author.content_hash.to_bytes())),
+                ),
+                ("request_id", rid(&format!("k69-{label}"))),
+                ("expires_at", expires.clone()),
+            ],
+            |h| vec![garbage_signature(h, author.content_hash), author.clone()],
+        );
+        let (s, c, _) = send(&link, &env).await;
+        assert_eq!((s, c), want, "-C row 69: {label}");
+    }
+    server.task.abort();
+}
+
+/// ⛔ **`-C` Am. 9 row 66** (§3.2 declares `deliver_token: system/hash` since
+/// `0.8.4.11`; §5.2's member types judges every declared member). A
+/// `deliver_token: 5` under a signature that does not verify is **`400
+/// invalid_request`** at member types, which precedes the signature step.
+/// **Control:** the same request with `deliver_token` absent, `401`. **Failed
+/// before this commit** as `401`: the member was not in `DECLARED`, so it
+/// skipped member types.
+#[tokio::test]
+async fn c_row_66_a_mistyped_deliver_token_is_a_member_types_400() {
+    let server = start(0xd3).await;
+    let me = client(0xd4);
+    let link = connect(&server, &me).await;
+    let (root, root_sig) = own_root(&server, &me).await;
+    let honest = build(
+        &server,
+        &me,
+        &link,
+        &root,
+        vec![root_sig],
+        &get_params(),
+        "k66",
+    );
+    let mine = me.peer_entity().unwrap().content_hash;
+    for (label, token, want) in [
+        ("CONTROL: absent", None, pair(401, "authentication_failed")),
+        (
+            "deliver_token: 5",
+            Some(ciborium::Value::Integer(5.into())),
+            pair(400, "invalid_request"),
+        ),
+        (
+            "deliver_token: a bstr no hash decodes from",
+            Some(malformed_bytes()),
+            pair(400, "invalid_request"),
+        ),
+    ] {
+        let mut edits = vec![("request_id", rid(&format!("k66-{label}")))];
+        if let Some(t) = &token {
+            edits.push(("deliver_token", cbor(t)));
+        }
+        let env = reroot(&honest, &edits, |h| vec![garbage_signature(h, mine)]);
+        let (s, c, _) = send(&link, &env).await;
+        assert_eq!((s, c), want, "-C row 66: {label}");
+    }
+    server.task.abort();
+}
+
 /// ⛔ **KEYTYPE-GRANTER-1** (go `security.keytype_granter_unverifiable_400_unsupported_key_type`;
 /// core `-L` L2, §5.5's single-sig signature test, pass 4). This peer → `M`,
 /// `M` → the client, `M` ML-DSA-65: `400 unsupported_key_type`. ⚠ The leaf is

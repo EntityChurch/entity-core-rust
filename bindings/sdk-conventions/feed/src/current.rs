@@ -21,10 +21,11 @@
 //! peer reads the outcome from the tree: the page shows what B's pass did (the composition
 //! reference's §5.4 shape: the host does the work and writes status back; the window reads it).
 //!
-//! ⚠ **Named gap:** a body too long to inline (EMBED §3's pointer arm) is not held: the published
-//! leg's closure is fetched and reassembled but its chunk entities are not kept, and re-chunking
-//! locally is unsafe while the chunker cutover is pending. A held entry with a pointer body reads
-//! as `BlobMiss::SourceCannot` (backlog `B-338`).
+//! ⭐ **A body too long to inline (EMBED §3's pointer arm) is held by hash** (`B-338`): the blob
+//! and chunks a leg served are kept unbound in the content store before the entry is bound, and
+//! [`read_held`] reassembles them from there. Only a leg that serves the closure gives one: the
+//! published leg does; the live and mirror legs answer *cannot* today, so their long posts read as
+//! `BlobMiss::SourceCannot` here as they do live.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -874,7 +875,14 @@ async fn hold(
     offered: Held,
 ) -> bool {
     let already: BTreeSet<Hash> = held.entries.iter().copied().collect();
-    for e in entries.iter().filter(|e| !already.contains(&e.hash)) {
+    for e in &entries {
+        // Every pass, not only a new entry's: an entry held before its body could be (`B-338`)
+        // gets it on the next pass that serves it. Before the entry, so a reader of the entry
+        // never meets a body that is still on its way.
+        hold_body(dispatch, author, e).await;
+        if already.contains(&e.hash) {
+            continue;
+        }
         if let Err(why) = dispatch
             .put(
                 held_entry_path(me, author, &e.hash),
@@ -919,6 +927,25 @@ async fn hold(
         held.witness = Some(offered);
     }
     held.entries != before
+}
+
+/// Keep a pointer body's closure by hash, unbound (`B-338`; the foreign cache's road for a site
+/// asset). What is already held is not written again. A part that cannot be kept costs the body,
+/// never the entry: the entry still reads, as its fallback.
+async fn hold_body(dispatch: &DispatchHandle, author: &str, e: &ReadEntry) {
+    for part in &e.obtained.body {
+        if dispatch
+            .content_held(&part.content_hash)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Err(why) = dispatch.content_put_kept(part.clone()).await {
+            tracing::warn!(%author, entry = %e.hash.to_hex(), part = %part.content_hash.to_hex(), error = %why, "feed: a body was not held");
+            return;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1040,31 @@ impl TreeSource for HeldSource<'_> {
             HeldRead::Loading => Err("not loaded yet".into()),
             HeldRead::Unreadable => Err("unreadable".into()),
         }))
+    }
+
+    /// The closure [`hold_body`] kept, read back synchronously (`B-338`). Anything this frame
+    /// cannot read whole answers *cannot*: an entry held before its body was, a body still being
+    /// read from disk (its landing advances `body_copy`'s generation, and the frame loop draws
+    /// again), and the Worker arm, whose content is not readable synchronously.
+    fn blob_closure(
+        &self,
+        blob: Hash,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<Vec<Entity>>, crate::body::BlobMiss>>>,
+    > {
+        let read = || -> Option<Vec<Entity>> {
+            let dispatch = self.port.dispatch()?;
+            if !dispatch.answers_content_sync() {
+                return None;
+            }
+            let b = dispatch.content_get(&blob)?;
+            let mut closure = vec![b.clone()];
+            for h in entity_sdk_files::blob::chunk_hashes_of(&b).ok()? {
+                closure.push(dispatch.content_get(&h)?);
+            }
+            Some(closure)
+        };
+        Box::pin(std::future::ready(Ok(read())))
     }
 }
 

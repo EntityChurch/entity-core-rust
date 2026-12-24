@@ -4,9 +4,15 @@
 //! branch/tag control, three-way merge with configurable strategies, and peer sync.
 
 mod admit;
+mod applying;
 pub mod dag;
 pub mod engine;
 pub mod merge;
+pub mod transcribe;
+mod transfer;
+
+pub use applying::OwnAuthority;
+pub use transcribe::Transcribing;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -143,29 +149,15 @@ fn rev_conflict_path(pid: &str, ph: &str, path: &str) -> String {
 fn rev_conflicts_prefix(pid: &str, ph: &str) -> String {
     format!("/{}/system/revision/{}/conflicts/", pid, ph)
 }
-/// Path to a remote-head binding: `/{pid}/system/revision/{ph}/remotes/{peer_id_hex}`.
-/// V7 §1.4 v7.64: the `{peer_id_hex}` segment is lowercase hex of the
-/// remote peer's `system/peer` entity content_hash — NOT Base58. Callers
-/// receive a Base58 handle in `params.remote` and must pre-convert via
-/// [`peer_remote_hex`].
-fn rev_remote_path(pid: &str, ph: &str, peer_id_hex: &str) -> String {
-    format!("/{}/system/revision/{}/remotes/{}", pid, ph, peer_id_hex)
+/// ⛔ **The remote pointer** `/{pid}/system/revision/{ph}/remotes/{peer_id}` (REVISION DRAFT 2
+/// Am. 1 §11.3): **the responder's peer id, verbatim, as it appears as a namespace root** — the
+/// identity the connection authenticated, checked canonical before the dial
+/// ([`valid_remote`]). No other encoding: it was the lowercase hex of the peer's identity hash
+/// (v7.64), written by a `push` that sent nothing, and one row reads one path at every kernel.
+pub(crate) fn rev_remote_path(pid: &str, ph: &str, peer_id: &str) -> String {
+    format!("/{}/system/revision/{}/remotes/{}", pid, ph, peer_id)
 }
-
-/// Convert a Base58 PeerID (the `remote` field of push/pull params) to
-/// its `{peer_id_hex}` form. Identity-form PIDs derive locally; SHA-256
-/// form would need a cached `system/peer` entity (not threaded here).
-/// Surfaces as `400 invalid_remote` when the conversion fails.
-fn peer_remote_hex(remote_b58: &str) -> Result<String, HandlerError> {
-    let pid = entity_crypto::PeerId::from(remote_b58);
-    pid.identity_hex_local().ok_or_else(|| {
-        HandlerError::InvalidParams(format!(
-            "cannot derive {{peer_id_hex}} from PeerID {} (v7.64 §1.4: SHA-256-form PeerIDs need a cached `system/peer` entity; not supported here)",
-            remote_b58
-        ))
-    })
-}
-fn rev_remotes_prefix(pid: &str, ph: &str) -> String {
+pub(crate) fn rev_remotes_prefix(pid: &str, ph: &str) -> String {
     format!("/{}/system/revision/{}/remotes/", pid, ph)
 }
 pub(crate) fn rev_config_path(pid: &str, ph: &str) -> String {
@@ -192,6 +184,17 @@ struct CascadeWarning {
 /// halted consumers and returns `Ok(())`.
 /// Why [`RevisionHandler::apply_snapshot_diff`] wrote nothing more.
 #[derive(Debug)]
+/// What a transcription's apply came to ([`RevisionHandler::transcribe`]).
+enum Transcribed {
+    /// Every binding it could make, head at the version: the cascade warnings.
+    Applied(Vec<CascadeWarning>),
+    /// Head was not `from`: answered `200 stale_local_head_retry` (§3f.3).
+    Stale,
+}
+
+/// §4.4.4 invariant (2)'s retry status, pinned by KEPT §3f.3.
+const STALE_LOCAL_HEAD_RETRY: &str = "stale_local_head_retry";
+
 enum ApplyRefusal {
     /// §9.5: the caller may not `put` this path. Checked before any write,
     /// so nothing was written: `403 capability_denied`.
@@ -270,8 +273,17 @@ fn encode_cascade_warnings(warnings: &[CascadeWarning]) -> Option<entity_ecf::Va
 pub struct RevisionHandler {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn entity_store::WritePipeline>,
-    /// Per-prefix mutex for serializing commits.
+    /// Per-prefix mutex for serializing commits, keyed by the ABSOLUTE prefix.
     prefix_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// H-11 item 1: the prefixes a transcription is applying, shared with the
+    /// auto-version engine ([`Self::with_transcribing`]).
+    transcribing: Transcribing,
+    /// H-11 item 3: this peer's key, to sign the `applying` record and the
+    /// root a peer-root apply arms (§3l, §3n.1). `None`: no record is written.
+    signer: Option<applying::Signer>,
+    /// The peer's declared retentions: an apply's capability chain is held
+    /// while its record is bound (§3j.2).
+    retentions: Arc<entity_store::Retentions>,
     local_peer_id: String,
     qualified_pattern: String,
     /// The frame budget a `fetch-entities` response is built under (the
@@ -290,10 +302,41 @@ impl RevisionHandler {
             content_store,
             location_index,
             prefix_locks: Mutex::new(std::collections::HashMap::new()),
+            transcribing: Transcribing::default(),
+            signer: None,
+            retentions: Arc::new(entity_store::Retentions::new()),
             local_peer_id,
             qualified_pattern,
             fetch_frame_budget: entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET,
         }
+    }
+
+    /// ⛔ **The set the auto-version engine reads** (H-11 item 1): the peer
+    /// hands the SAME value to [`engine::RevisionEngine::with_transcribing`],
+    /// or a transcription's own writes each mint a version.
+    pub fn with_transcribing(mut self, transcribing: Transcribing) -> Self {
+        self.transcribing = transcribing;
+        self
+    }
+
+    /// ⛔ **This peer's key** (H-11 item 3): without it no apply is recorded,
+    /// and a crash partway leaves what landed for the next auto-version.
+    pub fn with_signer(mut self, keypair: entity_crypto::IdentityKeypair) -> Self {
+        if let Ok(identity) = keypair.peer_entity() {
+            self.signer = Some(applying::Signer { keypair, identity });
+        }
+        self
+    }
+
+    /// ⛔ **The peer's ONE retention set** (`PeerShared::retentions`), with
+    /// the applying record's authority reader registered on it.
+    pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
+        retentions.register_authority(
+            applying::TYPE_APPLYING,
+            Arc::new(applying::applying_authority),
+        );
+        self.retentions = retentions;
+        self
     }
 
     /// Override the frame budget `fetch-entities` responses are built under,
@@ -328,10 +371,13 @@ impl RevisionHandler {
         Ok(removed)
     }
 
+    /// ⛔ **Keyed by the ABSOLUTE prefix**: `pull` names `data/` and the merge
+    /// it wraps `/{pid}/data/`, and two keys for one prefix serialized nothing.
     fn get_prefix_lock(&self, prefix: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = self.qualify_tree_prefix(prefix);
         let mut locks = self.prefix_locks.lock().unwrap();
         locks
-            .entry(prefix.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -351,31 +397,40 @@ impl Handler for RevisionHandler {
             operation = %ctx.operation,
             "revision: dispatching"
         );
-        let result = match ctx.operation.as_str() {
-            "commit" => self.handle_commit(ctx).await,
-            "config" => self.handle_config(ctx).await,
-            "merge-config" => self.handle_merge_config(ctx).await,
-            "log" => self.handle_log(ctx).await,
-            "status" => self.handle_status(ctx).await,
-            "merge" => self.handle_merge(ctx).await,
-            "resolve" => self.handle_resolve(ctx).await,
-            "fetch" => self.handle_fetch(ctx).await,
-            "pull" => self.handle_pull(ctx).await,
-            "push" => self.handle_push(ctx).await,
-            "find-ancestor" => self.handle_find_ancestor(ctx).await,
-            "branch" => self.handle_branch(ctx).await,
-            "checkout" => self.handle_checkout(ctx).await,
-            "tag" => self.handle_tag(ctx).await,
-            "diff" => self.handle_diff(ctx).await,
-            "cherry-pick" => self.handle_cherry_pick(ctx).await,
-            "revert" => self.handle_revert(ctx).await,
-            "fetch-entities" => self.handle_fetch_entities(ctx).await,
-            "fetch-diff" => self.handle_fetch_diff(ctx).await,
-            _ => Ok(error_result(
-                STATUS_NOT_SUPPORTED,
-                "unsupported_operation",
-                &format!("unknown: {}", ctx.operation),
-            )),
+        // ⛔ H-11 item 3: an apply left unfinished at this operation's prefix
+        // is completed (or withdrawn) before the operation serves it.
+        let settled = match applying::param_prefix(&ctx.params) {
+            Some(prefix) => self.settle_prefix(ctx, &prefix).await,
+            None => Ok(()),
+        };
+        let result = match settled {
+            Err(e) => Err(e),
+            Ok(()) => match ctx.operation.as_str() {
+                "commit" => self.handle_commit(ctx).await,
+                "config" => self.handle_config(ctx).await,
+                "merge-config" => self.handle_merge_config(ctx).await,
+                "log" => self.handle_log(ctx).await,
+                "status" => self.handle_status(ctx).await,
+                "merge" => self.handle_merge(ctx).await,
+                "resolve" => self.handle_resolve(ctx).await,
+                "fetch" => self.handle_fetch(ctx).await,
+                "pull" => self.handle_pull(ctx).await,
+                "push" => self.handle_push(ctx).await,
+                "find-ancestor" => self.handle_find_ancestor(ctx).await,
+                "branch" => self.handle_branch(ctx).await,
+                "checkout" => self.handle_checkout(ctx).await,
+                "tag" => self.handle_tag(ctx).await,
+                "diff" => self.handle_diff(ctx).await,
+                "cherry-pick" => self.handle_cherry_pick(ctx).await,
+                "revert" => self.handle_revert(ctx).await,
+                "fetch-entities" => self.handle_fetch_entities(ctx).await,
+                "fetch-diff" => self.handle_fetch_diff(ctx).await,
+                _ => Ok(error_result(
+                    STATUS_NOT_SUPPORTED,
+                    "unsupported_operation",
+                    &format!("unknown: {}", ctx.operation),
+                )),
+            },
         };
         let result = match result {
             Ok(r) => Ok(r),
@@ -455,7 +510,7 @@ impl Handler for RevisionHandler {
     /// Revision 14 gives a handler that declares no scope an EMPTY grant, so
     /// without this the child ceiling was `DispatchCeiling::Handler(None)` and
     /// PD-2 refused every cross-peer `pull` at the PULLING peer, before the
-    /// dial, reported to the caller as `502 remote_fetch_failed`.
+    /// dial, reported to the caller as a `502` (then `remote_fetch_failed`).
     ///
     /// - **`operations` is exactly the two this handler sends** — `grep
     ///   'execute_fn('` in this file: `fetch` and `fetch-entities`. Not `pull`
@@ -2120,10 +2175,7 @@ impl RevisionHandler {
         let mp = decode_merge_params(&ctx.params.data)?;
         // H-7 (§3c.3 item 4): the per-call rule is validated when it is
         // written, which is now — before the head is read or anything merged.
-        let rule = match per_call_rule_or_refusal(
-            mp.strategy.as_deref(),
-            mp.deletion_resolution.as_deref(),
-        ) {
+        let rule = match per_call_rule_or_refusal(&mp.per_call) {
             Ok(rule) => rule,
             Err(refusal) => return Ok(*refusal),
         };
@@ -2230,19 +2282,31 @@ impl RevisionHandler {
                 {
                     return refusal.into_answer("fast-forward");
                 }
-                // Fast-forward: just move head to remote
-                self.bind(&head_path, remote_version).await?;
-                // Also advance active branch pointer
-                if let Some(branch_name) = self.read_active_branch(&ph).await? {
-                    let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
-                    self.bind(&branch_path, remote_version).await?;
-                }
-                // Apply remote bindings to tree
+                // H-11: the bindings, conditional on the local head's, then
+                // head (and the branch) once, onto the remote version.
                 let ff_warnings = match self
-                    .apply_snapshot_diff(ctx, &prefix, &local_head_bindings, &remote_bindings)
-                    .await
+                    .transcribe(
+                        ctx,
+                        &prefix,
+                        &ph,
+                        local_head,
+                        &local_head_bindings,
+                        &remote_bindings,
+                        remote_version,
+                    )
+                    .await?
                 {
-                    Ok(w) => w,
+                    Ok(Transcribed::Applied(w)) => w,
+                    Ok(Transcribed::Stale) => {
+                        return Ok(merge_status_result(
+                            STALE_LOCAL_HEAD_RETRY,
+                            None,
+                            &[],
+                            0,
+                            0,
+                            &[],
+                        ))
+                    }
                     Err(refusal) => return refusal.into_answer("fast-forward"),
                 };
 
@@ -2290,7 +2354,36 @@ impl RevisionHandler {
                 // as a fast-forward moves it) is written.
                 let winner = std::cmp::max(local_head, remote_version);
                 if !dry_run && winner != local_head {
-                    self.bind(&head_path, winner).await?;
+                    // Invariant (2): every head writer CASes from the head it read.
+                    match self
+                        .location_index
+                        .compare_and_swap_async(
+                            &head_path,
+                            local_head,
+                            winner,
+                            ExecutionContext::default(),
+                        )
+                        .await
+                    {
+                        Ok(cascade) => {
+                            committed(&cascade, &format!("system/revision: {head_path}"))?
+                        }
+                        Err(
+                            entity_store::CasError::Mismatch(_) | entity_store::CasError::NotFound,
+                        ) => {
+                            return Ok(merge_status_result(
+                                STALE_LOCAL_HEAD_RETRY,
+                                None,
+                                &[],
+                                0,
+                                0,
+                                &[],
+                            ))
+                        }
+                        Err(entity_store::CasError::Refused(cascade)) => {
+                            committed(&cascade, &format!("system/revision: {head_path}"))?
+                        }
+                    }
                     if let Some(branch_name) = self.read_active_branch(&ph).await? {
                         let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
                         self.bind(&branch_path, winner).await?;
@@ -2411,23 +2504,15 @@ impl RevisionHandler {
 
         // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
         // every path the apply will write is checked BEFORE the version and
-        // the head land. The check inside `apply_snapshot_diff` ran after the
-        // head write, so a denied merge answered `403` with the head moved.
+        // the head land — against the LOCAL HEAD's bindings, the apply's
+        // baseline (invariant (1): the live tree is never one).
+        if let Err(refusal) = self
+            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
+            .await
         {
-            let current = self.compute_snapshot_bindings(&prefix).await?;
-            if let Err(refusal) = self
-                .authorize_snapshot_diff(ctx, &prefix, &current, &merge_result.merged_bindings)
-                .await
-            {
-                return refusal.into_answer("merge");
-            }
+            return refusal.into_answer("merge");
         }
 
-        // Build trie from merged bindings before applying — the merge version
-        // is created and head advanced BEFORE bindings land, so auto-version
-        // intermediates produced during binding application descend from the
-        // merge version rather than orphaning (PROPOSAL-REVISION-AUTO-VERSION-FIX
-        // §6A.1).
         let merged_root =
             trie::build_trie(self.content_store.as_ref(), &merge_result.merged_bindings)
                 .map_err(HandlerError::Internal)?;
@@ -2475,56 +2560,34 @@ impl RevisionHandler {
             .put(version_entity)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        // Advance head and active-branch BEFORE applying bindings (§6A
-        // structural rule). The active-branch advance here also fixes a
-        // pre-existing bug where merge left branches/{name} lagging head
-        // (cherry-pick and revert already advanced it; merge did not).
-        self.bind(&head_path, version_hash).await?;
-        if let Some(branch_name) = self.read_active_branch(&ph).await? {
-            let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
-            self.bind(&branch_path, version_hash).await?;
-        }
-
-        // Apply merged state to tree
-        let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = match self
-            .apply_snapshot_diff(
+        // H-11: the merged bindings, conditional on the local head's — a
+        // deletion is the marker the merged trie binds, so the deletion set
+        // has no second write road — then head (and the branch) once.
+        let cascade_warnings = match self
+            .transcribe(
                 ctx,
                 &prefix,
-                &current_bindings,
+                &ph,
+                Some(local_head),
+                &local_bindings,
                 &merge_result.merged_bindings,
+                version_hash,
             )
-            .await
+            .await?
         {
-            Ok(w) => w,
+            Ok(Transcribed::Applied(w)) => w,
+            Ok(Transcribed::Stale) => {
+                return Ok(merge_status_result(
+                    STALE_LOCAL_HEAD_RETRY,
+                    None,
+                    &[],
+                    0,
+                    0,
+                    &[],
+                ))
+            }
             Err(refusal) => return refusal.into_answer("merge"),
         };
-
-        // Apply deletions (peer-qualified tree paths)
-        let del_ctx = ExecutionContext::default();
-        for path in &merge_result.deletions {
-            let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
-            // ⚠ **A revision operation's SECOND write path, which
-            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
-            // operations applies its diff and then unbinds its deletion set
-            // separately; routing only the first through S-7 rev 6 (#10) would
-            // leave an unbind of a marker, a withdrawal or a signature slot
-            // live. *"A routed pointer is a starting point, not the boundary"* —
-            // the boundary is **every write the operation makes**, and there
-            // are three of these loops (merge, cherry-pick, revert).
-            if entity_hash::path_is_revision_reserved(&full_path) {
-                continue;
-            }
-            let (_removed, cascade) = self
-                .location_index
-                .remove_async(&full_path, del_ctx.clone())
-                .await;
-            collect_cascade_warnings(&cascade, &full_path, &mut cascade_warnings).map_err(
-                |rejected| {
-                    HandlerError::Internal(format!("merge deletion rejected at {}", rejected))
-                },
-            )?;
-        }
 
         // Store conflicts (excluded path — ordering irrelevant for auto-version)
         for conflict in &merge_result.conflicts {
@@ -2885,16 +2948,13 @@ impl RevisionHandler {
 
         // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
         // every path the apply will write is checked BEFORE the version and
-        // the head land. The check inside `apply_snapshot_diff` ran after the
-        // head write, so a denied cherry-pick answered `403` with the head moved.
+        // the head land — against the LOCAL HEAD's bindings, the apply's
+        // baseline (invariant (1): the live tree is never one).
+        if let Err(refusal) = self
+            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
+            .await
         {
-            let current = self.compute_snapshot_bindings(&prefix).await?;
-            if let Err(refusal) = self
-                .authorize_snapshot_diff(ctx, &prefix, &current, &merge_result.merged_bindings)
-                .await
-            {
-                return refusal.into_answer("cherry-pick");
-            }
+            return refusal.into_answer("cherry-pick");
         }
 
         // Build trie from merged bindings and create new revision entry
@@ -2916,52 +2976,28 @@ impl RevisionHandler {
             .put(ve)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        // Advance head and active-branch BEFORE applying bindings (§6A rule).
-        self.bind(&head_path, new_vh).await?;
-        if let Some(branch_name) = self.read_active_branch(&ph).await? {
-            let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
-            self.bind(&branch_path, new_vh).await?;
-        }
-
-        // Apply merged state to tree.
-        let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = match self
-            .apply_snapshot_diff(
+        // H-11: the bindings, conditional on the local head's — a deletion is
+        // the marker the merged trie binds, so the deletion set has no second
+        // write road — then head (and the branch) once.
+        let (cascade_warnings, stale) = match self
+            .transcribe(
                 ctx,
                 &prefix,
-                &current_bindings,
+                &ph,
+                Some(local_head),
+                &local_bindings,
                 &merge_result.merged_bindings,
+                new_vh,
             )
-            .await
+            .await?
         {
-            Ok(w) => w,
+            Ok(Transcribed::Applied(w)) => (w, false),
+            Ok(Transcribed::Stale) => (Vec::new(), true),
             Err(refusal) => return refusal.into_answer("cherry-pick"),
         };
-        let del_ctx = ExecutionContext::default();
-        for path in &merge_result.deletions {
-            let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
-            // ⚠ **A revision operation's SECOND write path, which
-            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
-            // operations applies its diff and then unbinds its deletion set
-            // separately; routing only the first through S-7 rev 6 (#10) would
-            // leave an unbind of a marker, a withdrawal or a signature slot
-            // live. *"A routed pointer is a starting point, not the boundary"* —
-            // the boundary is **every write the operation makes**, and there
-            // are three of these loops (merge, cherry-pick, revert).
-            if entity_hash::path_is_revision_reserved(&full_path) {
-                continue;
-            }
-            let (_removed, cascade) = self
-                .location_index
-                .remove_async(&full_path, del_ctx.clone())
-                .await;
-            collect_cascade_warnings(&cascade, &full_path, &mut cascade_warnings).map_err(
-                |rejected| {
-                    HandlerError::Internal(format!("cherry-pick deletion rejected at {}", rejected))
-                },
-            )?;
-        }
-        for conflict in &merge_result.conflicts {
+        // A stale head adopted nothing: no conflict is recorded against it.
+        let conflicts: &[merge::ConflictInfo] = if stale { &[] } else { &merge_result.conflicts };
+        for conflict in conflicts {
             store_conflict_async(
                 self.content_store.as_ref(),
                 self.location_index.as_ref(),
@@ -2974,7 +3010,11 @@ impl RevisionHandler {
             .await?;
         }
 
-        let status = if merge_result.conflicts.is_empty() {
+        // ⚠ Stale: `version` is the version built and NOT adopted (the
+        // result type requires one; our `-11-e` reading).
+        let status = if stale {
+            STALE_LOCAL_HEAD_RETRY
+        } else if conflicts.is_empty() {
             "cherry_picked"
         } else {
             "cherry_picked_with_conflicts"
@@ -2994,10 +3034,10 @@ impl RevisionHandler {
         if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
             fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
         }
-        if !merge_result.conflicts.is_empty() {
+        if !conflicts.is_empty() {
             fields.push((
                 entity_ecf::text("conflicts"),
-                entity_ecf::integer(merge_result.conflicts.len() as i64),
+                entity_ecf::integer(conflicts.len() as i64),
             ));
         }
         fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
@@ -3116,16 +3156,13 @@ impl RevisionHandler {
 
         // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
         // every path the apply will write is checked BEFORE the version and
-        // the head land. The check inside `apply_snapshot_diff` ran after the
-        // head write, so a denied revert answered `403` with the head moved.
+        // the head land — against the LOCAL HEAD's bindings, the apply's
+        // baseline (invariant (1): the live tree is never one).
+        if let Err(refusal) = self
+            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
+            .await
         {
-            let current = self.compute_snapshot_bindings(&prefix).await?;
-            if let Err(refusal) = self
-                .authorize_snapshot_diff(ctx, &prefix, &current, &merge_result.merged_bindings)
-                .await
-            {
-                return refusal.into_answer("revert");
-            }
+            return refusal.into_answer("revert");
         }
 
         // Build trie from merged bindings and create new revision entry
@@ -3147,52 +3184,28 @@ impl RevisionHandler {
             .put(ve)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        // Advance head and active-branch BEFORE applying bindings (§6A rule).
-        self.bind(&head_path, new_vh).await?;
-        if let Some(branch_name) = self.read_active_branch(&ph).await? {
-            let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
-            self.bind(&branch_path, new_vh).await?;
-        }
-
-        // Apply merged state to tree.
-        let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = match self
-            .apply_snapshot_diff(
+        // H-11: the bindings, conditional on the local head's — a deletion is
+        // the marker the merged trie binds, so the deletion set has no second
+        // write road — then head (and the branch) once.
+        let (cascade_warnings, stale) = match self
+            .transcribe(
                 ctx,
                 &prefix,
-                &current_bindings,
+                &ph,
+                Some(local_head),
+                &local_bindings,
                 &merge_result.merged_bindings,
+                new_vh,
             )
-            .await
+            .await?
         {
-            Ok(w) => w,
+            Ok(Transcribed::Applied(w)) => (w, false),
+            Ok(Transcribed::Stale) => (Vec::new(), true),
             Err(refusal) => return refusal.into_answer("revert"),
         };
-        let del_ctx = ExecutionContext::default();
-        for path in &merge_result.deletions {
-            let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
-            // ⚠ **A revision operation's SECOND write path, which
-            // `apply_snapshot_diff`'s exclusion does not reach.** Each of these
-            // operations applies its diff and then unbinds its deletion set
-            // separately; routing only the first through S-7 rev 6 (#10) would
-            // leave an unbind of a marker, a withdrawal or a signature slot
-            // live. *"A routed pointer is a starting point, not the boundary"* —
-            // the boundary is **every write the operation makes**, and there
-            // are three of these loops (merge, cherry-pick, revert).
-            if entity_hash::path_is_revision_reserved(&full_path) {
-                continue;
-            }
-            let (_removed, cascade) = self
-                .location_index
-                .remove_async(&full_path, del_ctx.clone())
-                .await;
-            collect_cascade_warnings(&cascade, &full_path, &mut cascade_warnings).map_err(
-                |rejected| {
-                    HandlerError::Internal(format!("revert deletion rejected at {}", rejected))
-                },
-            )?;
-        }
-        for conflict in &merge_result.conflicts {
+        // A stale head adopted nothing: no conflict is recorded against it.
+        let conflicts: &[merge::ConflictInfo] = if stale { &[] } else { &merge_result.conflicts };
+        for conflict in conflicts {
             store_conflict_async(
                 self.content_store.as_ref(),
                 self.location_index.as_ref(),
@@ -3205,7 +3218,11 @@ impl RevisionHandler {
             .await?;
         }
 
-        let status = if merge_result.conflicts.is_empty() {
+        // ⚠ Stale: `version` is the version built and NOT adopted (the
+        // result type requires one; our `-11-e` reading).
+        let status = if stale {
+            STALE_LOCAL_HEAD_RETRY
+        } else if conflicts.is_empty() {
             "reverted"
         } else {
             "reverted_with_conflicts"
@@ -3225,10 +3242,10 @@ impl RevisionHandler {
         if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
             fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
         }
-        if !merge_result.conflicts.is_empty() {
+        if !conflicts.is_empty() {
             fields.push((
                 entity_ecf::text("conflicts"),
-                entity_ecf::integer(merge_result.conflicts.len() as i64),
+                entity_ecf::integer(conflicts.len() as i64),
             ));
         }
         fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
@@ -3249,11 +3266,17 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
+    /// `fetch` (§4.4.6). With `remote` it is the CLIENT half ([`Self::handle_fetch_client`]):
+    /// this peer follows `remote` (REVISION DRAFT 2 R-1). Without it, this peer is the responder.
     async fn handle_fetch(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
-        let (prefix, depth, since) = decode_fetch_walk_params(&ctx.params.data)?;
+        let fp = decode_fetch_params(&ctx.params.data)?;
+        if fp.remote.is_some() {
+            return self.handle_fetch_client(ctx, fp).await;
+        }
+        let prefix = fp.prefix;
         // Landed §4.4.6: `depth` *"Default: unlimited"*. A default of 50 was a
         // shallow boundary every caller met unasked (R-3; our `-10-k`).
-        let effective_depth = depth.unwrap_or(usize::MAX);
+        let limit = fp.depth.unwrap_or(usize::MAX);
         // ⛔ -L Amendment 5 item 2 (go `-21-b` §1.3 item 4): `fetch` reads the
         // history from its head, so a caller without `get` on the prefix
         // itself is `403` — before the head is read.
@@ -3261,36 +3284,31 @@ impl RevisionHandler {
             return Ok(refused);
         }
 
+        // ⛔ H-12 (KEPT §3f.4): the walk begins AT each `frontier` version, inclusive, instead of
+        // the head. Each must be a version of this prefix's history — its head, branches, tags
+        // or remote pointers — or the answer is a version not held's. Asked before the head is
+        // read: a follower that never committed has a history and no head.
+        for v in &fp.frontier {
+            if !self.in_history(&prefix, *v).await? {
+                return Ok(version_not_found("frontier version"));
+            }
+        }
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
         let ph = prefix_hash(&abs_prefix);
         let head_path = rev_head_path(&self.local_peer_id, &ph);
-        let head_hash = match self.location_index.lookup(&head_path).await? {
-            Some(h) => h,
-            None => {
-                // No head — nothing to fetch
-                let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                    (entity_ecf::text("has_more"), entity_ecf::bool_val(false)),
-                    (
-                        entity_ecf::text("versions"),
-                        entity_ecf::Value::Array(vec![]),
-                    ),
-                ]));
-                let result = Entity::new("system/revision/fetch-result", data)
-                    .map_err(|e| HandlerError::Internal(e.to_string()))?;
+        let head = self.location_index.lookup(&head_path).await?;
+        let starts = match (fp.frontier.is_empty(), head) {
+            (false, _) => fp.frontier.clone(),
+            (true, Some(h)) => vec![h],
+            (true, None) => {
+                // No head: nothing to fetch. `head` and `versions` are absent, never null or
+                // `[]` (one value, one encoding).
+                let result = transfer::fetch_result_entity(None, &[], false)?;
                 let envelope = build_envelope_result(result, std::collections::HashMap::new());
                 return Ok(HandlerResult::ok(envelope));
             }
         };
-
-        // W2: walk history with since stop-point
-        let history = walk_history(
-            self.content_store.as_ref(),
-            head_hash,
-            effective_depth.saturating_add(1),
-            since,
-        )
-        .await?;
-        let has_more = history.len() > effective_depth;
+        let walk = dag::fetch_walk(self.content_store.as_ref(), &starts, fp.since, limit).await?;
 
         // Collect version entities + root trie node entities in included.
         // ⛔ A-67 §14.1 (G-20d-4, *a mixed node*): a root with ANY binding
@@ -3298,11 +3316,8 @@ impl RevisionHandler {
         // answers as not held, and a follower asking `fetch-entities` for it
         // is answered `missing`. A caller whose `get` covers the prefix gets
         // every root, as before.
-        let mut included = std::collections::HashMap::new();
-        let mut version_hash_values = Vec::new();
         let mut versions = Vec::new();
-        for h in history.iter().take(effective_depth) {
-            version_hash_values.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
+        for h in &walk.versions {
             if let Some(entity) = self.content_store.load(h).await? {
                 let root = decode_revision_entry(&entity).map(|e| e.root);
                 versions.push((*h, entity, root));
@@ -3310,33 +3325,152 @@ impl RevisionHandler {
         }
         let roots: Vec<Hash> = versions.iter().filter_map(|(_, _, r)| *r).collect();
         let servable = self.servable(ctx, &prefix, &roots).await?;
+
+        // ⛔ **The frame budget** (found reviewing R2): with no `depth` the answer was the whole
+        // history in one envelope, unbudgeted, which the receiver must refuse (core §4.10 (a)).
+        // Versions are taken in walk order while they fit, one at least, and a cut sets
+        // `has_more` — exact, because a version that did not fit was not returned (§3f.4). A
+        // follower continues with `frontier`.
+        let mut used = FETCH_RESULT_OVERHEAD;
+        let mut included = std::collections::HashMap::new();
+        let mut listed = Vec::new();
+        let mut has_more = walk.more;
         for (h, entity, root) in versions {
-            if let Some(root) = root.filter(|r| servable.serves(r)) {
-                if let Some(root_entity) = self.content_store.load(&root).await? {
-                    included.insert(root, root_entity);
-                }
+            let root_entity = match root.filter(|r| servable.serves(r) && !included.contains_key(r))
+            {
+                Some(r) => self.content_store.load(&r).await?.map(|e| (r, e)),
+                None => None,
+            };
+            let cost = entity_handler::HASH_LIST_ENTRY_COST
+                + entity_handler::included_entry_cost(&entity_store::Header::of(&entity))
+                + root_entity.as_ref().map_or(0, |(_, e)| {
+                    entity_handler::included_entry_cost(&entity_store::Header::of(e))
+                });
+            if !listed.is_empty() && used.saturating_add(cost) > self.fetch_frame_budget {
+                has_more = true;
+                break;
+            }
+            used = used.saturating_add(cost);
+            if let Some((r, e)) = root_entity {
+                included.insert(r, e);
             }
             included.insert(h, entity);
+            listed.push(h);
         }
 
-        let mut fields = vec![
-            (entity_ecf::text("has_more"), entity_ecf::bool_val(has_more)),
-            (
-                entity_ecf::text("head"),
-                entity_ecf::Value::Bytes(head_hash.to_bytes().to_vec()),
-            ),
-            (
-                entity_ecf::text("versions"),
-                entity_ecf::Value::Array(version_hash_values),
-            ),
-        ];
-        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        let result = Entity::new("system/revision/fetch-result", data)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
+        let result = transfer::fetch_result_entity(head, &listed, has_more)?;
         let envelope = build_envelope_result(result, included);
         Ok(HandlerResult::ok(envelope))
+    }
+
+    /// ⛔ **Client-mode `fetch`: following** (REVISION DRAFT 2 R-1 §1.3; A-67 §14.1, the `fetch`
+    /// client-mode row; Am. 1 §11.3). One page of the remote's history, its tries admitted and
+    /// persisted, and `remotes/{peer_id}` written. **It binds nothing in the live tree and does
+    /// not move `head`** `[MUST]`.
+    ///
+    /// ⛔ **Authorized as `pull` is**: it dials a third peer and writes this peer's pointer, so a
+    /// caller holding only `fetch` — a grant to read THIS peer's history — is refused `403`
+    /// before any outbound act. The dispatcher checked `fetch`; this checks `pull`, against the
+    /// same resource.
+    async fn handle_fetch_client(
+        &self,
+        ctx: &HandlerContext,
+        fp: FetchParams,
+    ) -> Result<HandlerResult, RevError> {
+        if let Some(refused) = refuse_no_principal(ctx, "fetch") {
+            return Ok(refused);
+        }
+        if let Some(refused) = self.pull_refusal(ctx, "fetch") {
+            return Ok(refused);
+        }
+        let remote = match valid_remote(fp.remote.as_deref(), "fetch") {
+            Ok(r) => r,
+            Err(refused) => return Ok(*refused),
+        };
+        let local_prefix = resolve_prefix(&fp.prefix, &self.local_peer_id);
+        let remote_prefix = fp
+            .remote_prefix
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fp.prefix.clone());
+        let lock = self.get_prefix_lock(&fp.prefix);
+        let _guard = lock.lock().await;
+        let transfer = match self
+            .transfer(
+                ctx,
+                transfer::TransferParams {
+                    remote,
+                    local_prefix: &local_prefix,
+                    remote_prefix: &remote_prefix,
+                    since: fp.since,
+                    depth: fp.depth,
+                    frontier: fp.frontier.clone(),
+                    frontier_declared_by: None,
+                    all_pages: false,
+                    head: None,
+                },
+            )
+            .await?
+        {
+            Ok(t) => t,
+            Err(answer) => return Ok(answer),
+        };
+        let envelope =
+            build_envelope_result(transfer.fetch_result()?, std::collections::HashMap::new());
+        Ok(HandlerResult::ok(envelope))
+    }
+
+    /// ⛔ The `pull` authorization of an operation that dials and writes this peer's pointer
+    /// (A-67 §14.1): the principal's capability must grant `pull` here, at the resource the
+    /// request names. The peer's own act is not judged; a dispatch serving nobody was refused
+    /// before this ([`refuse_no_principal`]).
+    fn pull_refusal(&self, ctx: &HandlerContext, op: &str) -> Option<HandlerResult> {
+        if ctx.peer_root {
+            return None;
+        }
+        let allowed = ctx.principal_capability.as_ref().is_some_and(|principal| {
+            entity_capability::check_permission(
+                "pull",
+                "system/revision",
+                &self.local_peer_id,
+                ctx.resource_target.as_ref(),
+                principal,
+                &self.local_peer_id,
+            )
+        });
+        (!allowed).then(|| {
+            error_result(
+                STATUS_FORBIDDEN,
+                "capability_denied",
+                &format!("{op} with `remote` dials a peer and writes this peer's pointer: it is authorized as `pull`"),
+            )
+        })
+    }
+}
+
+/// What a `fetch-result` envelope costs beyond its versions: the root entity's type, `head` and
+/// `has_more`, and the envelope's own framing.
+const FETCH_RESULT_OVERHEAD: u64 = 256;
+
+/// ⛔ **The remote a client-mode `fetch`, `pull` or `push` names is a canonical peer id**
+/// (Am. 1 §11.3): it is the dial target, and the pointer's segment verbatim, so it must be one
+/// path segment that IS a peer id — never a string that names a path elsewhere. A spelling that
+/// is not canonical can never be the authenticated responder, so it is refused here rather than
+/// read as an unreachable remote once the dial fails. The dial refuses a responder whose proof
+/// names another peer, so a pointer lands only under the authenticated responder's id.
+fn valid_remote<'a>(remote: Option<&'a str>, op: &str) -> Result<&'a str, Box<HandlerResult>> {
+    match remote {
+        None | Some("") => Err(Box::new(error_result(
+            STATUS_BAD_REQUEST,
+            "invalid_params",
+            &format!("remote peer-id is required for {op}"),
+        ))),
+        Some(r) if !entity_capability::is_canonical_peer_id(r) => Err(Box::new(error_result(
+            STATUS_BAD_REQUEST,
+            "invalid_params",
+            &format!("remote must be a canonical peer-id: {r} is not one"),
+        ))),
+        Some(r) => Ok(r),
     }
 }
 
@@ -3345,60 +3479,20 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_push(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
-        let (prefix, remote) = decode_push_params(&ctx.params.data)?;
-        if let Some(refused) = refuse_no_principal(ctx, "push") {
-            return Ok(refused);
-        }
-
-        let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
-        let ph = prefix_hash(&abs_prefix);
-
-        let head_path = rev_head_path(&self.local_peer_id, &ph);
-        let local_head = match self.location_index.lookup(&head_path).await? {
-            Some(h) => h,
-            None => {
-                return Ok(push_status_result("nothing_to_push", 0));
-            }
-        };
-
-        let remote_hex = peer_remote_hex(&remote)?;
-        let remote_head_path = rev_remote_path(&self.local_peer_id, &ph, &remote_hex);
-        let remote_head = self.location_index.lookup(&remote_head_path).await?;
-
-        if let Some(rh) = remote_head {
-            let rel = check_relationship(self.content_store.as_ref(), rh, local_head).await?;
-            match rel {
-                Relationship::InSync => {
-                    return Ok(push_status_result("nothing_to_push", 0));
-                }
-                Relationship::Ahead => {
-                    return Ok(push_status_result("rejected_behind", 0));
-                }
-                Relationship::Diverged => {
-                    // R3: MUST reject diverged — caller must pull/merge first
-                    return Ok(push_status_result("diverged", 0));
-                }
-                Relationship::Behind => {
-                    // Local is ahead of remote — fall through to push
-                }
-            }
-        }
-
-        // Count versions to push
-        let versions = if let Some(rh) = remote_head {
-            let history =
-                walk_history(self.content_store.as_ref(), local_head, 1000, Some(rh)).await?;
-            history.len()
-        } else {
-            let history = walk_history(self.content_store.as_ref(), local_head, 1000, None).await?;
-            history.len()
-        };
-
-        // Update remote head pointer
-        self.bind(&remote_head_path, local_head).await?;
-
-        Ok(push_status_result("pushed", versions))
+    /// ⛔ **R-8 (REVISION DRAFT 2 Am. 2 §12.2): `push` answers `501 unsupported_operation`
+    /// until it sends, and writes nothing.** It bound `remotes/{peer_id_hex}` to the LOCAL head
+    /// and answered `pushed` without sending anything, so the pointer named a version the remote
+    /// never received; a later `pull` walked from it (H-15) and a follower read *in sync* of a
+    /// remote that held none of it. The pointer is written only on evidence that the remote
+    /// holds the version, which only a `push` that sends can have. What `push` is under R-1 is
+    /// open (Q9), and nothing here designs it.
+    async fn handle_push(&self, _ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
+        Ok(error_result(
+            STATUS_NOT_SUPPORTED,
+            "unsupported_operation",
+            "push does not send yet, so it answers nothing and writes no remote pointer \
+             (REVISION R-8); a peer follows this one with `fetch` or `pull`",
+        ))
     }
 }
 
@@ -3813,8 +3907,18 @@ fn decode_fetch_diff_params(data: &[u8]) -> Result<(String, Option<Hash>), Handl
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
+    /// `pull` (§4.4.8): **following and going in, in one operation** (REVISION DRAFT 2 R-1).
+    /// The fetch half is [`Self::transfer`], every page of it (H-12), and writes the pointer; the
+    /// merge half is `merge` of the pointer's version. **A refused merge half leaves the pointer
+    /// standing** (Am. 1 §11.3): two acts.
+    ///
+    /// - **H-15:** with no `since`, the walk starts from the pointer for `remote`: the last head
+    ///   this peer took from it, which the remote holds because it served it.
+    /// - **R-3:** a merge base past a shallow boundary is not guessed. `pull` fetches the
+    ///   boundary's missing ancestors from the same remote (H-12's `frontier`) and merges again;
+    ///   a remote that does not serve them is `502 incomplete_walk` (Am. 1 §11.3).
     async fn handle_pull(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
-        let (params, strategy, deletion_resolution) = decode_pull_params(&ctx.params.data)?;
+        let (params, per_call) = decode_pull_params(&ctx.params.data)?;
         if params.prefix.is_empty() {
             return Ok(error_result(
                 STATUS_BAD_REQUEST,
@@ -3822,23 +3926,15 @@ impl RevisionHandler {
                 "prefix is required",
             ));
         }
-        let remote = match params.remote.as_deref() {
-            Some(r) if !r.is_empty() => r.to_string(),
-            _ => {
-                return Ok(error_result(
-                    STATUS_BAD_REQUEST,
-                    "invalid_params",
-                    "remote peer-id is required for pull",
-                ));
-            }
+        let remote = match valid_remote(params.remote.as_deref(), "pull") {
+            Ok(r) => r.to_string(),
+            Err(refused) => return Ok(*refused),
         };
         // H-7 (§3c.3 item 4): a per-call rule outside §2.3's tables is refused
         // HERE, before the outbound fetch — the merge below would refuse it
         // too, but only after the remote had been dialled and its versions
         // ingested. The validated values are forwarded unchanged (item 1).
-        if let Err(refusal) =
-            per_call_rule_or_refusal(strategy.as_deref(), deletion_resolution.as_deref())
-        {
+        if let Err(refusal) = per_call_rule_or_refusal(&per_call) {
             return Ok(*refusal);
         }
         // H-13: a pull serving no principal binds nothing — refused before any
@@ -3847,308 +3943,216 @@ impl RevisionHandler {
             return Ok(refused);
         }
         let local_prefix = resolve_prefix(&params.prefix, &self.local_peer_id);
-
-        let execute_fn = match ctx.execute_fn.as_ref() {
-            Some(f) => f.clone(),
-            None => {
-                return Ok(error_result(
-                    STATUS_INTERNAL_ERROR,
-                    "internal_error",
-                    "handler context missing execute_fn (required for outbound cross-peer dispatch)",
-                ));
-            }
-        };
-
-        // 1. Outbound fetch against the remote.
-        let remote_uri = format!("entity://{}/system/revision", remote);
-        let remote_pull_prefix = params
+        let ph = prefix_hash(&local_prefix);
+        let remote_prefix = params
             .remote_prefix
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| params.prefix.clone());
-
-        let remote_fetch_params_entity = build_fetch_params_entity(
-            &remote_pull_prefix,
-            params.remote_prefix.as_deref(),
-            params.since,
-            params.depth,
-        )?;
-
-        let fetch_resp = match execute_fn(
-            remote_uri.clone(),
-            "fetch".to_string(),
-            remote_fetch_params_entity,
-            ExecuteOptions::default(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(error_result(
-                    STATUS_BAD_GATEWAY,
-                    "remote_fetch_failed",
-                    &format!("revision/fetch on {}: {}", remote, e),
-                ));
-            }
-        };
-        if fetch_resp.status >= 400 {
-            return Ok(error_result(
-                STATUS_BAD_GATEWAY,
-                "remote_fetch_failed",
-                &format!(
-                    "revision/fetch on {}: status={} {}",
-                    remote,
-                    fetch_resp.status,
-                    remote_error_code(&fetch_resp.result)
-                ),
-            ));
-        }
-        if fetch_resp.result.entity_type != entity_types::TYPE_ENVELOPE {
-            return Ok(error_result(
-                STATUS_BAD_GATEWAY,
-                "remote_fetch_failed",
-                &format!(
-                    "expected {} from remote fetch; got {}",
-                    entity_types::TYPE_ENVELOPE,
-                    fetch_resp.result.entity_type
-                ),
-            ));
-        }
-
-        // 2. Ingest envelope.included → local store, each recorded as
-        //    RECEIVED in this operation under the hash this peer computes (A-67
-        //    §1: what a pull received is *supplied*, and nothing else is).
-        let (fetch_root, fetch_included) = match decode_envelope(&fetch_resp.result.data) {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(error_result(
-                    STATUS_BAD_GATEWAY,
-                    "remote_fetch_failed",
-                    &format!("decode remote fetch envelope: {}", e),
-                ));
-            }
-        };
-        let mut received = Supplied::new();
-        for (_, ent) in fetch_included {
-            // Ignore individual put failures — content-addressed, idempotent;
-            // missing entities surface as a closure gap in the next walk round
-            // and produce a refetch.
-            ingest_received(self.content_store.as_ref(), &mut received, ent);
-        }
-        let head = match decode_fetch_result_head(&fetch_root.data) {
-            Some(h) if !h.is_zero() => h,
-            Some(_) | None => {
-                // §4.4.8 `[MUST]` (v3.13) — **an empty remote is a result, not
-                // an error.** A zero head means the remote has nothing at this
-                // prefix; nothing failed here, and *"a peer that answers `500
-                // remote_empty` tells a caller its own machinery broke when the
-                // honest answer is that the remote has nothing to send."*
-                //
-                // The criterion is the one `EXTENSION-TYPE` Appendix A applies
-                // and the one this seat argued for there — ***can the declared
-                // result type carry the outcome?*** `merge-result.status` is
-                // exactly that field, and `version` is already specified absent
-                // for the outcomes that produce no merge. So the same rule that
-                // keeps `validate` at a 200 keeps `pull` at one, and the same
-                // rule sends `compare`'s unresolvable type to a 404: it is
-                // about the result type, not about how bad the outcome feels.
-                //
-                // Pull-only, per the vocabulary comment on `merge-result`.
-                return Ok(merge_status_result("remote_empty", None, &[], 0, 0, &[]));
+        // H-15 (KEPT §3k.2 `[MUST]`): a caller's `since` is the caller's; none is the pointer.
+        let since = match params.since {
+            Some(s) => Some(s),
+            None => {
+                self.location_index
+                    .lookup(&rev_remote_path(&self.local_peer_id, &ph, &remote))
+                    .await?
             }
         };
 
-        // 3. ⛔ **The trie of every version this pull makes reachable is
-        //    admitted before the merge binds anything** (-L Amendment 5 item 1;
-        //    A-67 §13.1/§14.1, the `pull` row): walk parent links from the
-        //    received head over the version entries held now, stopping at this
-        //    prefix's history as it stood, and for each version run
-        //    `fetch-entities` rounds until every node and leaf of its trie was
-        //    RECEIVED in this operation or is readable here. ⛔ A node held here
-        //    for someone else is fetched, never skipped (-L Amendment 3 item 2):
-        //    *held* admits nothing (L3). A trie the remote will not complete is
-        //    `502 remote_fetch_failed`, never a merge over a partial closure.
-        if self
-            .content_store
-            .load(&head)
-            .await?
-            .and_then(|e| decode_revision_entry(&e))
-            .is_none()
-        {
-            return Ok(error_result(
-                STATUS_INTERNAL_ERROR,
-                "internal_error",
-                "version entity missing after fetch ingest",
-            ));
-        }
-        let history = self.history_set(&local_prefix).await?;
-        let local = self.locally_readable(ctx, &local_prefix).await?;
-        for root in self.versions_to_admit(head, &history).await? {
-            // ⛔ **Rounds are bounded by progress, not by a count** (the
-            // `deferred` proposal DRAFT 2, D-2 and D-4): a responder that stops
-            // at the frame budget defers the rest, so the rounds a closure
-            // takes grow with its size over the budget. Each round receives a
-            // hash it asked for or ends the transfer, and a received hash is
-            // admitted and never asked for again, so the walk over one root's
-            // trie terminates. A fixed cap failed a large closure over a small
-            // frame as `502`. This re-asks by what is still lacking, which
-            // covers `deferred` without reading it.
-            let mut whole = false;
-            let mut round = 0usize;
-            loop {
-                round += 1;
-                let admitted = |h: &Hash| received.contains_key(h) || local.contains(h);
-                let missing =
-                    collect_missing_pull_hashes(self.content_store.as_ref(), root, &admitted)
-                        .await?;
-                if missing.is_empty() {
-                    whole = true;
-                    break;
-                }
-                let fe_params =
-                    build_fetch_entities_params_entity(&remote_pull_prefix, root, &missing)?;
-                let fe_resp = match execute_fn(
-                    remote_uri.clone(),
-                    "fetch-entities".to_string(),
-                    fe_params,
-                    ExecuteOptions::default(),
+        // 1–3. The fetch half: every page, every trie admitted, the bound set persisted and the
+        //      pointer written — or an answer naming which party failed, and nothing kept.
+        let transfer = {
+            let lock = self.get_prefix_lock(&params.prefix);
+            let _guard = lock.lock().await;
+            match self
+                .transfer(
+                    ctx,
+                    transfer::TransferParams {
+                        remote: &remote,
+                        local_prefix: &local_prefix,
+                        remote_prefix: &remote_prefix,
+                        since,
+                        depth: params.depth,
+                        frontier: Vec::new(),
+                        frontier_declared_by: None,
+                        all_pages: true,
+                        head: None,
+                    },
                 )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Ok(error_result(
-                            STATUS_BAD_GATEWAY,
-                            "remote_fetch_failed",
-                            &format!(
-                                "revision/fetch-entities round {} on {}: {}",
-                                round, remote, e
-                            ),
-                        ));
-                    }
-                };
-                if fe_resp.status >= 400 {
-                    return Ok(error_result(
-                        STATUS_BAD_GATEWAY,
-                        "remote_fetch_failed",
-                        &format!(
-                            "revision/fetch-entities round {} on {}: status={} {}",
-                            round,
-                            remote,
-                            fe_resp.status,
-                            remote_error_code(&fe_resp.result)
-                        ),
-                    ));
-                }
-                if fe_resp.result.entity_type != entity_types::TYPE_ENVELOPE {
-                    break;
-                }
-                let (fe_root, included) = match decode_envelope(&fe_resp.result.data) {
-                    Ok(p) => p,
-                    Err(_) => break,
-                };
-                let asked: std::collections::HashSet<Hash> = missing.iter().copied().collect();
-                let mut got = 0usize;
-                for (_, ent) in included {
-                    let h = ent.content_hash;
-                    if ingest_received(self.content_store.as_ref(), &mut received, ent)
-                        && asked.contains(&h)
-                    {
-                        got += 1;
-                    }
-                }
-                // ⛔ D-5: an entity larger by itself than this connection's
-                // frame budget is terminal ON THIS CONNECTION. The trie cannot
-                // arrive whole without it, so the pull ends now and says why,
-                // rather than asking again and reporting the trie incomplete.
-                if let Some(h) = hash_list_field(&fe_root.data, "too_large")
-                    .into_iter()
-                    .find(|h| asked.contains(h))
-                {
-                    // ⛔ DRAFT 3 D-5: `502 entity_too_large`, never the
-                    // `remote_fetch_failed` a sweep retries.
-                    return Ok(error_result(
-                        STATUS_BAD_GATEWAY,
-                        entity_handler::CODE_ENTITY_TOO_LARGE,
-                        &format!(
-                            "revision/fetch-entities on {}: {} is too large to fetch over this \
-                             connection (larger by itself than its frame budget)",
-                            remote, h
-                        ),
-                    ));
-                }
-                if got == 0 {
-                    // A round that receives nothing it asked for ends the
-                    // transfer: the remote does not hold, or withholds, what
-                    // its own version names.
-                    break;
-                }
+                .await?
+            {
+                Ok(t) => t,
+                Err(answer) => return Ok(answer),
             }
-            if !whole {
-                return Ok(error_result(
-                    STATUS_BAD_GATEWAY,
-                    "remote_fetch_failed",
-                    &format!(
-                        "revision/fetch-entities on {}: the trie of {} did not arrive whole",
-                        remote, root
-                    ),
-                ));
-            }
-        }
+        };
+        let Some(head) = transfer.head else {
+            // §4.4.8 `[MUST]` (v3.13) — **an empty remote is a result, not an
+            // error.** A zero head means the remote has nothing at this prefix;
+            // nothing failed here, and *"a peer that answers `500
+            // remote_empty` tells a caller its own machinery broke when the
+            // honest answer is that the remote has nothing to send."* The
+            // declared result type carries the outcome: `merge-result.status`,
+            // with `version` specified absent for the outcomes that produce no
+            // merge. Pull-only, per the vocabulary comment on `merge-result`.
+            return Ok(merge_status_result("remote_empty", None, &[], 0, 0, &[]));
+        };
+        let mut received = transfer.received;
 
-        // 4. Local merge against the freshly-fetched remote head, carrying the
-        //    per-call rule unchanged (H-7 §3c.3 item 1): a value absent on the
-        //    `pull` is absent on the `merge`.
+        // 4. The merge half, carrying the per-call rule unchanged (H-7 §3c.3 item 1): a value
+        //    absent on the `pull` is absent on the `merge`.
+        let mut deepened: std::collections::HashSet<Hash> = std::collections::HashSet::new();
+        loop {
+            let answer = self
+                .merge_pulled(ctx, &local_prefix, head, &per_call, &received)
+                .await?;
+            // 5. R-3: deepen at a shallow boundary, once per boundary.
+            let Some(boundary) = shallow_version(&answer) else {
+                return Ok(answer);
+            };
+            let missing = self.unheld_parents(boundary).await?;
+            let Some(&first) = missing.first() else {
+                // Nothing below the boundary to ask for: the base's rule record is what is not
+                // held (Am. 1 §11.2), and the transfer admitted every trie whole. As it is.
+                return Ok(answer);
+            };
+            if !deepened.insert(boundary) {
+                // The remote was asked for these and did not serve them (Am. 1 §11.3).
+                return Ok(incomplete_walk_result(
+                    "pull",
+                    &trie::IncompleteWalk {
+                        missing_hash: first,
+                        declared_by: boundary,
+                    },
+                )?);
+            }
+            let lock = self.get_prefix_lock(&params.prefix);
+            let _guard = lock.lock().await;
+            let deeper = match self
+                .transfer(
+                    ctx,
+                    transfer::TransferParams {
+                        remote: &remote,
+                        local_prefix: &local_prefix,
+                        remote_prefix: &remote_prefix,
+                        since: None,
+                        depth: None,
+                        frontier: missing,
+                        frontier_declared_by: Some(boundary),
+                        all_pages: true,
+                        head: Some(head),
+                    },
+                )
+                .await?
+            {
+                Ok(t) => t,
+                Err(answer) => return Ok(answer),
+            };
+            received.extend(deeper.received);
+        }
+    }
+
+    /// `merge` of a pulled `head` into `local_prefix`, with what the pull received SUPPLIED.
+    async fn merge_pulled(
+        &self,
+        ctx: &HandlerContext,
+        local_prefix: &str,
+        head: Hash,
+        per_call: &PerCallMembers,
+        received: &Supplied,
+    ) -> Result<HandlerResult, RevError> {
         let mut merge_fields = vec![
-            (entity_ecf::text("prefix"), entity_ecf::text(&local_prefix)),
+            (entity_ecf::text("prefix"), entity_ecf::text(local_prefix)),
             (
                 entity_ecf::text("remote_version"),
                 entity_ecf::Value::Bytes(head.to_bytes().to_vec()),
             ),
         ];
-        if let Some(s) = &strategy {
-            merge_fields.push((entity_ecf::text("strategy"), entity_ecf::text(s)));
-        }
-        if let Some(dr) = &deletion_resolution {
-            merge_fields.push((
-                entity_ecf::text("deletion_resolution"),
-                entity_ecf::text(dr),
-            ));
-        }
+        per_call.push_fields(&mut merge_fields);
         let merge_params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(merge_fields));
         let merge_params_entity = Entity::new("system/revision/merge-params", merge_params_data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let merge_ctx = clone_ctx_with(ctx, merge_params_entity, "merge".to_string());
-        self.merge_supplied(&merge_ctx, Some(&received)).await
+        self.merge_supplied(&merge_ctx, Some(received)).await
+    }
+
+    /// The parents of `version` this peer does not hold as versions, smallest hash first: what a
+    /// deepening `pull` asks the remote for (H-12's `frontier`).
+    async fn unheld_parents(&self, version: Hash) -> Result<Vec<Hash>, RevError> {
+        let Some(entry) = self
+            .content_store
+            .load(&version)
+            .await?
+            .and_then(|e| decode_revision_entry(&e))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for p in entry.parents {
+            let held = self
+                .content_store
+                .load(&p)
+                .await?
+                .and_then(|e| decode_revision_entry(&e))
+                .is_some();
+            if !held {
+                out.push(p);
+            }
+        }
+        out.sort_by_key(|a| a.to_bytes());
+        Ok(out)
     }
 }
 
-/// Encode a `system/revision/fetch-params` entity for outbound pull dispatch.
+/// The `version` a `409 shallow_history` names; `None` for any other answer.
+fn shallow_version(answer: &HandlerResult) -> Option<Hash> {
+    if answer.status != STATUS_CONFLICT || answer.result.entity_type != entity_types::TYPE_ERROR {
+        return None;
+    }
+    let v: ciborium::Value = ciborium::from_reader(answer.result.data.as_slice()).ok()?;
+    let map = v.as_map()?;
+    let field = |key: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .map(|(_, v)| v)
+    };
+    (field("code")?.as_text()? == "shallow_history").then_some(())?;
+    Hash::from_bytes(field("version")?.as_bytes()?).ok()
+}
+
+/// Encode the `system/revision/fetch-params` a transfer sends the remote: `prefix` (the
+/// remote's), and `since`, `depth` and H-12's `frontier` when set — each absent otherwise (one
+/// value, one encoding).
 fn build_fetch_params_entity(
     prefix: &str,
-    remote_prefix: Option<&str>,
     since: Option<Hash>,
     depth: Option<usize>,
+    frontier: &[Hash],
 ) -> Result<Entity, HandlerError> {
     let mut fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::new();
     if let Some(d) = depth {
         fields.push((entity_ecf::text("depth"), entity_ecf::integer(d as i64)));
     }
     fields.push((entity_ecf::text("prefix"), entity_ecf::text(prefix)));
-    if let Some(rp) = remote_prefix {
-        if !rp.is_empty() {
-            fields.push((entity_ecf::text("remote_prefix"), entity_ecf::text(rp)));
-        }
-    }
     if let Some(h) = since {
         fields.push((
             entity_ecf::text("since"),
             entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
         ));
     }
+    if !frontier.is_empty() {
+        fields.push((
+            entity_ecf::text("frontier"),
+            entity_ecf::Value::Array(
+                frontier
+                    .iter()
+                    .map(|h| entity_ecf::Value::Bytes(h.to_bytes().to_vec()))
+                    .collect(),
+            ),
+        ));
+    }
     fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-    Entity::new("system/revision/fetch-params", data)
+    Entity::new(entity_types::TYPE_REVISION_FETCH_PARAMS, data)
         .map_err(|e| HandlerError::Internal(e.to_string()))
 }
 
@@ -4275,32 +4279,35 @@ fn hash_list_field(data: &[u8], key: &str) -> Vec<Hash> {
         .unwrap_or_default()
 }
 
-/// Walk the trie at `root`, collecting trie-node hashes the local store
-/// doesn't have AND leaf binding hashes the local store doesn't have.
+/// Walk the trie at `root` (of `version`), collecting each trie-node hash and leaf binding hash
+/// not admitted or not held, **with what declared it**: the node naming it, or `version` for the
+/// root — `incomplete_walk`'s `declared_by`, should it never arrive (EXTENSION-TREE §3.8 R3).
 /// Mirrors Go's `collectMissingPullHashes` (entity-core-go/ext/revision/pull.go).
 ///
 /// ⛔ **A trie node this peer holds and cannot READ is `Err`**, never a node
 /// with nothing under it: skipping it requested none of its children, and the
 /// pull completed over a closure it never had (K-41). The walk is the same
 /// depth-first pre-order as before, kept on an explicit stack so it can wait.
-async fn collect_missing_pull_hashes(
+pub(crate) async fn collect_missing_pull_hashes(
     store: &dyn ContentStore,
+    version: Hash,
     root: Hash,
     admitted: &(dyn Fn(&Hash) -> bool + Sync),
-) -> Result<Vec<Hash>, entity_store::StoreError> {
+) -> Result<Vec<(Hash, Hash)>, entity_store::StoreError> {
     if root.is_zero() {
         return Ok(Vec::new());
     }
     let mut seen: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-    let mut missing: Vec<Hash> = Vec::new();
-    /// Enter node `h`: its entries to walk, or none (already seen, not held —
+    let mut missing: Vec<(Hash, Hash)> = Vec::new();
+    /// Enter node `h`, declared by `by`: its entries to walk, or none (already seen, not held —
     /// recorded missing —, a leaf, or not a node).
     async fn enter(
         store: &dyn ContentStore,
         h: Hash,
+        by: Hash,
         admitted: &(dyn Fn(&Hash) -> bool + Sync),
         seen: &mut std::collections::HashSet<Hash>,
-        missing: &mut Vec<Hash>,
+        missing: &mut Vec<(Hash, Hash)>,
     ) -> Result<Option<Vec<trie::Entry>>, entity_store::StoreError> {
         if h.is_zero() || !seen.insert(h) {
             return Ok(None);
@@ -4310,7 +4317,7 @@ async fn collect_missing_pull_hashes(
         let header = if admitted(&h) { store.header(&h) } else { None };
         let Some(header) = header else {
             // Trie node not local yet (or not admitted) — request it.
-            missing.push(h);
+            missing.push((h, by));
             return Ok(None);
         };
         if header.entity_type != trie::TYPE_TREE_SNAPSHOT_NODE {
@@ -4326,11 +4333,12 @@ async fn collect_missing_pull_hashes(
     // HAMT v4.0 walk: each entry in `data` is either a bucket of
     // [key, value_hash] tuples (leaf-level) or a link to a sub-node.
     // Buckets contribute value-entity hashes; links descend.
-    let mut stack: Vec<std::vec::IntoIter<trie::Entry>> = Vec::new();
-    if let Some(entries) = enter(store, root, admitted, &mut seen, &mut missing).await? {
-        stack.push(entries.into_iter());
+    let mut stack: Vec<(Hash, std::vec::IntoIter<trie::Entry>)> = Vec::new();
+    if let Some(entries) = enter(store, root, version, admitted, &mut seen, &mut missing).await? {
+        stack.push((root, entries.into_iter()));
     }
-    while let Some(top) = stack.last_mut() {
+    while let Some((node, top)) = stack.last_mut() {
+        let node = *node;
         match top.next() {
             None => {
                 stack.pop();
@@ -4339,35 +4347,20 @@ async fn collect_missing_pull_hashes(
                 for (_, value_hash) in tuples {
                     if !value_hash.is_zero() && (!admitted(&value_hash) || !store.has(&value_hash))
                     {
-                        missing.push(value_hash);
+                        missing.push((value_hash, node));
                     }
                 }
             }
             Some(trie::Entry::Link(child)) => {
                 if let Some(entries) =
-                    enter(store, child, admitted, &mut seen, &mut missing).await?
+                    enter(store, child, node, admitted, &mut seen, &mut missing).await?
                 {
-                    stack.push(entries.into_iter());
+                    stack.push((child, entries.into_iter()));
                 }
             }
         }
     }
     Ok(missing)
-}
-
-/// Store an entity a remote sent in this operation and record it as
-/// RECEIVED, under the hash this peer computed — `false` when it is malformed
-/// or the store refused it (then it supplies nothing).
-fn ingest_received(store: &dyn ContentStore, received: &mut Supplied, ent: Entity) -> bool {
-    if ent.validate().is_err() {
-        return false;
-    }
-    let h = ent.content_hash;
-    if store.put(ent.clone()).is_err() {
-        return false;
-    }
-    received.insert(h, ent);
-    true
 }
 
 impl RevisionHandler {
@@ -4725,6 +4718,169 @@ impl RevisionHandler {
         Ok(())
     }
 
+    /// ⛔ **H-11: apply a version's bindings as ONE act** (see
+    /// [`transcribe`]): conditional on `from` (§3f.3), with auto-version
+    /// suppressed for the prefix, then head CAS'd once from `from` to
+    /// `version`, then the active branch. The caller has authorized every path
+    /// (§9.5) and stored `version`; it holds the prefix lock.
+    ///
+    /// [`Transcribed::Stale`] when head is not `from`: before any binding, or
+    /// at the head CAS after them (§3n.3 — those bindings were conditional).
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe(
+        &self,
+        hctx: &HandlerContext,
+        prefix: &str,
+        ph: &str,
+        from: Option<Hash>,
+        from_bindings: &BTreeMap<String, Hash>,
+        target: &BTreeMap<String, Hash>,
+        version: Hash,
+    ) -> Result<Result<Transcribed, ApplyRefusal>, RevError> {
+        let head_path = rev_head_path(&self.local_peer_id, ph);
+        if self.location_index.lookup(&head_path).await? != from {
+            return Ok(Ok(Transcribed::Stale));
+        }
+        let tree_prefix = self.qualify_tree_prefix(prefix);
+        // ⛔ Held through the head CAS and the branch, not only the bindings:
+        // released before them, a live write's auto-version could version the
+        // applied tree from `from` and take head, leaving the merge `stale`.
+        let _held = self.transcribing.hold(&tree_prefix);
+        // H-11 item 3: recorded before the first binding, removed after head.
+        let armed = self
+            .arm_apply(hctx, &tree_prefix, ph, from, version)
+            .await?;
+        let warnings = match self
+            .apply_steps(hctx, &tree_prefix, from_bindings, target, false)
+            .await?
+        {
+            Ok(w) => w,
+            // The record stays: the apply is completed before the prefix is
+            // next served (H-11 item 3).
+            Err(applying::StepStop::Rejected(at)) => return Ok(Err(ApplyRefusal::Rejected(at))),
+            Err(applying::StepStop::Withdrawn) => {
+                return Ok(Err(ApplyRefusal::Denied(
+                    "a first apply checked every binding before it".into(),
+                )))
+            }
+        };
+        let advanced = self.advance_head(ph, from, version).await?;
+        if let Some(armed) = armed {
+            self.unbind(&armed.path).await?;
+            entity_store::scope::commit_now().await?;
+        }
+        Ok(Ok(if advanced {
+            Transcribed::Applied(warnings)
+        } else {
+            Transcribed::Stale
+        }))
+    }
+
+    /// ⛔ **The bindings that move `tree_prefix` from `from_bindings` to
+    /// `target`, each CONDITIONAL on `from`** (§3f.3), on first apply and on
+    /// a completion alike. `check`: a completion's row-1 check of each
+    /// binding against the capability `hctx` is rooted at (§3j.2), before
+    /// its write; a refusal stops the apply there.
+    pub(crate) async fn apply_steps(
+        &self,
+        hctx: &HandlerContext,
+        tree_prefix: &str,
+        from_bindings: &BTreeMap<String, Hash>,
+        target: &BTreeMap<String, Hash>,
+        check: bool,
+    ) -> Result<Result<Vec<CascadeWarning>, applying::StepStop>, RevError> {
+        let ctx = working_tree_ctx(hctx, &self.local_peer_id);
+        let mut warnings = Vec::new();
+        for step in transcribe::steps(from_bindings, target) {
+            let full_path = format!("{tree_prefix}{}", step.path);
+            // S-7 rev 6 (#10): a reserved subtree is left as it is, both
+            // directions (see `apply_snapshot_diff`).
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
+            let live = self.location_index.lookup(&full_path).await?;
+            // Already the target's, or moved by a live write: left alone.
+            if live == step.to || live != step.expected {
+                continue;
+            }
+            if check
+                && hctx
+                    .check_caller_path("put", &full_path, "system/tree", &self.local_peer_id)
+                    .is_err()
+            {
+                return Ok(Err(applying::StepStop::Withdrawn));
+            }
+            let written = match (step.expected, step.to) {
+                (None, Some(to)) => {
+                    self.location_index
+                        .compare_and_create_async(&full_path, to, ctx.clone())
+                        .await
+                }
+                (Some(was), Some(to)) => {
+                    self.location_index
+                        .compare_and_swap_async(&full_path, was, to, ctx.clone())
+                        .await
+                }
+                (Some(was), None) => self
+                    .location_index
+                    .compare_and_remove_async(&full_path, was, ctx.clone())
+                    .await
+                    .map(|(_, cascade)| cascade),
+                (None, None) => continue,
+            };
+            let cascade = match written {
+                Ok(cascade) => cascade,
+                // A live write between the read and the swap: its value stays.
+                Err(entity_store::CasError::Mismatch(_) | entity_store::CasError::NotFound) => {
+                    continue
+                }
+                Err(entity_store::CasError::Refused(cascade)) => *cascade,
+            };
+            if let Err(rejected) = collect_cascade_warnings(&cascade, &full_path, &mut warnings) {
+                return Ok(Err(applying::StepStop::Rejected(rejected)));
+            }
+        }
+        Ok(Ok(warnings))
+    }
+
+    /// Head CAS'd once from `from` to `version` (H-11 item 2; invariant (2)),
+    /// then the active branch. `false`: head was not `from`.
+    pub(crate) async fn advance_head(
+        &self,
+        ph: &str,
+        from: Option<Hash>,
+        version: Hash,
+    ) -> Result<bool, RevError> {
+        let head_path = rev_head_path(&self.local_peer_id, ph);
+        // Head, once, after the last binding (H-11 item 2; invariant (2)).
+        let swapped = match from {
+            Some(from) => {
+                self.location_index
+                    .compare_and_swap_async(&head_path, from, version, ExecutionContext::default())
+                    .await
+            }
+            None => {
+                self.location_index
+                    .compare_and_create_async(&head_path, version, ExecutionContext::default())
+                    .await
+            }
+        };
+        match swapped {
+            Ok(cascade) => committed(&cascade, &format!("system/revision: {head_path}"))?,
+            Err(entity_store::CasError::Mismatch(_) | entity_store::CasError::NotFound) => {
+                return Ok(false)
+            }
+            Err(entity_store::CasError::Refused(cascade)) => {
+                committed(&cascade, &format!("system/revision: {head_path}"))?
+            }
+        }
+        if let Some(branch_name) = self.read_active_branch(ph).await? {
+            let branch_path = rev_branch_path(&self.local_peer_id, ph, &branch_name);
+            self.bind(&branch_path, version).await?;
+        }
+        Ok(true)
+    }
+
     /// Apply diff between current and target bindings to the tree.
     ///
     /// Accepts a bare prefix (e.g., `"data/"`) and qualifies it with `local_peer_id`
@@ -5061,16 +5217,19 @@ fn decode_commit_params(data: &[u8]) -> Result<String, HandlerError> {
 
 /// Decoded `system/revision/fetch-params` (also used by `pull`, §4.4.8).
 ///
-/// Per EXTENSION-REVISION §4.1 spec line 558, both `fetch` and `pull`
-/// consume this type. The `remote` field is consumed by `pull` (§4.4.8)
-/// to identify the peer to pull from; `fetch` itself ignores it — the
-/// remote is implicit in the EXECUTE target URI for plain fetch.
+/// Per EXTENSION-REVISION §4.1, both `fetch` and `pull` consume this type. `remote` names the
+/// peer to follow: with it, `fetch` is the CLIENT half (REVISION DRAFT 2 R-1; A-67 §14.1, the
+/// client-mode row) and `pull` its wrapper. Without it, `fetch` is the responder, and the remote
+/// is implicit in the EXECUTE target URI.
 struct FetchParams {
     prefix: String,
     remote_prefix: Option<String>,
     remote: Option<String>,
     since: Option<Hash>,
     depth: Option<usize>,
+    /// H-12's cursor (KEPT §3f.4): the walk begins AT each listed version. `fetch` reads it;
+    /// `pull` drives its own and ignores a caller's (§3g.2).
+    frontier: Vec<Hash>,
 }
 
 fn decode_fetch_params(data: &[u8]) -> Result<FetchParams, HandlerError> {
@@ -5085,11 +5244,23 @@ fn decode_fetch_params(data: &[u8]) -> Result<FetchParams, HandlerError> {
     let mut remote = None;
     let mut since = None;
     let mut depth = None;
+    let mut frontier = Vec::new();
 
     for (k, v) in map {
         match k.as_text() {
             Some("prefix") => prefix = v.as_text().map(|s| s.to_string()),
             Some("remote_prefix") => remote_prefix = v.as_text().map(|s| s.to_string()),
+            Some("frontier") => {
+                let bad =
+                    || HandlerError::InvalidParams("'frontier' is an array of system/hash".into());
+                for item in v.as_array().ok_or_else(bad)? {
+                    let h = item
+                        .as_bytes()
+                        .and_then(|b| Hash::from_bytes(b).ok())
+                        .ok_or_else(bad)?;
+                    frontier.push(h);
+                }
+            }
             Some("remote") => remote = v.as_text().map(|s| s.to_string()),
             Some("since") => {
                 if let ciborium::Value::Bytes(b) = v {
@@ -5110,35 +5281,31 @@ fn decode_fetch_params(data: &[u8]) -> Result<FetchParams, HandlerError> {
         remote,
         since,
         depth,
+        frontier,
     })
 }
 
 /// `system/revision/pull-params` (H-7, §3c.3 item 1): every field of
 /// `fetch-params` with the same meaning — read by the one fetch-params decoder,
-/// so the two cannot drift — plus the per-call `strategy` and
-/// `deletion_resolution`, returned as received for `pull` to validate and
-/// forward. A `fetch-params` entity decodes here with both absent.
-fn decode_pull_params(
-    data: &[u8],
-) -> Result<(FetchParams, Option<String>, Option<String>), HandlerError> {
-    let fetch = decode_fetch_params(data)?;
+/// so the two cannot drift — plus the per-call rule members
+/// ([`PerCallMembers`]), returned as received for `pull` to validate and
+/// forward. A `fetch-params` entity decodes here with all of them absent.
+fn decode_pull_params(data: &[u8]) -> Result<(FetchParams, PerCallMembers), HandlerError> {
+    let mut fetch = decode_fetch_params(data)?;
+    // §3g.2: `frontier` is the cursor `pull` drives itself; a caller's is not read.
+    fetch.frontier.clear();
     let val: ciborium::Value = ciborium::from_reader(data)
         .map_err(|e| HandlerError::InvalidParams(format!("decode: {}", e)))?;
     let map = val
         .as_map()
         .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-    let mut strategy = None;
-    let mut deletion_resolution = None;
+    let mut per_call = PerCallMembers::default();
     for (k, v) in map {
-        match k.as_text() {
-            Some("strategy") => strategy = Some(per_call_text(v, "strategy")?),
-            Some("deletion_resolution") => {
-                deletion_resolution = Some(per_call_text(v, "deletion_resolution")?)
-            }
-            _ => {}
+        if let Some(key) = k.as_text() {
+            per_call.read(key, v)?;
         }
     }
-    Ok((fetch, strategy, deletion_resolution))
+    Ok((fetch, per_call))
 }
 
 /// `system/revision/log-params` (§4.4.2): `prefix`, optional `limit`, optional
@@ -5192,46 +5359,6 @@ fn decode_log_params(data: &[u8]) -> Result<(String, Option<usize>, Option<Hash>
 
     let prefix = prefix.ok_or_else(|| HandlerError::InvalidParams("missing 'prefix'".into()))?;
     Ok((prefix, limit, start_at))
-}
-
-/// `system/revision/fetch-params` as consumed by the local `fetch` walk
-/// (§4.4.6): `prefix`, optional `depth`/`limit`, optional `since`.
-///
-/// `fetch` keeps `since` — an EXCLUSIVE watermark ("I have up to v2, send what
-/// I lack"), which is why it stops the walk rather than anchoring it. It shared
-/// `decode_log_params` until `log` was renamed; the two are separate decoders
-/// now precisely because one field name meaning two directions is the defect
-/// §4.4.2 removed.
-fn decode_fetch_walk_params(
-    data: &[u8],
-) -> Result<(String, Option<usize>, Option<Hash>), HandlerError> {
-    let val: ciborium::Value = ciborium::from_reader(data)
-        .map_err(|e| HandlerError::InvalidParams(format!("decode: {}", e)))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-
-    let mut prefix = None;
-    let mut depth = None;
-    let mut since = None;
-
-    for (k, v) in map {
-        match k.as_text() {
-            Some("prefix") => prefix = v.as_text().map(|s| s.to_string()),
-            Some("limit") | Some("depth") => {
-                depth = v.as_integer().map(|i| i128::from(i) as usize);
-            }
-            Some("since") => {
-                if let ciborium::Value::Bytes(b) = v {
-                    since = Hash::from_bytes(b).ok();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let prefix = prefix.ok_or_else(|| HandlerError::InvalidParams("missing 'prefix'".into()))?;
-    Ok((prefix, depth, since))
 }
 
 fn decode_prefix_only(data: &[u8]) -> Result<String, HandlerError> {
@@ -5391,9 +5518,8 @@ fn decode_checkout_params(
 struct MergeParams {
     prefix: String,
     remote_version: Hash,
-    strategy: Option<String>,
-    /// H-7 (§3c.3 item 2): the delete-against-edit half of a per-call rule.
-    deletion_resolution: Option<String>,
+    /// H-7's and H-8's per-call rule members.
+    per_call: PerCallMembers,
     dry_run: bool,
     merge_order: Option<String>,
 }
@@ -5407,8 +5533,7 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
 
     let mut prefix = None;
     let mut remote_version = None;
-    let mut strategy = None;
-    let mut deletion_resolution = None;
+    let mut per_call = PerCallMembers::default();
     let mut dry_run = false;
     let mut merge_order = None;
 
@@ -5420,13 +5545,12 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
                     remote_version = Hash::from_bytes(b).ok();
                 }
             }
-            Some("strategy") => strategy = Some(per_call_text(v, "strategy")?),
-            Some("deletion_resolution") => {
-                deletion_resolution = Some(per_call_text(v, "deletion_resolution")?)
-            }
             Some("dry_run") => dry_run = v.as_bool().unwrap_or(false),
             Some("merge_order") => merge_order = v.as_text().map(|s| s.to_string()),
-            _ => {}
+            Some(key) => {
+                per_call.read(key, v)?;
+            }
+            None => {}
         }
     }
 
@@ -5436,8 +5560,7 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
     Ok(MergeParams {
         prefix,
         remote_version,
-        strategy,
-        deletion_resolution,
+        per_call,
         dry_run,
         merge_order,
     })
@@ -5452,14 +5575,85 @@ fn per_call_text(v: &ciborium::Value, member: &str) -> Result<String, HandlerErr
         .ok_or_else(|| HandlerError::InvalidParams(format!("'{member}' must be a string")))
 }
 
+/// The per-call rule members `merge-params` and `pull-params` carry, as
+/// received (H-7 §3c.3 items 1–2; H-8 §3d.3 item 2): one decoder for both
+/// operations and one encoder for `pull`'s forward, so a member cannot be read
+/// by one and dropped by the other. Never written.
+#[derive(Debug, Clone, Default)]
+struct PerCallMembers {
+    strategy: Option<String>,
+    deletion_resolution: Option<String>,
+    keep_both_fields: Option<Vec<String>>,
+    keep_both_order: Option<String>,
+    keep_both_order_beside: Option<String>,
+}
+
+impl PerCallMembers {
+    /// Read `key` when it is one of the members. ⛔ A member of the wrong CBOR
+    /// type is `400 invalid_params`, never absent (which would resolve the
+    /// merge by the rule the caller asked to override). A `keep_both_fields`
+    /// list that is empty or holds a non-text name is read as absent, as a rule
+    /// record's is (KEPT §3p.1; `merge::keep_both_fields_of`, the one reader).
+    fn read(&mut self, key: &str, v: &ciborium::Value) -> Result<(), HandlerError> {
+        match key {
+            "strategy" => self.strategy = Some(per_call_text(v, key)?),
+            "deletion_resolution" => self.deletion_resolution = Some(per_call_text(v, key)?),
+            "keep_both_order" => self.keep_both_order = Some(per_call_text(v, key)?),
+            // KEPT §3r.1: a text value that is no clean relative directory is
+            // read as absent where the merge reads it (`merge::beside_path_of`),
+            // and is forwarded as received.
+            "keep_both_order_beside" => self.keep_both_order_beside = Some(per_call_text(v, key)?),
+            "keep_both_fields" => {
+                let ciborium::Value::Array(names) = v else {
+                    return Err(HandlerError::InvalidParams(
+                        "'keep_both_fields' must be an array of strings".into(),
+                    ));
+                };
+                self.keep_both_fields = merge::keep_both_fields_of(names);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The members present, for the `merge` a `pull` runs (H-7 item 1: a value
+    /// absent on the `pull` is absent on the `merge`).
+    fn push_fields(&self, fields: &mut Vec<(ciborium::Value, ciborium::Value)>) {
+        let text = |name: &str, v: &Option<String>| {
+            v.as_ref()
+                .map(|s| (entity_ecf::text(name), entity_ecf::text(s)))
+        };
+        fields.extend(text("strategy", &self.strategy));
+        fields.extend(text("deletion_resolution", &self.deletion_resolution));
+        fields.extend(text("keep_both_order", &self.keep_both_order));
+        fields.extend(text("keep_both_order_beside", &self.keep_both_order_beside));
+        if let Some(names) = &self.keep_both_fields {
+            fields.push((
+                entity_ecf::text("keep_both_fields"),
+                entity_ecf::Value::Array(names.iter().map(entity_ecf::text).collect()),
+            ));
+        }
+    }
+}
+
 /// §3c.3 item 4, as `merge` and `pull` answer it: a per-call rule outside
 /// §2.3's tables is `400 invalid_strategy`. One function, called first by both
 /// operations, so the refusal precedes every fetch, merge and binding.
 fn per_call_rule_or_refusal(
-    strategy: Option<&str>,
-    deletion_resolution: Option<&str>,
+    per_call: &PerCallMembers,
 ) -> Result<merge::PerCallRule, Box<HandlerResult>> {
-    merge::PerCallRule::from_call(strategy, deletion_resolution).map_err(|reason| {
+    merge::PerCallRule::from_call(
+        per_call.strategy.as_deref(),
+        per_call.deletion_resolution.as_deref(),
+    )
+    .map(|rule| {
+        rule.with_keep_both(
+            per_call.keep_both_fields.clone(),
+            per_call.keep_both_order.clone(),
+        )
+        .with_keep_both_order_beside(per_call.keep_both_order_beside.clone())
+    })
+    .map_err(|reason| {
         Box::new(error_result(
             STATUS_BAD_REQUEST,
             "invalid_strategy",
@@ -5576,30 +5770,6 @@ fn decode_version_op_params(data: &[u8]) -> Result<VersionOpParams, HandlerError
     })
 }
 
-/// Decode params for push: {prefix, remote}
-fn decode_push_params(data: &[u8]) -> Result<(String, String), HandlerError> {
-    let val: ciborium::Value = ciborium::from_reader(data)
-        .map_err(|e| HandlerError::InvalidParams(format!("decode: {}", e)))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
-
-    let mut prefix = None;
-    let mut remote = None;
-
-    for (k, v) in map {
-        match k.as_text() {
-            Some("prefix") => prefix = v.as_text().map(|s| s.to_string()),
-            Some("remote") => remote = v.as_text().map(|s| s.to_string()),
-            _ => {}
-        }
-    }
-
-    let prefix = prefix.ok_or_else(|| HandlerError::InvalidParams("missing 'prefix'".into()))?;
-    let remote = remote.ok_or_else(|| HandlerError::InvalidParams("missing 'remote'".into()))?;
-    Ok((prefix, remote))
-}
-
 /// Decode params for fetch-entities: {snapshot, hashes}
 fn decode_fetch_entities_params(data: &[u8]) -> Result<(String, Hash, Vec<Hash>), HandlerError> {
     let val: ciborium::Value = ciborium::from_reader(data)
@@ -5695,20 +5865,6 @@ fn build_envelope_result(
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(envelope_fields));
     Entity::new(entity_types::TYPE_ENVELOPE, data)
         .expect("envelope entity creation should not fail")
-}
-
-/// The remote peer's error `code`, rendered for a proxy-failure message
-/// (empty when the body is not a `system/protocol/error`).
-///
-/// R-7 extractor audit (2026-08-12): the two remote-fetch failure paths
-/// reported `status=NNN` and discarded `result`, so a `403
-/// capability_denied` from the far peer and a `404 not_found` read
-/// identically to whoever debugs the 502 we return in their place.
-fn remote_error_code(result: &Entity) -> String {
-    match entity_handler::decode_error_entity(result) {
-        Some((Some(code), _)) => code,
-        _ => String::new(),
-    }
 }
 
 /// ⛔ **A CAS refusal names no current hash** (G-20c-1 item 2's rule, at REVISION's
@@ -5828,25 +5984,6 @@ fn merge_status_result(
     }
 }
 
-fn push_status_result(status: &str, versions: usize) -> HandlerResult {
-    let mut fields = vec![(entity_ecf::text("status"), entity_ecf::text(status))];
-    if versions > 0 {
-        fields.push((
-            entity_ecf::text("versions"),
-            entity_ecf::integer(versions as i64),
-        ));
-    }
-    fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-
-    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-    let result = Entity::new("system/revision/push-result", data).unwrap();
-    HandlerResult {
-        status: STATUS_OK,
-        result,
-        included: std::collections::HashMap::new(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shared free functions for tree-prefix qualification and snapshot computation
 // ---------------------------------------------------------------------------
@@ -5936,6 +6073,15 @@ mod tests {
         // Real Base58 46-char peer ID (§5.4 validate_absolute_path requires
         // this shape on the first segment of every tree path).
         entity_crypto::Keypair::from_seed([42u8; 32])
+            .peer_id()
+            .as_str()
+            .to_string()
+    }
+
+    /// The remote a pull or client-mode fetch names: a canonical peer id, as
+    /// Am. 1 §11.3 requires of the pointer's segment.
+    fn remote_peer_id() -> String {
+        entity_crypto::Keypair::from_seed([43u8; 32])
             .peer_id()
             .as_str()
             .to_string()
@@ -6794,6 +6940,94 @@ mod tests {
         }
     }
 
+    /// ⛔ **A history is readable, with no principal, under REVISION's OWN
+    /// grant — never the dispatching handler's** (binding-admits §16.4, §22.4;
+    /// core §6.8 row 2; arch `-10-t` §6 R-10n-3). A handler's own sub-dispatch
+    /// of `log`, its dispatching grant covering `system/tree` `get` on the
+    /// prefix: under REVISION's compiled grant (no tree `get`) → `403
+    /// capability_denied`; CONTROL, REVISION's grant covering that `get` →
+    /// `200`. Before, no principal read nothing whatever the grant.
+    ///
+    /// Mutation: `check_readable_under`'s no-principal arm judging the
+    /// dispatching grant → RED on the first arm (`200`).
+    #[tokio::test]
+    async fn an_own_behalf_log_reads_under_revisions_own_grant_not_the_dispatchers() {
+        use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
+        handler
+            .handle(&owner_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+
+        let pid = test_peer_id();
+        let identity = entity_crypto::Keypair::from_seed([42u8; 32])
+            .peer_entity()
+            .unwrap()
+            .content_hash;
+        let self_grant = |grants: Vec<GrantEntry>| CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: Granter::Single(identity),
+            grantee: identity,
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let tree_get = GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![format!("/{pid}/data/"), format!("/{pid}/data/*")]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let dispatcher = self_grant(vec![tree_get.clone()]);
+        let compiled = self_grant(handler.internal_scope().unwrap_or_default());
+        let widened = {
+            let mut g = handler.internal_scope().unwrap_or_default();
+            g.push(tree_get);
+            self_grant(g)
+        };
+        let log_as = |own: CapabilityToken| {
+            let mut ctx = make_ctx("log", make_params("data/", vec![]));
+            ctx.handler_grant = Some(own);
+            ctx.dispatching_grant = Some((
+                dispatcher.clone(),
+                dispatcher.to_entity().unwrap().content_hash,
+            ));
+            assert!(
+                matches!(
+                    ctx.act_authority(),
+                    entity_handler::ActAuthority::OwnBehalf { .. }
+                ),
+                "precondition: a handler's own sub-dispatch"
+            );
+            ctx
+        };
+
+        let r = handler.handle(&log_as(compiled)).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (r.status, code.as_deref()),
+            (403, Some("capability_denied")),
+            "the history was read under the DISPATCHING handler's grant (§22.4: the executing \
+             handler's own grant, and only that)"
+        );
+        let r = handler.handle(&log_as(widened)).await.unwrap();
+        assert_eq!(
+            r.status,
+            STATUS_OK,
+            "control: under REVISION's own grant covering the prefix, log reads the history — {:?}",
+            entity_handler::decode_error_entity(&r.result)
+        );
+    }
+
     /// §4.4.2 — `start_at` is an INCLUSIVE anchor: the walk begins AT it and
     /// moves toward older versions. Over v1→v2→v3, `log(start_at: v2)` returns
     /// `[v2, v1]` — not `[v3]` (the exclusive-floor reading the old `since`
@@ -7140,7 +7374,10 @@ mod tests {
         // execute_fn). Production wiring always provides one.
         let (store, li) = make_stores();
         let handler = make_handler(store.clone(), li.clone());
-        let params = make_params("data/", vec![("remote", entity_ecf::text("bogus-peer-id"))]);
+        let params = make_params(
+            "data/",
+            vec![("remote", entity_ecf::text(remote_peer_id()))],
+        );
         let ctx = owner_ctx("pull", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_INTERNAL_ERROR);
@@ -7206,7 +7443,7 @@ mod tests {
 
         let params = make_params(
             "data/",
-            vec![("remote", entity_ecf::text("remote-peer-id"))],
+            vec![("remote", entity_ecf::text(remote_peer_id()))],
         );
         let mut ctx = owner_ctx("pull", params);
         ctx.execute_fn = Some(execute_fn);
@@ -7693,11 +7930,16 @@ mod tests {
         log.iter().position(|s| s.contains(needle))
     }
 
-    /// Merge's diverged path must advance head and active-branch before
-    /// applying merged bindings (§6A.1). This is also the fix for the
-    /// pre-existing bug where merge didn't advance the active branch.
+    /// ⛔ **H-11 item 2: a diverged merge advances head and the active branch
+    /// ONCE, AFTER its last binding** (KEPT §3e.3; it was §6A.1's head-first
+    /// order, which H-11 removes with the intermediates it protected). The
+    /// branch advance is still the old regression's: merge left it lagging.
+    ///
+    /// ⚠ Re-taken, not ported: the old setup left the live tree holding the
+    /// remote's values, which a conditional apply (§3f.3) rightly skips, so
+    /// the live tree is put back to the local head's first.
     #[tokio::test]
-    async fn merge_diverged_advances_head_and_branch_before_bindings() {
+    async fn merge_diverged_advances_head_and_branch_after_bindings() {
         let (store, inner_li) = make_stores();
         let spy = OrderingSpy::new(inner_li.clone());
         let li: Arc<dyn entity_store::LocationIndex> = spy.clone();
@@ -7751,9 +7993,11 @@ mod tests {
         let remote = handler.handle(&ctx).await.unwrap();
         let remote_v = extract_version_hash(&remote.result);
 
-        // Restore head to local to set up the diverged state.
+        // Restore head AND the live tree to local to set up the diverged state.
         let local_v = extract_version_hash(&local.result);
         inner_li.set(&rev_head_path(&peer, &tph), local_v);
+        put_entity(store.as_ref(), inner_li.as_ref(), &qp("data/base"), "local");
+        inner_li.remove(&qp("data/extra"));
         // Clear the spy log — we only want the merge's writes.
         spy.log.lock().unwrap().clear();
 
@@ -7773,19 +8017,24 @@ mod tests {
         let head_pos = position(&log, "/head").expect("head should be advanced");
         let branch_pos = position(&log, "/branches/main")
             .expect("active branch should be advanced — regression test");
-        let data_pos = log
+        let last_data = log
             .iter()
-            .position(|s| s.contains("/data/") && !s.contains("system/"))
+            .rposition(|s| s.contains("/data/") && !s.contains("system/"))
             .expect("data binding should land");
         assert!(
-            head_pos < data_pos,
-            "head must advance before bindings; log = {:?}",
+            head_pos > last_data,
+            "head must advance after the last binding (H-11 item 2); log = {:?}",
             log
         );
         assert!(
-            branch_pos < data_pos,
-            "active branch must advance before bindings; log = {:?}",
+            branch_pos > last_data,
+            "active branch must advance after the last binding; log = {:?}",
             log
+        );
+        assert_eq!(
+            log.iter().filter(|s| s.contains("/head")).count(),
+            1,
+            "head is written once; log = {log:?}"
         );
     }
 
@@ -7851,8 +8100,11 @@ mod tests {
         assert_eq!(merge(b, a).await, winner, "member b's head after pulling a");
     }
 
+    /// ⛔ **H-11 item 2 for cherry-pick: head after the last binding.** ⚠
+    /// Re-taken: the old row picked a change the head already held, so it
+    /// wrote no binding and asserted nothing (`if let Some(first_data)`).
     #[tokio::test]
-    async fn cherry_pick_advances_head_before_bindings() {
+    async fn cherry_pick_advances_head_after_bindings() {
         let (store, inner_li) = make_stores();
         let spy = OrderingSpy::new(inner_li.clone());
         let li: Arc<dyn entity_store::LocationIndex> = spy.clone();
@@ -7862,12 +8114,13 @@ mod tests {
             test_peer_id(),
         ));
 
-        // v1 base, v2 adds bar, v3 modifies foo.
+        // v1 base; v2 adds bar on v1; v3 modifies foo on v1, without bar.
         put_entity(store.as_ref(), inner_li.as_ref(), "data/foo", "base");
-        handler
+        let r1 = handler
             .handle(&owner_ctx("commit", make_params("data/", vec![])))
             .await
             .unwrap();
+        let v1 = extract_version_hash(&r1.result);
 
         put_entity(store.as_ref(), inner_li.as_ref(), "data/bar", "bar");
         let r2 = handler
@@ -7876,6 +8129,8 @@ mod tests {
             .unwrap();
         let v2 = extract_version_hash(&r2.result);
 
+        inner_li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v1);
+        inner_li.remove(&format!("/{}/data/bar", test_peer_id()));
         put_entity(store.as_ref(), inner_li.as_ref(), "data/foo", "modified");
         handler
             .handle(&owner_ctx("commit", make_params("data/", vec![])))
@@ -7909,13 +8164,174 @@ mod tests {
                 }
             })
             .collect();
-        if let Some(first_data) = data_writes.first() {
-            assert!(
-                head_pos < *first_data,
-                "head must precede data writes; log = {:?}",
-                log
-            );
+        let last_data = *data_writes
+            .last()
+            .unwrap_or_else(|| panic!("the pick writes bar; log = {log:?}"));
+        assert!(
+            head_pos > last_data && head_pos != usize::MAX,
+            "head must follow the last binding (H-11 item 2); log = {:?}",
+            log
+        );
+    }
+
+    /// The fast-forward `merge` of `version` into `data/`, as the owner.
+    async fn ff_merge(handler: &RevisionHandler, version: Hash) -> HandlerResult {
+        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+            (
+                entity_ecf::text("remote_version"),
+                entity_ecf::Value::Bytes(version.to_bytes().to_vec()),
+            ),
+        ]));
+        let params = Entity::new("system/revision/merge-params", params_data).unwrap();
+        handler.handle(&owner_ctx("merge", params)).await.unwrap()
+    }
+
+    /// ⛔ **§3f.3: each binding is conditional on `from`** — a path a live
+    /// write moved since `from` keeps the live value, and the path beside it
+    /// that still holds `from`'s value moves to the target's. The version is
+    /// adopted all the same: the live write is the next auto-version's.
+    ///
+    /// Mutation: the skip and the compare-and-swap replaced by plain writes →
+    /// RED (`a` is overwritten).
+    #[tokio::test]
+    async fn a_transcription_leaves_a_live_write_it_would_overwrite() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let pid = test_peer_id();
+        let path = |rel: &str| format!("/{pid}/data/{rel}");
+        put_entity(store.as_ref(), li.as_ref(), "data/a", "a1");
+        put_entity(store.as_ref(), li.as_ref(), "data/b", "b1");
+        let v1 = extract_version_hash(
+            &handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap()
+                .result,
+        );
+        put_entity(store.as_ref(), li.as_ref(), "data/a", "a2");
+        let b2 = put_entity(store.as_ref(), li.as_ref(), "data/b", "b2");
+        let v2 = extract_version_hash(
+            &handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap()
+                .result,
+        );
+        // Back at v1, and `a` written live since (in flight, not versioned).
+        li.set(&rev_head_path(&pid, &test_ph("data/")), v1);
+        put_entity(store.as_ref(), li.as_ref(), "data/b", "b1");
+        let live = put_entity(store.as_ref(), li.as_ref(), "data/a", "live");
+
+        let r = ff_merge(&handler, v2).await;
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(
+            li.get(&path("a")),
+            Some(live),
+            "the live write was overwritten"
+        );
+        assert_eq!(
+            li.get(&path("b")),
+            Some(b2),
+            "control: a path at from's value moves"
+        );
+        assert_eq!(li.get(&rev_head_path(&pid, &test_ph("data/"))), Some(v2));
+    }
+
+    /// An index whose head reads `moved` from its `at`-th read of `head` on.
+    struct HeadMovesAt {
+        inner: Arc<MemoryLocationIndex>,
+        head: String,
+        moved: Hash,
+        at: usize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl entity_store::LocationIndex for HeadMovesAt {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
         }
+        fn get(&self, path: &str) -> Option<Hash> {
+            if path == self.head
+                && self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at
+            {
+                self.inner.set(path, self.moved);
+            }
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+    }
+
+    /// ⛔ **§4.4.4 invariant (2), §3f.3: a head that moved since the merge read
+    /// it answers `200 stale_local_head_retry` before anything is applied**,
+    /// and the head another writer put there stays.
+    ///
+    /// Mutation: the pre-check in `transcribe` removed → RED (bindings land;
+    /// the answer is the head CAS's stale after them, so `b` moved).
+    #[tokio::test]
+    async fn a_head_that_moved_before_the_apply_answers_stale_and_applies_nothing() {
+        let (store, inner) = make_stores();
+        let handler = make_handler(store.clone(), inner.clone());
+        let pid = test_peer_id();
+        let head = rev_head_path(&pid, &test_ph("data/"));
+        put_entity(store.as_ref(), inner.as_ref(), "data/b", "b1");
+        let v1 = extract_version_hash(
+            &handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap()
+                .result,
+        );
+        put_entity(store.as_ref(), inner.as_ref(), "data/b", "b2");
+        let v2 = extract_version_hash(
+            &handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap()
+                .result,
+        );
+        inner.set(&head, v1);
+        let b1 = put_entity(store.as_ref(), inner.as_ref(), "data/b", "b1");
+        let other = Hash::new(0, [0x77; 32]);
+        let li: Arc<dyn entity_store::LocationIndex> = Arc::new(HeadMovesAt {
+            inner: inner.clone(),
+            head: head.clone(),
+            moved: other,
+            at: 2,
+            reads: Default::default(),
+        });
+        let handler =
+            RevisionHandler::new(store.clone(), entity_store::Unhooked::over(li), pid.clone());
+
+        let r = ff_merge(&handler, v2).await;
+        assert_eq!(r.status, STATUS_OK);
+        let status = decode_result_field(&r.result, "status");
+        assert_eq!(
+            status.as_ref().and_then(|s| s.as_text()),
+            Some(STALE_LOCAL_HEAD_RETRY),
+            "{status:?}"
+        );
+        assert_eq!(
+            inner.get(&format!("/{pid}/data/b")),
+            Some(b1),
+            "nothing was applied"
+        );
+        assert_eq!(
+            inner.get(&head),
+            Some(other),
+            "the other writer's head stays"
+        );
     }
 
     #[tokio::test]
@@ -9446,7 +9862,7 @@ mod tests {
     }
 
     fn h7_pull_ctx(rule: &[(&str, &str)]) -> HandlerContext {
-        let mut extra = vec![("remote", entity_ecf::text("remote-peer-id"))];
+        let mut extra = vec![("remote", entity_ecf::text(remote_peer_id()))];
         for (k, v) in rule {
             extra.push((*k, entity_ecf::text(*v)));
         }
@@ -9462,7 +9878,7 @@ mod tests {
     /// count tells the two sites apart. The valid twin dials.
     ///
     /// Falsified: `handle_pull`'s `per_call_rule_or_refusal` call removed → RED:
-    /// the stub is dialled and the answer is `502 remote_fetch_failed`.
+    /// the stub is dialled and the answer is the dial's `503 service_unavailable`.
     #[tokio::test]
     async fn h7_pull_refuses_a_bad_rule_before_it_fetches() {
         let (store, li) = make_stores();
@@ -9491,8 +9907,13 @@ mod tests {
         let mut ctx = h7_pull_ctx(&[("deletion_resolution", "deletion-wins")]);
         ctx.execute_fn = Some(h7_counting_execute_fn(calls.clone()));
         let r = handler.handle(&ctx).await.unwrap();
+        // The stub fails the dial: §3o.1's no-responder answer.
         assert_eq!(
-            r.status, STATUS_BAD_GATEWAY,
+            (r.status, h7_code(&r).as_deref()),
+            (
+                entity_handler::STATUS_UNAVAILABLE,
+                Some("service_unavailable")
+            ),
             "the valid twin reaches the stub"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -9675,8 +10096,8 @@ mod tests {
     /// responder that serves one per `fetch-entities` take more than 40 rounds.
     /// Each round makes progress, and the pull merges every leaf.
     ///
-    /// Mutation run: the round loop bounded at 32 rounds again → RED (`502
-    /// remote_fetch_failed`, *did not arrive whole*).
+    /// Mutation run: the round loop bounded at 32 rounds again → RED (a `502`,
+    /// *did not arrive whole*; `incomplete_walk` since R4).
     #[tokio::test]
     async fn a_pull_completes_a_closure_deferred_one_entity_per_response() {
         let (local, ll, remote, leaves) = deferring_two_peers(40).await;
@@ -9810,7 +10231,7 @@ mod tests {
         assert_eq!(
             status_and_code(&r),
             (STATUS_BAD_GATEWAY, Some("entity_too_large".to_string())),
-            "DRAFT 3 D-5: distinct from the `remote_fetch_failed` a caller retries"
+            "DRAFT 3 D-5: distinct from the `incomplete_walk` of a trie that did not arrive"
         );
         let message = decode_result_field(&r.result, "message")
             .and_then(|v| v.as_text().map(str::to_string))
@@ -11063,7 +11484,8 @@ mod tests {
             ))
             .unwrap();
         let kept_copy = |b: &std::collections::BTreeMap<String, Hash>| {
-            b.keys().any(|k| k.starts_with("a.md.keep-both-"))
+            b.keys()
+                .any(|k| k.starts_with("a.keep-both-") && k.ends_with(".md"))
         };
         let o = r3_version(&store, &[("a.md", t("a0")), (".merge-rule", manual)], &[]);
         let x = r3_version(&store, &[("a.md", t("a-x")), (".merge-rule", keep)], &[o]);
@@ -11180,7 +11602,9 @@ mod tests {
                 .get_version_bindings(h7_head(&ll).unwrap())
                 .await
                 .unwrap();
-            let kept = bound.keys().any(|k| k.starts_with("a.md.keep-both-"));
+            let kept = bound
+                .keys()
+                .any(|k| k.starts_with("a.keep-both-") && k.ends_with(".md"));
             assert_eq!(
                 kept, with_record,
                 "with_record={with_record}: the base's record decides on pull's road"
@@ -11287,6 +11711,735 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // H-8 items 2–3 (KEPT §3d.3, §3p.1): per-call `keep_both_fields` and
+    // `keep_both_order` on `merge` and `pull` (our `CR-10u-2`, first half).
+    // -----------------------------------------------------------------------
+
+    /// A FILES-shaped record: `content`, and `modified_at` as given (absent
+    /// when `None`).
+    fn h8_rec(content: &str, modified_at: Option<entity_ecf::Value>) -> Entity {
+        let mut members = vec![("content", entity_ecf::text(content))];
+        if let Some(m) = modified_at {
+            members.push(("modified_at", m));
+        }
+        r3_map("test/file", members)
+    }
+
+    /// The base `{c0, 0}` and the two edits `X`/`Y` at `r`, built into `store`
+    /// (deterministic, so every store builds one set of hashes), under
+    /// `extra` bindings (a rule record, or none).
+    fn h8_world(
+        store: &MemoryContentStore,
+        xr: &Entity,
+        yr: &Entity,
+        extra: &[(&str, Hash)],
+    ) -> (Hash, Hash) {
+        let with = |r: Hash| [vec![("r", r)], extra.to_vec()].concat();
+        let base = store
+            .put(h8_rec("c0", Some(entity_ecf::integer(0))))
+            .unwrap();
+        let o = r3_version(store, &with(base), &[]);
+        let x = r3_version(store, &with(store.put(xr.clone()).unwrap()), &[o]);
+        let y = r3_version(store, &with(store.put(yr.clone()).unwrap()), &[o]);
+        (x, y)
+    }
+
+    /// `X` and `Y` changing `content` two ways, carrying `mx`/`my` as
+    /// `modified_at`, salted until `X`'s version hash is the GREATER: the
+    /// deterministic order then keeps `Y` at the path, so an arm where `X`
+    /// keeps it was decided by `keep_both_order` and nothing else.
+    fn h8_x_second(
+        mx: Option<entity_ecf::Value>,
+        my: Option<entity_ecf::Value>,
+    ) -> (Entity, Entity) {
+        for salt in 0.. {
+            let xr = h8_rec(&format!("cx{salt}"), mx.clone());
+            let yr = h8_rec("cy", my.clone());
+            let (x, y) = h8_world(&MemoryContentStore::new(), &xr, &yr, &[]);
+            if x.to_bytes() > y.to_bytes() {
+                return (xr, yr);
+            }
+        }
+        unreachable!()
+    }
+
+    fn h8_merge_ctx(remote_version: Hash, members: &[(&str, entity_ecf::Value)]) -> HandlerContext {
+        let mut fields = vec![
+            ("prefix".to_string(), entity_ecf::text("data/")),
+            (
+                "remote_version".to_string(),
+                entity_ecf::Value::Bytes(remote_version.to_bytes().to_vec()),
+            ),
+        ];
+        fields.extend(members.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        let data = entity_ecf::to_ecf(&entity_ecf::map_from_iter(fields));
+        owner_ctx(
+            "merge",
+            Entity::new("system/revision/merge-params", data).unwrap(),
+        )
+    }
+
+    /// A fresh peer at `X` merging `Y` (or at `Y` merging `X`, `at_y`) under
+    /// `members`: the answer and the merged bindings.
+    async fn h8_merge(
+        xr: &Entity,
+        yr: &Entity,
+        extra: &[(&str, Entity)],
+        at_y: bool,
+        members: &[(&str, entity_ecf::Value)],
+    ) -> (
+        HandlerResult,
+        Hash,
+        std::collections::BTreeMap<String, Hash>,
+    ) {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let extra: Vec<(&str, Hash)> = extra
+            .iter()
+            .map(|(p, e)| (*p, store.put(e.clone()).unwrap()))
+            .collect();
+        let (x, y) = h8_world(&store, xr, yr, &extra);
+        let (head, other) = if at_y { (y, x) } else { (x, y) };
+        r2_anchor(&li, head, &[other]);
+        let r = handler.handle(&h8_merge_ctx(other, members)).await.unwrap();
+        let merged = h7_head(&li).unwrap();
+        let bound = handler.get_version_bindings(merged).await.unwrap();
+        (r, merged, bound)
+    }
+
+    fn h8_keep_both(order: Option<&str>) -> Vec<(&'static str, entity_ecf::Value)> {
+        let mut m = vec![
+            ("strategy", entity_ecf::text("keep-both")),
+            (
+                "keep_both_fields",
+                entity_ecf::Value::Array(vec![entity_ecf::text("content")]),
+            ),
+        ];
+        if let Some(o) = order {
+            m.push(("keep_both_order", entity_ecf::text(o)));
+        }
+        m
+    }
+
+    /// ⛔ `REV-KEEP-BOTH-ORDER` (H-8 item 3 `[MUST]`): two records colliding on
+    /// `content`, the later `modified_at` on the side the hash order ranks
+    /// SECOND. With `keep_both_order: "modified_at"` the later one keeps the
+    /// path and the other is kept beside it; every other arm is the
+    /// deterministic order's, `Y`: no `keep_both_order`; `Y` lacks the field (so
+    /// absent is not zero); `X` holds text, not a `primitive/uint`; the two are
+    /// equal.
+    ///
+    /// Falsified: `keep_both_ranked` ignoring `order` → RED (the order arm);
+    /// reading a text value as a number, or absent as zero → RED on those arms.
+    #[tokio::test]
+    async fn h8_keep_both_order_keeps_the_later_change_at_the_path() {
+        let n = |v: i64| Some(entity_ecf::integer(v));
+        /// `(arm, X's modified_at, Y's, keep_both_order, X keeps the path)`.
+        type Arm = (
+            &'static str,
+            Option<entity_ecf::Value>,
+            Option<entity_ecf::Value>,
+            Option<&'static str>,
+            bool,
+        );
+        let arms: [Arm; 5] = [
+            ("order", n(20), n(10), Some("modified_at"), true),
+            ("no order", n(20), n(10), None, false),
+            ("y lacks it", n(20), None, Some("modified_at"), false),
+            (
+                "x holds text",
+                Some(entity_ecf::text("99")),
+                n(10),
+                Some("modified_at"),
+                false,
+            ),
+            ("equal", n(10), n(10), Some("modified_at"), false),
+        ];
+        for (arm, mx, my, order, x_keeps) in arms {
+            let (xr, yr) = h8_x_second(mx, my);
+            let (r, _, bound) = h8_merge(&xr, &yr, &[], false, &h8_keep_both(order)).await;
+            assert_eq!(r.status, STATUS_OK, "{arm}: {:?}", status_and_code(&r));
+            let (kept, beside) = if x_keeps { (&xr, &yr) } else { (&yr, &xr) };
+            assert_eq!(
+                bound.get("r"),
+                Some(&kept.content_hash),
+                "{arm}: at the path"
+            );
+            let copies: Vec<_> = bound
+                .iter()
+                .filter(|(k, _)| k.starts_with("r.keep-both-"))
+                .map(|(_, h)| *h)
+                .collect();
+            assert_eq!(copies, vec![beside.content_hash], "{arm}: beside it");
+        }
+    }
+
+    /// ⛔ `REV-KEEP-BOTH-CONVERGES` (H-8 `[MUST]`): two peers each merging the
+    /// other's pre-merge head under the same per-call fields and order make
+    /// ONE version — the order is a function of the two entities, never of
+    /// which side merges.
+    #[tokio::test]
+    async fn h8_two_peers_merging_each_others_head_make_one_version() {
+        let n = |v: i64| Some(entity_ecf::integer(v));
+        let (xr, yr) = h8_x_second(n(20), n(10));
+        let members = h8_keep_both(Some("modified_at"));
+        let (_, at_x, bx) = h8_merge(&xr, &yr, &[], false, &members).await;
+        let (_, at_y, by) = h8_merge(&xr, &yr, &[], true, &members).await;
+        assert_eq!(bx, by, "one set of bindings");
+        assert_eq!(at_x, at_y, "one version");
+    }
+
+    // -----------------------------------------------------------------------
+    // KEPT §3r.1 / FOLLOWING Am. 5: the order's field read BESIDE the entry,
+    // from each side's own head, per call or from the merge base's record.
+    // -----------------------------------------------------------------------
+
+    /// A declaration beside an entry (FILES A14-2's shape, any type).
+    fn k3r1_decl(modified_at: i64) -> Entity {
+        r3_map(
+            "test/declaration",
+            vec![("modified_at", entity_ecf::integer(modified_at))],
+        )
+    }
+
+    /// One side of a k3r1 world: its entry at `r`, and its own declarations
+    /// as `(key under .d/{entry_hex}/, modified_at)`.
+    type K3r1Side<'a> = (&'a Entity, &'a [(&'a str, i64)]);
+
+    /// The base `{c0}` and the two edits `X`/`Y` at `r`, each version binding
+    /// its own entry's declarations under `.d/{entry_hex}/` (`entry_hex` the
+    /// floor hex), under `base_extra` (a rule record) in all three. Returns
+    /// `(X, Y)`.
+    fn k3r1_world(
+        store: &MemoryContentStore,
+        x: K3r1Side<'_>,
+        y: K3r1Side<'_>,
+        base_extra: &[(&str, Entity)],
+    ) -> (Hash, Hash) {
+        let extra: Vec<(String, Hash)> = base_extra
+            .iter()
+            .map(|(p, e)| (p.to_string(), store.put(e.clone()).unwrap()))
+            .collect();
+        let side = |entry: &Entity, decls: &[(&str, i64)]| {
+            let hex = Hash::compute_format(
+                &entry.entity_type,
+                &entry.data,
+                entity_hash::HASH_ALGORITHM_SHA256,
+            )
+            .unwrap()
+            .to_hex();
+            let mut b: Vec<(String, Hash)> = vec![("r".into(), store.put(entry.clone()).unwrap())];
+            for (key, at) in decls {
+                b.push((
+                    format!(".d/{hex}/{key}"),
+                    store.put(k3r1_decl(*at)).unwrap(),
+                ));
+            }
+            b.extend(extra.iter().cloned());
+            b
+        };
+        let refs = |b: &[(String, Hash)]| -> Vec<(String, Hash)> { b.to_vec() };
+        let version = |b: Vec<(String, Hash)>, parents: &[Hash]| {
+            let b: Vec<(&str, Hash)> = b.iter().map(|(p, h)| (p.as_str(), *h)).collect();
+            r3_version(store, &b, parents)
+        };
+        let base: Vec<(String, Hash)> = [
+            vec![("r".to_string(), store.put(h8_rec("c0", None)).unwrap())],
+            extra.clone(),
+        ]
+        .concat();
+        let o = version(base, &[]);
+        let xv = version(refs(&side(x.0, x.1)), &[o]);
+        let yv = version(refs(&side(y.0, y.1)), &[o]);
+        (xv, yv)
+    }
+
+    /// `X`/`Y` entries carrying NO `modified_at` (A14-1: the time is beside
+    /// the entry), salted until `X`'s version hash is the GREATER in this
+    /// exact world, so an arm where `X` keeps the path was decided by the
+    /// beside read and nothing else.
+    fn k3r1_x_second(
+        x_decls: &[(&str, i64)],
+        y_decls: &[(&str, i64)],
+        base_extra: &[(&str, Entity)],
+        x_format: u8,
+    ) -> (Entity, Entity) {
+        for salt in 0.. {
+            let data = |c: &str| {
+                entity_ecf::to_ecf(&entity_ecf::map_from_iter([(
+                    "content".to_string(),
+                    entity_ecf::text(c),
+                )]))
+            };
+            let xr =
+                Entity::new_with_format("test/file", data(&format!("cx{salt}")), x_format).unwrap();
+            let yr = Entity::new("test/file", data("cy")).unwrap();
+            let (x, y) = k3r1_world(
+                &MemoryContentStore::new(),
+                (&xr, x_decls),
+                (&yr, y_decls),
+                base_extra,
+            );
+            if x.to_bytes() > y.to_bytes() {
+                return (xr, yr);
+            }
+        }
+        unreachable!()
+    }
+
+    /// A fresh peer at `X` (or `Y`, `at_y`) merging the other under `members`:
+    /// the answer, the merged version and its bindings.
+    async fn k3r1_merge(
+        x: K3r1Side<'_>,
+        y: K3r1Side<'_>,
+        base_extra: &[(&str, Entity)],
+        at_y: bool,
+        members: &[(&str, entity_ecf::Value)],
+    ) -> (
+        HandlerResult,
+        Hash,
+        std::collections::BTreeMap<String, Hash>,
+    ) {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let (xv, yv) = k3r1_world(&store, x, y, base_extra);
+        let (head, other) = if at_y { (yv, xv) } else { (xv, yv) };
+        r2_anchor(&li, head, &[other]);
+        let r = handler.handle(&h8_merge_ctx(other, members)).await.unwrap();
+        let merged = h7_head(&li).unwrap();
+        let bound = handler.get_version_bindings(merged).await.unwrap();
+        (r, merged, bound)
+    }
+
+    /// The `.merge-rule` record FILES A17-1 writes, with `beside` as given.
+    fn k3r1_record(order: Option<&str>, beside: Option<&str>) -> Entity {
+        let rules = vec![entity_ecf::map_from_iter([
+            ("pattern".to_string(), entity_ecf::text("*")),
+            ("strategy".to_string(), entity_ecf::text("keep-both")),
+        ])];
+        let mut members = vec![
+            ("rules", entity_ecf::Value::Array(rules)),
+            (
+                "keep_both_fields",
+                entity_ecf::Value::Array(vec![entity_ecf::text("content")]),
+            ),
+        ];
+        if let Some(o) = order {
+            members.push(("keep_both_order", entity_ecf::text(o)));
+        }
+        if let Some(b) = beside {
+            members.push(("keep_both_order_beside", entity_ecf::text(b)));
+        }
+        r3_map("system/revision/merge-rule", members)
+    }
+
+    /// ⛔ `REV-KEEP-BOTH-ORDER-BESIDE` (KEPT §3r.1 `[MUST]`): two entries with
+    /// no time of their own collide on `content`; each side's head declares its
+    /// own entry's `modified_at` under `.d/{entry_hex}/`, the later one on the
+    /// side the hash order ranks SECOND (`X`). Arms:
+    /// - per call, order and beside → `X` at the path;
+    /// - from the merge base's record alone (FOLLOWING Am. 5) → `X`;
+    /// - the order with no beside → the hash order (`Y`): the entries carry no
+    ///   field, which is the defect A-11d-1 measured;
+    /// - `beside: "../x/"` (and `"/d/"`, `".d"`) → read as absent → `Y`;
+    /// - two declarations under `X`'s entry: the SMALLEST key decides (`a`
+    ///   holds 5 < 10 → `Y`, where `z`'s 30 would give `X`);
+    /// - `X` homed at SHA-384: its declaration is keyed by its FLOOR hex
+    ///   (derive-to-meet) → `X`.
+    ///
+    /// Falsified: `side_rank` reading the entry's own `data` under a beside →
+    /// RED (arms 1, 2, 6); dropping the record's two fields in
+    /// `BaseRule::from_entity` → RED (arm 2); `beside_path_of` admitting `..`
+    /// → still `Y` here, so its own row is `beside_path_of`'s unit test;
+    /// taking the last key → RED (arm 5); keying by the home hex → RED (arm 6).
+    #[tokio::test]
+    async fn k3r1_keep_both_order_is_read_beside_the_entry_from_each_sides_head() {
+        let order_beside = |b: &str| {
+            let mut m = h8_keep_both(Some("modified_at"));
+            m.push(("keep_both_order_beside", entity_ecf::text(b)));
+            m
+        };
+        let sha256 = entity_hash::HASH_ALGORITHM_SHA256;
+        let sha384 = entity_hash::HASH_ALGORITHM_SHA384;
+        let later: &[(&str, i64)] = &[("k", 20)];
+        let earlier: &[(&str, i64)] = &[("k", 10)];
+        let two: &[(&str, i64)] = &[("a", 5), ("z", 30)];
+        let record = [(".merge-rule", k3r1_record(Some("modified_at"), Some(".d/")))];
+        /// `(arm, X's declarations, record, members, X's format, X keeps)`.
+        type Arm<'a> = (
+            &'a str,
+            &'a [(&'a str, i64)],
+            &'a [(&'a str, Entity)],
+            Vec<(&'static str, entity_ecf::Value)>,
+            u8,
+            bool,
+        );
+        let arms: Vec<Arm<'_>> = vec![
+            ("per call", later, &[], order_beside(".d/"), sha256, true),
+            ("from the record", later, &record, vec![], sha256, true),
+            (
+                "no beside",
+                later,
+                &[],
+                h8_keep_both(Some("modified_at")),
+                sha256,
+                false,
+            ),
+            ("dot-dot", later, &[], order_beside("../x/"), sha256, false),
+            (
+                "leading slash",
+                later,
+                &[],
+                order_beside("/d/"),
+                sha256,
+                false,
+            ),
+            (
+                "no trailing slash",
+                later,
+                &[],
+                order_beside(".d"),
+                sha256,
+                false,
+            ),
+            ("smallest key", two, &[], order_beside(".d/"), sha256, false),
+            ("floor key", later, &[], order_beside(".d/"), sha384, true),
+        ];
+        for (arm, x_decls, extra, members, x_format, x_keeps) in arms {
+            let (xr, yr) = k3r1_x_second(x_decls, earlier, extra, x_format);
+            let (r, _, bound) =
+                k3r1_merge((&xr, x_decls), (&yr, earlier), extra, false, &members).await;
+            assert_eq!(r.status, STATUS_OK, "{arm}: {:?}", status_and_code(&r));
+            let (kept, beside) = if x_keeps { (&xr, &yr) } else { (&yr, &xr) };
+            assert_eq!(
+                bound.get("r"),
+                Some(&kept.content_hash),
+                "{arm}: at the path"
+            );
+            let copies: Vec<_> = bound
+                .iter()
+                .filter(|(k, _)| k.starts_with("r.keep-both-"))
+                .map(|(_, h)| *h)
+                .collect();
+            assert_eq!(copies, vec![beside.content_hash], "{arm}: beside it");
+        }
+    }
+
+    /// ⛔ `REV-RULE-ORDER-FROM-BASE` (FOLLOWING Am. 5 `[MUST]`) and
+    /// `REV-KEEP-BOTH-CONVERGES`' beside arm: two peers whose merge base binds
+    /// a `.merge-rule` carrying `keep-both`, the order and its beside path,
+    /// with NO per-call fields, each merging the other's pre-merge head → one
+    /// version, the later declared change at the path. Control: a record with
+    /// no order converges too, on the hash order's side.
+    #[tokio::test]
+    async fn k3r1_two_peers_take_the_order_from_the_bases_record_and_make_one_version() {
+        let later: &[(&str, i64)] = &[("k", 20)];
+        let earlier: &[(&str, i64)] = &[("k", 10)];
+        for (arm, record, x_keeps) in [
+            (
+                "ordered",
+                k3r1_record(Some("modified_at"), Some(".d/")),
+                true,
+            ),
+            ("no order", k3r1_record(None, None), false),
+        ] {
+            let extra = [(".merge-rule", record)];
+            let (xr, yr) =
+                k3r1_x_second(later, earlier, &extra, entity_hash::HASH_ALGORITHM_SHA256);
+            let (rx, at_x, bx) = k3r1_merge((&xr, later), (&yr, earlier), &extra, false, &[]).await;
+            let (ry, at_y, by) = k3r1_merge((&xr, later), (&yr, earlier), &extra, true, &[]).await;
+            assert_eq!((rx.status, ry.status), (STATUS_OK, STATUS_OK), "{arm}");
+            assert_eq!(bx, by, "{arm}: one set of bindings");
+            assert_eq!(at_x, at_y, "{arm}: one version");
+            let kept = if x_keeps { &xr } else { &yr };
+            assert_eq!(bx.get("r"), Some(&kept.content_hash), "{arm}: at the path");
+        }
+    }
+
+    /// ⛔ **`pull` forwards `keep_both_order_beside` to its `merge`** (KEPT
+    /// §3r.1 item 1, H-7's rule for every per-call member), through a real
+    /// remote: the entries carry no time; each side declares its own beside
+    /// it, the remote's later and its version ranked second by hash. Control:
+    /// the order without the beside path → the local change keeps the path.
+    ///
+    /// Falsified: `PerCallMembers::push_fields` dropping the beside member → RED.
+    #[tokio::test]
+    async fn k3r1_pull_forwards_the_beside_path_to_its_merge() {
+        let me = test_peer_id();
+        let at = |rel: &str| format!("/{me}/data/{rel}");
+        let declare = |entry: &Entity| format!(".d/{}/k", entry.content_hash.to_hex());
+        for with_beside in [true, false] {
+            for salt in 0.. {
+                let (rs, rl) = make_stores();
+                let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+                let (ls, ll) = make_stores();
+                let local = make_handler(ls.clone(), ll.clone());
+                for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
+                    l.set(&at("r"), s.put(h8_rec("c0", None)).unwrap());
+                    h7_commit(h).await;
+                }
+                let later = h8_rec(&format!("remote{salt}"), None);
+                let earlier = h8_rec("local", None);
+                rl.set(&at(&declare(&later)), rs.put(k3r1_decl(20)).unwrap());
+                rl.set(&at("r"), rs.put(later.clone()).unwrap());
+                let rv = h7_commit(&remote).await;
+                ll.set(&at(&declare(&earlier)), ls.put(k3r1_decl(10)).unwrap());
+                ll.set(&at("r"), ls.put(earlier.clone()).unwrap());
+                let lv = h7_commit(&local).await;
+                if rv.to_bytes() < lv.to_bytes() {
+                    continue;
+                }
+                let mut members = vec![("remote", entity_ecf::text(remote_peer_id()))];
+                members.extend(h8_keep_both(Some("modified_at")));
+                if with_beside {
+                    members.push(("keep_both_order_beside", entity_ecf::text(".d/")));
+                }
+                let mut ctx = owner_ctx("pull", make_params("data/", members));
+                ctx.execute_fn = Some(h7_route_to(remote));
+                let r = local.handle(&ctx).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+                let bound = local
+                    .get_version_bindings(h7_head(&ll).unwrap())
+                    .await
+                    .unwrap();
+                let want = if with_beside { &later } else { &earlier };
+                assert_eq!(
+                    bound.get("r"),
+                    Some(&want.content_hash),
+                    "with_beside={with_beside}"
+                );
+                break;
+            }
+        }
+    }
+
+    /// `beside_path_of` (KEPT §3r.1 item 1; FOLLOWING Am. 5): the one reader of
+    /// the path, for the call and the record. Only a clean relative directory
+    /// survives.
+    #[test]
+    fn k3r1_a_beside_path_is_a_clean_relative_directory_or_absent() {
+        for ok in [".d/", ".folder/declared/", "a/b/"] {
+            assert_eq!(merge::beside_path_of(ok), Some(ok), "{ok}");
+        }
+        for bad in [
+            "", "/", ".d", "/d/", "../x/", "a/../b/", "./a/", "a//b/", "a/./",
+        ] {
+            assert_eq!(merge::beside_path_of(bad), None, "{bad:?}");
+        }
+    }
+
+    /// ⛔ **A per-call `keep_both_fields` outranks the base's record's** (H-8
+    /// item 2; FOLLOWING §4.3 item 3's precedence). `X` and `Y` agree on
+    /// `content` and differ on `modified_at`; the base's record keeps both on
+    /// every field. Under the record alone both are kept; with the call's
+    /// `["content"]` nothing named conflicts, so ONE record is bound and no
+    /// copy is made.
+    ///
+    /// Falsified: `merge_snapshots_with_rule` reading only the record's list →
+    /// RED (a copy under the call).
+    #[tokio::test]
+    async fn h8_a_per_call_keep_both_fields_outranks_the_records() {
+        let n = |v: i64| Some(entity_ecf::integer(v));
+        let (xr, yr) = (h8_rec("c1", n(20)), h8_rec("c1", n(10)));
+        let record = r3_rule(&[&[("pattern", "*"), ("strategy", "keep-both")]], None);
+        let rule = [(".merge-rule", record)];
+        let fields = |names: &[&str]| {
+            (
+                "keep_both_fields",
+                entity_ecf::Value::Array(names.iter().map(|n| entity_ecf::text(*n)).collect()),
+            )
+        };
+        let copies = |b: &std::collections::BTreeMap<String, Hash>| {
+            b.keys().filter(|k| k.starts_with("r.keep-both-")).count()
+        };
+        let (r, _, bound) = h8_merge(&xr, &yr, &rule, false, &[]).await;
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(copies(&bound), 1, "control: the record alone keeps both");
+        let (r, _, bound) = h8_merge(&xr, &yr, &rule, false, &[fields(&["content"])]).await;
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(
+            copies(&bound),
+            0,
+            "the call's list decides: nothing named conflicts"
+        );
+        // An empty list is absent (§3p.1): the record's every-field reading stands.
+        let (r, _, bound) = h8_merge(&xr, &yr, &rule, false, &[fields(&[])]).await;
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(copies(&bound), 1, "an empty call list is absent");
+    }
+
+    /// A per-call H-8 member of the wrong CBOR type is a malformed request —
+    /// `HandlerError::InvalidParams`, which the dispatcher answers `400
+    /// invalid_params` — never absent (H-7's reading of its own members): on
+    /// `merge`, and on `pull` before anything is dialled.
+    #[tokio::test]
+    async fn h8_a_malformed_per_call_member_is_invalid_params() {
+        for (label, member) in [
+            (
+                "fields as text",
+                ("keep_both_fields", entity_ecf::text("content")),
+            ),
+            (
+                "order as a number",
+                ("keep_both_order", entity_ecf::integer(1)),
+            ),
+        ] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store, li);
+            let r = handler
+                .handle(&h8_merge_ctx(
+                    Hash::compute("test", b"h8"),
+                    std::slice::from_ref(&member),
+                ))
+                .await;
+            assert!(
+                matches!(r, Err(HandlerError::InvalidParams(_))),
+                "merge, {label}: {:?}",
+                r.as_ref().map(status_and_code)
+            );
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls, ll);
+            let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let d = dialled.clone();
+            let mut ctx = owner_ctx(
+                "pull",
+                make_params(
+                    "data/",
+                    vec![("remote", entity_ecf::text(remote_peer_id())), member],
+                ),
+            );
+            ctx.execute_fn = Some(Arc::new(move |_h, _op, _p, _o| {
+                d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Err(HandlerError::Internal("dialled".into())) })
+            }));
+            let r = local.handle(&ctx).await;
+            assert!(
+                matches!(r, Err(HandlerError::InvalidParams(_))),
+                "pull, {label}: {:?}",
+                r.as_ref().map(status_and_code)
+            );
+            assert_eq!(
+                dialled.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "pull, {label}: dialled"
+            );
+        }
+    }
+
+    /// ⛔ **`pull` forwards H-8's members to its `merge` unchanged** (H-7 §3c.3
+    /// item 1's rule for every per-call member), through a real remote: the
+    /// remote's change is the later one and ranks second by hash, so only the
+    /// forwarded `keep_both_order` keeps it at the path. Control: without it,
+    /// the deterministic order keeps the local change there.
+    ///
+    /// Falsified: `PerCallMembers::push_fields` dropping `keep_both_order` → RED.
+    #[tokio::test]
+    async fn h8_pull_forwards_keep_both_fields_and_order_to_its_merge() {
+        let n = |v: i64| Some(entity_ecf::integer(v));
+        let at = format!("/{}/data/r", test_peer_id());
+        for with_order in [true, false] {
+            for salt in 0.. {
+                let (rs, rl) = make_stores();
+                let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+                let (ls, ll) = make_stores();
+                let local = make_handler(ls.clone(), ll.clone());
+                for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
+                    l.set(&at, s.put(h8_rec("c0", n(0))).unwrap());
+                    h7_commit(h).await;
+                }
+                let later = h8_rec(&format!("remote{salt}"), n(20));
+                let earlier = h8_rec("local", n(10));
+                rl.set(&at, rs.put(later.clone()).unwrap());
+                let rv = h7_commit(&remote).await;
+                ll.set(&at, ls.put(earlier.clone()).unwrap());
+                let lv = h7_commit(&local).await;
+                if rv.to_bytes() < lv.to_bytes() {
+                    continue;
+                }
+                let mut members = vec![
+                    ("remote", entity_ecf::text(remote_peer_id())),
+                    ("strategy", entity_ecf::text("keep-both")),
+                    (
+                        "keep_both_fields",
+                        entity_ecf::Value::Array(vec![entity_ecf::text("content")]),
+                    ),
+                ];
+                if with_order {
+                    members.push(("keep_both_order", entity_ecf::text("modified_at")));
+                }
+                let mut ctx = owner_ctx("pull", make_params("data/", members));
+                ctx.execute_fn = Some(h7_route_to(remote));
+                let r = local.handle(&ctx).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+                let bound = local
+                    .get_version_bindings(h7_head(&ll).unwrap())
+                    .await
+                    .unwrap();
+                let want = if with_order { &later } else { &earlier };
+                assert_eq!(
+                    bound.get("r"),
+                    Some(&want.content_hash),
+                    "with_order={with_order}"
+                );
+                break;
+            }
+        }
+    }
+
+    /// ⛔ `REV-KEEP-BOTH-NAME` (H-8 item 4 `[MUST]`), through `merge`: the kept
+    /// copy keeps its extension — `notes.txt` → `notes.keep-both-{hex8}.txt`,
+    /// `.profile` → `.profile.keep-both-{hex8}`, `Makefile` →
+    /// `Makefile.keep-both-{hex8}`; only the LAST `.` of the LAST segment splits
+    /// (`a.tar.gz` → `a.tar.keep-both-{hex8}.gz`, `d.x/Makefile` →
+    /// `d.x/Makefile.keep-both-{hex8}`). `hex8` names the entity beside the path.
+    ///
+    /// Falsified: the arm writing `{path}.keep-both-{hex8}` → RED on every
+    /// extension.
+    #[tokio::test]
+    async fn h8_the_kept_copy_keeps_its_extension() {
+        for (path, stem, ext) in [
+            ("notes.txt", "notes", ".txt"),
+            (".profile", ".profile", ""),
+            ("Makefile", "Makefile", ""),
+            ("a.tar.gz", "a.tar", ".gz"),
+            ("d.x/Makefile", "d.x/Makefile", ""),
+        ] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let t = |s: &str| r3_text(&store, s);
+            let o = r3_version(&store, &[(path, t("o"))], &[]);
+            let x = r3_version(&store, &[(path, t("x"))], &[o]);
+            let y = r3_version(&store, &[(path, t("y"))], &[o]);
+            r2_anchor(&li, x, &[y]);
+            let r = handler
+                .handle(&h8_merge_ctx(
+                    y,
+                    &[("strategy", entity_ecf::text("keep-both"))],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status, STATUS_OK, "{path}");
+            let bound = handler
+                .get_version_bindings(h7_head(&li).unwrap())
+                .await
+                .unwrap();
+            let at = bound[path];
+            let beside = if at == t("x") { t("y") } else { t("x") };
+            let hex8: String = beside.digest()[0..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let want = format!("{stem}.keep-both-{hex8}{ext}");
+            assert_eq!(
+                bound.get(&want),
+                Some(&beside),
+                "{path} → {want}: {bound:?}"
+            );
+            assert_eq!(bound.len(), 2, "{path}: the path and one copy");
         }
     }
 
@@ -12603,18 +13756,14 @@ mod tests {
                     "resolve",
                     Box::new(|_| make_params("data/", vec![("path", entity_ecf::text("foo"))])),
                 ),
-                (
-                    "push",
-                    Box::new(|_| {
-                        make_params("data/", vec![("remote", entity_ecf::text(test_peer_id()))])
-                    }),
-                ),
+                // `push` is not here: it writes nothing for anyone and answers `501`
+                // (R-8), rowed by `r8_push_answers_501_and_writes_no_pointer`.
                 (
                     "pull",
                     Box::new(|_| {
                         make_params(
                             "data/",
-                            vec![("remote", entity_ecf::text("remote-peer-id"))],
+                            vec![("remote", entity_ecf::text(remote_peer_id()))],
                         )
                     }),
                 ),
@@ -12748,6 +13897,944 @@ mod tests {
             assert!(
                 asked.lock().unwrap().contains(&x),
                 "the pull skipped a hash it holds only for other/x"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ⛔ R4 (`DESIGN-2026-12-10-b`): following is `fetch`, going in is `merge`
+    // (REVISION DRAFT 2 R-1, Am. 1 §11.3, Am. 2 §12.2), and `pull` reads every
+    // page, starts from its pointer and deepens at a shallow boundary (KEPT
+    // H-12, H-14, H-15, §3o.1; A-67 §14.1, §15.1, §15.3). Two real handlers
+    // over their own stores; the wire between them is `execute_fn`.
+    // -----------------------------------------------------------------------
+
+    mod r4 {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type Log = Arc<std::sync::Mutex<Vec<(String, Entity)>>>;
+
+        fn hb(h: Hash) -> entity_ecf::Value {
+            entity_ecf::Value::Bytes(h.to_bytes().to_vec())
+        }
+
+        /// A hash no version of any fixture has.
+        fn filler(tag: &str) -> Hash {
+            Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(tag)))
+                .unwrap()
+                .content_hash
+        }
+
+        fn pointer(li: &MemoryLocationIndex) -> Option<Hash> {
+            li.get(&rev_remote_path(
+                &test_peer_id(),
+                &test_ph("data/"),
+                &remote_peer_id(),
+            ))
+        }
+
+        fn head(li: &MemoryLocationIndex) -> Option<Hash> {
+            li.get(&rev_head_path(&test_peer_id(), &test_ph("data/")))
+        }
+
+        async fn commit(handler: &RevisionHandler) -> Hash {
+            let r = handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            assert_eq!(r.status, STATUS_OK, "setup commit");
+            extract_version_hash(&r.result)
+        }
+
+        /// The live tree under `data/`.
+        async fn live(li: &MemoryLocationIndex) -> Vec<(String, Hash)> {
+            entity_store::scan_all(li, &format!("/{}/data/", test_peer_id()))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.path, e.hash))
+                .collect()
+        }
+
+        fn follow(extra: Vec<(&str, entity_ecf::Value)>) -> Entity {
+            let mut fields = vec![("remote", entity_ecf::text(remote_peer_id()))];
+            fields.extend(extra);
+            make_params("data/", fields)
+        }
+
+        /// The wire to `remote`: every call recorded, then served by it as owner.
+        fn route(remote: Arc<RevisionHandler>, log: Log) -> entity_handler::ExecuteFn {
+            Arc::new(move |_h, op, params, _o| {
+                log.lock().unwrap().push((op.clone(), params.clone()));
+                let remote = remote.clone();
+                Box::pin(async move { remote.handle(&owner_ctx(&op, params)).await })
+            })
+        }
+
+        fn calls(log: &Log, op: &str) -> Vec<Entity> {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|(o, _)| o == op)
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+
+        /// `(head, versions, has_more)` of a `fetch-result` answer.
+        fn fetched(r: &HandlerResult) -> (Option<Hash>, Vec<Hash>, bool) {
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(r));
+            let root = unwrap_envelope(&r.result);
+            assert_eq!(root.entity_type, entity_types::TYPE_REVISION_FETCH_RESULT);
+            let head = match decode_result_field(&root, "head") {
+                Some(ciborium::Value::Bytes(b)) => Some(Hash::from_bytes(&b).unwrap()),
+                None => None,
+                other => panic!("head: {other:?}"),
+            };
+            let versions = match decode_result_field(&root, "versions") {
+                Some(ciborium::Value::Array(a)) => {
+                    assert!(!a.is_empty(), "`versions: []` — absent, never empty");
+                    a.iter()
+                        .map(|v| Hash::from_bytes(v.as_bytes().unwrap()).unwrap())
+                        .collect()
+                }
+                None => Vec::new(),
+                other => panic!("versions: {other:?}"),
+            };
+            let more = matches!(
+                decode_result_field(&root, "has_more"),
+                Some(ciborium::Value::Bool(true))
+            );
+            (head, versions, more)
+        }
+
+        fn field_bytes(r: &HandlerResult, key: &str) -> Option<Hash> {
+            match decode_result_field(&r.result, key) {
+                Some(ciborium::Value::Bytes(b)) => Hash::from_bytes(&b).ok(),
+                _ => None,
+            }
+        }
+
+        /// A remote with `n` linear versions of `data/a`: the handler, its index, the versions
+        /// oldest first.
+        async fn remote_with(
+            n: usize,
+        ) -> (Arc<RevisionHandler>, Arc<MemoryLocationIndex>, Vec<Hash>) {
+            let (rs, rl) = make_stores();
+            let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+            let mut vs = Vec::new();
+            for i in 0..n {
+                put_entity(rs.as_ref(), rl.as_ref(), "data/a", &format!("a{i}"));
+                vs.push(commit(&remote).await);
+            }
+            (remote, rl, vs)
+        }
+
+        /// ⛔ `REV-FOLLOW-BINDS-NOTHING` (R-1 §1.3 item 1 `[MUST]`): client-mode `fetch` writes
+        /// the pointer to the remote's head and the content store, and NOTHING in the live tree;
+        /// `head` does not move. Going in is a later `merge` of the pointer's version.
+        ///
+        /// Mutation: `handle_fetch` ignoring `remote` (the responder) → RED: no pointer.
+        #[tokio::test]
+        async fn r4_a_follow_binds_nothing_and_writes_the_pointer() {
+            let (remote, rl, vs) = remote_with(1).await;
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            put_entity(ls.as_ref(), ll.as_ref(), "data/b", "local-b");
+            let h0 = commit(&local).await;
+            let live_before = live(&ll).await;
+
+            let log: Log = Default::default();
+            let mut ctx = owner_ctx("fetch", follow(vec![]));
+            ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+            let r = local.handle(&ctx).await.unwrap();
+            let (got_head, versions, more) = fetched(&r);
+            assert_eq!(
+                (got_head, versions, more),
+                (Some(vs[0]), vec![vs[0]], false)
+            );
+            assert_eq!(
+                pointer(&ll),
+                Some(vs[0]),
+                "the pointer names the remote's head"
+            );
+            assert_eq!(head(&ll), Some(h0), "following does not move head");
+            assert_eq!(live(&ll).await, live_before, "following binds nothing live");
+
+            let m = local
+                .handle(&owner_ctx(
+                    "merge",
+                    make_params("data/", vec![("remote_version", hb(vs[0]))]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(m.status, STATUS_OK, "{:?}", status_and_code(&m));
+            let a = format!("/{}/data/a", test_peer_id());
+            assert_eq!(ll.get(&a), rl.get(&a), "going in binds the followed path");
+        }
+
+        /// ⛔ **A remote pointer is an anchor at every consumer** (A-67 §15.3 `[MUST]`):
+        /// `admit_version` (a principal's `merge`), `admit_snapshot_root` (`fetch-entities`),
+        /// `in_history` (a `frontier`), and `history_set` + `locally_readable` (a second follow
+        /// asks for no trie it already took). Each arm is taken with the pointer unbound first,
+        /// where each answers as not held — so the row sees the anchor, not the store.
+        ///
+        /// Mutation: `remotes/*` dropped from `version_anchors` → RED on every arm.
+        #[tokio::test]
+        async fn r4_a_remote_pointer_is_an_anchor_at_every_consumer() {
+            let (remote, _rl, vs) = remote_with(1).await;
+            let v = vs[0];
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let log: Log = Default::default();
+            let mut ctx = owner_ctx("fetch", follow(vec![]));
+            ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+            assert_eq!(local.handle(&ctx).await.unwrap().status, STATUS_OK);
+            let root = decode_revision_entry(&ls.load(&v).await.unwrap().unwrap())
+                .unwrap()
+                .root;
+            let principal = || {
+                let mut cap = row1_cap(&["/*/*"]);
+                cap.grants[0].operations = entity_capability::IdScope::all();
+                cap
+            };
+            let as_principal = |op: &str, params: Entity| {
+                let mut ctx = owner_ctx(op, params);
+                arm_row1(&mut ctx, principal());
+                ctx
+            };
+            let pointer_path =
+                rev_remote_path(&test_peer_id(), &test_ph("data/"), &remote_peer_id());
+
+            for anchored in [false, true] {
+                if anchored {
+                    ll.set(&pointer_path, v);
+                } else {
+                    ll.remove(&pointer_path);
+                }
+                let fe = local
+                    .handle(&as_principal(
+                        "fetch-entities",
+                        build_fetch_entities_params_entity("data/", root, &[root]).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                let fr = local
+                    .handle(&as_principal(
+                        "fetch",
+                        make_params(
+                            "data/",
+                            vec![("frontier", entity_ecf::Value::Array(vec![hb(v)]))],
+                        ),
+                    ))
+                    .await
+                    .unwrap();
+                log.lock().unwrap().clear();
+                let mut again = as_principal("fetch", follow(vec![]));
+                again.execute_fn = Some(route(remote.clone(), log.clone()));
+                let again = local.handle(&again).await.unwrap();
+                let tries_asked = calls(&log, "fetch-entities").len();
+                if anchored {
+                    assert_eq!(
+                        fe.status, STATUS_OK,
+                        "admit_snapshot_root reads the pointer"
+                    );
+                    assert_eq!(
+                        fetched(&fr).1,
+                        vec![v],
+                        "in_history: the frontier is admitted"
+                    );
+                    assert_eq!(again.status, STATUS_OK);
+                    assert_eq!(
+                        tries_asked, 0,
+                        "history_set / locally_readable: nothing re-fetched"
+                    );
+                } else {
+                    assert_eq!(
+                        status_and_code(&fe),
+                        (STATUS_NOT_FOUND, Some("snapshot_not_found".into())),
+                        "control: no pointer, no anchor"
+                    );
+                    assert_eq!(
+                        status_and_code(&fr),
+                        (STATUS_NOT_FOUND, Some("version_not_found".into())),
+                        "control: a frontier outside the history"
+                    );
+                    assert!(
+                        tries_asked > 0,
+                        "control: an unanchored trie is fetched again"
+                    );
+                }
+            }
+            // `admit_version`, last: it binds.
+            let m = local
+                .handle(&as_principal(
+                    "merge",
+                    make_params("data/", vec![("remote_version", hb(v))]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(m.status, STATUS_OK, "{:?}", status_and_code(&m));
+            ll.remove(&pointer_path);
+            let (ls2, ll2) = make_stores();
+            let other = make_handler(ls2.clone(), ll2.clone());
+            ls2.put(ls.load(&v).await.unwrap().unwrap()).unwrap();
+            let m2 = other
+                .handle(&as_principal(
+                    "merge",
+                    make_params("data/", vec![("remote_version", hb(v))]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                status_and_code(&m2),
+                (STATUS_NOT_FOUND, Some("version_not_found".into())),
+                "control: held and unanchored is not admitted"
+            );
+        }
+
+        /// ⛔ **Client-mode `fetch` is authorized as `pull`, before any outbound act** (A-67
+        /// §14.1): a caller holding `fetch` and not `pull` is `403 capability_denied`, the remote
+        /// is never dialled and no pointer is written. Control: with `pull`, it follows.
+        ///
+        /// Mutation: `pull_refusal` answering `None` → RED (dialled, pointer written).
+        #[tokio::test]
+        async fn r4_a_fetch_grant_alone_never_dials() {
+            let (remote, _rl, vs) = remote_with(1).await;
+            for with_pull in [false, true] {
+                let (ls, ll) = make_stores();
+                let local = make_handler(ls, ll.clone());
+                let mut cap = row1_cap(&["/*/*"]);
+                let mut ops = vec!["fetch".to_string(), "get".to_string(), "put".to_string()];
+                if with_pull {
+                    ops.push("pull".into());
+                }
+                cap.grants[0].operations = entity_capability::IdScope::new(ops);
+                let log: Log = Default::default();
+                let mut ctx = owner_ctx("fetch", follow(vec![]));
+                arm_row1(&mut ctx, cap);
+                ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+                let r = local.handle(&ctx).await.unwrap();
+                if with_pull {
+                    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+                    assert_eq!(pointer(&ll), Some(vs[0]));
+                } else {
+                    assert_eq!(
+                        status_and_code(&r),
+                        (STATUS_FORBIDDEN, Some("capability_denied".into()))
+                    );
+                    assert!(log.lock().unwrap().is_empty(), "a fetch grant dialled");
+                    assert_eq!(pointer(&ll), None);
+                }
+            }
+        }
+
+        /// ⛔ **An incomplete transfer keeps nothing it received** (A-67 §15.1 `[MUST]`) and
+        /// writes no pointer: the remote serves its `fetch` (version entries and root node) and
+        /// answers every `fetch-entities` with nothing found. `502 incomplete_walk` naming what is
+        /// missing and the node that declared it, and the store is exactly as it was — the
+        /// staged entries and root were never stored. On `pull` and on client-mode `fetch`.
+        ///
+        /// Mutation: `stage` also `put`ting → RED (the store grew).
+        #[tokio::test]
+        async fn r4_an_incomplete_follow_writes_no_pointer_and_persists_nothing() {
+            let (remote, _rl, _vs) = remote_with(1).await;
+            for op in ["pull", "fetch"] {
+                let (ls, ll) = make_stores();
+                let local = make_handler(ls.clone(), ll.clone());
+                let remote = remote.clone();
+                let withholding: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                    let remote = remote.clone();
+                    Box::pin(async move {
+                        if op != "fetch-entities" {
+                            return remote.handle(&owner_ctx(&op, params)).await;
+                        }
+                        let asked = decode_result_field(&params, "hashes").unwrap();
+                        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                            (entity_ecf::text("found"), entity_ecf::Value::Array(vec![])),
+                            (entity_ecf::text("missing"), asked),
+                        ]));
+                        let result =
+                            Entity::new("system/revision/fetch-entities-result", data).unwrap();
+                        Ok(HandlerResult::ok(build_envelope_result(
+                            result,
+                            std::collections::HashMap::new(),
+                        )))
+                    })
+                });
+                let before = ls.len();
+                let mut ctx = owner_ctx(op, follow(vec![]));
+                ctx.execute_fn = Some(withholding);
+                let r = local.handle(&ctx).await.unwrap();
+                assert_eq!(
+                    status_and_code(&r),
+                    (STATUS_BAD_GATEWAY, Some("incomplete_walk".into())),
+                    "{op}"
+                );
+                assert!(
+                    field_bytes(&r, "missing_hash").is_some(),
+                    "{op}: missing_hash"
+                );
+                assert!(
+                    field_bytes(&r, "declared_by").is_some(),
+                    "{op}: declared_by"
+                );
+                assert_eq!(
+                    ls.len(),
+                    before,
+                    "{op}: an incomplete transfer kept what it received"
+                );
+                assert_eq!(pointer(&ll), None, "{op}: no pointer");
+                assert_eq!(head(&ll), None, "{op}: nothing merged");
+            }
+        }
+
+        /// ⛔ **H-14 / §3o.1: a failed remote leg answers which party failed**, with no pointer
+        /// and nothing kept. Each case is one answer the wire can give, on `pull`:
+        /// no session → `503 service_unavailable`; the transport's own codes as themselves; the
+        /// remote's error → `502 remote_refused` with `remote_status` and `remote_code`; an error
+        /// with no code, or not the declared envelope → `502 protocol_error`. One case fails the
+        /// `fetch-entities` leg, the rest the `fetch` leg.
+        ///
+        /// Mutation: `remote_leg_failure`'s transport arm removed → RED (`connection_broken`
+        /// reads as `remote_refused`).
+        #[tokio::test]
+        async fn r4_a_failed_remote_leg_names_which_party_failed() {
+            let (remote, _rl, _vs) = remote_with(1).await;
+            type Answer = Arc<dyn Fn() -> Result<HandlerResult, HandlerError> + Send + Sync>;
+            let no_code = || {
+                let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("message"),
+                    entity_ecf::text("no code"),
+                )]));
+                Entity::new(entity_types::TYPE_ERROR, data).unwrap()
+            };
+            let cases: Vec<(&str, &str, Answer, (u32, &str))> = vec![
+                (
+                    "fetch",
+                    "no session",
+                    Arc::new(|| Err(HandlerError::Internal("connect refused".into()))),
+                    (entity_handler::STATUS_UNAVAILABLE, "service_unavailable"),
+                ),
+                (
+                    "fetch",
+                    "transport",
+                    Arc::new(|| Ok(entity_handler::send_failed_result(false, "x"))),
+                    (entity_handler::STATUS_UNAVAILABLE, "connection_broken"),
+                ),
+                (
+                    "fetch",
+                    "timeout",
+                    Arc::new(|| Ok(entity_handler::send_failed_result(true, "x"))),
+                    (entity_handler::STATUS_UNAVAILABLE, "recv_timeout"),
+                ),
+                (
+                    "fetch",
+                    "not attempted",
+                    Arc::new(|| Ok(entity_handler::no_open_connection_result("x"))),
+                    (entity_handler::STATUS_UNAVAILABLE, "no_open_connection"),
+                ),
+                (
+                    "fetch",
+                    "refused",
+                    Arc::new(|| Ok(error_result(STATUS_FORBIDDEN, "capability_denied", "no"))),
+                    (STATUS_BAD_GATEWAY, "remote_refused"),
+                ),
+                (
+                    "fetch",
+                    "no code",
+                    Arc::new(move || Ok(HandlerResult::error(STATUS_INTERNAL_ERROR, no_code()))),
+                    (STATUS_BAD_GATEWAY, "protocol_error"),
+                ),
+                (
+                    "fetch",
+                    "not an envelope",
+                    Arc::new(|| Ok(merge_status_result("merged", None, &[], 0, 0, &[]))),
+                    (STATUS_BAD_GATEWAY, "protocol_error"),
+                ),
+                (
+                    "fetch-entities",
+                    "refused",
+                    Arc::new(|| Ok(error_result(STATUS_NOT_FOUND, "snapshot_not_found", "no"))),
+                    (STATUS_BAD_GATEWAY, "remote_refused"),
+                ),
+            ];
+            for (leg, label, answer, want) in cases {
+                let (ls, ll) = make_stores();
+                let local = make_handler(ls.clone(), ll.clone());
+                let remote = remote.clone();
+                let leg_owned = leg.to_string();
+                let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                    let remote = remote.clone();
+                    let answer = answer.clone();
+                    let leg = leg_owned.clone();
+                    Box::pin(async move {
+                        if op == leg {
+                            answer()
+                        } else {
+                            remote.handle(&owner_ctx(&op, params)).await
+                        }
+                    })
+                });
+                let before = ls.len();
+                let mut ctx = owner_ctx("pull", follow(vec![]));
+                ctx.execute_fn = Some(wire);
+                let r = local.handle(&ctx).await.unwrap();
+                assert_eq!(
+                    status_and_code(&r),
+                    (want.0, Some(want.1.to_string())),
+                    "{leg} {label}"
+                );
+                if want.1 == "remote_refused" {
+                    let status = match decode_result_field(&r.result, "remote_status") {
+                        Some(ciborium::Value::Integer(i)) => i128::from(i) as u32,
+                        other => panic!("{label}: remote_status {other:?}"),
+                    };
+                    let code = decode_result_field(&r.result, "remote_code")
+                        .and_then(|v| v.as_text().map(str::to_string));
+                    let (expected_status, expected_code) = if leg == "fetch" {
+                        (STATUS_FORBIDDEN, "capability_denied")
+                    } else {
+                        (STATUS_NOT_FOUND, "snapshot_not_found")
+                    };
+                    assert_eq!(
+                        (status, code.as_deref()),
+                        (expected_status, Some(expected_code)),
+                        "{label}"
+                    );
+                }
+                assert_eq!(pointer(&ll), None, "{leg} {label}: no pointer");
+                assert_eq!(ls.len(), before, "{leg} {label}: nothing kept");
+            }
+        }
+
+        /// ⛔ **H-12 at the responder** (KEPT §3f.4): the walk begins AT each `frontier`
+        /// version, inclusive; `has_more` is true exactly when a version was not returned; a
+        /// frontier outside the history is `404 version_not_found`. And the frame budget cuts a
+        /// page (one version at least) with `has_more`, where no `depth` answered everything.
+        #[tokio::test]
+        async fn r4_fetch_walks_from_its_frontier_and_says_has_more_exactly() {
+            let (remote, _rl, v) = remote_with(5).await;
+            let ask = |extra: Vec<(&str, entity_ecf::Value)>| {
+                owner_ctx("fetch", make_params("data/", extra))
+            };
+            let depth = |d: i64| ("depth", entity_ecf::integer(d));
+            let frontier = |h: Hash| ("frontier", entity_ecf::Value::Array(vec![hb(h)]));
+            let r = remote.handle(&ask(vec![depth(2)])).await.unwrap();
+            assert_eq!(fetched(&r), (Some(v[4]), vec![v[4], v[3]], true));
+            let r = remote
+                .handle(&ask(vec![depth(2), frontier(v[2])]))
+                .await
+                .unwrap();
+            assert_eq!(fetched(&r), (Some(v[4]), vec![v[2], v[1]], true));
+            let r = remote.handle(&ask(vec![frontier(v[0])])).await.unwrap();
+            assert_eq!(
+                fetched(&r),
+                (Some(v[4]), vec![v[0]], false),
+                "the root: nothing more"
+            );
+            let r = remote.handle(&ask(vec![])).await.unwrap();
+            assert_eq!(fetched(&r).1.len(), 5);
+            assert!(!fetched(&r).2);
+            let r = remote
+                .handle(&ask(vec![frontier(filler("elsewhere"))]))
+                .await
+                .unwrap();
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_NOT_FOUND, Some("version_not_found".into()))
+            );
+
+            // The budget: one version per page at a budget nothing fits, and the frontier
+            // continues where the cut was.
+            let (rs, rl) = make_stores();
+            let tight = make_handler(rs.clone(), rl.clone()).with_frame_budget(1);
+            let mut ours = Vec::new();
+            for i in 0..3 {
+                put_entity(rs.as_ref(), rl.as_ref(), "data/a", &format!("a{i}"));
+                ours.push(commit(&tight).await);
+            }
+            let r = tight.handle(&ask(vec![])).await.unwrap();
+            assert_eq!(
+                fetched(&r),
+                (Some(ours[2]), vec![ours[2]], true),
+                "cut at the budget"
+            );
+            let r = tight.handle(&ask(vec![frontier(ours[1])])).await.unwrap();
+            assert_eq!(fetched(&r), (Some(ours[2]), vec![ours[1]], true));
+            let r = tight.handle(&ask(vec![frontier(ours[0])])).await.unwrap();
+            assert_eq!(fetched(&r), (Some(ours[2]), vec![ours[0]], false));
+        }
+
+        /// ⛔ `REV-FETCH-SINCE-MERGE` (KEPT §3g.1 `[MUST]`): *behind `since`* is every ancestor
+        /// of `since`, by any parent. `v0 ← s`, `v0 ← x`, `m = {s, x}`, `n ← m`: `fetch(since: s)`
+        /// returns `n`, `m`, `x` — `x` too, which the old walk lost by ending the WHOLE walk at
+        /// `s` — and never `s` or `v0`. And H-15: a `since` not held walks as if absent.
+        #[tokio::test]
+        async fn r4_since_excludes_what_is_behind_it_by_any_parent() {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/a", "a");
+            let v0 = commit(&handler).await;
+            let root = decode_revision_entry(&store.load(&v0).await.unwrap().unwrap())
+                .unwrap()
+                .root;
+            let version = |parents: Vec<Hash>| {
+                let mut parents = parents;
+                parents.sort();
+                store
+                    .put(build_revision_entry(&RevisionEntryData { root, parents }).unwrap())
+                    .unwrap()
+            };
+            let s = version(vec![v0]);
+            // `x` differs from `s` only by a second, unheld parent, so its hash does.
+            let x = version(vec![v0, filler("x-side")]);
+            let m = version(vec![s, x]);
+            let n = version(vec![m]);
+            li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), n);
+            let ask =
+                |since: Hash| owner_ctx("fetch", make_params("data/", vec![("since", hb(since))]));
+            let (_, got, more) = fetched(&handler.handle(&ask(s)).await.unwrap());
+            let got: std::collections::HashSet<Hash> = got.into_iter().collect();
+            assert_eq!(got, [n, m, x].into_iter().collect(), "§3g.1");
+            assert!(!more);
+            let (_, all, _) = fetched(&handler.handle(&ask(filler("unheld"))).await.unwrap());
+            assert_eq!(all.len(), 5, "H-15: an unheld since walks as absent");
+        }
+
+        /// ⛔ `REV-PULL-PAGES` (H-12 `[MUST]`): a history longer than a page pulls to the same
+        /// head as a short one. Every page here is one version (`depth: 1`), so the pull reads
+        /// five, each after the first carrying the frontier.
+        #[tokio::test]
+        async fn r4_a_pull_reads_every_page() {
+            let (remote, rl, v) = remote_with(5).await;
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let log: Log = Default::default();
+            let mut ctx = owner_ctx("pull", follow(vec![("depth", entity_ecf::integer(1))]));
+            ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(head(&ll), Some(v[4]));
+            assert_eq!(pointer(&ll), Some(v[4]));
+            for h in &v {
+                assert!(ls.has(h), "every page's version is kept");
+            }
+            let pages = calls(&log, "fetch");
+            assert_eq!(pages.len(), 5, "one page per version");
+            assert!(decode_result_field(&pages[0], "frontier").is_none());
+            assert!(decode_result_field(&pages[1], "frontier").is_some());
+            let a = format!("/{}/data/a", test_peer_id());
+            assert_eq!(ll.get(&a), rl.get(&a));
+        }
+
+        /// ⛔ `REV-PULL-SINCE-POINTER` (H-15 `[MUST]`): a `pull` with no `since` sends its
+        /// pointer for that remote as `fetch`'s `since`; a caller's `since` is the caller's.
+        #[tokio::test]
+        async fn r4_a_pull_starts_from_its_pointer() {
+            let (remote, rl, _v) = remote_with(1).await;
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let log: Log = Default::default();
+            let pull = |extra| {
+                let mut ctx = owner_ctx("pull", follow(extra));
+                ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+                ctx
+            };
+            assert_eq!(local.handle(&pull(vec![])).await.unwrap().status, STATUS_OK);
+            let first = pointer(&ll).unwrap();
+            assert!(decode_result_field(&calls(&log, "fetch")[0], "since").is_none());
+            put_entity(remote.content_store.as_ref(), rl.as_ref(), "data/a", "next");
+            let next = commit(&remote).await;
+            log.lock().unwrap().clear();
+            assert_eq!(local.handle(&pull(vec![])).await.unwrap().status, STATUS_OK);
+            let sent = calls(&log, "fetch");
+            assert_eq!(
+                decode_result_field(&sent[0], "since"),
+                Some(ciborium::Value::Bytes(first.to_bytes().to_vec())),
+                "H-15: since = the pointer"
+            );
+            assert_eq!(pointer(&ll), Some(next));
+            log.lock().unwrap().clear();
+            let mine = filler("caller's own");
+            local
+                .handle(&pull(vec![("since", hb(mine))]))
+                .await
+                .unwrap();
+            assert_eq!(
+                decode_result_field(&calls(&log, "fetch")[0], "since"),
+                Some(ciborium::Value::Bytes(mine.to_bytes().to_vec())),
+                "a caller's since is the caller's"
+            );
+        }
+
+        /// Two peers sharing `v0`; the remote then commits three versions of `data/a`, the local
+        /// one of `data/b`. A third peer, `unbounded`, is set up as the local is.
+        async fn diverged() -> (
+            Arc<RevisionHandler>,
+            Vec<Hash>,
+            (
+                RevisionHandler,
+                Arc<MemoryContentStore>,
+                Arc<MemoryLocationIndex>,
+            ),
+            (
+                RevisionHandler,
+                Arc<MemoryContentStore>,
+                Arc<MemoryLocationIndex>,
+            ),
+        ) {
+            let (rs, rl) = make_stores();
+            let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                let (ls, ll) = make_stores();
+                let h = make_handler(ls.clone(), ll.clone());
+                peers.push((h, ls, ll));
+            }
+            for (s, l, h) in [(&rs, &rl, remote.as_ref())]
+                .into_iter()
+                .chain(peers.iter().map(|(h, s, l)| (s, l, h)))
+            {
+                put_entity(s.as_ref(), l.as_ref(), "data/a", "base");
+                put_entity(s.as_ref(), l.as_ref(), "data/b", "base");
+                commit(h).await;
+            }
+            let mut rv = Vec::new();
+            for i in 0..3 {
+                put_entity(rs.as_ref(), rl.as_ref(), "data/a", &format!("remote-{i}"));
+                rv.push(commit(&remote).await);
+            }
+            for (h, s, l) in &peers {
+                put_entity(s.as_ref(), l.as_ref(), "data/b", "local");
+                commit(h).await;
+            }
+            let b = peers.pop().unwrap();
+            let a = peers.pop().unwrap();
+            (remote, rv, a, b)
+        }
+
+        /// ⛔ `REV-SHALLOW-REFUSES` (R-3 §3.3 item 1, Am. 1 §11.3 `[MUST]`): a follower that
+        /// fetched to depth 1 holds the remote's head and not its parent. A bare `merge` is
+        /// `409 shallow_history` naming that head; `pull` fetches the missing ancestors from the
+        /// same remote (its `frontier`) and merges — to the version a peer that never followed
+        /// shallow computes.
+        ///
+        /// Mutation: `handle_pull`'s deepen arm returning the `409` → RED.
+        #[tokio::test]
+        async fn r4_a_pull_deepens_where_a_merge_refuses() {
+            let (remote, rv, (local, ls, ll), (unbounded, _us, ul)) = diverged().await;
+            let log: Log = Default::default();
+            let mut ctx = owner_ctx("fetch", follow(vec![("depth", entity_ecf::integer(1))]));
+            ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+            assert_eq!(local.handle(&ctx).await.unwrap().status, STATUS_OK);
+            assert_eq!(pointer(&ll), Some(rv[2]));
+            assert!(!ls.has(&rv[1]), "control: depth 1 left the parent behind");
+
+            let m = local
+                .handle(&owner_ctx(
+                    "merge",
+                    make_params("data/", vec![("remote_version", hb(rv[2]))]),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                status_and_code(&m),
+                (STATUS_CONFLICT, Some("shallow_history".into()))
+            );
+            assert_eq!(field_bytes(&m, "version"), Some(rv[2]));
+
+            let mut ctx = owner_ctx("pull", follow(vec![]));
+            ctx.execute_fn = Some(route(remote.clone(), log.clone()));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert!(ls.has(&rv[1]) && ls.has(&rv[0]), "the pull deepened");
+            assert!(
+                calls(&log, "fetch")
+                    .iter()
+                    .any(|p| decode_result_field(p, "frontier").is_some()),
+                "deepened through the frontier"
+            );
+
+            let mut ctx = owner_ctx("pull", follow(vec![]));
+            ctx.execute_fn = Some(route(remote.clone(), Default::default()));
+            assert_eq!(unbounded.handle(&ctx).await.unwrap().status, STATUS_OK);
+            assert_eq!(
+                head(&ll),
+                head(&ul),
+                "the version an unbounded peer computes"
+            );
+        }
+
+        /// ⛔ **A deepen the remote does not serve is `502 incomplete_walk`** (Am. 1 §11.3):
+        /// the remote answers a `frontier` page with no versions, so the boundary's parent never
+        /// arrives — `missing_hash` that parent, `declared_by` the boundary, the pointer as the
+        /// fetch half left it.
+        #[tokio::test]
+        async fn r4_a_deepen_the_remote_does_not_serve_is_incomplete_walk() {
+            let (remote, rv, (local, _ls, ll), _) = diverged().await;
+            let wire = |frontier_served: bool| -> entity_handler::ExecuteFn {
+                let remote = remote.clone();
+                Arc::new(move |_h, op, params, _o| {
+                    let remote = remote.clone();
+                    Box::pin(async move {
+                        let frontier = decode_result_field(&params, "frontier").is_some();
+                        if op == "fetch" && frontier && !frontier_served {
+                            let head =
+                                transfer::fetch_result_entity(Some(Hash::zero()), &[], false)?;
+                            return Ok(HandlerResult::ok(build_envelope_result(
+                                head,
+                                std::collections::HashMap::new(),
+                            )));
+                        }
+                        remote.handle(&owner_ctx(&op, params)).await
+                    })
+                })
+            };
+            let mut ctx = owner_ctx("fetch", follow(vec![("depth", entity_ecf::integer(1))]));
+            ctx.execute_fn = Some(wire(true));
+            assert_eq!(local.handle(&ctx).await.unwrap().status, STATUS_OK);
+            let mut ctx = owner_ctx("pull", follow(vec![]));
+            ctx.execute_fn = Some(wire(false));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_BAD_GATEWAY, Some("incomplete_walk".into()))
+            );
+            assert_eq!(field_bytes(&r, "missing_hash"), Some(rv[1]));
+            assert_eq!(field_bytes(&r, "declared_by"), Some(rv[2]));
+            assert_eq!(pointer(&ll), Some(rv[2]), "the fetch half's pointer stands");
+        }
+
+        /// ⛔ `REV-PULL-DEEPEN-404` (KEPT §3p.2 `[MUST]`, our `R-11a-4`): a remote that answers
+        /// `404 version_not_found` to a `frontier` its own history declared did not serve what it
+        /// declared — `502 incomplete_walk`, `missing_hash` the version refused and `declared_by`
+        /// the version that declared it, never `remote_refused`. On a deepen (the boundary's
+        /// parent) and on a later page of one transfer (the page's parent). Control: a
+        /// client-mode caller's OWN `frontier`, which the remote never declared, answered `404`
+        /// is the remote's refusal.
+        ///
+        /// Mutation: `fetch_page`'s `declared` arm removed → RED (`remote_refused` on both).
+        #[tokio::test]
+        async fn r4_a_declared_frontier_answered_404_is_an_incomplete_walk() {
+            fn refusing(remote: Arc<RevisionHandler>) -> entity_handler::ExecuteFn {
+                Arc::new(move |_h, op, params, _o| {
+                    let remote = remote.clone();
+                    Box::pin(async move {
+                        if op == "fetch" && decode_result_field(&params, "frontier").is_some() {
+                            return Ok(admit::version_not_found("frontier version"));
+                        }
+                        remote.handle(&owner_ctx(&op, params)).await
+                    })
+                })
+            }
+            let walk = |r: &HandlerResult| {
+                (
+                    status_and_code(r),
+                    field_bytes(r, "missing_hash"),
+                    field_bytes(r, "declared_by"),
+                )
+            };
+            let incomplete = Some("incomplete_walk".to_string());
+
+            // A deepen: the boundary's parent.
+            let (remote, rv, (local, _ls, ll), _) = diverged().await;
+            let mut ctx = owner_ctx("fetch", follow(vec![("depth", entity_ecf::integer(1))]));
+            ctx.execute_fn = Some(route(remote.clone(), Default::default()));
+            assert_eq!(local.handle(&ctx).await.unwrap().status, STATUS_OK);
+            let mut ctx = owner_ctx("pull", follow(vec![]));
+            ctx.execute_fn = Some(refusing(remote));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(
+                walk(&r),
+                (
+                    (STATUS_BAD_GATEWAY, incomplete.clone()),
+                    Some(rv[1]),
+                    Some(rv[2])
+                ),
+                "deepen"
+            );
+            assert_eq!(pointer(&ll), Some(rv[2]), "the fetch half's pointer stands");
+
+            // A later page: the first page's version declared its parent.
+            let (remote, _rl, v) = remote_with(3).await;
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let mut ctx = owner_ctx("pull", follow(vec![("depth", entity_ecf::integer(1))]));
+            ctx.execute_fn = Some(refusing(remote.clone()));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(
+                walk(&r),
+                ((STATUS_BAD_GATEWAY, incomplete), Some(v[1]), Some(v[2])),
+                "page"
+            );
+            assert_eq!(pointer(&ll), None, "page: no pointer");
+            assert!(!ls.has(&v[2]), "page: nothing kept");
+
+            // Control: the caller's own cursor.
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls, ll.clone());
+            let mut ctx = owner_ctx(
+                "fetch",
+                follow(vec![(
+                    "frontier",
+                    entity_ecf::Value::Array(vec![hb(filler("unheld"))]),
+                )]),
+            );
+            ctx.execute_fn = Some(route(remote, Default::default()));
+            let r = local.handle(&ctx).await.unwrap();
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_BAD_GATEWAY, Some("remote_refused".into())),
+                "control"
+            );
+            assert_eq!(
+                decode_result_field(&r.result, "remote_code")
+                    .and_then(|v| v.as_text().map(str::to_string)),
+                Some("version_not_found".into())
+            );
+            assert_eq!(pointer(&ll), None);
+        }
+
+        /// ⛔ `REV-PUSH-POINTER-1` (R-8, Am. 2 §12.2 `[MUST]`): `push` cannot send, so it answers
+        /// `501 unsupported_operation` to every caller, dials nothing and writes no pointer —
+        /// where it bound `remotes/*` to the local head and answered `pushed`.
+        #[tokio::test]
+        async fn r8_push_answers_501_and_writes_no_pointer() {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/a", "a");
+            commit(&handler).await;
+            let before = entity_store::scan_all(li.as_ref(), "/")
+                .await
+                .unwrap()
+                .len();
+            let dialled = Arc::new(AtomicUsize::new(0));
+            for peer_root in [true, false] {
+                let mut ctx = owner_ctx("push", follow(vec![]));
+                if !peer_root {
+                    arm_row1(&mut ctx, row1_cap(&["/*/*"]));
+                }
+                let d = dialled.clone();
+                ctx.execute_fn = Some(Arc::new(move |_h, _op, _p, _o| {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Err(HandlerError::Internal("dialled".into())) })
+                }));
+                let r = handler.handle(&ctx).await.unwrap();
+                assert_eq!(
+                    status_and_code(&r),
+                    (STATUS_NOT_SUPPORTED, Some("unsupported_operation".into())),
+                    "peer_root {peer_root}"
+                );
+            }
+            assert_eq!(dialled.load(Ordering::SeqCst), 0);
+            assert_eq!(pointer(&li), None);
+            assert_eq!(
+                entity_store::scan_all(li.as_ref(), "/")
+                    .await
+                    .unwrap()
+                    .len(),
+                before
             );
         }
     }

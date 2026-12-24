@@ -8387,7 +8387,13 @@ and goes red under either per-walk mutation. (2) is not what §12 rules (it name
 ## `A-ATT-2` — whose read admits `supersede`'s `previous_hash`
 
 **Spec:** core §6.8 (*a hash the request names is authority to nothing*), `EXTENSION-ATTESTATION` §6.2, arch `-09-q` §5.
-**Status:** interim, 2026-12-10.
+**Status:** **ruled** 2026-12-11 (arch `-10-t` §6, our `R-10n-3`; binding-admits §22.4): with no principal, *readable*
+is judged under **the executing handler's own grant** (§16.4). Built as one function,
+`HandlerContext::check_readable_under`, at all three readable sites (ATTESTATION, CONTENT, REVISION). The tree-`get`
+ceiling stays for row 1 until ATTESTATION declares its grant (B-515). ⚠ **`ActAuthority::OwnBehalf` keeps the
+DISPATCHING grant** (A-466-2, arch `-09-d` §3): it is the authority an act runs and mints under, and the tree's row 2
+when the tree only serves another handler's access. Moving it would hand every handler `system/tree`'s grant. Our
+reading of how §22.4 and A-466-2 fit is in our `-11-d`. The interim below is kept as the record.
 
 **Ambiguity.** *Readable* needs a reader; the peer's own act and a handler acting on its own behalf have no principal.
 
@@ -8519,7 +8525,7 @@ the peer serves the prefix … never captured as a version"*), §3j (*"A record 
 nothing"*). **Status:** **ruled** 2026-12-10, kept-version §3n.1, NOT as we recommended: a peer-root apply that writes
 an `applying` record **arms a standing capability for it** (granter the local peer, `put` on the prefix's bindings,
 recorded at issuance), and completion is §3j/§3l under it; a recovery is the handler's act, never the peer's own. Row
-H11-AUTH-4. Builds with R5.
+H11-AUTH-4. **Built 2026-12-11 with R5b** (`rev_apply_recovers.rs`, grantee the local peer per §3o.2).
 
 **Ambiguity.** A peer-root apply records no capability, so its record completes nothing. Rollback is not specified,
 and bindings already landed stay. The two sentences cannot both hold for a peer-root apply. The SDK's host acts are
@@ -8575,6 +8581,26 @@ stops at *M* never reaches.
 
 **Deferred, not ruled against:** H-8 items 2–4 (per-call `keep_both_fields`/`keep_both_order`, the kept copy's name
 keeping its extension). The name moves browser-rust's `keep_both_original` parser, so it lands with them.
+
+## `A-RV-8` — H-11 item 3 at the edges R5b met
+
+**Spec:** `PROPOSAL-A-KEPT-VERSION-…` §3e.3 item 3, §3f.3, §3j.2, §3l.1, §3n.1, §3o.2. **Status:** interim, built
+2026-12-11 (R5b), routed in our `-11-g`.
+
+1. **A head that is neither the version applied nor its `from`.** Nothing says. go answers an error, so the prefix
+   refuses every operation until someone repairs head by hand. **Interim:** the record is removed and nothing more is
+   bound. Every binding was conditional (§3f.3), so what landed is a live write like any other, and the next
+   auto-version records it.
+2. **§3l's mechanism.** *"keeps the record's content hash beside the retained chain … or the record carries the peer's
+   signature."* **Interim:** the signature. Our retentions are in memory and rebuilt from what is bound, so after a
+   restart a retention would vouch for any record a `put`-holder bound.
+3. **"Never captured as a version" on a running peer.** An apply that fails partway, rather than crashing, leaves its
+   record. The next live write would version the half-applied tree. **Interim:** the auto-version engine versions
+   nothing under a prefix whose record is bound. Completion or withdrawal (the next revision operation, or a start)
+   ends that. A forged record suppresses auto-version only until then, and that namespace is REVISION's own.
+4. **Completion before an operation, without REVISION's own authority.** A dispatched context carries REVISION's grant
+   and serve bound. A hand-built one may not. **Interim:** nothing is decided and the record stays (it cannot be
+   established, so nothing acts on it).
 
 ## `A-FB-1` — FILES Am. 14 at the disk bridge
 

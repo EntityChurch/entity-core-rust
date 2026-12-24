@@ -2579,3 +2579,46 @@ refusal through `own_grant_pipeline` already logs `warn!("autonomous write refus
   peer's pipeline". Its `/*/*` grant refuses nothing today, so none of these shows.
 - ⚠ **A retry loop over a `Result` is a classifier**: `is_err()` folded a refusal (nothing compared) into a race
   (something compared). Grep `is_err() {` / `Err(_) => continue` beside every `compare_and_*`.
+
+## ⛔ An own-behalf access has TWO grants in its context, and each rule names one (R-10n-3, 2026-12-11)
+
+A handler's sub-dispatch with no caller carries `handler_grant` (the executing handler's) and `dispatching_grant` (the
+handler that dispatched). They answer different questions, and arch's two rulings each named "the executing handler":
+
+- **`-L`'s *readable*** (binding-admits §16.4, §22.4): the handler whose operation makes the read, so the EXECUTING
+  handler's own grant. One statement: `HandlerContext::check_readable_under`, used by ATTESTATION's `previous_hash`,
+  CONTENT's leaf (and LOCAL-FILES' content mode through it), and REVISION's `may_get`.
+- **The act's authority** (`ActAuthority::OwnBehalf`): the DISPATCHING grant. It covers the tree's row 2 when the tree only
+  serves another handler's access (A-466-2), `register`'s mint (F17), `configure`/`revoke`'s bound, and `install`'s
+  `deliver_to` (B-466). **Moving it to `handler_grant` hands every handler `system/tree`'s grant**, which is what
+  `-10-t` §6's wording *"move `OwnBehalf { grant }`"* would have done. Our `-11-d` §2 routes the clause.
+
+Before: CONTENT admitted every bound leaf with no caller (wider), and ATTESTATION and REVISION admitted nothing (narrower).
+All three were green, because no row sub-dispatched with a dispatching grant that covered the read while the executing
+grant did not. **That is the only input that tells the two grants apart.** Build the row so the two grants disagree:
+`an_own_behalf_read_is_judged_on_the_executing_handlers_grant.rs` (through the dispatcher), plus ATTESTATION's and
+REVISION's `an_own_behalf_*` rows. ⚠ A hand-built context with no authority at all (no principal, not root, no
+`handler_grant`) now reads nothing; CONTENT's response-shape rows run as `peer_root`.
+
+⚠ **And which row a dispatch IS has two orders in this tree.** `act_authority` puts a presented principal ahead of
+`peer_root` (what an act is BOUNDED by, §6.2); -L puts `peer_root` first (*"a peer-root dispatch is not judged by it"*,
+the tree's `authorize_path`). R-10n-3 read *readable* through `act_authority`, so a root dispatch carrying the SDK owner's
+capability was judged as row 1 at CONTENT and REVISION only — and its packet said *"as at the tree"*, which the tree's
+code contradicts. One predicate now: `HandlerContext::readable_is_judged`, at all four readable sites. Row:
+`a_root_content_get_presenting_a_capability_is_not_judged_by_it`. **Before reading `act_authority` for a judgement,
+ask which question it answers.**
+
+## ⛔ A context you BUILD for a stored capability carries its granters' identities, or row 1 refuses it (R5b, 2026-12-11)
+
+A completion (KEPT §3j.2) is a row-1 access under a capability nobody presented on this request: the handler builds a
+`HandlerContext` itself (`principal_capability` + `serve_bound` + `handler_grant`). Built bare, **every** binding was
+refused `UnresolvableGranter`: `row1_check` canonicalizes the capability's `resources` against its OWN granter (PR-8),
+resolving the granter's identity from `ctx.included` — never guessing `local`. The verify had passed
+(`stored_capability_verifies` reads the store), so only the per-path check failed, and **the two refusal rows (revoked,
+unsigned) were green the whole time**, because a completion that withdraws everything withdraws them too. Fix:
+`included` holds the chain and each link's granter identity, as kept (`applying.rs::standing_included`). Only the
+completing row (the control) saw it.
+
+⚠ Same build: **`GrantEntry.readable` is not a permission.** It marks a grant that DECODED cleanly; the encoder refuses
+to write `readable: false` (*"refusing to re-encode an unreadable grant"*). Every grant this tree constructs is
+`readable: true` (`core/capability/src/lib.rs`, the field's doc).

@@ -148,13 +148,22 @@ pub const DIRECTORY_TYPE: &str = "app/files/directory";
 /// conflict the bridge reports (F-1).
 pub const FOLDER_RECORD: &str = ".folder";
 
+/// The folder's **rule record**, at the top of the folder only (`B-362` R3):
+/// a `system/revision/merge-rule` that every merge of this folder reads from
+/// the merge base (REVISION DRAFT 2 R-4, §4.3 item 1). The name is the
+/// extension's; it is no file, and a person's file of that name at the top is
+/// refused ([`normalize_relative`]). `notes/.merge-rule` is an ordinary path.
+pub const MERGE_RULE: &str = entity_revision::merge::MERGE_RULE_PATH;
+
 /// ⛔ **Nothing at or below `files/{id}/.folder` is a file** (FILES A14-2, F-1's
 /// reservation widened): the folder record, and every declaration under
-/// `.folder/declared/`. `rel` is relative to the folder's prefix. **Every reader
-/// of a folder asks this, never `rel == FOLDER_RECORD`**: a recursive scan that
-/// skipped only the record listed each declaration as an unreadable file.
+/// `.folder/declared/`; **nor is [`MERGE_RULE`]**, the folder's rule record
+/// (R-4). `rel` is relative to the folder's prefix. **Every reader of a folder
+/// asks this, never `rel == FOLDER_RECORD`**: a recursive scan that skipped only
+/// the record listed each declaration as an unreadable file.
 pub fn is_folder_reserved(rel: &str) -> bool {
     rel == FOLDER_RECORD
+        || rel == MERGE_RULE
         || rel
             .strip_prefix(FOLDER_RECORD)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -221,6 +230,12 @@ pub fn revision_head_path(peer_id: &str, absolute_prefix: &str) -> String {
 /// prefix, so it travels with the folder** (F-1).
 pub fn folder_record_path(peer_id: &str, folder_id: &str) -> String {
     format!("{}{FOLDER_RECORD}", folder_prefix(peer_id, folder_id))
+}
+
+/// `/{peer_id}/files/{id}/.merge-rule` — where the folder's rule record is
+/// bound (`B-362` R3). Inside the prefix, so it travels with the folder.
+pub fn merge_rule_path(peer_id: &str, folder_id: &str) -> String {
+    format!("{}{MERGE_RULE}", folder_prefix(peer_id, folder_id))
 }
 
 /// `/{peer_id}/files/{id}/{rel}` — a file's path, which **is its name** (F-2).
@@ -346,6 +361,11 @@ pub fn normalize_segment(segment: &str) -> Result<String, String> {
 /// repairs.** A path this function rewrote would be bound under a name the
 /// caller did not ask for, and F-4's whole point is that *the same name* means
 /// the same bytes on every device.
+///
+/// ⛔ **[`MERGE_RULE`] is refused at the top of a folder only** (REVISION DRAFT 2
+/// §4.3 item 1): there it is the folder's rule record, and a file bound over it
+/// would leave every later merge of the folder ruled by each peer's own config.
+/// Deeper, it is an ordinary name.
 pub fn normalize_relative(rel: &str) -> Result<String, String> {
     if rel.is_empty() {
         return Err("a file's path inside a folder is its name, and cannot be empty".into());
@@ -354,54 +374,54 @@ pub fn normalize_relative(rel: &str) -> Result<String, String> {
     for segment in rel.split('/') {
         out.push(normalize_segment(segment)?);
     }
+    if out.first().map(String::as_str) == Some(MERGE_RULE) {
+        return Err(format!(
+            "{MERGE_RULE} at the top of a folder is the folder's merge rule"
+        ));
+    }
     Ok(out.join("/"))
 }
 
 // ---------------------------------------------------------------------------
 // The three records (§2)
 // ---------------------------------------------------------------------------
-/// F-1's folder record: a label, and the folder's merge rule when the person set
-/// one (F-13). The id is not in it: a record carrying its own id could disagree
-/// with the path it is bound at, and then a reader has two answers.
+/// F-1's folder record: a label. The id is not in it: a record carrying its own
+/// id could disagree with the path it is bound at, and then a reader has two
+/// answers.
+///
+/// ⛔ **The folder's merge rule is no longer here** (`B-362` R3): it is the rule
+/// record at [`MERGE_RULE`], which a merge reads from the merge base. A record
+/// written before R3 may still carry `merge`; [`legacy_merge`] reads it once, to
+/// write the rule record ([`ensure_rule_record`]), and [`Folder::over`] keeps it
+/// as it keeps every field this host does not write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
     /// What the person calls it. Any string; **never parsed as a path segment.**
     pub label: String,
-    /// F-13. ⛔ `None` is the convention's default, and **only the person's act
-    /// writes `Some`** — never a host restating the default (an explicit default
-    /// and an absent one are two different records of one folder).
-    pub merge: Option<MergeRule>,
 }
 
 impl Folder {
     pub fn labelled(label: impl Into<String>) -> Self {
         Folder {
             label: label.into(),
-            merge: None,
         }
     }
 
     pub fn to_entity(&self) -> Result<Entity, String> {
-        let mut fields = vec![(text("label"), text(self.label.clone()))];
-        if let Some(rule) = &self.merge {
-            fields.push((text("merge"), rule.to_value()));
-        }
+        let fields = vec![(text("label"), text(self.label.clone()))];
         Entity::new(FOLDER_TYPE, to_ecf(&Value::Map(fields))).map_err(|e| e.to_string())
     }
 
-    /// This record's `label` and `merge` written **over `read`, the record as it
-    /// is now**: every field this host does not know is kept. A field a newer
-    /// device added is that device's, and a rename or a rule change from here
-    /// must not drop it. `read` that is not a folder map is replaced whole.
+    /// This record's `label` written **over `read`, the record as it is now**:
+    /// every field this host does not write is kept. A field a newer device
+    /// added is that device's, and a rename from here must not drop it. `read`
+    /// that is not a folder map is replaced whole.
     pub fn over(&self, read: &Entity) -> Result<Entity, String> {
         let Ok(Value::Map(mut fields)) = body_of(read, FOLDER_TYPE) else {
             return self.to_entity();
         };
-        fields.retain(|(k, _)| !matches!(k.as_text(), Some("label" | "merge")));
+        fields.retain(|(k, _)| k.as_text() != Some("label"));
         fields.push((text("label"), text(self.label.clone())));
-        if let Some(rule) = &self.merge {
-            fields.push((text("merge"), rule.to_value()));
-        }
         Entity::new(FOLDER_TYPE, to_ecf(&Value::Map(fields))).map_err(|e| e.to_string())
     }
 
@@ -414,15 +434,21 @@ impl Folder {
         let label = field(&value, "label")
             .and_then(|v| v.as_text().map(str::to_string))
             .ok_or_else(|| "folder record has no label".to_string())?;
-        Ok(Folder {
-            label,
-            merge: field(&value, "merge").and_then(MergeRule::from_value),
-        })
+        Ok(Folder { label })
     }
 }
 
-/// F-13's `app/files/merge-rule`, **kept verbatim** — a value this host does not
-/// know is held, not dropped, so [`agreed_rule`] can see it and refuse to guess.
+/// The rule a folder record written before R3 carries in `merge` (F-13), or
+/// `None` when it carries none. **Read only to write the rule record**
+/// ([`ensure_rule_record`]); nothing decides a merge from it any more.
+pub fn legacy_merge(folder_record: &Entity) -> Option<MergeRule> {
+    let value = body_of(folder_record, FOLDER_TYPE).ok()?;
+    MergeRule::from_value(field(&value, "merge")?)
+}
+
+/// What a folder's rule says for a person's files: the strategy for an edit on
+/// both sides and the resolution of a delete against an edit (F-13). The rule
+/// record ([`MergeRule::to_record`]) carries it as its `*` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeRule {
     /// Edit against edit: `three-way` · `keep-both` · `manual`.
@@ -432,54 +458,42 @@ pub struct MergeRule {
 }
 
 /// F-13's default — **a constant of the convention, never a host's setting.**
-/// ⭐ FILES DRAFT 6 (Q6 closed, arch `ROUTING-2026-11-13-h-…` §1): absent
-/// `merge` means `keep-both` + `preserve-on-conflict`, so a folder on the
-/// default rule never holds an open conflict. *Let me choose* is an explicit
-/// `three-way` record ([`MergeRule::choose`]).
+/// ⭐ FILES DRAFT 6 (Q6 closed, arch `ROUTING-2026-11-13-h-…` §1): a folder on
+/// the default rule keeps both and never holds an open conflict. *Let me
+/// choose* is `three-way` ([`MergeRule::choose`]).
 pub(crate) const DEFAULT_STRATEGY: &str = "keep-both";
-
-/// What a pull carries when the two sides' rules DISAGREE — unchanged by DRAFT
-/// 6: a collision becomes a conflict entity and neither side's rule decides.
-const DISAGREE_STRATEGY: &str = "three-way";
 
 pub(crate) const DEFAULT_DELETION: &str = "preserve-on-conflict";
 
-/// The rule a pull carries when the two sides disagree: a collision becomes a
-/// conflict entity and nothing is resolved by either side's rule.
-const DISAGREE_DELETION: &str = "three-way-fallthrough";
+/// ⭐ **FILES Amendment 17 (A-D6-5): the later edit keeps the name.** The rule
+/// record carries the order (FOLLOWING Am. 5), never a call, so two hosts merging
+/// one pair of heads rank it one way (A16-1). The field is the A14-2
+/// declaration's, read **beside** the entry (kept-version §3r.1): each side's
+/// rank is `modified_at` of the declaration at the smallest key under
+/// `.folder/declared/{entry_hex}/` in that side's head. An entry with none ranks
+/// by hash, as before.
+pub(crate) const KEEP_BOTH_ORDER: &str = "modified_at";
 
-const KNOWN_STRATEGIES: [&str; 3] = ["three-way", "keep-both", "manual"];
-
-const KNOWN_DELETIONS: [&str; 3] = [
-    "preserve-on-conflict",
-    "deletion-wins",
-    "three-way-fallthrough",
-];
+/// A path the rule record's preamble does not name: what [`rule_keeps_both`]
+/// asks the record about, so the answer is the one a person's file gets.
+const ANY_FILE: &str = "file";
 
 impl MergeRule {
-    #[cfg(any(test, feature = "test-rig"))]
+    /// The default rule (F-13): keep both, preserve on conflict.
     pub fn keep_both() -> Self {
         MergeRule {
-            strategy: "keep-both".into(),
+            strategy: DEFAULT_STRATEGY.into(),
             deletion_resolution: None,
         }
     }
 
     /// *Let me choose*: an edit on both sides becomes a conflict the person
-    /// settles. Explicit, because since DRAFT 6 the absent rule keeps both.
+    /// settles.
     pub fn choose() -> Self {
         MergeRule {
             strategy: "three-way".into(),
             deletion_resolution: None,
         }
-    }
-
-    fn to_value(&self) -> Value {
-        let mut fields = vec![(text("strategy"), text(self.strategy.clone()))];
-        if let Some(dr) = &self.deletion_resolution {
-            fields.push((text("deletion_resolution"), text(dr.clone())));
-        }
-        Value::Map(fields)
     }
 
     fn from_value(value: &Value) -> Option<Self> {
@@ -490,60 +504,184 @@ impl MergeRule {
         })
     }
 
-    /// `(strategy, deletion_resolution)` with F-13's defaults filled in, so an
-    /// absent rule and an explicitly written default compare equal.
-    pub fn effective(rule: Option<&MergeRule>) -> (String, String) {
-        match rule {
-            Some(r) => (
-                r.strategy.clone(),
-                r.deletion_resolution
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_DELETION.into()),
+    /// ⭐ **The folder's rule record** (`B-362` R3, REVISION DRAFT 2 §4.3 item
+    /// 1): a `system/revision/merge-rule`, bound at [`MERGE_RULE`]. Three
+    /// entries, first match wins:
+    /// - **`.folder` and `.merge-rule` keep both, field by field.** Neither is a
+    ///   file a person settles: a label changed on two devices, or the rule
+    ///   itself, binds one record (H-8 item 1: a field `keep_both_fields` does
+    ///   not name takes the side ranked first). Under *Let me choose* a
+    ///   collision there would otherwise be a conflict no surface offers.
+    /// - **`*`: this rule**, for every file, at any depth (§2.4's match-all).
+    ///
+    /// `keep_both_fields: ["content"]` (FILES Amendment 1 to DRAFT 6): a file
+    /// entry is kept twice only when its bytes changed two ways; a flag changed
+    /// on one side and the bytes on the other merge into one entry.
+    ///
+    /// `keep_both_order: "modified_at"` read beside the entry at
+    /// `.folder/declared/` (FILES Amendment 17, [`KEEP_BOTH_ORDER`]): of two
+    /// kept versions, the later declared edit keeps the name (A-D6-5).
+    ///
+    /// ⚠ **Deterministic bytes on purpose**: two devices that each write the
+    /// default bind one entity, so the record itself never collides.
+    pub fn to_record(&self) -> Result<Entity, String> {
+        self.record(true)
+    }
+
+    /// The record as written before FILES Amendment 17, with no order: what a
+    /// folder made before it holds, so [`ensure_rule_record`] can tell its own
+    /// old default from a record somebody else wrote.
+    fn record(&self, ordered: bool) -> Result<Entity, String> {
+        let entry = |pattern: &str, strategy: &str, deletion: Option<&str>| {
+            let mut fields = vec![
+                (text("pattern"), text(pattern)),
+                (text("strategy"), text(strategy)),
+            ];
+            if let Some(d) = deletion {
+                fields.push((text("deletion_resolution"), text(d)));
+            }
+            Value::Map(fields)
+        };
+        let deletion = self
+            .deletion_resolution
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DELETION.into());
+        let rules = vec![
+            entry(FOLDER_RECORD, DEFAULT_STRATEGY, None),
+            entry(MERGE_RULE, DEFAULT_STRATEGY, None),
+            entry("*", &self.strategy, Some(&deletion)),
+        ];
+        let mut members = vec![
+            (text("rules"), Value::Array(rules)),
+            (
+                text("keep_both_fields"),
+                Value::Array(vec![text("content")]),
             ),
-            None => (DEFAULT_STRATEGY.into(), DEFAULT_DELETION.into()),
+        ];
+        if ordered {
+            members.push((text("keep_both_order"), text(KEEP_BOTH_ORDER)));
+            members.push((text("keep_both_order_beside"), text(DECLARED_DIR)));
         }
+        Entity::new(
+            entity_types::TYPE_REVISION_MERGE_RULE,
+            to_ecf(&Value::Map(members)),
+        )
+        .map_err(|e| e.to_string())
     }
 
-    pub fn keeps_both(rule: Option<&MergeRule>) -> bool {
-        MergeRule::effective(rule).0 == "keep-both"
+    /// The rule a record of this convention's own shape says, ordered or not:
+    /// its `*` entry. `None` for any other record (a person's hand-written
+    /// one, another host's), which nothing here rewrites.
+    fn of_own_record(record: &Entity) -> Option<MergeRule> {
+        let value = body_of(record, entity_types::TYPE_REVISION_MERGE_RULE).ok()?;
+        let Value::Array(rules) = field(&value, "rules")? else {
+            return None;
+        };
+        let all = rules
+            .iter()
+            .find(|r| field(r, "pattern").and_then(|p| p.as_text()) == Some("*"))?;
+        let rule = MergeRule::from_value(all)?;
+        [rule.record(false).ok()?, rule.record(true).ok()?]
+            .iter()
+            .any(|own| own.content_hash == record.content_hash)
+            .then_some(rule)
     }
 }
 
-/// The path a `keep-both` copy was made beside, when `rel` is one:
-/// `{path}.keep-both-{8 hex}` (`EXTENSION-REVISION` §2.3, *KeepBoth path
-/// naming*: the first 8 hex of the second entity's hash). A file the person
-/// happened to name that way reads as a copy too; the surface only labels it.
-pub fn keep_both_original(rel: &str) -> Option<&str> {
-    let (path, hex) = rel.rsplit_once(".keep-both-")?;
-    (!path.is_empty() && hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(path)
+/// ⭐ **Does this folder keep both?** The question the surface asks, answered
+/// the way a merge answers it:
+/// - a rule record at [`MERGE_RULE`] is read **through the engine's own reader**
+///   (`entity_revision::merge::BaseRule`), so what the surface says and what a
+///   merge applies cannot drift. An entity there that is no rule record decides
+///   nothing, and nothing keeps both;
+/// - no rule record yet (a folder from before R3): the rule its folder record
+///   carried, else the default. [`ensure_rule_record`] writes exactly that.
+pub fn rule_keeps_both(rule_record: Option<&Entity>, folder_record: Option<&Entity>) -> bool {
+    use entity_revision::merge::{BaseRule, MergeStrategy};
+    match rule_record {
+        Some(record) => BaseRule::from_entity(record)
+            .is_some_and(|r| r.strategy_for(ANY_FILE) == MergeStrategy::KeepBoth),
+        None => folder_record
+            .and_then(legacy_merge)
+            .is_none_or(|r| r.strategy == DEFAULT_STRATEGY),
+    }
 }
 
-/// ⭐ **F-13: the rule a pull of this folder carries.** Both halves, every pull,
-/// the default included. The two **effective** rules equal and both known ⇒
-/// that rule; otherwise `three-way` + `three-way-fallthrough`, so the round in
-/// which a rule changes resolves nothing by guessing and both sides converge.
-/// `theirs: None` is *their record says nothing* — the default — and the caller
-/// passes [`MergeRule::effective`]-equivalent `None` for it; a record it could
-/// not READ is a disagreement, which the caller says with `unread_theirs`.
-pub fn agreed_rule(
-    ours: Option<&MergeRule>,
-    theirs: Option<&MergeRule>,
-    unread_theirs: bool,
-) -> entity_sdk::revision::PerCallMergeRule {
-    let (a, b) = (MergeRule::effective(ours), MergeRule::effective(theirs));
-    let known = |(s, d): &(String, String)| {
-        KNOWN_STRATEGIES.contains(&s.as_str()) && KNOWN_DELETIONS.contains(&d.as_str())
-    };
-    let (strategy, deletion) = if !unread_theirs && a == b && known(&a) {
-        a
-    } else {
-        (DISAGREE_STRATEGY.to_string(), DISAGREE_DELETION.to_string())
-    };
-    entity_sdk::revision::PerCallMergeRule {
-        strategy: Some(strategy),
-        deletion_resolution: Some(deletion),
+/// The path a `keep-both` copy was made beside, when `rel` is one. The engine
+/// names it `{stem}.keep-both-{8 hex}{ext}`, keeping the last segment's
+/// extension (KEPT §3d.3, H-8 item 4: `notes.txt` → `notes.keep-both-{8 hex}.txt`;
+/// the 8 hex are the first of the other entity's hash), and
+/// [`entity_revision::merge::keep_both_name`] is the one producer: a candidate
+/// is answered only if that names `rel` back. ⚠ **A copy made before item 4,
+/// `{path}.keep-both-{8 hex}`, still reads as one** — folders hold them. A
+/// file the person happened to name either way reads as a copy too; the
+/// surface only labels it.
+pub fn keep_both_original(rel: &str) -> Option<String> {
+    const TAG: &str = ".keep-both-";
+    let segment = rel.rfind('/').map_or(0, |i| i + 1);
+    let at = segment + rel[segment..].rfind(TAG)?;
+    let hex_end = at + TAG.len() + 8;
+    let hex = rel.get(at + TAG.len()..hex_end)?;
+    if at == segment || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let ext = &rel[hex_end..];
+    let original = format!("{}{ext}", &rel[..at]);
+    (ext.is_empty() || entity_revision::merge::keep_both_name(&original, hex) == rel)
+        .then_some(original)
+}
+
+/// ⭐ **Give a folder from before R3 its rule record** (`B-362` R3), **and one
+/// from before FILES Amendment 17 its order** (A14-7: rewriting is the host's).
+/// - **A record of this convention's own shape with no order** is written again
+///   with it, the same rule ([`MergeRule::to_record`]). Every member does the
+///   same and writes the same bytes, so the rewrite never collides; the order
+///   decides a merge once a merge base holds it (A16-1).
+/// - **Anything else bound at [`MERGE_RULE`]** is left alone: a record somebody
+///   wrote by hand, another host's, or (from before the name was reserved) a
+///   file.
+/// - **Nothing there:** the rule the folder record carried, else the default,
+///   so the folder's next merge base holds the rule its devices agreed on
+///   before.
+///
+/// Answers whether it wrote.
+///
+/// ⚠ **Run it after a pull, never before** ([`crate::folder_sync`]): a join's
+/// first pull takes the other side's record, and one written here first would
+/// meet theirs with no merge base to decide between them.
+pub async fn ensure_rule_record(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+) -> Result<bool, String> {
+    if !valid_folder_id(folder_id) {
+        return Err(format!("not a folder id: {folder_id:?}"));
+    }
+    let me = dispatch.local_peer_id();
+    let path = merge_rule_path(&me, folder_id);
+    if let Some(bound) = read_own_entity(dispatch, &path).await? {
+        let Some(rule) = MergeRule::of_own_record(&bound) else {
+            return Ok(false);
+        };
+        let ordered = rule.to_record()?;
+        if ordered.content_hash == bound.content_hash {
+            return Ok(false);
+        }
+        dispatch
+            .put(path, ordered)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    let rule = read_own_entity(dispatch, &folder_record_path(&me, folder_id))
+        .await?
+        .as_ref()
+        .and_then(legacy_merge)
+        .unwrap_or_else(MergeRule::keep_both);
+    dispatch
+        .put(path, rule.to_record()?)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// F-5's empty directory, as A14-1 binds it: `app/file-bundle/directory` `{}`.
@@ -765,6 +903,14 @@ pub async fn create_folder(
             Folder::labelled(label).to_entity()?,
         )
         .await?;
+    // ⭐ The folder carries its rule from its first versions (`B-362` R3), so
+    // every merge base another device ever computes for it holds one.
+    dispatch
+        .put(
+            merge_rule_path(&peer_id, &id),
+            MergeRule::keep_both().to_record()?,
+        )
+        .await?;
     Ok(FolderCreated { id, versioning })
 }
 
@@ -935,7 +1081,7 @@ pub enum PullOutcome {
     /// would not give it to us* are different things to tell a person.
     RemoteEmpty,
     /// It did not run, and this carries why (`F3` — a failure names its reason).
-    Refused(String),
+    Refused(Refusal),
     /// ⭐ **Not asked, on purpose**: the other device has conflicts open on this
     /// folder ([`crate::share::Share::unsettled`]), so its head holds
     /// placeholders and taking it would overwrite our work with an answer nobody
@@ -954,6 +1100,72 @@ impl PullOutcome {
     }
 }
 
+/// Why a pull did not run: the sentence, and the FACTS it was made from.
+///
+/// ⛔ **A surface decides by the codes, never by `why`** (H-14, arch's `B-519`
+/// ruling): `why` is shown to a person and may be reworded by whoever wrote it.
+/// [`crate::folder_sync::Failure::of`] is the one reader that classifies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refusal {
+    /// For a person and a log (`F3`).
+    pub why: String,
+    /// `revision:pull`'s own answer. `None`: it never answered — refused here
+    /// before it was asked, or the dispatch itself failed.
+    pub status: Option<u32>,
+    /// Its `code` (H-14: `service_unavailable`, a transport code,
+    /// `remote_refused`, `protocol_error`, `incomplete_walk`, …).
+    pub code: Option<String>,
+    /// For `502 remote_refused` only: what the REMOTE answered (H-14 row 3).
+    pub remote_status: Option<u32>,
+    pub remote_code: Option<String>,
+}
+
+impl Refusal {
+    /// A refusal this side made before anything was asked: no codes.
+    pub fn here(why: impl Into<String>) -> Self {
+        Refusal {
+            why: why.into(),
+            ..Refusal::default()
+        }
+    }
+
+    /// `revision:pull`'s error answer, read off its `system/protocol/error`.
+    fn of_answer(status: u32, error: &Entity) -> Self {
+        let mut r = Refusal {
+            status: Some(status),
+            ..Refusal::default()
+        };
+        let mut message = None;
+        if let Some((code, msg)) = entity_handler::decode_error_entity(error) {
+            (r.code, message) = (code.filter(|c| !c.is_empty()), msg);
+            if let Ok(Value::Map(map)) = ciborium::from_reader::<Value, _>(error.data.as_slice()) {
+                for (k, v) in map {
+                    match (k.as_text(), v) {
+                        (Some("remote_code"), Value::Text(s)) => r.remote_code = Some(s),
+                        (Some("remote_status"), Value::Integer(n)) => {
+                            r.remote_status = u32::try_from(n).ok()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        r.why = match (&r.code, message) {
+            (Some(code), Some(message)) => format!("status {status} {code}: {message}"),
+            (Some(code), None) => format!("status {status} {code}"),
+            (None, Some(message)) => format!("status {status}: {message}"),
+            (None, None) => format!("the other device refused it (status {status})"),
+        };
+        r
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// ⭐⭐⭐ **Bring a folder current from another device** — `system/revision:pull`
 /// (`EXTENSION-REVISION` §4.4.8), which is `APP-CONVENTION-FILES` **F-11**'s
 /// on-demand leg.
@@ -965,11 +1177,11 @@ impl PullOutcome {
 ///
 /// F-11 and arch's composition guide both describe `pull` as *"`fetch`, then
 /// `fetch-entities`, then `merge`"*, which reads as three dispatches this
-/// function could make itself. **It is not.** Between the two fetches
-/// `handle_pull` ingests `envelope.included` straight into the **local content
-/// store**, then runs `collect_missing_pull_hashes` — a recursive trie-closure
-/// walk over that store — re-issuing `fetch-entities` for up to
-/// `PULL_MAX_ROUNDS = 32` rounds. That is L0 store access plus the pull
+/// function could make itself. **It is not.** `handle_pull` reads every `fetch`
+/// page, stages what arrives (nothing is stored until the transfer is whole,
+/// §15.1), closes each trie with `collect_missing_pull_hashes` and
+/// `fetch-entities`, deepens once at a shallow boundary (R-3), and only then
+/// merges. That is L0 store access plus the pull
 /// algorithm; reimplementing it here would hand the cohort a second
 /// implementation of convergence written by a UI seat (`A-140`, routed).
 ///
@@ -1003,41 +1215,79 @@ pub async fn pull_folder(
     remote_peer_id: &str,
     remote_folder_id: &str,
     local_folder_id: &str,
-    rule: &entity_sdk::revision::PerCallMergeRule,
 ) -> PullOutcome {
     if remote_peer_id.trim().is_empty() {
-        return PullOutcome::Refused("no device to pull from".into());
+        return PullOutcome::Refused(Refusal::here("no device to pull from"));
     }
     if !valid_folder_id(remote_folder_id) {
-        return PullOutcome::Refused(format!("not a folder id: {remote_folder_id:?}"));
+        return PullOutcome::Refused(Refusal::here(format!(
+            "not a folder id: {remote_folder_id:?}"
+        )));
     }
     if !valid_folder_id(local_folder_id) {
-        return PullOutcome::Refused(format!("not a folder id: {local_folder_id:?}"));
+        return PullOutcome::Refused(Refusal::here(format!(
+            "not a folder id: {local_folder_id:?}"
+        )));
     }
     let peer_id = dispatch.local_peer_id();
     if remote_peer_id == peer_id {
-        return PullOutcome::Refused("a device cannot pull from itself".into());
+        return PullOutcome::Refused(Refusal::here("a device cannot pull from itself"));
     }
-    // ⛔ **History depth, and where to stop** (found 2026-11-13, 1000-file gate):
-    // `revision:fetch` returns 50 versions by default, and under auto_version a
-    // version is one write — so after 100 edits on the other device the common
-    // ancestor was out of reach, the merge had no base, and EVERY changed file
-    // came back a conflict (B had edited none). `since` = our head stops the walk
-    // where our history joins theirs (the common case: nothing, or only their
-    // edits, since the last pull); the depth bounds the walk when it does not.
-    let since = folder_head_hash(dispatch, local_folder_id).await;
-    // F-13: both halves on every pull, the default included ([`agreed_rule`]).
-    let params = entity_sdk::revision::build_pull_params_with_rule(
+    // ⭐ **No depth and no `since`** (`B-362` R4; arch's `B-519` ruling): `pull`
+    // starts from its own pointer for this remote (H-15), reads every page
+    // (H-12), and deepens once at a shallow boundary (R-3). Our `since` = own
+    // head and a 1000-version depth were the workaround for a 50-version
+    // default that left the common ancestor out of reach (found 2026-11-13,
+    // 1000-file gate: every changed file came back a conflict).
+    // ⭐ No rule on the call (`B-362` R3): a per-call rule outranks the merge
+    // base's rule record, so passing one would leave the folder's own rule
+    // unread. The record at [`MERGE_RULE`] decides, the same at every device.
+    let params = entity_sdk::revision::build_pull_params(
         folder_prefix(&peer_id, local_folder_id),
         remote_peer_id.to_string(),
         Some(folder_prefix(remote_peer_id, remote_folder_id)),
-        Some(PULL_HISTORY_DEPTH),
-        since,
-        rule,
+        None,
+        None,
     );
-    // K-35: the apply runs with this folder's auto-version suspended, then one
-    // version records where it landed ([`PullVersioning`]).
-    let suspended = PullVersioning::suspend(dispatch, local_folder_id).await;
+    // ⭐ No suspension (`B-362` R5): since R5a the engine versions no write under
+    // a prefix it is applying and moves head once (KEPT H-11). A folder an older
+    // suspension left unversioned is turned back on first.
+    PullVersioning::resume_if_left_off(dispatch, local_folder_id).await;
+    let mut attempt = 1;
+    loop {
+        let outcome = pull_once(dispatch, params.clone()).await;
+        // ⭐ **`stale_local_head_retry` is a retry, not an answer** (R5a, KEPT §3f.3):
+        // this folder's head moved while the pull applied (a write landed and was
+        // versioned), so head was not moved and nothing the pull received is lost.
+        // Pulling again merges it. A head that keeps moving through every attempt is
+        // a failure with the engine's own code, and the next pass tries again.
+        match outcome {
+            PullOutcome::Merged { ref status, .. } if status == STALE_LOCAL_HEAD_RETRY => {
+                if attempt >= PULL_ATTEMPTS {
+                    return PullOutcome::Refused(Refusal {
+                        why: format!(
+                            "this folder kept changing while it was being brought up to date ({attempt} tries)"
+                        ),
+                        status: Some(200),
+                        code: Some(STALE_LOCAL_HEAD_RETRY.to_string()),
+                        ..Refusal::default()
+                    });
+                }
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `merge-result.status` when this peer's head moved under the apply (R5a).
+pub const STALE_LOCAL_HEAD_RETRY: &str = "stale_local_head_retry";
+
+/// How many times one [`pull_folder`] pulls while its own head keeps moving.
+pub const PULL_ATTEMPTS: u32 = 3;
+
+/// One `revision:pull`, its answer read as a [`PullOutcome`] (the status, then the codes).
+async fn pull_once(dispatch: &DispatchHandle, params: Entity) -> PullOutcome {
     let dispatched = dispatch
         .execute(
             "system/revision".into(),
@@ -1046,52 +1296,30 @@ pub async fn pull_folder(
             Default::default(),
         )
         .await;
-    if let Some(suspended) = suspended {
-        suspended.resume(dispatch).await;
-    }
     let result = match dispatched {
         // ⚠ **The status is checked, not just the `Ok`** — a dispatch that
         // reaches the handler and is refused comes back `Ok` with a 4xx, and
         // treating that as success is `K-19`'s shape and increment 0's lesson
         // (*a status proves acceptance, never effect*).
         Ok(result) if result.status < 400 => result,
-        // ⚠ **The handler's own code and message are carried, not just the
-        // status** (`F3`). A bare *"status 502"* is unactionable: `502` here is
-        // `remote_fetch_failed`, which covers *no route*, *the grant refused the
-        // inner fetch* and *the remote has no such prefix* — three different
-        // things to tell a person, and the message is the only place they are
-        // distinguishable.
-        //
-        // ⭐ **And the INNER code now arrives too** — our `-11-a` §6.1 reported a
-        // `502 remote_fetch_failed … status=403 ` whose code was blank, and the
-        // cause was that `core/peer`'s `connection.rs` built every sub-dispatch
-        // refusal as type `compute/error` while `decode_error_entity` reads only
-        // `system/protocol/error`. Fixed in `entity-core-rust`: eight
-        // refusal sites now go through the shared `entity_handler::error_entity`.
-        // ⇒ the `(None, None)` arm below is no longer the one a capability
-        // refusal lands in; it is a real fallback again rather than the common
-        // case. ⚠ It stays — a handler is not obliged to attach an error entity,
-        // and a surface that assumed one would render *"refused: "*.
+        // ⚠ **The handler's codes are carried, not just its status** (`F3`,
+        // H-14): `502` alone is *the remote refused*, *it answered nonsense* and
+        // *it did not serve what its history named*, three things to tell a
+        // person. [`Refusal`] keeps the code, and the remote's for
+        // `remote_refused`; `Failure::of` decides by those, never the text.
+        // ⚠ A handler is not obliged to attach an error entity, so the
+        // code-less sentence stays a real fallback.
         Ok(result) => {
-            let (code, message) = match entity_handler::decode_error_entity(&result.result) {
-                Some((code, message)) => (code, message),
-                None => (None, None),
-            };
-            return PullOutcome::Refused(match (code, message) {
-                (Some(code), Some(message)) => {
-                    format!("status {} {code}: {message}", result.status)
-                }
-                (Some(code), None) => format!("status {} {code}", result.status),
-                (None, Some(message)) => format!("status {}: {message}", result.status),
-                (None, None) => format!("the other device refused it (status {})", result.status),
-            });
+            return PullOutcome::Refused(Refusal::of_answer(result.status, &result.result))
         }
-        Err(e) => return PullOutcome::Refused(e.to_string()),
+        Err(e) => return PullOutcome::Refused(Refusal::here(e.to_string())),
     };
     let merge = match entity_sdk::revision::decode_merge_result(&result.result) {
         Ok(merge) => merge,
         Err(e) => {
-            return PullOutcome::Refused(format!("the pull ran and its result did not decode: {e}"))
+            return PullOutcome::Refused(Refusal::here(format!(
+                "the pull ran and its result did not decode: {e}"
+            )))
         }
     };
     match merge.status.as_str() {
@@ -1108,51 +1336,70 @@ pub async fn pull_folder(
     }
 }
 
-/// ⭐ **A pull applies with the folder's auto-version SUSPENDED, then commits
-/// once** — `K-35`, the operator's ruling 2026-11-13: *a delay is acceptable, a
-/// freeze is not.*
+/// ⭐ **Many writes into a folder with its auto-version SUSPENDED, then one
+/// commit** — `K-35`, the operator's ruling 2026-11-13: *a delay is acceptable, a
+/// freeze is not.* Under `auto_version` every write mints an intermediate whose
+/// §6.1 carry-forward compares the partial tree with the last version: Θ(N) per
+/// write (a 1000-file pull froze a Direct tab ~20 s), **and each intermediate
+/// binds the not-yet-written paths to the deletion marker** (measured:
+/// `folder_sync::two_peer_tests::pull_intermediates_assert_deletions_probe`).
+/// The spec names this workaround (§4.4.4, *"disable auto-version for the prefix
+/// during the merge (and re-enable after)"*), a composition of `revision:config`
+/// and `revision:commit`.
 ///
-/// `EXTENSION-REVISION`'s merge advances head to V_merge and then writes the N
-/// merged paths one by one; under `auto_version` every write mints an
-/// intermediate whose §6.1 carry-forward compares the partial tree with V_merge.
-/// That is Θ(N) per write — a 1000-file pull froze a Direct tab ~20 s — **and
-/// each intermediate binds the not-yet-applied paths to the deletion marker**
-/// (measured: `folder_sync::two_peer_tests::pull_intermediates_assert_deletions_probe`).
-///
-/// ⭐ **The spec names this workaround itself** (§4.4.4, *"disable auto-version
-/// for the prefix during the merge (and re-enable after)"*), so this is a
-/// composition of `revision:config` and `revision:commit`, not a mechanism. The
-/// commit after re-enabling captures anything written while the pull ran and
-/// dedups to V_merge when nothing was. Arch's ruling on the merge order itself
-/// is still owed (`K-35`); when it lands this goes.
+/// ⛔ **A pull no longer uses it** (`B-362` R5, core-rust's R5a: KEPT H-11, *one
+/// act is one version*): the engine suppresses auto-version over the prefixes it
+/// applies and moves head once, last. What still writes many files at once (a
+/// host's upload) does.
 ///
 /// ⚠ **Only a folder with a revision config is touched**, and the config is
 /// rewritten with every other field as read. A tab that dies between the two
-/// halves leaves the folder unversioned until its next pull, which resumes it —
-/// every pulled folder is pulled again at the duty's next pass over it.
+/// halves leaves the folder unversioned until [`Self::resume_if_left_off`], which
+/// every pull runs first.
 pub struct PullVersioning {
     folder_id: String,
     config: entity_revision::engine::RevisionConfig,
 }
 
 impl PullVersioning {
-    pub async fn suspend(dispatch: &DispatchHandle, folder_id: &str) -> Option<Self> {
+    /// ⭐ **Turn a folder's versioning back on if a suspension was abandoned** (`B-362` R5). Since
+    /// R5a a pull no longer suspends anything ([`pull_folder`]), so the pull that used to resume a
+    /// folder left off by a dropped tab no longer runs [`Self::resume`]; this does, before each
+    /// pull. Nothing in the product switches a folder's versioning off, so *off* is always a
+    /// suspension that did not finish. A folder already on is not written.
+    pub async fn resume_if_left_off(dispatch: &DispatchHandle, folder_id: &str) {
+        if let Some(this) = Self::read(dispatch, folder_id).await {
+            if !this.config.auto_version {
+                tracing::info!(
+                    folder_id,
+                    "folder-sync: versioning was left off by an abandoned suspension; resuming it"
+                );
+                this.resume(dispatch).await;
+            }
+        }
+    }
+
+    async fn read(dispatch: &DispatchHandle, folder_id: &str) -> Option<Self> {
         let me = dispatch.local_peer_id();
         let ph = entity_revision::prefix_hash(&folder_prefix(&me, folder_id));
         let entity = read_own_entity(dispatch, &format!("/{me}/system/revision/{ph}/config"))
             .await
             .ok()
             .flatten()?;
-        // ⚠ **Not gated on `auto_version` being on.** A pull abandoned between
-        // the two halves (a dropped tab, [`crate::folder_sync`]'s give-up) leaves
-        // it OFF, and a gate here would read that as the person's choice and never
-        // resume it. Nothing in the product switches a folder's versioning off, so
-        // a folder with a config is a versioned folder: every pull ends with it on.
         let config = entity_revision::engine::decode_revision_config(&entity.data)?;
-        let this = PullVersioning {
+        Some(PullVersioning {
             folder_id: folder_id.to_string(),
             config,
-        };
+        })
+    }
+
+    pub async fn suspend(dispatch: &DispatchHandle, folder_id: &str) -> Option<Self> {
+        // ⚠ **Not gated on `auto_version` being on.** A suspension abandoned between
+        // the two halves (a dropped tab) leaves it OFF, and a gate here would read
+        // that as the person's choice and never resume it. Nothing in the product
+        // switches a folder's versioning off, so a folder with a config is a
+        // versioned folder: every suspension ends with it on.
+        let this = Self::read(dispatch, folder_id).await?;
         match this.set(dispatch, false).await {
             Ok(()) => Some(this),
             Err(e) => {
@@ -1408,26 +1655,6 @@ async fn declare(
 /// (`EXTENSION-REVISION` §3.1), short. A diagnostic: which version a write or a
 /// pull left the folder at is the first fact a sync that lost an edit has to
 /// answer, and it is otherwise invisible from the window.
-/// How many of the other device's versions one pull may walk back to find where
-/// the two histories meet (`revision:fetch`'s default is 50). One version is
-/// one write under auto_version, so this is *edits between two syncs*; each
-/// costs ~1.2 KB on the wire (a version entry and its 32-way root node), and
-/// `since` keeps the ordinary pull far below it.
-const PULL_HISTORY_DEPTH: usize = 1000;
-
-/// The folder's head version hash, in full ([`folder_head`] is its log form).
-async fn folder_head_hash(dispatch: &DispatchHandle, folder_id: &str) -> Option<entity_hash::Hash> {
-    let me = dispatch.local_peer_id();
-    read_own_entity(
-        dispatch,
-        &revision_head_path(&me, &folder_prefix(&me, folder_id)),
-    )
-    .await
-    .ok()
-    .flatten()
-    .map(|e| e.content_hash)
-}
-
 pub async fn folder_head(dispatch: &DispatchHandle, folder_id: &str) -> Option<String> {
     let me = dispatch.local_peer_id();
     let ph = entity_revision::prefix_hash(&folder_prefix(&me, folder_id));
@@ -2183,5 +2410,55 @@ pub async fn read_range(
         Err(why) => file_offer::read_range_in(dispatch, &then, &record.content, start, end)
             .await
             .map_err(|_| why),
+    }
+}
+
+#[cfg(test)]
+mod keep_both_name_tests {
+    use super::keep_both_original;
+    use entity_revision::merge::keep_both_name;
+
+    /// ⭐ H-8 item 4 (core-rust `-11-c`, `CR-11c-1`): **every name the engine
+    /// makes reads back as its original**, and a copy from before item 4 still
+    /// does. Falsify: return to `rsplit_once(".keep-both-")` (red on every row
+    /// with an extension).
+    #[test]
+    fn a_kept_copy_reads_back_as_its_original_in_either_form() {
+        for path in [
+            "notes.txt",
+            "a.tar.gz",
+            "Makefile",
+            ".profile",
+            "d.x/Makefile",
+            "trip/report.final.docx",
+            ".folder",
+            ".merge-rule",
+            "trailing.",
+        ] {
+            let copy = keep_both_name(path, "0a1b2c3d");
+            assert_eq!(keep_both_original(&copy).as_deref(), Some(path), "{copy}");
+        }
+        assert_eq!(
+            keep_both_original("notes.txt.keep-both-0a1b2c3d").as_deref(),
+            Some("notes.txt"),
+            "a copy made before item 4"
+        );
+        assert_eq!(
+            keep_both_original("trip/a.keep-both-ABCDEF01.md").as_deref(),
+            Some("trip/a.md")
+        );
+        for not in [
+            "notes.md",
+            "x.keep-both-123",
+            "x.keep-both-0a1b2c3g",
+            ".keep-both-0a1b2c3d",
+            "trip/.keep-both-0a1b2c3d",
+            // Names the engine never makes from any original.
+            "notes.keep-both-0a1b2c3d.tar.gz",
+            "notes.keep-both-0a1b2c3d-x",
+            "a.keep-both-0a1b2c3d/b.txt",
+        ] {
+            assert_eq!(keep_both_original(not), None, "{not}");
+        }
     }
 }

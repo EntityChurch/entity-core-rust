@@ -164,9 +164,9 @@ impl KeptKind<HostPorts> for FolderKind {
             else {
                 return abandoned;
             };
-            // ⚠ Read off the reason TEXT (`Failure::of_reason`'s caveat): `revision:pull` reports its
-            // fetch's open-only refusal inside one `502` (`K-87`, `B-352`).
-            let looked = !matches!(&report.pull, PullOutcome::Refused(why) if why.contains("no_open_connection"));
+            // Nothing was asked when the open-only fetch found no session (H-14 keeps the
+            // dispatcher's own code, `K-87`).
+            let looked = !matches!(&report.pull, PullOutcome::Refused(r) if r.code.as_deref() == Some(entity_handler::CODE_NO_OPEN_CONNECTION));
             let mut status = Status {
                 trigger,
                 looked,

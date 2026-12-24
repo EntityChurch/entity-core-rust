@@ -340,10 +340,12 @@ impl AttestationHandler {
     ///    the hash is bound at.
     ///
     /// The peer's own act (§6.8 row 3) is not judged by the rule and reads
-    /// what it holds. ⚠ **A handler on its own behalf, or no authority, admits
-    /// SUPPLIED only** (`check_caller_path_under` refuses without a
-    /// principal): no in-tree road sub-dispatches `supersede`, and refusing is
-    /// the narrow side. `Ok(None)` is *not held or not admitted*, one answer
+    /// what it holds. ⛔ **With no principal, *readable* is judged under
+    /// ATTESTATION's OWN grant** (row 2; binding-admits §16.4, §22.4, ruling
+    /// our A-ATT-2), never the dispatching handler's — one statement,
+    /// [`HandlerContext::check_readable_under`]. That grant names no tree
+    /// `get` until ATTESTATION declares one (B-515), so today such an act
+    /// admits what it supplied. `Ok(None)` is *not held or not admitted*, one answer
     /// ([`previous_not_held`]); `Err` is the caller's to be told (a supplied
     /// entity that is not an attestation) or a binding the store could not
     /// read (`500`), never answered as absent.
@@ -353,7 +355,7 @@ impl AttestationHandler {
         resource: &str,
         h: &Hash,
     ) -> Result<Option<AttestationData>, Box<HandlerResult>> {
-        if ctx.act_authority().is_peer_own_act() {
+        if !ctx.readable_is_judged() {
             return Ok(self.index.get(h));
         }
         if let Some(e) = ctx.supplied(h) {
@@ -381,12 +383,13 @@ impl AttestationHandler {
         // (the read is the tree's, asked from here — the shape of core `-L`
         // Amendment 5 item 3). ATTESTATION's own serve bound declares no tree
         // `get`, so it is never the ceiling; the principal's capability is
-        // what narrows.
+        // what narrows. With no principal it is ATTESTATION's own grant
+        // (§22.4), which names no tree `get` until it declares one (B-515).
         let ceiling = entity_capability::ServeBound::declared(
             entity_capability::serve_bound_scope(&["system/tree"], &["get"]),
         );
         if ctx
-            .check_caller_path_under(
+            .check_readable_under(
                 "get",
                 resource,
                 "system/tree",

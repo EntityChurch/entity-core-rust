@@ -19,6 +19,11 @@ entity-crypto.workspace = true
 # `fetch-entities` at the remote, and a handler that declares no scope gets an
 # empty grant (K-27).
 entity-capability.workspace = true
+# H-11 item 3 (KEPT §3j.2): an unfinished apply completes only under a capability
+# that still verifies here — `stored_capability_verifies`, the one statement.
+entity-protocol.workspace = true
+# The armed root's `created_at` (the wasm lane has no `std::time`).
+web-time.workspace = true
 async-trait.workspace = true
 ciborium.workspace = true
 thiserror.workspace = true

@@ -846,8 +846,13 @@ fn incomplete_walk_result(
 /// store held. On the admitted road row 2's *readable* is `path_allowed`, which
 /// is the executing handler's own grant for a dispatch serving no principal
 /// (`authorize_path`).
+///
+/// ⚠ **Peer-root first, whatever capability rides on it**
+/// ([`HandlerContext::readable_is_judged`]): keyed on `act_authority`, a root
+/// dispatch presenting a capability was judged here, and every path passed
+/// (`authorize_path` returns on `peer_root`) while a hash bound nowhere did not.
 fn admission_applies(ctx: &HandlerContext) -> bool {
-    !ctx.act_authority().is_peer_own_act()
+    ctx.readable_is_judged()
 }
 
 /// An entity the operation **supplied** (-L §3 arm 1): carried in `map`, under

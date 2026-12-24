@@ -156,6 +156,7 @@ const RETIRED: &[(&str, &str)] = &[
     ("peer_revoked", "S-9 allocated it and revision 12 withdrew S-9; defined in no specification since. `ProtocolError::PeerRevoked` is deleted with it"),
     ("invalid_peer_pattern", "§4.7 forbids minting it — a synonym of `invalid_request` (P-8)"),
     ("unknown_operation", "§3.3's 501 row: a synonym of `unsupported_operation` and MUST NOT be emitted (0.8.2.6)"),
+    ("remote_fetch_failed", "KEPT H-14 §3k.1: defined nowhere, and three kernels agreeing on it did not define it; a failed remote leg of `pull` is the transport's code as itself, 503 service_unavailable (§3o.1), 502 remote_refused, 502 protocol_error or 502 incomplete_walk (R4)"),
     ("http_status", "defined nowhere; the status decides (`not_found` / `service_unavailable`)"),
     ("read_body", "defined nowhere; §3.3's 503 default is `service_unavailable`"),
     ("network_error", "EXTENSION-SUBSTITUTE uses it in prose but its §3.2 owned-codes list omits it — routed; interim is the 503 default"),
@@ -361,6 +362,9 @@ const FROZEN: &[&str] = &[
     "policy_rejected",
     // ATTESTATION `supersede`, `previous_hash` not held or not admitted: undefined in any spec, filed upstream (B-507).
     "previous_not_found",
+    // §6.12: a response accepted by §3.3's tests and malformed, including an
+    // error with no `code` — a remote leg of `pull` answered so (§3o.1, R4).
+    "protocol_error",
     "put_by_mismatch",
     "quorum_chain_forked",
     "quorum_not_found",
@@ -370,7 +374,9 @@ const FROZEN: &[&str] = &[
     "read_only_root",
     "recv_timeout",
     "reentry_dispatch_failed",
-    "remote_fetch_failed",
+    // KEPT H-14 §3k.1: the remote answered `pull`'s `fetch` or `fetch-entities`
+    // with an error; carries `remote_status` and `remote_code` (R4).
+    "remote_refused",
     "replay_detected",
     "request_expired",
     "resolved_not_found",

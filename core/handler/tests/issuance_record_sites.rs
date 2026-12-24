@@ -95,6 +95,13 @@ const SITES: &[(&str, usize, &str)] = &[
         "the peer-to-controller cap (IDENTITY §6.0a)",
     ),
     (
+        "extensions/revision/src/applying.rs",
+        1,
+        "the standing root a peer-root apply arms for its own completion (KEPT §3n.1, \
+         §3o.2): granter = grantee = this peer, `put` on the prefix applied; presented back \
+         here when REVISION completes the apply (`stored_capability_verifies`)",
+    ),
+    (
         "extensions/role/src/handler.rs",
         1,
         "a role-derived root (ROLE 2.9), at startup too: the L0 \

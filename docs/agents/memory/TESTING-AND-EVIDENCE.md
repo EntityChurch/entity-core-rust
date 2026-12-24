@@ -1436,7 +1436,12 @@ with something.
   match against the typed text) found no path on any real binding, with every row green.
   Enforcement: `inspect.rs`'s `display_spelled_fixture` rows and `entity-shell-port`'s
   `inspect_dump_resolves_a_hash_in_either_spelling_…`, over a real peer. **Ask of a stub's
-  values: is this how production writes it?** Two unit rows
+  values: is this how production writes it?** ⚠ **Sixth (2026-12-11, LF-2): WHERE the road calls
+  it.** LF-2's reload row called `load_async` itself, after the grant was in place; `PeerBuilder`
+  called it BEFORE the loop that re-mints a stale grant (§14.4), so a restart judged each root by
+  the old grant and left a covered root unmounted, every row green. Enforcement:
+  `a_restart_judges_a_root_by_the_grant_it_reminted.rs`, a sqlite restart, red with the call moved
+  back. **Ask of a function a builder calls: what has run before it there?** Two unit rows
   drove `hop_authorized` with three ceilings each and were green, precise and mutation-verified
   against `DispatchCeiling::PeerRoot`. **Deleting `if !hop_authorized(..)` from
   `PeerRelayForwarder::forward` left both green** — a test path that does not reach the gate,
@@ -1468,6 +1473,12 @@ with something.
   row — and where the change makes one string carry two facts, pin the **pair** (`plain` to the
   session layer, `tcp://host:port` to the connector), because stripping for both loses the
   binding and stripping for neither is the defect.
+- **Across a lane, the consumer's own rows feed it hand-written inputs** (2026-12-11, H-8 item 4). Renaming the
+  kept copy to `{stem}.keep-both-{hex8}{ext}` left our whole gate green, browser-rust's `entity-sdk-files` suites
+  included, while `person_files::keep_both_original` stopped recognising every copy with an extension: no row drove it
+  with a name `merge` made. **Enforcement:** before changing a produced format, run the consumer's suite against the
+  change, and if it stays green, look for a row that feeds the consumer the PRODUCER's output — none means the green
+  is blind, and the change waits on a branch for that row (our `-11-c` `CR-11c-2`).
   ⭐ **How it was actually found, and it is a note about reading a sibling's output:** go's row
   **changed its message and kept its verdict** — *"the target dialed a profile naming plain and
   opened with `\"ECS\"`"* became *"the target never dialed the counterpart's plain profile within
@@ -1903,6 +1914,10 @@ will mutate names `scripts/mutate.sh`**; the tool does nothing for an agent that
 - **A shape change can move a refusal row onto a different step.** A hand-built blob in the wrong-chunk-type row lacked
   `sizes` after v3.9, so the malformed-blob check refused it and the row passed for the wrong reason. After a wire
   shape changes, re-read which step each refusal row's fixture reaches.
+- **A DEFENCE IN DEPTH makes the outer refusal's absence hold either way** (2026-12-11, LF-2). *"A reload does not
+  mount an uncovered root"* was first observed as *"its file stays unbound"*, and the row stayed green with the mount
+  refusal deleted: the mounted root's flush was refused per write by the same grant. Observe the outer step's own
+  effect (`start_watcher` errs: the root is not registered), never a downstream absence a second guard also produces.
 
 ## A deletion takes its doc block with it, and the rationale lived there (2026-11-18, step 5 (d2))
 

@@ -131,6 +131,7 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("extensions/signaling/src/envelope.rs", "(b) `signing_input` — `entity-core/signaling` ‖ rendezvous key ‖ the inner entity's content hash"),
     ("extensions/identity/src/handler.rs", "(a) the controller cert / cap entity built in the same function"),
     ("extensions/capability/src/lib.rs", "(a) the capability token this handler minted from its own policy"),
+    ("extensions/revision/src/applying.rs", "(a) the `applying` record and a peer-root apply's standing root, both built by REVISION from the apply it is running (KEPT §3l, §3n.1)"),
     ("extensions/role/src/handler.rs", "(a) the role-derived cap built from a role definition this peer holds"),
     ("extensions/handler-ops/src/lib.rs", "(a) the handler grant built from the manifest being registered"),
     ("extensions/signaling/src/webrtc.rs", "(p) test fixtures"),

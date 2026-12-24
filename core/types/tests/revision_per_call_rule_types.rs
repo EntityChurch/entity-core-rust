@@ -37,7 +37,9 @@ fn expect(name: &str, members: &[(&str, bool)]) {
     );
 }
 
-/// §4.4.4's members, plus §3c.3 item 2's `deletion_resolution`.
+/// §4.4.4's members, plus §3c.3 item 2's `deletion_resolution`, H-8's
+/// two per-call members (§3d.3 item 2: `keep_both_fields`, `keep_both_order`),
+/// and KEPT §3r.1's `keep_both_order_beside`.
 #[test]
 fn merge_params_declares_the_per_call_deletion_resolution() {
     expect(
@@ -48,17 +50,18 @@ fn merge_params_declares_the_per_call_deletion_resolution() {
             ("strategy", true),
             ("dry_run", true),
             ("deletion_resolution", true),
+            ("keep_both_fields", true),
+            ("keep_both_order", true),
+            ("keep_both_order_beside", true),
         ],
     );
 }
 
-/// §3c.3 item 1: every field of `fetch-params` (§4.4.6: `prefix`,
-/// `remote_prefix`, `since`, `depth`), plus `strategy` and
-/// `deletion_resolution`, both optional.
-///
-/// ⚠ `remote` is ours, not the draft's: `pull` refuses without it and
-/// `fetch-params` does not declare it. Routed to arch as a draft that does not
-/// build as written; remove it here only when the fold names the member.
+/// §3c.3 item 1 as §3g.2 corrects it: every field of `fetch-params` except
+/// `frontier` (§4.4.6's `prefix`, `remote_prefix`, `since`, `depth`, and A-67
+/// §14.1's `remote`), plus `strategy` and `deletion_resolution`, both optional,
+/// and H-8's `keep_both_fields` and `keep_both_order` (§3d.3 item 2) with KEPT
+/// §3r.1's `keep_both_order_beside`, forwarded to the merge like H-7's two.
 #[test]
 fn pull_params_is_the_fetch_fields_plus_a_rule_for_one_call() {
     expect(
@@ -71,7 +74,39 @@ fn pull_params_is_the_fetch_fields_plus_a_rule_for_one_call() {
             ("remote", true),
             ("strategy", true),
             ("deletion_resolution", true),
+            ("keep_both_fields", true),
+            ("keep_both_order", true),
+            ("keep_both_order_beside", true),
         ],
+    );
+}
+
+/// ⛔ R4: `fetch-params` is §4.4.6's four, plus `remote` (the client half, REVISION DRAFT 2
+/// R-1; A-67 §14.1) and `frontier` (H-12, KEPT §3f.4) — the two members client-mode `fetch` and
+/// a paging `pull` put on the wire. A wire member added owes its descriptor line in the same
+/// edit (AGENTS.md).
+#[test]
+fn fetch_params_declares_the_client_half_and_the_frontier() {
+    expect(
+        "system/revision/fetch-params",
+        &[
+            ("prefix", false),
+            ("remote_prefix", true),
+            ("remote", true),
+            ("since", true),
+            ("depth", true),
+            ("frontier", true),
+        ],
+    );
+}
+
+/// `fetch-result` (§4.4.6), the responder's answer and client-mode `fetch`'s (Am. 1 §11.3):
+/// every member optional, each absent rather than empty.
+#[test]
+fn fetch_result_is_head_versions_and_has_more() {
+    expect(
+        "system/revision/fetch-result",
+        &[("head", true), ("versions", true), ("has_more", true)],
     );
 }
 
@@ -92,7 +127,7 @@ fn ancestor_params_declares_the_required_prefix() {
 
 /// EXTENSION-REVISION §2.3's `merge-config`, which §11.4 installs and nothing
 /// here declared until R3, and REVISION DRAFT 2 §4.3 item 1's rule record that
-/// carries an array of them.
+/// carries an array of them, with FOLLOWING Am. 5's two order fields.
 #[test]
 fn the_rule_record_and_its_entry_are_declared() {
     expect(
@@ -106,6 +141,12 @@ fn the_rule_record_and_its_entry_are_declared() {
     );
     expect(
         "system/revision/merge-rule",
-        &[("rules", false), ("keep_both_fields", true)],
+        &[
+            ("rules", false),
+            ("keep_both_fields", true),
+            // FOLLOWING Am. 5 (KEPT §3r.1): the order rides the record again.
+            ("keep_both_order", true),
+            ("keep_both_order_beside", true),
+        ],
     );
 }

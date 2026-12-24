@@ -33,7 +33,7 @@ use entity_sdk_exchange::tree::{SourceError, TreeSource};
 pub struct OriginFeedSource<B: BinSource + 'static> {
     session: Rc<SignedSession>,
     bin: Rc<B>,
-    /// Held because [`TreeSource::blob`] addresses the content store directly —
+    /// Held because [`TreeSource::blob_closure`] addresses the content store directly —
     /// `{origin}/content/{aa}/{bb}/{hex}` — rather than through the trie. A blob
     /// is hash-addressed and verified against its own address, so it needs the
     /// origin and nothing else the session knows.
@@ -140,10 +140,17 @@ impl<B: BinSource + 'static> TreeSource for OriginFeedSource<B> {
     /// its own content address by `fetch_content`, so a substituted blob is
     /// rejected the same way a substituted entity is — which is why this can
     /// address the content store directly instead of going through the trie.
-    fn blob(&self, blob: Hash) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, BlobMiss>>>> {
+    fn blob_closure(
+        &self,
+        blob: Hash,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<Entity>>, BlobMiss>>>> {
         let bin = Rc::clone(&self.bin);
         let origin = self.origin.clone();
-        Box::pin(async move { resolve_blob_over(bin.as_ref(), &origin, blob).await })
+        Box::pin(async move {
+            fetch_closure_over(bin.as_ref(), &origin, blob)
+                .await
+                .map(Some)
+        })
     }
 }
 
@@ -151,7 +158,7 @@ impl<B: BinSource + 'static> TreeSource for OriginFeedSource<B> {
 /// of that walk and of how its failures are attributed.**
 ///
 /// Free-standing rather than inlined into
-/// [`OriginFeedSource::blob`](TreeSource::blob) because the gate that measures
+/// [`OriginFeedSource::blob_closure`](TreeSource::blob_closure) because the gate that measures
 /// the attribution runs against a **directory-backed** source, and a classifier
 /// written twice is a classifier where the tested copy and the shipped copy can
 /// disagree — C15, in the place it is least visible, since both would pass their
@@ -169,18 +176,23 @@ pub async fn resolve_blob_over(
     origin: &str,
     blob: Hash,
 ) -> Result<Option<Vec<u8>>, BlobMiss> {
-    let entities = match entity_sdk_published::http::fetch_blob_closure(bin, origin, &blob).await {
-        Ok(e) => e,
-        Err(PollError::NotFound(_)) => return Err(BlobMiss::Absent),
-        Err(e) => return Err(BlobMiss::Failed(format!("{e:?}"))),
-    };
-    entity_sdk_files::blob::reassemble_blob(blob, |h| {
-        entities.iter().find(|e| &e.content_hash == h).cloned()
-    })
-    .map(Some)
-    // A closure that fetched and would not reassemble is also theirs, but it is
-    // a *different* theirs from a 404 and says so.
-    .map_err(|e| BlobMiss::Failed(format!("{e:?}")))
+    let entities = fetch_closure_over(bin, origin, blob).await?;
+    crate::read::reassemble(blob, &entities).map(Some)
+}
+
+/// The fetch half of [`resolve_blob_over`]: the blob and its chunks, each verified against its own
+/// address by `fetch_content`, and how a miss is attributed. What
+/// [`OriginFeedSource`]'s [`TreeSource::blob_closure`] answers.
+pub async fn fetch_closure_over(
+    bin: &dyn BinSource,
+    origin: &str,
+    blob: Hash,
+) -> Result<Vec<Entity>, BlobMiss> {
+    match entity_sdk_published::http::fetch_blob_closure(bin, origin, &blob).await {
+        Ok(e) => Ok(e),
+        Err(PollError::NotFound(_)) => Err(BlobMiss::Absent),
+        Err(e) => Err(BlobMiss::Failed(format!("{e:?}"))),
+    }
 }
 
 /// A [`MirrorSource`](crate::mirror::MirrorSource) over a **gatherer's

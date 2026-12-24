@@ -175,6 +175,97 @@ pub async fn walk_history(
     Ok(result)
 }
 
+/// What one `fetch` walk reached ([`fetch_walk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchWalk {
+    /// The versions, in walk order: breadth-first from the starts.
+    pub versions: Vec<Hash>,
+    /// ⛔ **Exact** (KEPT §3f.4): a version reachable from the walk's start, held, and not at or
+    /// behind `since`, was not returned. A parent this peer does not hold is no such version: it
+    /// cannot be served, so naming it as more would send a follower round forever.
+    pub more: bool,
+}
+
+/// ⛔ **`fetch`'s walk** (EXTENSION-REVISION §4.4.6; KEPT H-12 §3f.4, §3g.1, H-15): every version
+/// reachable from `starts` through held entries **and not `since` or behind it**, breadth-first,
+/// at most `limit` of them.
+///
+/// - **Behind `since` is every ancestor of `since`, by any parent** (§3g.1). [`walk_history`]
+///   ended the WHOLE walk at `since`, so a history with a merge returned less than it should, and
+///   a version on the merge's other branch was never served.
+/// - **A `since` this peer does not hold walks as if absent** (H-15): it is a watermark the
+///   responder cannot place, never a fault.
+/// - `starts` is the head, or H-12's `frontier`; a start behind `since` returns nothing.
+pub async fn fetch_walk(
+    store: &dyn ContentStore,
+    starts: &[Hash],
+    since: Option<Hash>,
+    limit: usize,
+) -> Result<FetchWalk, StoreError> {
+    let behind = match since {
+        Some(s) => ancestors_inclusive(store, s).await?,
+        None => HashSet::new(),
+    };
+    let mut versions = Vec::new();
+    let mut seen: HashSet<Hash> = HashSet::new();
+    let mut queue: VecDeque<Hash> = VecDeque::new();
+    for s in starts {
+        if !s.is_zero() && !behind.contains(s) && seen.insert(*s) {
+            queue.push_back(*s);
+        }
+    }
+    while let Some(current) = queue.pop_front() {
+        let Some(entry) = store
+            .load(&current)
+            .await?
+            .and_then(|e| decode_revision_entry(&e))
+        else {
+            continue;
+        };
+        if versions.len() >= limit {
+            return Ok(FetchWalk {
+                versions,
+                more: true,
+            });
+        }
+        versions.push(current);
+        for p in entry.parents {
+            if !behind.contains(&p) && seen.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    Ok(FetchWalk {
+        versions,
+        more: false,
+    })
+}
+
+/// `version` and every version reachable from it through held entries (§3g.1's *"behind"*);
+/// empty when `version` is not a held version (H-15).
+async fn ancestors_inclusive(
+    store: &dyn ContentStore,
+    version: Hash,
+) -> Result<HashSet<Hash>, StoreError> {
+    let mut out = HashSet::new();
+    let mut queue = VecDeque::from([version]);
+    while let Some(current) = queue.pop_front() {
+        if out.contains(&current) {
+            continue;
+        }
+        let Some(entry) = store
+            .load(&current)
+            .await?
+            .and_then(|e| decode_revision_entry(&e))
+        else {
+            continue;
+        };
+        out.insert(current);
+        queue.extend(entry.parents.into_iter().filter(|p| !out.contains(p)));
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Common ancestor (spec §3.3)
 // ---------------------------------------------------------------------------

@@ -7972,6 +7972,28 @@ fn make_execute_fn_marked(
                     // The far peer authorizes against what it granted US; it
                     // cannot see whether our handler was steered into asking, and
                     // Dimension 4 is the ceiling on exactly that.
+                    // ⛔ **An open-only dispatch with no session open is `503
+                    // no_open_connection` BEFORE the PD-2 gate below** (open-only
+                    // Am. 2 §10; KEPT §3r.2, A-11b-1). The gate judges a send,
+                    // and under the option with no session none can be made:
+                    // *nothing was attempted* is true whatever the grant says. A
+                    // gate refusal here reached a `pull`'s caller as the remote's
+                    // `502 remote_refused` — *they turned down the sync* about a
+                    // member nobody asked. The session found here carries the
+                    // send; the gate still judges it.
+                    let open_session = if open_connection_only {
+                        match shared.remote.open_session(&remote_peer_id) {
+                            Some(open) => Some(open),
+                            None => {
+                                return Ok(entity_handler::no_open_connection_result(
+                                    &remote_peer_id,
+                                ))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let bare_handler = entity_entity::EntityUri::strip_peer_prefix(
                         entity_entity::EntityUri::extract_handler_path(&handler_path),
                     );
@@ -8021,23 +8043,16 @@ fn make_execute_fn_marked(
 
                     // ⛔ **An open-only dispatch takes `EXTENSION-NETWORK` §10's
                     // first rung and never dials** (`SDK-OPERATIONS` §4.1.4).
-                    // The session open in either direction carries it, or it is
-                    // `503 no_open_connection` (§12.6): no dial, no traversal,
-                    // no wait on another caller's establishment, and **no
-                    // status write** (nothing about the target was observed).
-                    // After the PD-2 gate above, as an unmarked dispatch's dial
-                    // is: the option decides how the target is reached, not
-                    // whether this peer may ask it.
+                    // The session open in either direction carries it — found
+                    // above, before the gate — or it was already `503
+                    // no_open_connection` (§12.6): no dial, no traversal, no
+                    // wait on another caller's establishment, and **no status
+                    // write** (nothing about the target was observed). The
+                    // option decides how the target is reached, never whether
+                    // this peer may ask it.
                     let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> =
-                        if open_connection_only {
-                            match shared.remote.open_session(&remote_peer_id) {
-                                Some(open) => open,
-                                None => {
-                                    return Ok(entity_handler::no_open_connection_result(
-                                        &remote_peer_id,
-                                    ))
-                                }
-                            }
+                        if let Some(open) = open_session {
+                            open
                         } else {
                         in_own_frame(|| crate::remote::get_or_connect(
                             &shared.remote,

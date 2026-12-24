@@ -434,6 +434,22 @@ pub struct Obtained {
     /// The author's detached `system/signature`, if the source had one. `None`
     /// is `FEED-R4`'s named case and **not** an error.
     pub signature: Option<Entity>,
+    /// A **pointer body's** blob and chunks as the source served them, when it
+    /// served them and they reassembled to the blob's address; empty for an
+    /// inline body and for a body not in hand. Carried for the signature's
+    /// reason: the bytes alone cannot be held under the author's blob hash, so a
+    /// host that keeps what it read keeps these (`B-338`).
+    pub body: Vec<Entity>,
+}
+
+/// ⭐ **The one reassembly of a pointer body from its closure**, for every
+/// source: the blob and its chunks in, the bytes out. A closure that would not
+/// reassemble is `Failed` (it is the source's, and it is not a 404).
+pub fn reassemble(blob: Hash, closure: &[Entity]) -> Result<Vec<u8>, BlobMiss> {
+    entity_sdk_files::blob::reassemble_blob(blob, |h| {
+        closure.iter().find(|e| &e.content_hash == h).cloned()
+    })
+    .map_err(|e| BlobMiss::Failed(format!("{e:?}")))
 }
 
 /// Recompute an entity's address from its own bytes.
@@ -857,13 +873,16 @@ pub async fn finish_entry<S: TreeSource + ?Sized>(
     // reassemble must not fail the read: the entry is still there, still
     // attributable, and still has an authored fallback to draw. What must not
     // happen is the three situations rendering as one (AP40).
-    let body_blob = match &entry.body.data.payload {
-        EmbedPayload::Pointer(h) => match src.blob(*h).await {
-            Ok(Some(bytes)) => BodyBlob::Resolved(bytes),
-            Ok(None) => BodyBlob::Unresolved(BlobMiss::SourceCannot),
-            Err(miss) => BodyBlob::Unresolved(miss),
+    let (body_blob, body) = match &entry.body.data.payload {
+        EmbedPayload::Pointer(h) => match src.blob_closure(*h).await {
+            Ok(Some(closure)) => match reassemble(*h, &closure) {
+                Ok(bytes) => (BodyBlob::Resolved(bytes), closure),
+                Err(miss) => (BodyBlob::Unresolved(miss), Vec::new()),
+            },
+            Ok(None) => (BodyBlob::Unresolved(BlobMiss::SourceCannot), Vec::new()),
+            Err(miss) => (BodyBlob::Unresolved(miss), Vec::new()),
         },
-        _ => BodyBlob::Inline,
+        _ => (BodyBlob::Inline, Vec::new()),
     };
 
     Ok(ReadEntry {
@@ -876,6 +895,7 @@ pub async fn finish_entry<S: TreeSource + ?Sized>(
         obtained: Obtained {
             entity,
             signature: sig,
+            body,
         },
         body_blob,
     })

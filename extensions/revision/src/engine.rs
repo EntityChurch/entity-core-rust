@@ -51,6 +51,12 @@ pub struct RevisionEngine {
     /// The roots this peer's tracker computed: a version names only one of
     /// them (G-24a-2). `None` trusts the binding.
     own_roots: Option<Arc<entity_tree::root_tracker::OwnRoots>>,
+    /// H-11 item 1: a prefix the revision handler is transcribing mints no
+    /// version per write — the transcription's own version records them.
+    transcribing: crate::Transcribing,
+    /// H-11 item 3: this peer's `system/peer`, by which an applying record is
+    /// known as this peer's own (§3l). `None` reads no record as armed.
+    identity: Option<entity_entity::Entity>,
 }
 
 impl RevisionEngine {
@@ -71,7 +77,35 @@ impl RevisionEngine {
             root_path_exact,
             cached_configs: Arc::new(RwLock::new(ConfigCache::default())),
             own_roots: None,
+            transcribing: crate::Transcribing::default(),
+            identity: None,
         }
+    }
+
+    /// ⛔ **This peer's `system/peer`** — the identity the revision handler
+    /// signs its applying records with ([`crate::RevisionHandler::with_signer`]).
+    /// Without it no record is armed here, and a pending apply's half-written
+    /// tree could be versioned (H-11 item 3).
+    pub fn with_identity(mut self, identity: entity_entity::Entity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// ⛔ **The handler's set** ([`crate::RevisionHandler::with_transcribing`]):
+    /// handed the same value, or every binding a merge writes mints a version
+    /// (H-11 item 1, §6.1's carve-out).
+    pub fn with_transcribing(mut self, transcribing: crate::Transcribing) -> Self {
+        self.transcribing = transcribing;
+        self
+    }
+
+    /// Whether the revision handler is transcribing `config`'s prefix now.
+    fn transcribing_now(&self, config: &RevisionConfig) -> bool {
+        self.transcribing
+            .holds(&entity_tree::root_tracker::absolute_prefix(
+                &config.prefix,
+                &self.local_peer_id_str,
+            ))
     }
 
     /// Version only a tracked root this peer's tracker computed.
@@ -345,6 +379,40 @@ impl RevisionEngine {
                     return Ok(());
                 }
             }
+            // ⛔ **H-11 item 1, looked at AGAIN, after the root is read**: the
+            // filter above ran before this version began, and a transcription
+            // that started since may have bound half its paths into the root
+            // just read. Versioned, that half would win head from the
+            // transcription's CAS (*"an unfinished apply is never captured as a
+            // version"*). Not held now means not begun when the root was read
+            // (a clean root), or ended — and an ended one moved head off
+            // `current_head`, so the CAS below loses and re-reads.
+            if self.transcribing_now(config) {
+                return Ok(());
+            }
+            // ⛔ **H-11 item 3: an apply that did not finish is never captured
+            // as a version.** Its record stays bound until it is completed or
+            // withdrawn (before the next revision operation, or at boot), and
+            // a write meanwhile is versioned then, not over a half-applied tree.
+            // ⛔ **Only a record §3l would ARM suppresses** (KEPT §3r.3,
+            // R-11g-3): one completion reads through the same predicate. A
+            // record planted by a tree `put` arms nothing, so it cannot stop
+            // this prefix's versioning.
+            let pending = crate::applying::pending_at(
+                index,
+                store,
+                &self.local_peer_id_str,
+                self.identity.as_ref(),
+                &ph,
+            )
+            .await
+            .map_err(|e| {
+                let applying = crate::applying::applying_path(&self.local_peer_id_str, &ph);
+                self.storage_halt(&e, &applying)
+            })?;
+            if matches!(pending, crate::applying::Pending::Armed(..)) {
+                return Ok(());
+            }
             let head_entry = match current_head {
                 Some(h) => store
                     .load(&h)
@@ -568,7 +636,7 @@ impl SyncTreeHook for RevisionEngine {
                 .map_err(|e| self.storage_halt(&e, "the auto-version configs"))?;
             for config in configs
                 .into_iter()
-                .filter(|c| self.config_matches(&event.path, c))
+                .filter(|c| self.config_matches(&event.path, c) && !self.transcribing_now(c))
             {
                 self.auto_version_once_async(&config, ctx).await?;
                 tracing::debug!(

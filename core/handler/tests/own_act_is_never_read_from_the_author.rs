@@ -52,11 +52,15 @@ use std::path::{Path, PathBuf};
 const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     (
         "core/handler/src/lib.rs",
-        2,
+        3,
         "`attenuation_floor`: the floor an attenuating operation reads — the act's authority, \
          or for the peer's own act the capability its root dispatch declared (§6.2 \"bounded \
          by what they declare\"). `check_act_path`: the path check whose row the act's \
-         authority decides (G-09b-6).",
+         authority decides (G-09b-6). `check_readable_under`: `-L`'s *readable*, whose row \
+         the act's authority decides and whose row 2 is the EXECUTING handler's grant \
+         (binding-admits §16.4, §22.4). Rows \
+         `an_own_behalf_content_get_reads_under_contents_grant_not_the_dispatchers` and \
+         ATTESTATION's and REVISION's `an_own_behalf_*`.",
     ),
     (
         "core/peer/src/signature_handler.rs",
@@ -81,13 +85,6 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          `an_own_behalf_configure_or_revoke_is_judged_on_the_dispatching_grant`.",
     ),
     (
-        "core/tree/src/lib.rs",
-        1,
-        "`admission_applies`: core -L judges every dispatch but the peer's own act; row 2 is \
-         judged, never read as the peer's. Row \
-         `b466_a_handlers_own_behalf_tree_diff_is_judged_not_read_as_the_peers_act`.",
-    ),
-    (
         "extensions/handler-ops/src/lib.rs",
         1,
         "`register`: the authority its grant is bounded by and minted under (-F F17). Rows \
@@ -104,11 +101,13 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          `n_rule4_role_assign_is_judged_as_a_delegation_from_the_callers_leaf`.",
     ),
     (
-        "extensions/attestation/src/handler.rs",
+        "extensions/revision/src/admit.rs",
         1,
-        "`admit_previous`: `supersede`'s `previous_hash` is not judged on the peer's own act \
-         (§6.8 row 3, reads what it holds); every other act admits it by supplied or readable \
-         (core §6.8). Row `attestation_supersede_inadmissible_previous_answers_as_not_held`.",
+        "`reader`: REVISION's owner / principal / no-principal split — the peer's own act reads \
+         everything held, a principal is row 1, and no principal writes nothing (H-13) and \
+         reads under REVISION's own grant (§22.4). Rows \
+         `an_own_behalf_log_reads_under_revisions_own_grant_not_the_dispatchers`, \
+         the H-13 rows.",
     ),
     (
         "extensions/identity/src/ops/configure.rs",
@@ -130,6 +129,14 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          `resume_deliver_token_is_bounded_by_the_resumers_delegation_caveats`.",
     ),
 ];
+
+// ⚠ **Left this census: `core/tree`'s `admission_applies` and ATTESTATION's
+// `admit_previous`.** Both decide whether -L judges a dispatch, and -L's row 3
+// is `peer_root` FIRST, whatever capability rides on it, where
+// `act_authority` puts a presented principal first (what an act is BOUNDED
+// by). They, `check_readable_under` and REVISION's `reader` read
+// `HandlerContext::readable_is_judged`. Row
+// `a_root_content_get_presenting_a_capability_is_not_judged_by_it`.
 
 /// `file → (author-vs-local comparisons, why it decides no authority)`.
 const AUTHOR_COMPARISONS: &[(&str, usize, &str)] = &[

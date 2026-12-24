@@ -63,7 +63,7 @@ pub use stat_cache::StatCache;
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::{file_skipped, matches_exclude, matches_include, resolve_fs_path, RootMapping};
 #[cfg(not(target_arch = "wasm32"))]
-pub use handler::LocalFilesHandler;
+pub use handler::{root_cover_entries, LocalFilesHandler, RootCover};
 #[cfg(not(target_arch = "wasm32"))]
 pub use modes::ModeProbe;
 #[cfg(not(target_arch = "wasm32"))]

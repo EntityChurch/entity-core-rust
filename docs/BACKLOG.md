@@ -97,6 +97,30 @@ PROPOSAL-CROSS-IMPL-STANDARDIZATION-CATCHUP §4 partial.
 ### Post-connect 409 (duplicate connection)
 No duplicate connection detection.
 
+### A dial loses the responder's refusal code (found building R4, 2026-12-11)
+Every dial failure reaches an outbound sub-dispatch as `HandlerError::Internal(String)`
+(`core/peer/src/connection.rs`, the `get_or_connect` arm). Below it, a responder's §4.7
+refusal of `authenticate` is decoded (`refusal_detail`) and then flattened to
+`PeerError::ConnectionError(String)` (`perform_connect_granting_unbounded`), and
+`verify_responder_first_frame`'s structured `ProtocolError` is flattened the same way, against
+that function's own comment; `adopt_transport_connection` wraps again. So KEPT §3o.1's middle
+row (*"a responder refused the handshake: §4.7's code, as itself"*) cannot be answered: R4's
+`pull` answers every dial failure `503 service_unavailable`. **Fix shape:** keep the refusal as
+`PeerError::Protocol` (or a variant carrying status + code) through the dial, and let the
+outbound arm answer it as a coded `HandlerResult`. ⚠ **Do not return `Ok(503)` for every dial
+failure at the dispatcher**: `sdk-conventions/dispatch`'s `remote_execute` retries only on
+`Err` (its `ESTABLISH_TRIES` ladder and `Unreachable` detection), and Godot's remote put
+returns an `Ok` result as success without reading its status.
+
+**The same gap, the other way round (KEPT §3p.2, our `R-11a-5`, ruled 2026-12-11):** the
+outbound gate's own `403 capability_denied` (`connection.rs`, `if !authorized`) is an `Ok`
+`HandlerResult` exactly like a remote's `403`, so `pull` reports it as `502 remote_refused`
+where the ruling says *that refusal, as itself*. `HandlerResult` carries no origin and has ~88
+literal constructions (a dozen crates, two in browser-rust's lane), so a field there is a wide
+breaking change; one marker for *refused here, nothing sent* should serve both this and the
+handshake refusal above. Row `a_pull_its_own_gate_refuses_is_refused_before_any_dial.rs` pins
+the known limit and flips when this lands.
+
 ---
 
 ## Extensions

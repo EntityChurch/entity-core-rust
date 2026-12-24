@@ -694,11 +694,12 @@ pub fn content_serve_bound() -> entity_capability::ServeBound {
 ///    namespace does not contain it, however the store came to hold it (L3).
 ///    `index: None` binds nothing.
 ///
-/// ⚠ **No principal is §6.8 row 2** (a deputy's own work, already bounded
-/// by §5.2 at its sub-dispatch seam), which `-L` does not judge — *"a peer's
-/// own act … is not judged by it"* — and a peer-root dispatch takes no
-/// Level-2 check (§6.8 row 3). Both still need the binding: that is the
-/// namespace-scoped topology (§6.4.1–§6.4.2), not the caller rule.
+/// ⛔ **No principal is §6.8 row 2, judged under the EXECUTING handler's own
+/// grant** (binding-admits §16.4, §22.4: *"admitting any bound blob is wider
+/// than that grant"*) — [`HandlerContext::check_readable_under`]. It admitted
+/// every bound leaf here. A peer-root dispatch takes no Level-2 check (§6.8
+/// row 3). Every row still needs the binding: that is the namespace-scoped
+/// topology (§6.4.1–§6.4.2), not the caller rule.
 ///
 /// ⛔ **A binding that cannot be read is not an absent one** (A-17f-3):
 /// `Err` answers the refusal's own pair (`500 storage_error`).
@@ -711,12 +712,9 @@ pub async fn admit_content_leaf(
     ceiling: Option<&entity_capability::ServeBound>,
 ) -> Result<Admission, HandlerResult> {
     let leaf = namespace_leaf(namespace_uri, h);
-    let refused = if !ctx.peer_root && ctx.principal_capability.is_some() {
-        ctx.check_caller_path_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
-            .err()
-    } else {
-        None
-    };
+    let refused = ctx
+        .check_readable_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
+        .err();
     admit_leaf(refused, &ctx.request_id, index, &leaf, h).await
 }
 

@@ -186,7 +186,15 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     let mut pull = owner_ctx(
         &pid,
         "pull",
-        params(vec![("remote", entity_ecf::text("remote-peer-id"))]),
+        // A canonical peer id: the pointer's segment, verbatim (REVISION Am. 1 §11.3).
+        params(vec![(
+            "remote",
+            entity_ecf::text(
+                entity_crypto::Keypair::from_seed([0x5b; 32])
+                    .peer_id()
+                    .to_string(),
+            ),
+        )]),
     );
     pull.execute_fn = Some(execute_fn);
     ok(local.handle(&pull).await, "the pull").await;

@@ -47,6 +47,64 @@ gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `enti
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
 so entities it called valid can now be invalid.
 
+**A root the `local/files` handler's grant does not cover is not mounted** (the local-files draft *writing a root
+is administration, and the handler's grant covers every root it serves*, LF-2 and LF-3). A root is mounted only where
+the handler's own grant covers `system/tree` `get` and `put` and `system/subscription` `subscribe` and `unsubscribe`
+on its prefix. Otherwise its configuration is kept, nothing of it is served or written in either direction, its
+watcher configuration reads `status: "error"` naming the prefix, and `LocalFilesHandler::add_root_async` (and so
+`PeerContext::add_local_root`) answers `Err` saying so; a root that loses its cover on a reload is unmounted. At start, roots are judged by the grant that start installs, after a stored grant that no longer matches the declared scope is minted again. A reload, like `add_root_async`, mounts no root whose prefix overlaps one already mounted. Before,
+such a root mounted and every write into it was refused, one direction at a time. The default grant covers
+`local/files/*` and `files/*` for all four (subscription gained `files/*`) and gains `get` on
+`system/config/local/files/*` and `put` on `system/config/local/files/watch/*`. The command line's `--files` with a
+prefix outside both trees now stops the peer at start with that message. `RootCover`, `root_cover_entries` and
+`LocalFilesHandler::with_root_cover` are new.
+
+**A merge, cherry-pick or revert is one version** (the kept-version draft's H-11, items 1, 2 and 4). `merge` (fast-forward
+and three-way, and so `pull`), `cherry-pick` and `revert` now apply their bindings with auto-version suppressed for
+their prefix, and move head and the active branch once, after the last binding, by a compare-and-swap from the head
+they read. Under auto-version a merge of N paths left N intermediate versions, each binding the paths not yet applied
+to the deletion marker, and head on a version nobody made; it now leaves the one version it names. Each binding is
+conditional: it is written only where the path still holds what the head being replaced binds there, so a write made
+since that head is kept rather than overwritten, and a merge no longer diffs against the live tree. A path is unbound
+only where the version applied binds the deletion marker; a path the replaced head binds and the applied version does
+not mention is kept (absence is not deletion). A head that moved answers `200` with status `stale_local_head_retry`;
+for `cherry-pick` and `revert` its `version` is the version built and not adopted. `revision` operations on one
+prefix named bare (`data/`) and absolute (`/{peer}/data/`) now exclude each other, which they did not. A program that
+builds `RevisionHandler` and `RevisionEngine` itself must hand both the same `Transcribing`
+(`with_transcribing`), or each binding a merge writes is versioned. `Transcribing` and both `with_transcribing` are new.
+An auto-version a live write began just before the apply never versions the tree half applied, and the apply holds its
+prefix until head has moved.
+
+**An apply that stops partway is finished before the folder is served again** (the kept-version draft's H-11 item 3,
+with its §3j, §3l, §3n.1 and §3o.2). Before its first binding, a `merge`, `pull`, `cherry-pick` or `revert` now
+records itself at `system/revision/{H}/applying`: the absolute `prefix`, the `version` applied, `from` (the head it
+replaces, absent for none) and `capability` (the one its bindings were checked against). It removes the record once
+head has moved. The record is a new type, `system/revision/applying`, and is signed by this peer. A peer-root apply,
+such as an SDK host's own `pull`, has no caller's capability, so it records a standing capability this peer grants
+itself for the purpose: `put` on that prefix in `system/tree`, recorded at issuance. If the peer stops partway, the
+apply is completed at the next start (before the peer reports `ready`) or before the next `revision` operation on the
+prefix. Completion runs under the recorded capability, re-verified at that time, and each remaining binding is
+conditional and checked against it. It completes nothing more, removes the record and leaves head where it is when
+any of these holds: the record was not signed by this peer; it names no capability; the capability no longer verifies
+or does not cover a binding (it was revoked, for instance); or head is neither the version applied nor its `from`.
+While a record this peer signed is pending, no automatic version is taken of that prefix, so a half-applied tree is
+never recorded as a version; a record bound there by anyone else stops nothing. `RevisionHandler::with_signer`,
+`RevisionEngine::with_identity`, `RevisionHandler::with_retentions`, `RevisionHandler::complete_every_pending`
+and `OwnAuthority` are new; a program that builds `RevisionHandler` itself and gives it no signer records nothing, as
+before.
+
+**A read a handler makes on its own behalf is judged by that handler's own grant** (the binding-admission draft
+§16.4, confirmed §22.4). Where a request names a hash and no caller's capability is presented — a handler's
+sub-dispatch — whether the binding is readable is now judged by the grant of the handler executing the operation, never
+by the grant of the handler that dispatched to it. `system/content:get` with no caller admitted every hash bound in the
+namespace; it now admits only what `system/content`'s own grant may `get`, which as compiled is nothing, so such a
+`get` answers those hashes as `missing`. `system/attestation:supersede` and REVISION's reads (`log`, `fetch`, `diff`
+and the rest, and every version a request names) judge the same way; their own grants name no tree `get`, so they
+admit what they did before. A peer-root dispatch is not judged by this rule even when it presents a capability, at
+every one of these reads and at `system/tree`'s `merge` and `diff`: ATTESTATION judged such a dispatch as that
+caller's, and `system/tree` refused it a hash bound nowhere. `HandlerContext::check_readable_under` and
+`HandlerContext::readable_is_judged` are new.
+
 **A mounted path binds a file-bundle entry** (`APP-CONVENTION-FILES` Amendment 14, the disk bridge's half). The
 `local/files` bridge now binds `app/file-bundle/file` `{content, ? executable: true}` at every file it indexes (the
 watcher's seed, events and rescan, `read`, `write`), `app/file-bundle/link` `{target}` at a link, read as written and
@@ -97,6 +155,38 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   so it cannot replace the folder's rule record, and `read`, `write` and `delete` at it answer `400 invalid_params`.
   `notes/.merge-rule` is an ordinary file. `entity_local_files::types::is_folder_reserved` answers `true` for it;
   `MERGE_RULE_RESERVED` is new.
+- **Following another peer is `fetch`; `pull` reads every page, starts from what it last took, and deepens rather
+  than guess; `push` answers `501`** (REVISION DRAFT 2 R-1 and Amendments 1–2; the binding-admission draft's client
+  mode, §14.1 and §15.1; the kept-version draft's H-12, H-14, H-15 and §3o):
+  - `fetch` with `remote` follows that peer: it fetches its versions of the prefix, takes every trie they name, and
+    writes the pointer `system/revision/{H}/remotes/{peer_id}`, the remote's peer id verbatim (it was the hex of its
+    identity hash). It binds nothing in the live tree and does not move `head`; going in is a later `merge` of the
+    pointer's version. It is authorized as `pull`: a caller holding only `fetch` is refused `403` before anything is
+    dialled. A `remote` that is not a canonical peer id is `400 invalid_params`.
+  - What a transfer receives is kept only once every trie is whole, and only what the pointer makes reachable; a
+    transfer that fails keeps nothing and writes no pointer. Remote pointers now admit what they reach, as head,
+    branches and tags do, so a followed version can be merged, diffed and served by name.
+  - `fetch` takes `frontier`, the versions its walk starts at, and answers within the response frame budget, setting
+    `has_more` when it stopped short. `since` now excludes everything behind it by any parent (a history with a merge
+    lost versions on the merge's other branch), and a `since` the responder does not hold is ignored. An empty
+    answer omits `versions` and `head`, where it wrote `versions: []`.
+  - `pull` reads every page; with no `since` it starts from its pointer for that remote. A merge base past what it
+    holds makes it fetch the missing ancestors and merge again; a remote that does not serve them is `502
+    incomplete_walk`. So is a `404 version_not_found` to any page whose `frontier` the remote's own versions named, a
+    deepen's or a later page's; only a `frontier` the caller supplied is the remote's refusal when it is not held.
+  - **A failed `pull` says which party failed.** `502 remote_fetch_failed` is retired. No session is `503
+    service_unavailable`; a failed send keeps the transport's own code (`connection_broken`, `recv_timeout`,
+    `no_open_connection`); the remote's error is `502 remote_refused` with `remote_status` and `remote_code`; an answer
+    that is not the declared envelope, or an error with no code, is `502 protocol_error`; a trie the remote does not
+    complete is `502 incomplete_walk` with `missing_hash` and `declared_by`. A refusal the responder makes during the
+    handshake is reported as `503 service_unavailable` for now, because the dialer does not yet keep its code. A
+    `pull` this peer's own outbound gate refuses is refused before anything is dialled, but is reported for now as
+    `502 remote_refused` with `remote_status` 403 and `remote_code` `capability_denied`, where it should be `403
+    capability_denied` itself, because the dispatcher's refusal reaches `pull` shaped like the remote's.
+  - `push` answers `501 unsupported_operation` and writes nothing. It bound the pointer to this peer's own head and
+    answered `pushed` without sending anything, so the pointer named a version the remote never received.
+  - `system/revision/fetch-params` (with `remote` and `frontier`) and `system/revision/fetch-result` are published type
+    descriptors. `RevisionOps::fetch_from` is new.
 - **A prefix's rule record decides its merge, read from the merge base** (REVISION DRAFT 2 R-4 and Amendment 1, and
   `keep-both` as amended by H-8). A `merge`, or the `pull` that wraps one, whose merge base binds a
   `system/revision/merge-rule` at the prefix's top-level `.merge-rule` decides each path both sides changed by the
@@ -115,6 +205,57 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `system/revision/merge-rule` are published type descriptors. `entity_revision::merge::merge_snapshots_with_rule`
   takes the base's rule record (`Option<&BaseRule>`), which breaks a caller; `BaseRule` and `MERGE_RULE_PATH` are
   new.
+- **`merge` and `pull` take `keep_both_fields` and `keep_both_order` per call** (the kept-version draft's H-8, items
+  2 and 3). `keep_both_fields` names the fields `keep-both` keeps both sides for, ahead of the merge base's rule
+  record's list; an empty list, or one holding a name that is not a string, means every field, as in a record.
+  `keep_both_order` names a field: where both sides are kept, the entity whose value there is the greater unsigned
+  integer keeps the path, and so wins each conflicting field the field merge leaves; where either side lacks it,
+  holds anything else, or the two are equal, the smaller version hash does. `pull` forwards both to its merge. A member
+  of the wrong type (`keep_both_fields` not an array, `keep_both_order` not a string) is `400 invalid_params`. The
+  `merge-params` and `pull-params` descriptors declare both. `PerCallRule` and the SDK's `PerCallMergeRule` gained
+  the two fields, which breaks a caller that builds either with a struct literal; `PerCallRule::with_keep_both` and
+  `merge::keep_both_fields_of` are new.
+- **`keep_both_order` can be read from a declaration beside the entry, and a folder's rule record carries it** (the
+  kept-version draft's §3r.1; the following draft's Amendment 5). `keep_both_order_beside`, a path relative to the
+  prefix ending in `/`, makes each side's rank the order field of the entity that side's own head binds at the
+  smallest key under `{beside}{entity_hex}/`, where `{entity_hex}` is the colliding entity's SHA-256 hash, so a
+  convention that keeps a file's time beside it (`.folder/declared/`) ranks by that time. Any other value of it is
+  read as absent. `system/revision/merge-rule` carries `keep_both_order` and `keep_both_order_beside` again, so both
+  peers merging one pair of heads read one order from their merge base; a value given per call decides first, field
+  by field. `merge` and `pull` take `keep_both_order_beside` per call, and `pull` forwards it. The `merge-rule`,
+  `merge-params` and `pull-params` descriptors declare the new members. `PerCallRule` and the SDK's
+  `PerCallMergeRule` gained `keep_both_order_beside`, which breaks a caller that builds either with a struct
+  literal; `PerCallRule::with_keep_both_order_beside` and `merge::beside_path_of` are new.
+- **A `keep-both` copy keeps its file extension** (the kept-version draft's H-8, item 4). The copy is named
+  `{stem}.keep-both-{hex8}{ext}`, where `{ext}` is the last path segment's final `.`-suffix: `notes.txt` is kept as
+  `notes.keep-both-{hex8}.txt` (it was `notes.txt.keep-both-{hex8}`). A segment with no `.`, or whose only `.` is its
+  first character (`Makefile`, `.profile`), keeps the old form. A reader that recognised a kept copy by its old name
+  no longer recognises one with an extension. `merge::keep_both_name` is new.
+- **A folder recognises a `keep-both` copy by the engine's new name, and by the old one** (`entity-sdk-files`). The
+  original a copy was made beside is now read through `merge::keep_both_name`, so `notes.keep-both-{hex8}.txt` is a
+  copy of `notes.txt` again; a copy made before, `notes.txt.keep-both-{hex8}`, still is. `person_files::
+  keep_both_original` now returns `Option<String>` (it returned `Option<&str>`, borrowed from the name, which the
+  new form no longer contains).
+- **A folder pull no longer suspends the folder's versioning, and a `stale_local_head_retry` is pulled again**
+  (`entity-sdk-files`; REVISION R5a). The engine now versions no write under a prefix it is applying, so
+  `person_files::pull_folder` runs the pull with versioning on. A folder an older suspension left unversioned is
+  turned back on before the pull (`PullVersioning::resume_if_left_off`, new). A pull that answers
+  `stale_local_head_retry` (this folder's head moved during the apply) is pulled again, up to `PULL_ATTEMPTS` (3)
+  times in all; if it still answers that, it is `PullOutcome::Refused` with that code. Before this, it was reported
+  as `Merged`.
+- **A folder's rule record carries the keep-both order, so the later edit keeps a file's name** (`entity-sdk-files`;
+  FILES Amendment 17, FOLLOWING Amendment 5, kept-version §3r.1). `MergeRule::to_record` now writes
+  `keep_both_order: "modified_at"` and `keep_both_order_beside: ".folder/declared/"`, so of two kept versions the one
+  whose declaration is later keeps the path. A new folder's record has different bytes from before. A folder whose
+  record is this package's own earlier shape is given the order by `person_files::ensure_rule_record` after its next
+  pull; a record of any other shape is left alone. No host passes the order per call.
+- **A kept feed holds a long post's body, and reads it back with the origin gone** (`entity-sdk-feed`,
+  `entity-sdk-exchange`). A post over EMBED §3's inline ceiling is a blob and its chunks; a pass kept the entry and
+  dropped them, so a held long post read as its title. The blob and chunks a leg served are now kept by hash before the
+  entry, and `current::read_held` reassembles them. `TreeSource::blob` is replaced by `TreeSource::blob_closure`, which
+  answers the blob and its chunks rather than their bytes (the reader reassembles them through `read::reassemble`);
+  `read::Obtained` gained `body`, which breaks a caller that builds one with a struct literal. `origin::
+  fetch_closure_over` is new. The live and mirror legs still serve no closure, so their long posts read as before.
 - **`system/revision` merges on one merge base, and never across a history it does not hold** (REVISION DRAFT 2 R-3
   and Amendment 1). The base of a three-way merge, and `find-ancestor`'s answer, is now the common ancestor that is not
   an ancestor of another common ancestor, the smallest such hash as unsigned bytes where there are several, so two
@@ -187,6 +328,11 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   reads the mark as `HandlerContext::open_connection_only`. New: `entity_handler::CODE_NO_OPEN_CONNECTION`,
   `entity_handler::no_open_connection_result`, `RemoteState::open_session`, a provided
   `PeerLink::open_session`, `ForwardCtx::open_connection_only`.
+- **An open-only dispatch with no session open is `503 no_open_connection` before this peer's own outbound check**
+  (the open-only draft's Amendment 2; the kept-version draft's §3r.2). A handler's sub-dispatch under the option, to a
+  peer with no session open, was refused by this peer's own `403 capability_denied` first when its grant did not
+  reach that peer, and a `pull` reported that as the remote's `502 remote_refused`. It now answers `503
+  no_open_connection`: nothing was attempted. A send over an open session is checked as before.
 - **Behaviour: code that arrives as data runs with no authority.** An expression `compute/lookup/tree` reads is
   evaluated with no capability, no dispatch, no content-store allowance and no sealed set, in an empty scope, and admits
   only what the evaluation itself created; a cell holding a literal still reads as its value. A closure runs with the
@@ -388,6 +534,30 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `/{me}/system/subscription/` (`keep::subscribers_prefix`): a peer subscribing to ours is a `ConnectionEvent` pass
   over every kept peer whose link is open, for every kind (`KeptSync` had it for folders). entity-browser-rust's lane
   and the released seam (`B-358`; arch `-10-o` ask 4).
+- **A person's folder carries its merge rule as a `.merge-rule` record, and a folder `pull` passes no rule**
+  (REVISION DRAFT 2 R-4, built at R3; FILES F-13). `entity_sdk_files::person_files::create_folder` binds
+  `files/{id}/.merge-rule`, a `system/revision/merge-rule` (`MergeRule::to_record`: `.folder` and `.merge-rule` keep
+  both field by field, then `*` is the folder's rule; `keep_both_fields: ["content"]`), so every merge base holds it;
+  `pull_folder` builds `build_pull_params`, so the base's record decides. A folder from before this gets its record
+  after a pull that merged or found nothing to bring (`ensure_rule_record`, from the folder record's old `merge`, else
+  the default). A conflict at the folder's own records (`.folder`, `.merge-rule`), which only a merge with no rule
+  record in its base can raise (two unrelated histories of one folder), is resolved to what the merge left at the path
+  (`folder_sync::settle_records`) and is not reported as the person's. `.merge-rule` at a folder's top is refused as a
+  file name and skipped by `is_folder_reserved`;
+  `rule_keeps_both` reads the record through `entity_revision::merge::BaseRule`. **Breaking for a caller:**
+  `person_files::agreed_rule` and `folder_sync::agreed_rule` are removed, `pull_folder` takes no rule, `Folder` has
+  no `merge` field (a record's `merge` is kept as an unknown field and read only by `legacy_merge`), and
+  `MergeRule::effective`/`keeps_both` are removed. entity-browser-rust's lane (`B-362` R3; core-rust `CR-10u-1`).
+- **A folder pull's failure is classified by `revision:pull`'s codes, and the pull sends no depth and no `since`**
+  (KEPT H-14 and §3p.2, REVISION H-15; R4). `PullOutcome::Refused` carries a `person_files::Refusal`: the sentence,
+  `pull`'s status and `code`, and for `remote_refused` the remote's own. `folder_sync::Failure::of` reads only those:
+  `service_unavailable` and the transport codes are *unreachable*, `remote_refused` with the remote's 401/403 is
+  *refused*, everything else is *failed* (a `403` of the pull's own is this peer's, never *they refused*).
+  `folder_sync::record` writes nothing for a pass that asked nobody (`503 no_open_connection`,
+  `SyncReport::asked_nobody`). `pull_folder` drops `PULL_HISTORY_DEPTH` and its own head as `since`: `pull` starts
+  from its pointer and deepens. **Breaking for a caller:** `PullOutcome::Refused(String)` is `Refused(Refusal)`, and
+  `entity_sdk_dispatch::remote_read::is_unreachable(&str)` is removed (its last caller read the sentence).
+  entity-browser-rust's lane (`B-362` R4; core-rust `CR-11a-2`).
 - **A person's file is written as a file-bundle entry, and nothing writes `app/files/file` any more** (FILES
   Amendment 14, A14-1/A14-2/A14-3/A14-6). `entity_sdk_files::person_files::place_bytes`/`place_stream` bind
   `app/file-bundle/file` `{content, ? executable: true}`, keeping the bound entry's flag on a content edit, and
@@ -570,6 +740,20 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **`system/continuation`'s own code writes under its own grant** (the binding-admission draft's §23.6). Its join sweep
+  (reaping a round no request touched), its marker collection and every lost-error marker it binds now go through the
+  pipeline that judges each write against the handler's own grant, as its other hooks do; they went through the peer's
+  pipeline, which checks no authority. The grant covers them today, so nothing it writes changes.
+  `ContinuationHandler::with_own_code_pipeline` is new; a handler built without it writes them as before.
+- **A request whose `deliver_token` is not a `system/hash` is `400 invalid_request`** (core `-C` Amendment 9, row 66).
+  The member was not among those checked against their declared type, so a mistyped one was skipped there and the
+  request answered whatever a later step said (`401` under a bad signature).
+- **A request whose `author` identity names no `key_type` is `401 authentication_failed`** (core `-C` Amendment 9,
+  row 69). It answered `400 verification_failed`, a code no specification defines. An author whose `key_type` this
+  peer does not run is still `400 unsupported_key_type`.
+- **`system/type:validate` counts a member's own `type_ref` as a level whatever it reaches** (core `-M` Amendments 4
+  and 5). A member declared with a type 64 `extends` links above a primitive is 65 levels deep and is now `valid:
+  false`; 63 links is exactly 64 levels and stays valid. The `type_ref` was counted only into a record.
 - **The `local/files` reverse write no longer drops a second change to a path it has just written.** It skipped every
   tree change at that path for five seconds after a write, so a second edit from a replica inside the window never
   reached the disk. It now skips only the echo of the binding it wrote.

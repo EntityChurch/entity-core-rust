@@ -68,6 +68,42 @@ impl DeletionResolution {
 pub struct PerCallRule {
     pub strategy: Option<MergeStrategy>,
     pub deletion_resolution: Option<DeletionResolution>,
+    /// H-8 item 2: the fields a `keep-both` keeps both for, outranking the
+    /// merge base's record's list (FOLLOWING §4.3 item 3). `None`: the
+    /// record's, else every field. Read by [`keep_both_fields_of`].
+    pub keep_both_fields: Option<Vec<String>>,
+    /// H-8 item 3: the field whose greater unsigned value keeps the path,
+    /// before the deterministic order ([`keep_both_ranked`]).
+    pub keep_both_order: Option<String>,
+    /// KEPT §3r.1: where each side's rank is read — beside the entry, under
+    /// `{beside}{entity_hex}/` in that side's head — rather than from the
+    /// entry's own `data`. Carried as received; [`beside_path_of`] reads a
+    /// value that is no clean relative directory as absent.
+    pub keep_both_order_beside: Option<String>,
+}
+
+/// ⛔ **H-8's field list, read one way wherever it arrives** — a rule record's
+/// member or a call's (KEPT §3p.1, our `R-10u-3`): a list of names; **empty,
+/// or holding a name that is not text, reads as absent** (every field), never
+/// as *"keep both for nothing"*, a strategy §2.3 does not offer.
+pub fn keep_both_fields_of(names: &[ciborium::Value]) -> Option<Vec<String>> {
+    let names: Option<Vec<String>> = names
+        .iter()
+        .map(|n| n.as_text().map(str::to_string))
+        .collect();
+    names.filter(|n| !n.is_empty())
+}
+
+/// ⛔ **KEPT §3r.1's `keep_both_order_beside`, read one way wherever it arrives**
+/// — a call's member or a rule record's (FOLLOWING Am. 5): a path relative to
+/// the prefix, ending in `/`, with no leading `/` and no empty, `.` or `..`
+/// segment. **Any other value reads as absent**, so the read never leaves the
+/// prefix.
+pub fn beside_path_of(beside: &str) -> Option<&str> {
+    let dir = beside.strip_suffix('/')?;
+    dir.split('/')
+        .all(|seg| !matches!(seg, "" | "." | ".."))
+        .then_some(beside)
 }
 
 impl PerCallRule {
@@ -121,7 +157,24 @@ impl PerCallRule {
         Ok(Self {
             strategy,
             deletion_resolution,
+            keep_both_fields: None,
+            keep_both_order: None,
+            keep_both_order_beside: None,
         })
+    }
+
+    /// H-8 items 2–3, per call: carried as received (their members' types are
+    /// the decoder's to refuse), never written.
+    pub fn with_keep_both(mut self, fields: Option<Vec<String>>, order: Option<String>) -> Self {
+        self.keep_both_fields = fields;
+        self.keep_both_order = order;
+        self
+    }
+
+    /// KEPT §3r.1, per call: carried as received, never written.
+    pub fn with_keep_both_order_beside(mut self, beside: Option<String>) -> Self {
+        self.keep_both_order_beside = beside;
+        self
     }
 }
 
@@ -143,6 +196,11 @@ pub struct BaseRule {
     entries: Vec<RuleEntry>,
     /// H-8's field list; `None` is every field.
     keep_both_fields: Option<Vec<String>>,
+    /// H-8 item 3's order field, carried again by FOLLOWING Am. 5.
+    keep_both_order: Option<String>,
+    /// KEPT §3r.1's beside path (FOLLOWING Am. 5), already read through
+    /// [`beside_path_of`].
+    keep_both_order_beside: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,13 +241,15 @@ impl BaseRule {
                     rule.entries = entries.iter().filter_map(RuleEntry::read).collect();
                 }
                 (Some("keep_both_fields"), ciborium::Value::Array(names)) => {
-                    // ⚠ Interim `A-RV-7`: an empty list or a non-text name
-                    // reads as absent (every field), one value, one encoding.
-                    let names: Option<Vec<String>> = names
-                        .iter()
-                        .map(|n| n.as_text().map(str::to_string))
-                        .collect();
-                    rule.keep_both_fields = names.filter(|n| !n.is_empty());
+                    rule.keep_both_fields = keep_both_fields_of(names);
+                }
+                // FOLLOWING Am. 5: validated when read — the wrong type, or a
+                // beside path that is no clean relative directory, is absent.
+                (Some("keep_both_order"), ciborium::Value::Text(field)) => {
+                    rule.keep_both_order = Some(field.clone());
+                }
+                (Some("keep_both_order_beside"), ciborium::Value::Text(beside)) => {
+                    rule.keep_both_order_beside = beside_path_of(beside).map(str::to_string);
                 }
                 _ => {}
             }
@@ -418,7 +478,7 @@ pub async fn merge_snapshots(
     // table falls to the cascade, as it always has.
     let rule = PerCallRule {
         strategy: strategy_override.and_then(|s| MergeStrategy::parse(s, None)),
-        deletion_resolution: None,
+        ..PerCallRule::default()
     };
     merge_snapshots_with_rule(
         ancestor,
@@ -465,7 +525,22 @@ pub async fn merge_snapshots_with_rule(
     // H-8 / R-4 item 1: `keep-both` keeps the path for the side the
     // deterministic order (§2.4) ranks first, the smaller version hash.
     let local_first = local_version.to_bytes() <= remote_version.to_bytes();
-    let keep_both_fields = base_rule.and_then(|r| r.keep_both_fields.as_deref());
+    // H-8 item 2: the call's list outranks the record's (§4.3 item 3).
+    let keep_both_fields = rule
+        .keep_both_fields
+        .as_deref()
+        .or_else(|| base_rule.and_then(|r| r.keep_both_fields.as_deref()));
+    // H-8 item 3 and KEPT §3r.1, each field by the same precedence (FOLLOWING
+    // Am. 5): the call's value where it gives one, else the record's.
+    let keep_both_order = rule
+        .keep_both_order
+        .as_deref()
+        .or_else(|| base_rule.and_then(|r| r.keep_both_order.as_deref()));
+    let keep_both_order_beside = rule
+        .keep_both_order_beside
+        .as_deref()
+        .and_then(beside_path_of)
+        .or_else(|| base_rule.and_then(|r| r.keep_both_order_beside.as_deref()));
 
     // Collect all paths from all three snapshots
     let mut all_paths: Vec<String> = Vec::new();
@@ -644,8 +719,18 @@ pub async fn merge_snapshots_with_rule(
                         }
                         MergeStrategy::KeepBoth => {
                             // H-8 (§3d.3 item 1): field by field first; both
-                            // are kept only where a NAMED field conflicts.
-                            let (first, second) = if local_first { (l, r) } else { (r, l) };
+                            // are kept only where a NAMED field conflicts. The
+                            // side that keeps the path also wins each
+                            // conflicting field (§3p.1).
+                            let (first, second) = keep_both_ranked(
+                                store,
+                                keep_both_order,
+                                keep_both_order_beside,
+                                (l, local),
+                                (r, remote),
+                                local_first,
+                            )
+                            .await?;
                             if let Some(h) = keep_both_fields_merge(
                                 store,
                                 base_hash,
@@ -666,8 +751,7 @@ pub async fn merge_snapshots_with_rule(
                                 .iter()
                                 .map(|b| format!("{:02x}", b))
                                 .collect();
-                            additional_bindings
-                                .push((format!("{}.keep-both-{}", path, hash_prefix), *second));
+                            additional_bindings.push((keep_both_name(path, &hash_prefix), *second));
                         }
                         // `manual` always conflicts by definition. `lww` is the
                         // v3.10 [MUST]: a strategy this peer accepts but cannot
@@ -743,6 +827,133 @@ async fn three_way_fields(
     }
 }
 
+/// ⛔ **The kept copy's name** (H-8 item 4, KEPT §3d.3): `{stem}.keep-both-{hex8}{ext}`,
+/// where `{ext}` is the last segment's final `.`-suffix and `{stem}` the rest of
+/// the segment, so the copy keeps its extension (`notes.txt` →
+/// `notes.keep-both-{hex8}.txt`). A last segment with no `.`, or whose only `.`
+/// is its first character, keeps the form `{path}.keep-both-{hex8}`
+/// (`Makefile`, `.profile`). `hex8` is the first four bytes of the digest of the
+/// entity that does not keep the path.
+pub fn keep_both_name(path: &str, hex8: &str) -> String {
+    let (dir, segment) = match path.rfind('/') {
+        Some(i) => path.split_at(i + 1),
+        None => ("", path),
+    };
+    match segment.rfind('.') {
+        Some(i) if i > 0 => {
+            let (stem, ext) = segment.split_at(i);
+            format!("{dir}{stem}.keep-both-{hex8}{ext}")
+        }
+        _ => format!("{path}.keep-both-{hex8}"),
+    }
+}
+
+/// ⛔ **Which side keeps the path under `keep-both`** (H-8 item 3, KEPT §3p.1):
+/// with a `keep_both_order`, the side whose rank is the greater unsigned value
+/// in that field. Where either side lacks it, holds a value that is not a
+/// `primitive/uint`, or the two are equal, the deterministic order (§2.4): the
+/// smaller version hash (`local_first`). Answers `(first, second)`.
+///
+/// ⛔ **Where the rank is read** (KEPT §3r.1): with no `beside`, the colliding
+/// entity's own `data`; with one, **that side's own head** — the entity bound at
+/// the smallest key under `{beside}{entity_hex}/`, `{entity_hex}` the colliding
+/// entity's floor-format hash. Each side is read from its own bindings, so both
+/// peers merging one pair of heads read the same two declarations.
+async fn keep_both_ranked<'h>(
+    store: &dyn ContentStore,
+    order: Option<&str>,
+    beside: Option<&str>,
+    local: (&'h Hash, &BTreeMap<String, Hash>),
+    remote: (&'h Hash, &BTreeMap<String, Hash>),
+    local_first: bool,
+) -> Result<(&'h Hash, &'h Hash), StoreError> {
+    let by_hash = if local_first {
+        (local.0, remote.0)
+    } else {
+        (remote.0, local.0)
+    };
+    let Some(field) = order else {
+        return Ok(by_hash);
+    };
+    let (l, r) = (
+        side_rank(store, field, beside, local).await?,
+        side_rank(store, field, beside, remote).await?,
+    );
+    Ok(match (l, r) {
+        (Some(l), Some(r)) if l > r => (local.0, remote.0),
+        (Some(l), Some(r)) if r > l => (remote.0, local.0),
+        _ => by_hash,
+    })
+}
+
+/// One side's rank for [`keep_both_ranked`]: `field` of the colliding entity,
+/// or — with `beside` — of the entity that side's head binds at the smallest
+/// key (compared as bytes) under `{beside}{entity_hex}/`.
+async fn side_rank(
+    store: &dyn ContentStore,
+    field: &str,
+    beside: Option<&str>,
+    (entity, head): (&Hash, &BTreeMap<String, Hash>),
+) -> Result<Option<u128>, StoreError> {
+    let Some(beside) = beside else {
+        return uint_field(store, entity, field).await;
+    };
+    let Some(entity_hex) = floor_hex_of(store, entity).await? else {
+        return Ok(None);
+    };
+    let under = format!("{beside}{entity_hex}/");
+    let declared = head
+        .range::<String, _>(&under..)
+        .next()
+        .filter(|(key, _)| key.starts_with(&under));
+    match declared {
+        Some((_, h)) => uint_field(store, h, field).await,
+        None => Ok(None),
+    }
+}
+
+/// The floor-format hash of the entity `hash` names, as a path segment
+/// (derive-to-meet, `SPECIFICATION-FORMAT` §8.4.6): `hash` itself where it is
+/// already the floor, else recomputed over its `(type, data)`. `None` where the
+/// entity is not held.
+async fn floor_hex_of(store: &dyn ContentStore, hash: &Hash) -> Result<Option<String>, StoreError> {
+    if hash.format_code() == entity_hash::HASH_ALGORITHM_SHA256 {
+        return Ok(Some(hash.to_hex()));
+    }
+    let Some(entity) = store.load(hash).await? else {
+        return Ok(None);
+    };
+    Ok(Hash::compute_format(
+        &entity.entity_type,
+        &entity.data,
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .ok()
+    .map(|h| h.to_hex()))
+}
+
+/// `field` of the entity `hash` names, when its `data` is a map holding a
+/// non-negative integer there.
+async fn uint_field(
+    store: &dyn ContentStore,
+    hash: &Hash,
+    field: &str,
+) -> Result<Option<u128>, StoreError> {
+    let Some(entity) = store.load(hash).await? else {
+        return Ok(None);
+    };
+    let Ok(ciborium::Value::Map(members)) =
+        ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice())
+    else {
+        return Ok(None);
+    };
+    Ok(members
+        .iter()
+        .find(|(k, _)| k.as_text() == Some(field))
+        .and_then(|(_, v)| v.as_integer())
+        .and_then(|i| u128::try_from(i128::from(i)).ok()))
+}
+
 /// H-8's `keep-both`, field by field first (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-
 /// BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` §3d.3 item 1). `Some` is
 /// the one entity the path binds; `None` keeps both sides, whole.
@@ -752,10 +963,10 @@ async fn three_way_fields(
 ///   are kept, as before H-8;
 /// - a conflict on a field `named` lists (absent: every field) keeps both;
 /// - ⚠ **a conflict only on fields the list does NOT name** takes each such
-///   field from `first`, the side the deterministic order ranks first, and
-///   every other field as the field merge decided it (interim `A-RV-7`: H-8
-///   says where both are kept, not what an unnamed conflict binds; taking the
-///   whole `first` would drop the other side's change to a named field).
+///   field from `first`, the side that would keep the path
+///   ([`keep_both_ranked`]), and every other field as the field merge decided
+///   it (KEPT §3p.1, ruled as our `R-10u-1` built it: taking the whole `first`
+///   would drop the other side's change to a field only it made).
 async fn keep_both_fields_merge(
     store: &dyn ContentStore,
     base: Option<&Hash>,

@@ -44,11 +44,18 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 
-use crate::person_files::{self, FileRecord, PullOutcome, SharedFolder};
+use crate::person_files::{self, FileRecord, PullOutcome, Refusal, SharedFolder};
 
 /// The folder record's segment. A conflict on it is not the person's to settle,
 /// and [`settle_keep_both`] drops a kept-both copy of it.
 pub const LABEL: &str = person_files::FOLDER_RECORD;
+
+/// The folder's own records at its top — the label and the rule record (`B-362`
+/// R3) — which a person never settles: a conflict or a kept copy at either is
+/// the folder's, not a file's.
+pub fn is_record(rel: &str) -> bool {
+    rel == LABEL || rel == person_files::MERGE_RULE
+}
 
 /// Why [`ask_to_join`] did not land.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +159,15 @@ impl SyncReport {
             PullOutcome::Merged { .. } | PullOutcome::NothingToBringOver { .. }
         )
     }
+
+    /// ⭐ **Nobody was asked** (`B-352` (a)): the pass may not dial and no link
+    /// to the owner was open, so `pull` answered the dispatcher's own `503
+    /// no_open_connection` (H-14 keeps it as itself). Nothing was learned about
+    /// them, so nothing about them may be recorded.
+    pub fn asked_nobody(&self) -> bool {
+        matches!(&self.pull, PullOutcome::Refused(r)
+            if r.code.as_deref() == Some(entity_handler::CODE_NO_OPEN_CONNECTION))
+    }
 }
 
 /// ⭐ **Whether one sync honours the followed peer's open conflict**
@@ -172,7 +188,7 @@ pub enum Hold {
 
 fn refused(why: String) -> SyncReport {
     SyncReport {
-        pull: PullOutcome::Refused(why),
+        pull: PullOutcome::Refused(Refusal::here(why)),
         files: 0,
         held: 0,
         fetched_chunks: 0,
@@ -259,24 +275,20 @@ where
     R: std::future::Future<Output = Result<String, String>>,
 {
     let head_before = person_files::folder_head(dispatch, folder_id).await;
-    let rule = agreed_rule(dispatch, folder_id, remote).await;
     let mut pull = if on_conflict == Hold::Respect
         && their_copy_is_unsettled(dispatch, folder_id, remote).await
     {
         PullOutcome::Held(format!("{remote} has a conflict open on this folder"))
     // i18n-ignore — a diagnostic; the surface's sentence is translated
     } else {
-        person_files::pull_folder(dispatch, remote, folder_id, folder_id, &rule).await
+        person_files::pull_folder(dispatch, remote, folder_id, folder_id).await
     };
     let mut renew = renew;
     if let PullOutcome::Refused(why) = &pull {
         if let Some(renew) = renew.take() {
             match renew.await {
                 Ok(_) => {
-                    // A renew can be what lets us read their record at all.
-                    let rule = agreed_rule(dispatch, folder_id, remote).await;
-                    pull = person_files::pull_folder(dispatch, remote, folder_id, folder_id, &rule)
-                        .await
+                    pull = person_files::pull_folder(dispatch, remote, folder_id, folder_id).await
                 }
                 Err(e) => {
                     tracing::debug!(folder_id, %why, %e, "folder-sync: renew did not run; keeping the refusal")
@@ -301,7 +313,13 @@ where
             "folder-sync: pulled"
         ),
     }
-    let conflicts: Vec<String> = pull.conflicts().to_vec();
+    // The folder's own records are never the person's to settle ([`settle_records`]).
+    let conflicts: Vec<String> = pull
+        .conflicts()
+        .iter()
+        .filter(|p| !is_record(p))
+        .cloned()
+        .collect();
     // `remote_empty` is two states, and only their record tells them apart.
     let remote_unversioned = matches!(pull, PullOutcome::RemoteEmpty)
         && matches!(
@@ -315,6 +333,23 @@ where
         );
     if matches!(pull, PullOutcome::Merged { .. }) {
         settle_keep_both(dispatch, folder_id).await;
+        if pull.conflicts().iter().any(|p| is_record(p)) {
+            settle_records(dispatch, folder_id).await;
+        }
+    }
+    // `B-362` R3: a folder from before R3 gets its rule record once it is in
+    // step with this member, never before the pull (a join takes theirs).
+    if matches!(
+        pull,
+        PullOutcome::Merged { .. } | PullOutcome::NothingToBringOver { .. }
+    ) {
+        match person_files::ensure_rule_record(dispatch, folder_id).await {
+            Ok(true) => tracing::info!(folder_id, "folder-sync: wrote the folder's rule record"),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(folder_id, %e, "folder-sync: the folder's rule record was not written")
+            }
+        }
     }
     let mut report = SyncReport {
         pull,
@@ -418,7 +453,7 @@ async fn hold_their_sides(dispatch: &DispatchHandle, folder_id: &str, remote: &s
     };
     let folder = person_files::folder_prefix(&me, folder_id);
     let from = [remote.to_string()];
-    for key in keys.into_iter().filter(|k| !k.is_empty() && k != LABEL) {
+    for key in keys.into_iter().filter(|k| !k.is_empty() && !is_record(k)) {
         let Ok(Some(entity)) =
             person_files::read_own_entity(dispatch, &format!("{prefix}{key}")).await
         else {
@@ -589,48 +624,15 @@ async fn held_here(
     .await
 }
 
-/// ⭐ **Does the peer we follow have conflicts open on its copy?** Read off its
-/// own share record of the folder ([`crate::share::Share::unsettled`]) — the one
-/// record a follower is already granted. Any failure to read it reads *no*: the
-/// hold is a courtesy, and the pull that follows answers for itself.
-/// ⭐ **F-13 for one pull:** our folder record's rule against theirs, read
-/// fresh each sync (a rule changed on either device counts from the next round).
-/// Their record unread — away, refused — is a disagreement, never the default:
-/// guessing their rule is exactly what F-13 forbids.
-pub async fn agreed_rule(
-    dispatch: &DispatchHandle,
-    folder_id: &str,
-    remote: &str,
-) -> entity_sdk::revision::PerCallMergeRule {
-    let me = dispatch.local_peer_id();
-    let ours =
-        person_files::read_own_entity(dispatch, &person_files::folder_record_path(&me, folder_id))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|e| person_files::Folder::from_entity(&e).ok())
-            .and_then(|f| f.merge);
-    let theirs = entity_sdk_dispatch::remote_read::read_entity_once(
-        dispatch,
-        remote,
-        &person_files::folder_record_path(remote, folder_id),
-    )
-    .await
-    .ok()
-    .flatten()
-    .and_then(|e| person_files::Folder::from_entity(&e).ok());
-    match &theirs {
-        Some(f) => person_files::agreed_rule(ours.as_ref(), f.merge.as_ref(), false),
-        None => person_files::agreed_rule(ours.as_ref(), None, true),
-    }
-}
-
 /// ⭐ **After a pull under `keep-both`** (`B-136` §2): two kinds of copy the
 /// kernel made are not the person's to settle.
-/// - **`.folder.keep-both-…`** — the folder's own record collided. The copy is
-///   dropped and the record at the path stays, which the `deterministic` merge
-///   chose identically at every member: one folder has no origin (A6-1), so
-///   nobody's label outranks anybody's.
+/// - **`.folder.keep-both-…` or `.merge-rule.keep-both-…`** — one of the
+///   folder's own records collided ([`is_record`]). The copy is dropped and the
+///   record at the path stays, which the `deterministic` merge chose
+///   identically at every member: one folder has no origin (A6-1), so nobody's
+///   label outranks anybody's. ⚠ Since R3 the rule record merges these field
+///   by field and makes no copy; one still arrives from a merge whose base held
+///   no rule record (a folder's first round after R3, or another host).
 /// - **a file copy whose bytes are the original's** — a collision that changed
 ///   nothing (F-2 makes equal bytes one record, so this is rare): removed.
 async fn settle_keep_both(dispatch: &DispatchHandle, folder_id: &str) {
@@ -642,7 +644,7 @@ async fn settle_keep_both(dispatch: &DispatchHandle, folder_id: &str) {
     for rel in listing
         .unreadable
         .iter()
-        .filter(|rel| person_files::keep_both_original(rel) == Some(LABEL))
+        .filter(|rel| person_files::keep_both_original(rel).is_some_and(|o| is_record(&o)))
     {
         let _ = dispatch.remove(format!("{prefix}{rel}")).await;
     }
@@ -660,6 +662,37 @@ async fn settle_keep_both(dispatch: &DispatchHandle, folder_id: &str) {
     }
 }
 
+/// ⭐ **A conflict at one of the folder's own records is settled as the merge
+/// left it** (`B-362` R3). Under the rule record these merge field by field and
+/// never conflict; a merge with no rule record in its base reads the peer's
+/// cascade instead, whose default is `three-way`: the graft of two unrelated
+/// histories of one folder, or a folder's first round after R3. The record at
+/// the path is the `deterministic` merge's, the same at every member, as
+/// [`settle_keep_both`] keeps it; resolving to it commits, so the next merge
+/// reads a base with no open conflict there.
+async fn settle_records(dispatch: &DispatchHandle, folder_id: &str) {
+    let me = dispatch.local_peer_id();
+    let Ok(keys) = person_files::list_keys(dispatch, None, &conflicts_prefix(&me, folder_id)).await
+    else {
+        return;
+    };
+    for rel in keys.iter().filter(|k| is_record(k)) {
+        let at =
+            person_files::read_own_entity(dispatch, &person_files::file_path(&me, folder_id, rel))
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.content_hash);
+        if let Err(e) = resolve_to(dispatch, folder_id, rel, at).await {
+            tracing::warn!(folder_id, rel, %e, "folder-sync: a conflict at the folder's own record was not settled");
+        }
+    }
+}
+
+/// ⭐ **Does the peer we follow have conflicts open on its copy?** Read off its
+/// own share record of the folder ([`crate::share::Share::unsettled`]) — the one
+/// record a follower is already granted. Any failure to read it reads *no*: the
+/// hold is a courtesy, and the pull that follows answers for itself.
 async fn their_copy_is_unsettled(dispatch: &DispatchHandle, folder_id: &str, remote: &str) -> bool {
     let id = crate::share::Share::folder_share_id(remote, folder_id);
     let path = entity_sdk_convention::app_paths::share_path(
@@ -682,7 +715,7 @@ pub(crate) async fn mark_unsettled(dispatch: &DispatchHandle, folder_id: &str) {
     let me = dispatch.local_peer_id();
     let open =
         match person_files::list_keys(dispatch, None, &conflicts_prefix(&me, folder_id)).await {
-            Ok(keys) => keys.iter().any(|k| !k.is_empty() && k != LABEL),
+            Ok(keys) => keys.iter().any(|k| !k.is_empty() && !is_record(k)),
             Err(_) => return,
         };
     let prefix = entity_sdk_convention::app_paths::shares_prefix(
@@ -943,30 +976,34 @@ impl Failure {
     /// The kind of one pull's failure, or `None` when it did not fail.
     pub fn of(pull: &PullOutcome, remote_unversioned: bool) -> Option<Self> {
         match pull {
-            PullOutcome::Refused(why) => Some(Failure::of_reason(why)),
+            PullOutcome::Refused(r) => Some(Failure::of_refusal(r)),
             PullOutcome::RemoteEmpty if !remote_unversioned => Some(Failure::Gone),
             _ => None,
         }
     }
 
-    /// ⚠ Read off the reason TEXT, because `revision:pull` reports every remote
-    /// failure as one `502 remote_fetch_failed` and only its message tells them
-    /// apart (`person_files::pull_folder`). The message is
-    /// `revision/fetch on {peer}: status={n} {code}` when the remote ANSWERED,
-    /// and `revision/fetch on {peer}: {error}` when the fetch never landed
-    /// (`entity-core-rust` `extensions/revision` `pull`).
-    fn of_reason(why: &str) -> Self {
-        let denied = ["status=401", "status=403", "status 401", "status 403"];
-        if denied.iter().any(|d| why.contains(d)) {
-            Failure::Refused
-        } else if entity_sdk_dispatch::remote_read::is_unreachable(why)
-            || why
-                .split_once("revision/fetch on ")
-                .is_some_and(|(_, rest)| !rest.contains("status="))
-        {
-            Failure::Unreachable
-        } else {
-            Failure::Failed
+    /// ⭐ **Decided by the CODES, never the sentence** (H-14, arch's `B-519`
+    /// ruling; `B-362` R4). ⛔ [`Failure::Refused`] only when the REMOTE
+    /// answered 401/403 (`remote_refused` with its own status): a `403` of the
+    /// pull's own is this peer refusing itself (KEPT §3p.2, *remedy a grant
+    /// here*), and *they did not grant it* would name the wrong party (`D27`).
+    /// ⚠ This peer's outbound gate still arrives shaped like the remote's
+    /// refusal until core-rust's dispatcher tells the two apart (their known
+    /// limit, `REV-PULL-OWN-GATE`).
+    fn of_refusal(r: &Refusal) -> Self {
+        use entity_handler::{CODE_CONNECTION_BROKEN, CODE_NO_OPEN_CONNECTION, CODE_RECV_TIMEOUT};
+        match r.code.as_deref() {
+            // No session, or the transport failed before an answer (§3o.1).
+            Some(
+                "service_unavailable"
+                | CODE_CONNECTION_BROKEN
+                | CODE_RECV_TIMEOUT
+                | CODE_NO_OPEN_CONNECTION,
+            ) => Failure::Unreachable,
+            Some("remote_refused") if matches!(r.remote_status, Some(401 | 403)) => {
+                Failure::Refused
+            }
+            _ => Failure::Failed,
         }
     }
 }
@@ -1017,7 +1054,7 @@ impl Status {
 
     fn of(report: &SyncReport) -> Self {
         let why = match &report.pull {
-            PullOutcome::Refused(why) => Some(why.clone()),
+            PullOutcome::Refused(r) => Some(r.why.clone()),
             PullOutcome::RemoteEmpty if report.remote_unversioned => Some(
                 "the other peer has this folder with versions off, so it has nothing to pull"
                     .into(),
@@ -1247,7 +1284,8 @@ pub async fn resolve(
 /// The name a conflict copy gets: `notes.txt` → `notes (conflict copy).txt`,
 /// then `(conflict copy 2)`, … past any name `taken` says is in use. **The
 /// extension stays last**, so the copy opens in the same app — the thing the
-/// kernel's own `{path}.keep-both-{hex}` breaks (arch `A-147`). A dotfile or a
+/// kernel's `{path}.keep-both-{hex}` broke until H-8 item 4 (arch `A-147`;
+/// KEPT §3d.3: `{stem}.keep-both-{hex}{ext}` now). A dotfile or a
 /// name without one gets the tag at the end.
 pub(crate) fn conflict_copy_name(path: &str, label: &str, taken: impl Fn(&str) -> bool) -> String {
     let (dir, file) = match path.rsplit_once('/') {
@@ -1473,7 +1511,7 @@ pub fn keep_both_pairs(files: &[person_files::FolderFile]) -> Vec<(String, Strin
             files
                 .iter()
                 .any(|o| o.rel == original)
-                .then(|| (original.to_string(), f.rel.clone()))
+                .then(|| (original, f.rel.clone()))
         })
         .collect()
 }
@@ -1597,8 +1635,18 @@ async fn record(
         .ok()
         .flatten()
         .and_then(|e| Status::from_entity(&e));
+    // ⛔ A pass that asked nobody writes nothing (`B-352` (a)): *away* or
+    // *failed* over a member last seen current would be a claim no answer made.
+    if report.asked_nobody() {
+        if let Some(before) = before {
+            return before;
+        }
+    }
     let status = Status::after(report, before.as_ref())
         .carried_from(before.as_ref(), crate::share::now_epoch_ms());
+    if report.asked_nobody() {
+        return status;
+    }
     if before.as_ref() != Some(&status) {
         if let Ok(entity) = status.to_entity() {
             if let Err(e) = dispatch.put(path, entity).await {
@@ -1703,8 +1751,9 @@ async fn guarded(
     // Measured 2026-11-13 (1000-file gate, after the edits had landed): B's sync
     // awaited something that never answered, the folder read *Syncing…* for
     // 30+ minutes with no traffic, and this guard was never released. Abandoning
-    // it is safe: every step is idempotent and the next sync resumes versioning
-    // (`person_files::PullVersioning`). The cause is not yet found (`B-123`).
+    // it is safe: every step is idempotent, and a pull no longer suspends
+    // versioning (`B-362` R5; the next one resumes any an older one left off,
+    // `PullVersioning::resume_if_left_off`). The cause is not yet found (`B-123`).
     let Some(report) = within(SYNC_GIVE_UP_MS, run).await else {
         tracing::warn!(
             folder_id,
@@ -1875,6 +1924,103 @@ mod within_tests {
             assert!(why.is_no_open_link(), "{rel}: did not look, never {why:?}");
             assert!(!why.is_unreachable(), "{rel}: nobody tried to reach them");
         }
+    }
+}
+
+#[cfg(test)]
+mod asked_nobody_tests {
+    use super::*;
+    use crate::person_files::Refusal;
+    use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+
+    fn peer(seed: u8) -> std::sync::Arc<entity_sdk::PeerContext> {
+        std::sync::Arc::new(
+            entity_sdk::PeerContextBuilder::new()
+                .keypair(entity_crypto::Keypair::from_seed([seed; 32]))
+                .build()
+                .expect("the peer builds"),
+        )
+    }
+
+    /// A folder on peer `seed`, kept from peer `seed + 1`.
+    async fn kept_from(seed: u8) -> (DispatchHandle, String, String) {
+        let direct = DispatchHandle::Direct(peer(seed));
+        let member = peer(seed + 1).peer_id().to_string();
+        let made = person_files::create_folder(&direct, "Notes")
+            .await
+            .expect("a folder");
+        crate::members::add_member(&direct, &made.id, &member, "Notes")
+            .await
+            .expect("kept from the member");
+        (direct, made.id, member)
+    }
+
+    /// ⭐ `B-352` (a), `B-362` R4: **a report that asked nobody records nothing
+    /// about them.** `pull`'s `503 no_open_connection` (H-14 keeps the
+    /// dispatcher's code as itself) leaves a member last seen *current* as it
+    /// was, in the tree and in the answer. Falsify: drop `record`'s
+    /// `asked_nobody` return (red: the member is written *away*).
+    #[tokio::test]
+    async fn a_pass_that_asked_nobody_leaves_the_members_status_as_it_was() {
+        let (direct, folder, member) = kept_from(31).await;
+        let path = entity_sdk_convention::app_paths::folder_sync_status_path(
+            entity_sdk_convention::app_paths::CONVENTION_NS,
+            &direct.local_peer_id(),
+            &folder,
+            &member,
+        );
+        let seen = Status {
+            current: true,
+            landed: true,
+            kept: true,
+            since: Some(7),
+            ..Status::default()
+        };
+        direct
+            .put(path.clone(), seen.to_entity().expect("encodes"))
+            .await
+            .expect("the earlier status is written");
+        let report = SyncReport {
+            pull: PullOutcome::Refused(Refusal {
+                why: "status 503 no_open_connection".into(),
+                status: Some(503),
+                code: Some(entity_handler::CODE_NO_OPEN_CONNECTION.into()),
+                ..Refusal::default()
+            }),
+            ..refused(String::new())
+        };
+        assert!(report.asked_nobody());
+        assert_eq!(record(&direct, &folder, &member, &report).await, seen);
+        let stored = person_files::read_own_entity(&direct, &path)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|e| Status::from_entity(&e));
+        assert_eq!(
+            stored,
+            Some(seen),
+            "a pass that asked nobody rewrote the member"
+        );
+    }
+
+    /// ⛔ `REV-PULL-OPEN-ONLY-FIRST` (KEPT §3r.2; open-only Am. 2, A-11b-1). A
+    /// pull through a handle that may not dial, with no link open, was not
+    /// attempted: the kernel reads the option BEFORE this peer's own outbound
+    /// gate (PD-2), so the answer is `503 no_open_connection` as itself, never
+    /// the gate's refusal shaped as the remote's `403`. Flipped by core-rust
+    /// with the dispatcher change (it was this seat's tripwire until then).
+    #[tokio::test]
+    async fn an_open_only_pull_with_no_link_open_was_not_attempted() {
+        let (direct, folder, member) = kept_from(33).await;
+        let pull = person_files::pull_folder(&direct.open_only(), &member, &folder, &folder).await;
+        let PullOutcome::Refused(r) = &pull else {
+            panic!("a pull with no link open was not refused: {pull:?}")
+        };
+        assert_eq!(
+            (r.status, r.code.as_deref(), r.remote_status),
+            (Some(503), Some("no_open_connection"), None),
+            "nothing was attempted, whatever this peer's own gate says: {r:?}"
+        );
     }
 }
 

@@ -161,6 +161,9 @@ fn the_scanner_sees_every_production_content_store() {
         "OpfsContentStore",
         "RefusesCommit",
         "SqliteContentStore",
+        // `entity-revision`'s transfer overlay (A-67 §15.1): what an operation
+        // received, read before the store, kept nowhere; forwards the rest.
+        "Staged<'_>",
         // `entity-revision`'s dry-run merge store: keeps nothing, forwards every read.
         "Unkept<'_>",
     ];

@@ -1133,11 +1133,13 @@ fn violation_field_5_an_unresolved_parent_in_the_narrowing_walk_names_extends() 
     );
 }
 
-/// ⛔ **VIOLATION-FIELD-6 on the road go's wire row drives (§10.3): a member
-/// whose type is 65 `extends` links above `primitive/uint`, holding `7`, is
-/// `valid: false`, `field` `m`; 63 and 64 links are `valid: true`.** A level
-/// is *"an `extends` link followed, or a `type_ref` followed into a nested
-/// value"*; this peer counted no `extends` link at all, so 65 passed.
+/// ⛔ **VIOLATION-FIELD-6 as `-M` Am. 5 (§13) rewords it: a member whose type
+/// is 64 `extends` links above `primitive/uint`, holding `7`, is 65 levels —
+/// `m`'s own `type_ref`, then 64 links — so `valid: false`, `field` `m`; 63
+/// links (64 levels) is `valid: true`.** A level is *"an `extends` link
+/// followed, or a `type_ref` followed into a nested value"*; this peer counted
+/// no `extends` link at all, so 65 passed, and then counted `m`'s own
+/// `type_ref` only into a record, so 64 links passed (Am. 5's falsifier).
 ///
 /// And the count runs along ONE path: `k` links above a RECORD, then the
 /// descent into it, is `k + 1` levels — 64 links then a record is a 65th
@@ -1161,13 +1163,14 @@ fn violation_field_6_extends_links_are_levels_and_the_65th_fails_closed() {
     // `app/vf6-p{i}` is i + 1 links above primitive/uint (p0 extends it).
     for (outer, expect) in [
         ("app/vf6-p62-outer", (Some(true), vec![])),
-        ("app/vf6-p63-outer", (Some(true), vec![])),
+        ("app/vf6-p63-outer", (Some(false), structural_on("m"))),
         ("app/vf6-p64-outer", (Some(false), structural_on("m"))),
     ] {
         assert_eq!(
             verdict(&h, &exec, outer, cbor_map! { "m" => integer(7) }),
             expect,
-            "{outer}: §10.3 — each extends link is a level; 64 pass, a 65th fails"
+            "{outer}: §12/§13 — m's type_ref, then each extends link, is a level; \
+             63 links is 64 levels and passes, 64 links is a 65th and fails"
         );
     }
     // `app/vf6-r{k}` is k links above the record r0, then the descent into it.

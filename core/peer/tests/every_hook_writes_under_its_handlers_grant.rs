@@ -162,6 +162,9 @@ const OWN_GRANT_USES: &[(&str, usize)] = &[
     ("system/revision", 2),
     ("system/history", 1),
     ("system/tree", 1),
+    // binding-admits §23.6: CONTINUATION's sweeps and markers (not a hook;
+    // row `continuation_own_code_writes_under_its_grant`).
+    ("system/continuation", 1),
 ];
 
 const NEEDLES: &[&str] = &[

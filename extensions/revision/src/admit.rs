@@ -14,12 +14,12 @@
 //! `snapshot_not_found`, `base_not_found`), the same message, at the same step,
 //! because both go through [`RevisionHandler::admit_version`].
 //!
-//! ⚠ **Remote-tracking references are NOT anchors here.** Our `fetch` has no
-//! client mode and writes no `remotes/*` reference; the only writer is `push`,
-//! which writes the local head (already an anchor). A `remotes/*` binding can
-//! otherwise only come from a direct `put`, the administrative road (Amendment
-//! 3 item 3), and admitting from it is the arm go held (`entity-core-go`
-//! `ROUTING-2026-11-20-c-…` §4) until client-mode fetch admits what it writes.
+//! ⛔ **Remote pointers are anchors** (A-67 §15.3 `[MUST]`; REVISION DRAFT 2 R-1): a
+//! `remotes/{peer_id}` is written only by a transfer, after the trie of every version it reaches
+//! was admitted on the way in ([`crate::transfer`]), so excluding it would make a fetched version
+//! unmergeable by name and close no hole. They were held out while our `fetch` had no client
+//! mode and the only writer was a `push` that sent nothing (R-8: it now writes none). A binding
+//! there from a direct `put` is the administrative road (Amendment 3 item 3).
 //!
 //! **Who is judged** is [`Reader`]: §6.8 row 1 (a principal) is; a peer-root
 //! dispatch is the peer's own act and reads what it holds (-L §3: *"A peer's own
@@ -44,17 +44,25 @@ pub(crate) enum Reader {
     Owner,
     /// §6.8 row 1: a principal's authority is exercised, so -L judges it.
     Principal,
-    /// No principal and not the peer's own act: reads nothing (`-C` Am. 1).
+    /// No principal and not the peer's own act: writes nothing (H-13), and
+    /// READS under REVISION's own grant (§6.8 row 2; binding-admits §16.4,
+    /// §22.4), which names no tree `get` — so, today, nothing.
     Nobody,
 }
 
+/// A peer-root dispatch is the owner whatever capability rides on it
+/// ([`HandlerContext::readable_is_judged`], -L's row 3); otherwise
+/// [`HandlerContext::act_authority`] says whose authority is exercised.
 pub(crate) fn reader(ctx: &HandlerContext) -> Reader {
-    if ctx.peer_root {
-        Reader::Owner
-    } else if ctx.principal_capability.is_some() {
-        Reader::Principal
-    } else {
-        Reader::Nobody
+    if !ctx.readable_is_judged() {
+        return Reader::Owner;
+    }
+    match ctx.act_authority() {
+        entity_handler::ActAuthority::PeerOwnAct => Reader::Owner,
+        entity_handler::ActAuthority::Caller { .. } => Reader::Principal,
+        entity_handler::ActAuthority::OwnBehalf { .. } | entity_handler::ActAuthority::Absent => {
+            Reader::Nobody
+        }
     }
 }
 
@@ -204,21 +212,25 @@ impl ServableWalk<'_, '_> {
 }
 
 impl RevisionHandler {
-    /// The principal's tree `get` on `path`, in `system/tree`'s frame (-L
-    /// Amendment 5 item 3), with REVISION's serve bound as the ceiling (§6.8
-    /// row 1: *"both MUST pass"*).
+    /// The reader's tree `get` on `path`, in `system/tree`'s frame (-L
+    /// Amendment 5 item 3): a principal under REVISION's serve bound as the
+    /// ceiling (§6.8 row 1: *"both MUST pass"*); no principal under
+    /// REVISION's own grant (row 2, §22.4) —
+    /// [`HandlerContext::check_readable_under`].
     pub(crate) fn may_get(&self, ctx: &HandlerContext, path: &str) -> bool {
-        match reader(ctx) {
-            Reader::Owner => true,
-            Reader::Principal => ctx
-                .check_caller_path("get", path, "system/tree", &self.local_peer_id)
-                .is_ok(),
-            Reader::Nobody => false,
-        }
+        ctx.check_readable_under(
+            "get",
+            path,
+            "system/tree",
+            &self.local_peer_id,
+            ctx.serve_bound.as_ref(),
+        )
+        .is_ok()
     }
 
-    /// ⛔ **-L Amendment 5 item 2: a history is readable only to a principal
-    /// whose `get` of the history's prefix ITSELF passes `check_caller_path`.**
+    /// ⛔ **-L Amendment 5 item 2: a history is readable only to a reader
+    /// whose `get` of the history's prefix ITSELF passes** ([`Self::may_get`]:
+    /// row 1 for a principal, REVISION's own grant with none).
     /// A version is metadata about the whole prefix, so `get` under a subtree
     /// reads none of it.
     pub(crate) fn history_readable(&self, ctx: &HandlerContext, prefix: &str) -> bool {
@@ -267,14 +279,21 @@ impl RevisionHandler {
     }
 
     /// Every reference the history at `ph` keeps that anchors admission:
-    /// head, `branches/*`, `tags/*` (see the module note on `remotes/*`).
+    /// head, `branches/*`, `tags/*` and `remotes/*` (the module note). Its five
+    /// consumers — [`Self::admit_version`], [`Self::admit_snapshot_root`],
+    /// [`Self::in_history`], [`Self::history_set`], [`Self::locally_readable`] —
+    /// read one list.
     pub(crate) async fn version_anchors(&self, ph: &str) -> Result<Vec<Hash>, RevError> {
         let pid = &self.local_peer_id;
         let mut out = Vec::new();
         if let Some(h) = self.location_index.lookup(&rev_head_path(pid, ph)).await? {
             out.push(h);
         }
-        for list in [rev_branches_prefix(pid, ph), rev_tags_prefix(pid, ph)] {
+        for list in [
+            rev_branches_prefix(pid, ph),
+            rev_tags_prefix(pid, ph),
+            rev_remotes_prefix(pid, ph),
+        ] {
             for e in entity_store::scan_all(self.location_index.as_ref(), &list).await? {
                 out.push(e.hash);
             }
@@ -330,9 +349,9 @@ impl RevisionHandler {
     ///
     /// - **supplied** in this operation (`supplied`, what a `pull` received);
     /// - **owner** (§6.8 row 3): held and a `system/revision/entry`;
-    /// - **principal**: the history is readable ([`Self::history_readable`])
-    ///   and the version is reachable from its head, branches or tags;
-    /// - **nobody**: never.
+    /// - **principal**, or **no principal** under REVISION's own grant (row 2,
+    ///   §22.4): the history is readable ([`Self::history_readable`]) and the
+    ///   version is reachable from its head, branches or tags.
     pub(crate) async fn admit_version(
         &self,
         ctx: &HandlerContext,
@@ -352,7 +371,7 @@ impl RevisionHandler {
                 .load(&version)
                 .await?
                 .and_then(|e| decode_revision_entry(&e))),
-            Reader::Principal => {
+            Reader::Principal | Reader::Nobody => {
                 if !self.history_readable(ctx, prefix) {
                     return Ok(None);
                 }
@@ -360,7 +379,6 @@ impl RevisionHandler {
                 let anchors = self.version_anchors(&ph).await?;
                 self.reach(&anchors, |h, _| *h == version).await
             }
-            Reader::Nobody => Ok(None),
         }
     }
 
@@ -453,41 +471,6 @@ impl RevisionHandler {
         Ok(out)
     }
 
-    /// The trie roots of every version held now and reachable by parent links
-    /// from `head` that is NOT in `history` — what a merge of `head` would make
-    /// reachable for the first time (-L Amendment 5 item 1: *"ancestors
-    /// included, and not only the head's"*). A version not held ends its
-    /// branch of the walk.
-    pub(crate) async fn versions_to_admit(
-        &self,
-        head: Hash,
-        history: &HashSet<Hash>,
-    ) -> Result<Vec<Hash>, RevError> {
-        let mut out = Vec::new();
-        let mut seen: HashSet<Hash> = HashSet::from([head]);
-        let mut queue = std::collections::VecDeque::from([head]);
-        while let Some(cur) = queue.pop_front() {
-            if history.contains(&cur) {
-                continue;
-            }
-            let Some(entry) = self
-                .content_store
-                .load(&cur)
-                .await?
-                .and_then(|e| decode_revision_entry(&e))
-            else {
-                continue;
-            };
-            out.push(entry.root);
-            for p in &entry.parents {
-                if seen.insert(*p) {
-                    queue.push_back(*p);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// [`Servable`] over every trie in `roots`, for the principal of `ctx`
     /// (an owner is served everything held). ⛔ A node held and unreadable is
     /// `Err` (K-41), never a node withheld.
@@ -554,11 +537,10 @@ impl RevisionHandler {
     ) -> Result<LocallyReadable, RevError> {
         match reader(ctx) {
             Reader::Owner => return Ok(LocallyReadable::All),
-            Reader::Nobody => return Ok(LocallyReadable::Set(HashSet::new())),
-            Reader::Principal if !self.history_readable(ctx, prefix) => {
+            Reader::Principal | Reader::Nobody if !self.history_readable(ctx, prefix) => {
                 return Ok(LocallyReadable::Set(HashSet::new()))
             }
-            Reader::Principal => {}
+            Reader::Principal | Reader::Nobody => {}
         }
         let ph = prefix_hash(&resolve_prefix(prefix, &self.local_peer_id));
         let mut roots = Vec::new();

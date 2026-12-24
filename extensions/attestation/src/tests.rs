@@ -1999,3 +1999,126 @@ async fn attestation_supersede_inadmissible_previous_answers_as_not_held() {
         entity_handler::decode_error_entity(&own.result)
     );
 }
+
+/// ⛔ **A-ATT-2, ruled (binding-admits §16.4, §22.4; arch `-10-t` §6
+/// R-10n-3): with no principal, `previous_hash` is *readable* under
+/// ATTESTATION's OWN grant — the executing handler's — never the grant of the
+/// handler that dispatched to it.**
+///
+/// A is held and bound at `/{local}/app/a`, the resource; nothing is carried.
+/// The sub-dispatch's dispatching grant covers `system/tree` `get` on
+/// `/{local}/app/*`:
+///
+/// - ATTESTATION's own grant names no tree `get` (as compiled today) → the
+///   not-held answer, the same as a hash never held;
+/// - CONTROL: ATTESTATION's own grant covers that `get` → `200`.
+///
+/// Mutation: `check_readable_under`'s no-principal arm judging the
+/// dispatching grant → RED on the first arm (admitted).
+#[tokio::test]
+async fn an_own_behalf_supersede_reads_under_attestations_own_grant_not_the_dispatchers() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let local_kp = Keypair::from_seed([0x64; 32]);
+    let local = local_kp.peer_id().to_string();
+    let identity = local_kp.peer_entity().unwrap().content_hash;
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.index.clone(),
+        local.clone(),
+    );
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = h.add_raw(a, Some("alice"));
+    let p_a = format!("/{local}/app/a");
+    h.location_index.set(&p_a, a_hash);
+    let never = att(bob, alice, "app-never", None)
+        .to_entity()
+        .unwrap()
+        .content_hash;
+
+    let self_grant =
+        |grants: Vec<entity_capability::GrantEntry>| entity_capability::CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: entity_capability::Granter::Single(identity),
+            grantee: identity,
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+    let tree_get = entity_capability::GrantEntry {
+        readable: true,
+        handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+        resources: entity_capability::PathScope::new(vec![format!("/{local}/app/*")]),
+        operations: entity_capability::IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    };
+    let dispatcher = self_grant(vec![
+        tree_get.clone(),
+        entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/attestation".into()]),
+            resources: entity_capability::PathScope::new(vec![format!("/{local}/app/*")]),
+            operations: entity_capability::IdScope::new(vec!["supersede".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        },
+    ]);
+    let compiled = self_grant(handler.internal_scope().unwrap_or_default());
+    let widened = {
+        let mut g = handler.internal_scope().unwrap_or_default();
+        g.push(tree_get);
+        self_grant(g)
+    };
+    let run = |own: entity_capability::CapabilityToken, previous: Hash, arm: &'static str| {
+        let ctx = supersede_ctx(&p_a, previous, arm, HashMap::new())
+            .handler_grant(own)
+            .dispatching_grant(
+                dispatcher.clone(),
+                dispatcher.to_entity().unwrap().content_hash,
+            )
+            .caller_capability(dispatcher.clone())
+            .build();
+        assert!(
+            matches!(
+                ctx.act_authority(),
+                entity_handler::ActAuthority::OwnBehalf { .. }
+            ),
+            "precondition: a handler's own sub-dispatch"
+        );
+        let handler = &handler;
+        async move { handler.handle(&ctx).await.unwrap() }
+    };
+    let answer = |r: &entity_handler::HandlerResult| {
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        (r.status, code, r.result.data.clone())
+    };
+
+    let not_held = answer(&run(compiled.clone(), never, "never").await);
+    assert_eq!(
+        (not_held.0, not_held.1.as_deref()),
+        (404, Some("previous_not_found")),
+        "a previous_hash never held"
+    );
+    let under_dispatcher = answer(&run(compiled, a_hash, "dispatcher").await);
+    assert_eq!(
+        under_dispatcher, not_held,
+        "readable was judged under the DISPATCHING handler's grant (§22.4: the executing \
+         handler's own grant, and only that)"
+    );
+    let under_own = run(widened, a_hash, "own").await;
+    assert_eq!(
+        under_own.status,
+        200,
+        "control: under ATTESTATION's own grant covering the get, A is readable — {:?}",
+        entity_handler::decode_error_entity(&under_own.result)
+    );
+}

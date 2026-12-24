@@ -61,6 +61,9 @@ pub const DECLARED: &[&str] = &[
     "capability",
     "audience",
     "expires_at",
+    // §3.2 since `0.8.4.11`; `-C` Am. 9 row 66 (a `deliver_token: 5` that
+    // skipped this step reached the signature step's `401`).
+    "deliver_token",
 ];
 
 fn is_text(v: &ciborium::Value) -> bool {
@@ -410,6 +413,10 @@ fn judge_members(execute: &Entity) -> Option<String> {
             "capability" => (!is_hash(v)).then(|| {
                 "`capability` is not a `system/hash` — a 33-byte bstr (§3.2, §4.5)".to_string()
             }),
+            "deliver_token" => (!is_hash(v)).then(|| {
+                "`deliver_token` is not a `system/hash` — a 33-byte bstr (§3.2, §4.5; -C row 66)"
+                    .to_string()
+            }),
             "audience" => (!is_text(v))
                 .then(|| "`audience` is not a `system/peer-id` — a text string (§3.2)".to_string()),
             "expires_at" => {
@@ -637,6 +644,8 @@ mod tests {
             ("author", ciborium::Value::Bytes(vec![0u8; 32])),
             ("author", text("a-peer-id-string")),
             ("capability", ciborium::Value::Bytes(vec![0u8; 8])),
+            ("deliver_token", ciborium::Value::Integer(5.into())),
+            ("deliver_token", ciborium::Value::Bytes(vec![0u8; 8])),
             ("audience", ciborium::Value::Integer(5.into())),
             ("expires_at", text("soon")),
             ("expires_at", ciborium::Value::Integer((-1).into())),

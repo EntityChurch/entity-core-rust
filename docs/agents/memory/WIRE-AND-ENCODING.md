@@ -1261,3 +1261,21 @@ address. Row `core/peer/tests/a_dial_that_names_a_peer_refuses_a_listener_answer
 ⭐ **An item id cited only in a source comment is tracked nowhere.** Gate
 `core/handler/tests/an_item_named_in_source_is_named_in_the_docs.rs`: every `R-XXX-N` a `.rs` file cites occurs under
 `docs/`. At its writing two of six did not (`R-DIAL-1`, and `R-OSC-1`, logged under its heading text only).
+
+## ⚠ While a code is undefined, its MESSAGE is another seat's interface (R4, 2026-12-11)
+
+**Symptom.** You replace an undefined code with defined ones (or reword a refusal), every row here stays green, and a
+host's status for that failure moves: *refused* becomes *away*, or *failed* becomes *unreachable*.
+
+**Mechanism.** A host that could not branch on a code branched on the text. `revision:pull` answered every remote
+failure `502 remote_fetch_failed` (defined nowhere), so the files convention's `folder_sync::of_reason` classifies by
+the message: `status=401`/`status=403` is refused, `revision/fetch on {peer}:` without `status=` is unreachable,
+anything else failed. H-14 gave the failures codes; R4 kept those message shapes (`transfer::remote_leg_failure`'s
+doc) so the host's text reading files each case as before until it reads the code (B-519). ⚠ Same family: the
+status-code scanner reads `STATUS_X, "snake_case"` as an emitted code, so an assertion message shaped like one is a
+false NEW — write it as a sentence.
+
+**Enforcement.** None automatic across seats: before changing a refusal's text or retiring an undefined code,
+`grep -rn '<old code>\|status=' bindings/sdk-conventions` and name what reads it in the packet. Delete this entry when
+`of_reason` reads the code.
+

@@ -71,10 +71,15 @@ fn run(
     params: Entity,
     with_resource: bool,
 ) -> HandlerResult {
+    // The peer's own `get` (§6.8 row 3): these rows measure the response,
+    // not who may read. A context with no authority at all reads nothing
+    // bound (binding-admits §16.4); the authority rows are
+    // `a_caller_names_a_hash.rs`'s.
     let mut builder = HandlerContext::builder(params.clone(), params)
         .pattern(format!("/{}/system/content", peer()))
         .operation(op)
-        .request_id("test");
+        .request_id("test")
+        .peer_root(true);
     if with_resource {
         builder = builder.resource_target(ResourceTarget {
             targets: vec!["system/content".to_string()],

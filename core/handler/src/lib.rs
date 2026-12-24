@@ -1246,6 +1246,73 @@ impl HandlerContext {
         supplied_in(&self.included, h)
     }
 
+    /// ⛔ **Does core -L judge what this dispatch names?** Every dispatch but
+    /// a PEER-ROOT one — *"A peer-root dispatch (row 3 above) is not judged by
+    /// it"* — **whatever capability rides on it** (§6.8 row 3: *"the capability
+    /// is informational"*; the tree's `authorize_path` returns on `peer_root`
+    /// before it looks at a principal).
+    ///
+    /// ⚠ **Not [`Self::act_authority`]'s order.** That puts a presented
+    /// principal ahead of `peer_root`, because the question there is what an
+    /// act is BOUNDED by and mints under (§6.2 *"bounded by what they
+    /// declare"*). Read here, it judged a root dispatch carrying the SDK
+    /// owner's capability as row 1 at CONTENT and REVISION, and at no other
+    /// reader. The one predicate for every *readable* site:
+    /// [`Self::check_readable_under`], REVISION's `admit::reader`,
+    /// ATTESTATION's `admit_previous`, the tree's `admission_applies`.
+    pub fn readable_is_judged(&self) -> bool {
+        !self.peer_root
+    }
+
+    /// ⛔ **`-L`'s *readable*, every row — the one statement of it**
+    /// (binding-admits §16.4, confirmed §22.4; core §6.8). Asked by the
+    /// admissions that read a binding a request named (ATTESTATION's
+    /// `previous_hash`, CONTENT's namespace leaf, REVISION's history).
+    /// ⚠ **The tree's own `merge`/`diff` admission is the one that is NOT**:
+    /// its row 2 is `path_allowed`, the DISPATCHING grant when the tree only
+    /// serves another handler's access (A-466-2) — routed as our R-11d-1.
+    ///
+    /// - the peer's own act (row 3): not judged;
+    /// - a principal (row 1): [`Self::check_caller_path_under`], under
+    ///   `ceiling` — the serve bound of the handler that OWNS the read;
+    /// - no principal (row 2): **the EXECUTING handler's own grant, and only
+    ///   that** ([`Self::check_own_behalf_path`]) — *"admitting any bound blob
+    ///   is wider than that grant; admitting nothing is narrower than it."*
+    ///
+    /// ⚠ **Not [`ActAuthority::OwnBehalf`]'s grant.** That is the DISPATCHING
+    /// handler's (A-466-2): the authority an act runs and mints under, and
+    /// the tree's row 2 when the tree only serves another handler's access.
+    /// Here the handler running this check is the one reading.
+    ///
+    /// ⚠ **Not a path-ACCESS helper.** A handler's own path check still has its
+    /// row decided at the call site ([`Self::check_caller_path`]); this one
+    /// classifies because §16.4 names one rule for every *readable* predicate.
+    pub fn check_readable_under(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+        ceiling: Option<&ServeBound>,
+    ) -> Result<(), Row1Refusal> {
+        if !self.readable_is_judged() {
+            return Ok(());
+        }
+        match self.act_authority() {
+            ActAuthority::PeerOwnAct => Ok(()),
+            ActAuthority::Caller { .. } => self.check_caller_path_under(
+                operation,
+                path,
+                handler_pattern,
+                local_peer_id,
+                ceiling,
+            ),
+            ActAuthority::OwnBehalf { .. } | ActAuthority::Absent => {
+                self.check_own_behalf_path(operation, path, handler_pattern, local_peer_id)
+            }
+        }
+    }
+
     /// §6.8 **row 2** for ONE access — a path the handler touches **on its own
     /// behalf**, exercising no principal's authority: *"the executing handler's
     /// own grant, and only that"* `[MUST]`.

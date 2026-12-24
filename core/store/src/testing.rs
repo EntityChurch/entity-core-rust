@@ -537,6 +537,153 @@ impl ContentStore for RefusesCommit {
     }
 }
 
+/// A location index whose `lookup` of an ARMED path **pends until the row
+/// releases it** — once per arming: the first lookup of the path after
+/// [`arm`](Self::arm) stalls, and every later one answers at once. Every other
+/// read and every write answers from memory.
+///
+/// The instrument for an interleaving: a row parks one actor at a named read
+/// ([`reached`](Self::reached) says it got there), runs another, then lets the
+/// first go on ([`release`](Self::release)) — or never does, and drops the
+/// stalled future (`timeout`) to stop an act partway. The answer a released
+/// lookup gives is read AFTER the release, as a slow medium's would be.
+#[derive(Default)]
+pub struct StallsLookup {
+    inner: crate::MemoryLocationIndex,
+    gates: Mutex<std::collections::HashMap<String, Gate>>,
+}
+
+#[derive(Default)]
+struct Gate {
+    /// Set by `arm`, taken by the first lookup it stalls.
+    armed: bool,
+    released: bool,
+    reached: usize,
+    wakers: Vec<std::task::Waker>,
+}
+
+impl StallsLookup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stall the next `lookup` of `path` until [`release`](Self::release).
+    pub fn arm(&self, path: impl Into<String>) {
+        let mut gates = self.gates.lock().unwrap();
+        let gate = gates.entry(path.into()).or_default();
+        gate.armed = true;
+        gate.released = false;
+    }
+
+    /// How many lookups of `path` have stalled since it was first armed.
+    pub fn reached(&self, path: &str) -> usize {
+        self.gates
+            .lock()
+            .unwrap()
+            .get(path)
+            .map_or(0, |g| g.reached)
+    }
+
+    /// Let a stalled lookup of `path` answer (and disarm it).
+    pub fn release(&self, path: &str) {
+        let wakers = {
+            let mut gates = self.gates.lock().unwrap();
+            let Some(gate) = gates.get_mut(path) else {
+                return;
+            };
+            gate.armed = false;
+            gate.released = true;
+            std::mem::take(&mut gate.wakers)
+        };
+        wakers.into_iter().for_each(std::task::Waker::wake);
+    }
+}
+
+/// A lookup parked at a [`StallsLookup`] gate.
+struct Stalled<'a> {
+    double: &'a StallsLookup,
+    path: &'a str,
+}
+
+impl std::future::Future for Stalled<'_> {
+    type Output = crate::IndexResult<Option<Hash>>;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut gates = self.double.gates.lock().unwrap();
+        let gate = gates.get_mut(self.path).expect("a stalled path has a gate");
+        if gate.released {
+            drop(gates);
+            return std::task::Poll::Ready(Ok(crate::LocationIndex::get(
+                &self.double.inner,
+                self.path,
+            )));
+        }
+        gate.wakers.push(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+impl crate::LocationIndex for StallsLookup {
+    fn set(&self, path: &str, hash: Hash) {
+        self.inner.set(path, hash);
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.inner.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.inner.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.inner.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<crate::LocationEntry> {
+        self.inner.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.inner.len_prefix(prefix)
+    }
+    // ⚠ Forwarded, not defaulted: the trait's defaults are a non-atomic
+    // get+set, and an interleaving row is measuring exactly the swap.
+    fn compare_and_swap(
+        &self,
+        path: &str,
+        expected: Hash,
+        new_hash: Hash,
+    ) -> Result<(), crate::CasError> {
+        self.inner.compare_and_swap(path, expected, new_hash)
+    }
+    fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, crate::CasError> {
+        self.inner.compare_and_remove(path, expected)
+    }
+    fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), crate::CasError> {
+        self.inner.compare_and_create(path, new_hash)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        {
+            let mut gates = self.gates.lock().unwrap();
+            if let Some(gate) = gates.get_mut(path).filter(|g| g.armed) {
+                gate.armed = false;
+                gate.reached += 1;
+                return Box::pin(Stalled { double: self, path });
+            }
+        }
+        crate::index_ready(Ok(self.inner.get(path)))
+    }
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        self.inner.scan(prefix, after, limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

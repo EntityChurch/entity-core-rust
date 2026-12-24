@@ -153,14 +153,6 @@ pub async fn remote_execute(
 /// on asking the same peer after one has paid the ten tries again for each ask (`B-200` 2).
 pub const NO_PATH: &str = "no path to the peer was established";
 
-/// Did this remote dispatch give up for want of a path to the peer? **Read off the sentence**, so
-/// only for a failure that reaches us as one: `entity-sdk-files`' `folder_sync::Failure::of_reason`,
-/// over `revision:pull`'s message, is the last caller, and it waits on the kernel typing that
-/// operation's causes (entity-browser-rust `K-87`). Everything else tests a variant.
-pub fn is_unreachable(why: &str) -> bool {
-    why.contains(NO_PATH)
-}
-
 /// The sentence [`RemoteReadError::NoOpenLink`] carries, for the person reading it. ⛔ Code tests the
 /// variant ([`RemoteReadError::is_no_open_link`]), never this text (`CR-09g-5`).
 const NO_OPEN_LINK: &str = "no connection to the peer was open, and this read opens none";
@@ -544,7 +536,7 @@ mod tests {
                 last: Box::new(DispatchError::worker("no route".into())),
             },
         };
-        assert!(gave_up.is_unreachable() && is_unreachable(&gave_up.to_string()));
+        assert!(gave_up.is_unreachable() && gave_up.to_string().contains(NO_PATH));
 
         // The sentences differ too, and the one that matters most is that a
         // refusal never reads as an outage.

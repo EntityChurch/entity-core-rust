@@ -66,6 +66,14 @@ fn make_ctx(operation: &str, resource: &str, params: Entity) -> HandlerContext {
         .build()
 }
 
+/// The peer's own act (§6.8 row 3): admission still needs the binding, and
+/// judges no grant. A context with no authority at all reads nothing bound
+/// (binding-admits §16.4).
+fn own(mut ctx: HandlerContext) -> HandlerContext {
+    ctx.peer_root = true;
+    ctx
+}
+
 fn empty_params() -> Entity {
     let data = entity_ecf::to_ecf(&Value::Map(vec![]));
     Entity::new("local/files/empty", data).unwrap()
@@ -1042,22 +1050,22 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
         .collect();
     ingest_into_content(&cs, &li, &bound).await;
     let control = h
-        .handle(&make_ctx(
+        .handle(&own(make_ctx(
             "write",
             "local/files/shared/control.bin",
             write_params(None, Some(blob)),
-        ))
+        )))
         .await
         .unwrap();
     assert_eq!(control.status, 200, "control: the bound blob is admitted");
     store.make_unreadable(chunks[0]);
 
     let res = h
-        .handle(&make_ctx(
+        .handle(&own(make_ctx(
             "write",
             "local/files/shared/held.bin",
             write_params(None, Some(blob)),
-        ))
+        )))
         .await
         .unwrap();
     let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
