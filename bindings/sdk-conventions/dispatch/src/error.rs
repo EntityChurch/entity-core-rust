@@ -66,6 +66,21 @@ impl DispatchError {
         matches!(self, DispatchError::Unreachable { .. })
     }
 
+    /// ⭐ **Was nothing asked?** The kernel's open-only refusal (`503 no_open_connection`,
+    /// `SDK-OPERATIONS` §12.6) reached us as an `Err` — [`DispatchHandle::connect_to`] on an
+    /// [open-only](crate::dispatch_handle::DispatchHandle::open_only) handle says it so. Never
+    /// [`Self::is_unreachable`]: nobody tried to reach the peer. Read off the typed status and code.
+    ///
+    /// [`DispatchHandle::connect_to`]: crate::dispatch_handle::DispatchHandle::connect_to
+    pub fn is_no_open_link(&self) -> bool {
+        matches!(
+            self,
+            DispatchError::Peer { status: Some(status), code: Some(code), .. }
+                if *status == entity_handler::STATUS_UNAVAILABLE
+                    && code == entity_handler::CODE_NO_OPEN_CONNECTION
+        )
+    }
+
     /// The SDK's §12 status, when the peer's SDK reported one.
     pub fn status(&self) -> Option<u32> {
         match self {
@@ -140,5 +155,28 @@ mod tests {
         assert_eq!(d.to_string(), format!("direct put /p: {e}"));
         let untyped = DispatchError::peer("x".into(), &entity_sdk::SdkError::TreeError("t".into()));
         assert_eq!((untyped.status(), untyped.code()), (None, None));
+    }
+
+    /// `B-352`: nothing asked is the typed `503 no_open_connection`, and only that — another `503`,
+    /// a sentence naming the code, or a give-up whose last attempt was one is not.
+    #[test]
+    fn no_open_link_is_the_status_and_code_never_the_sentence() {
+        let refused = |code: &str| DispatchError::Peer {
+            status: Some(entity_handler::STATUS_UNAVAILABLE),
+            code: Some(code.into()),
+            text: "x".into(),
+        };
+        let no_link = refused(entity_handler::CODE_NO_OPEN_CONNECTION);
+        assert!(no_link.is_no_open_link() && !no_link.is_unreachable());
+        assert!(!refused("rate_limited").is_no_open_link());
+        assert!(
+            !DispatchError::worker(entity_handler::CODE_NO_OPEN_CONNECTION.into())
+                .is_no_open_link()
+        );
+        let gave_up = DispatchError::Unreachable {
+            attempts: 10,
+            last: Box::new(no_link),
+        };
+        assert!(!gave_up.is_no_open_link());
     }
 }

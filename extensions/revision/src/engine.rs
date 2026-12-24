@@ -385,11 +385,43 @@ impl RevisionEngine {
                     .await
                     .map(|_| ()),
             };
-            if cas.is_err() {
+            match cas {
+                Ok(()) => {}
+                // ⛔ **A refusal is not a lost race** (go `-10-e` §5's check of
+                // our census). The head write runs under REVISION's own grant
+                // (core `-C` Am. 8 §14), so a grant that does not cover it is
+                // `Refused` — nothing compared, nothing written. Read as a race
+                // it was retried 64 times and halted `500` "lost 64 CAS races",
+                // a code naming something else. It halts with its own pair.
+                Err(entity_store::CasError::Refused(refused)) => {
+                    let why = refused
+                        .consumers_halted
+                        .first()
+                        .or(refused.consumers_errored.first());
+                    let halt = entity_store::CascadeHalt {
+                        consumer_name: self.name().to_string(),
+                        error_code: why
+                            .map_or(entity_handler::STATUS_INTERNAL_ERROR, |h| h.error_code),
+                        wire_code: why
+                            .map_or("storage_error", |h| h.wire_code.as_str())
+                            .to_string(),
+                        error_message: format!(
+                            "auto-version: {head_path} refused: {}",
+                            why.map_or("refused", |h| h.error_message.as_str())
+                        ),
+                        is_error: true,
+                    };
+                    tracing::warn!(
+                        path = %head_path,
+                        code = %halt.wire_code,
+                        "revision: auto-version head refused — halting cascade"
+                    );
+                    return Err(halt);
+                }
                 // Another cascade advanced the head between our read and our
                 // write. The entry we just put is unreferenced (content-store
                 // puts are idempotent); re-observe and rebuild from the new head.
-                continue;
+                Err(_) => continue,
             }
 
             // Advance active-branch pointer when set (§6.1 algorithm step 4).

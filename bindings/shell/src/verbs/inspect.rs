@@ -349,13 +349,21 @@ pub fn dump_op(
     )];
 
     if with_paths {
+        // ⛔ Compared in the BINDING's spelling, the one it resolved the hash to: what was typed
+        // may be another spelling of the same hash (bare hex, or `<format>:<hex>`), and a string
+        // match against it found no path on any binding that spells hashes `sha256:<hex>`.
+        let resolved = if entity.content_hash.is_empty() {
+            hash_hex
+        } else {
+            entity.content_hash.as_str()
+        };
         let paths: Vec<String> = binding
             .tree_listing(peer_id, &format!("/{peer_id}/"))
             .into_iter()
             .filter_map(|e| {
                 binding
                     .get_entity(peer_id, &e.path)
-                    .filter(|read| read.content_hash == hash_hex)
+                    .filter(|read| read.content_hash == resolved)
                     .map(|_| e.path)
             })
             .collect();
@@ -397,12 +405,31 @@ fn dump(
     }
     let hash_hex =
         hash_hex.ok_or_else(|| ShellError::usage("inspect dump: missing <hash-hex> argument"))?;
-    if hash_hex.is_empty() || !hash_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_hash_spelling(hash_hex) {
         return Err(ShellError::usage(format!(
-            "inspect dump: hash must be a non-empty hex string (got '{hash_hex}')",
+            "inspect dump: hash must be hex or <format>:<hex>, as `inspect entity` prints it (got '{hash_hex}')",
         )));
     }
     Ok(dump_op(binding, _shell.peer_id(), hash_hex, with_paths))
+}
+
+/// Bare hex, or `<format>:<hex>` — the spelling `inspect entity` prints a hash in, so a hash read
+/// off one verb is accepted by the next.
+fn is_hash_spelling(s: &str) -> bool {
+    let hex = match s.split_once(':') {
+        Some((format, hex)) => {
+            if format.is_empty()
+                || !format
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return false;
+            }
+            hex
+        }
+        None => s,
+    };
+    !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +680,12 @@ mod tests {
         fn get_entity_by_hash(&self, _pid: &str, hash_hex: &str) -> Option<EntityRead> {
             self.entities
                 .iter()
-                .find(|(_, e)| e.content_hash == hash_hex)
+                // As a real binding resolves it: either spelling of one hash
+                // (`entity-shell-port`'s `ShellBinding` parses both).
+                .find(|(_, e)| {
+                    e.content_hash == hash_hex
+                        || e.content_hash.split_once(':').map(|(_, hex)| hex) == Some(hash_hex)
+                })
                 .map(|(_, e)| e.clone())
         }
     }
@@ -1013,6 +1045,70 @@ mod tests {
             .entries
             .iter()
             .any(|p| p == "/PEER1/system/peers/PEER2"));
+    }
+
+    /// [`dump_fixture`] with every hash spelled as a real binding spells it: `Hash`'s display,
+    /// `<format>:<hex>`, which is what `inspect entity` prints.
+    fn display_spelled_fixture() -> StubBinding {
+        let mut binding = dump_fixture();
+        for (_, e) in &mut binding.entities {
+            e.content_hash = format!("sha256:{}", e.content_hash);
+        }
+        binding
+    }
+
+    /// The hash `inspect entity` prints is a hash `inspect dump` accepts. It refused it as not
+    /// hex, so a hash read off one verb could not be handed to the next.
+    #[test]
+    fn inspect_dump_accepts_the_hash_inspect_entity_prints() {
+        let binding = display_spelled_fixture();
+        let shell = Shell::with_wd("PEER1", "/PEER1/");
+        let printed = "sha256:aaaa1111bbbb";
+        let VerbOutput::Listing { sections } = entity_op(&binding, "PEER1", "/PEER1/app/notes/one")
+        else {
+            panic!("expected Listing");
+        };
+        assert!(sections[0]
+            .entries
+            .iter()
+            .any(|r| r == &format!("hash:  {printed}")));
+        let VerbOutput::Listing { sections } = dump(&shell, &[printed], &binding).unwrap() else {
+            panic!("expected Listing");
+        };
+        assert!(sections[0].entries.iter().any(|r| r == "type:  app/note"));
+    }
+
+    /// `--paths` finds the paths whatever spelling was typed: it compares in the spelling the
+    /// binding resolved the hash to. A string match against the typed bare hex found no path on a
+    /// binding that spells hashes `sha256:<hex>`, which is every real one.
+    #[test]
+    fn inspect_dump_paths_match_in_the_bindings_spelling() {
+        let binding = display_spelled_fixture();
+        let shell = Shell::with_wd("PEER1", "/PEER1/");
+        let VerbOutput::Listing { sections } =
+            dump(&shell, &["aaaa1111bbbb", "--paths"], &binding).unwrap()
+        else {
+            panic!("expected Listing");
+        };
+        let paths = &sections[1].entries;
+        assert!(
+            paths.iter().any(|p| p == "/PEER1/app/notes/one"),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/PEER1/app/notes/two"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_dump_parser_rejects_a_format_without_hex() {
+        let binding = dump_fixture();
+        let shell = Shell::with_wd("PEER1", "/PEER1/");
+        for bad in ["sha256:", ":abcd", "sha256:zz", "a b:12"] {
+            let err = dump(&shell, &[bad], &binding).unwrap_err();
+            assert_eq!(err.code, crate::result::ErrorCode::Usage, "{bad}");
+        }
     }
 
     #[test]

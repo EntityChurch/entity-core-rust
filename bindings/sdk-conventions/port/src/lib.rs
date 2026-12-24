@@ -11,6 +11,9 @@ pub mod fetch;
 /// ⭐ The port: our own tree, a watch, the dispatch handle, renew, a remote subscribe, whether a link is
 /// open, and what the host can fetch over HTTP.
 pub mod port;
+/// ⭐ The native runtime: the duty thread a native host runs a peer's duties on.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runtime;
 /// ⭐ The spawner is the host's (seam 4): a host installs one on its thread.
 pub mod spawn;
 /// Who replaced whom: the re-key record, read the same by every host.

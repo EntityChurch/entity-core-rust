@@ -2074,6 +2074,17 @@ impl NetworkHandler {
                     .own_code_execute("system/continuation", "advance", advance_params, opts)
                     .await
                 {
+                    // ⚠ A refusal of the handler's own grant is not routine,
+                    // and the timer has no caller to report to: say it (go
+                    // `-10-e` §5, a hook that ignores a refused write).
+                    Ok(r) if r.status == entity_handler::STATUS_FORBIDDEN => {
+                        tracing::warn!(
+                            peer = %session_for_task.peer_id,
+                            code = ?entity_handler::decode_error_entity(&r.result)
+                                .and_then(|(c, _)| c),
+                            "backoff advance refused under the network handler's grant"
+                        );
+                    }
                     Ok(r) if r.status != STATUS_OK => {
                         tracing::debug!(
                             peer = %session_for_task.peer_id,

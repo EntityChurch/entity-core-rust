@@ -5,12 +5,12 @@
 //! through the crate's `entity_shell::dispatcher::dispatch` entry
 //! point. The crate ships 19 verbs:
 //!
-//! - Tree / session (sync): pwd, cd, ls, cat, tree, info, help,
-//!   disconnect, put, rm (+remove alias). Working hands-on.
-//! - Async streaming: connect, exec, query, count. Route through
-//!   dispatch but render the streaming-not-supported placeholder
-//!   until a tick-driven receiver drain into the panel scrollback
-//!   lands (own adoption slice).
+//! - Tree / session: pwd, cd, ls, cat, tree, info, help, inspect,
+//!   disconnect. `put`, `rm` (+remove alias) and a cold `cat` stream
+//!   their outcome.
+//! - Async streaming: exec, query, count, compute, bootstrap. Chunks
+//!   arrive through `tick()`. `connect` answers *not supported*: Godot
+//!   has no connection registry.
 //! - Lifecycle (require `AppActionSink`): peer, peers, open, tail,
 //!   tails, untail. Godot has no peer-management / window-spawn /
 //!   subscription-tail infrastructure today; we pass the no-op
@@ -20,8 +20,9 @@
 //!
 //! Construction: `EntityShell.new_for_peer(peer: EntityPeer)` from
 //! GDScript. The shell holds a `Gd<EntityPeer>` handle (Godot's
-//! non-owning Node reference) so the `PeerBinding` impl can read the
-//! peer's `PeerContext` on each trait method call.
+//! non-owning Node reference). Its binding is Godot's session
+//! (`GodotSession`) under `entity_shell_port::ShellBinding`, the data
+//! half every host shares, over the peer's port.
 //!
 //! Rich `VerbOutput` variants (`Listing`, `Entity`, `Tree`, `Info`)
 //! are rendered to text by `render_output` so the existing scrollback-
@@ -33,10 +34,12 @@
 use godot::prelude::*;
 use tokio::sync::mpsc;
 
+use entity_sdk_port::port::{DirectPeer, HostPeer};
 use entity_shell::{
-    DispatchChunk, EntityRead, EntityView, InfoRow, ListingSection, PeerBinding, Shell, ShellError,
-    StreamChunk, TreeListingEntry, TreeView, VerbOutput,
+    DispatchChunk, EntityView, InfoRow, ListingSection, PeerSession, Shell, ShellError,
+    StreamChunk, TreeView, VerbOutput,
 };
+use entity_shell_port::{HostPeers, ShellBinding};
 
 use crate::peer_node::EntityPeer;
 
@@ -50,20 +53,23 @@ enum ActiveStream {
     Dispatch(mpsc::Receiver<DispatchChunk>),
 }
 
-/// `PeerBinding` impl backed by a held `Gd<EntityPeer>` handle. Each
-/// trait method binds the peer, reads through `PeerContext`, and
-/// returns owned values per the crate's contract.
+/// Godot's **session half** (`-09-h` step 4 C3): one bound peer, no
+/// connection registry, no labels. Everything a verb reads, writes or
+/// dispatches goes through `entity_shell_port::ShellBinding` over this
+/// peer's port, the same data half every host runs — so `put` and `rm`
+/// report what happened, a JSON body lands as canonical ECF, a cold `cat`
+/// reads, and `exec`, `query` and `count` answer (A10: Godot's own data
+/// methods wrote through L0, refused JSON, and had none of the three).
 ///
-/// Constructed fresh per verb dispatch from `EntityShell` — does not
-/// outlive a single verb call, so the borrow into the peer node is
-/// safe as long as the peer hasn't been freed (the shell panel owns
-/// the peer reference and is destroyed before the peer).
-struct GodotPeerBinding {
+/// Constructed fresh per verb dispatch from `EntityShell`, so it does not
+/// outlive a single verb call; each port borrows the peer node only long
+/// enough to clone its `Arc<PeerContext>`.
+struct GodotSession {
     peer_id: String,
     peer_node: Gd<EntityPeer>,
 }
 
-impl PeerBinding for GodotPeerBinding {
+impl PeerSession for GodotSession {
     fn peer_id(&self) -> &str {
         &self.peer_id
     }
@@ -77,11 +83,10 @@ impl PeerBinding for GodotPeerBinding {
     }
 
     fn connected_peers(&self) -> Vec<String> {
-        // Godot has no connection registry yet — deferred until the
-        // multi-peer + remote-connection story lands. Empty here means
-        // alias resolution can't find connected remotes by label; the
-        // four reserved aliases (`@self`/`@primary`/`@system`/`@default`)
-        // still resolve to the bound peer.
+        // Godot has no connection registry yet. Empty here means alias
+        // resolution can't find connected remotes by label; the four
+        // reserved aliases (`@self`/`@primary`/`@system`/`@default`) still
+        // resolve to the bound peer.
         Vec::new()
     }
 
@@ -90,424 +95,21 @@ impl PeerBinding for GodotPeerBinding {
         None
     }
 
-    fn tree_listing(&self, peer_id: &str, prefix: &str) -> Vec<TreeListingEntry> {
-        let peer = self.peer_node.bind();
-        let Some(ctx) = peer.peer_ctx() else {
-            return Vec::new();
-        };
-        // Single-peer scope: ignore `peer_id` arg if it matches the
-        // bound peer; if not, we have nothing to return (no multi-peer
-        // routing yet).
-        if peer_id != self.peer_id {
-            return Vec::new();
-        }
-        ctx.store()
-            .list(prefix)
-            .into_iter()
-            .map(|e| TreeListingEntry { path: e.path })
-            .collect()
-    }
+    // primary_arm: "local"; remove_connection: no-op (`disconnect` pre-checks
+    // `connected_peers`, which is empty); connect_peer: not supported;
+    // attempts: no retry — Godot dials nothing on its own, so there is no
+    // grant to renew and no connection to redial.
+}
 
-    fn get_entity(&self, peer_id: &str, path: &str) -> Option<EntityRead> {
-        let peer = self.peer_node.bind();
-        let ctx = peer.peer_ctx()?;
+impl HostPeers for GodotSession {
+    /// The bound peer's port, once it has started. Single-peer scope: any
+    /// other id names nothing on this host.
+    fn host_peer(&self, peer_id: &str) -> Option<Box<dyn HostPeer + '_>> {
         if peer_id != self.peer_id {
             return None;
         }
-        ctx.store().get(path).map(|e| EntityRead {
-            entity_type: e.entity_type.clone(),
-            data: e.data.clone(),
-            content_hash: e.content_hash.to_string(),
-        })
-    }
-
-    // The awaited L0 write, waited on (K-57): kept before this returns.
-    fn put_entity(
-        &self,
-        peer_id: &str,
-        path: &str,
-        entity_type: &str,
-        params_text: Option<String>,
-    ) -> Result<(), String> {
-        if peer_id != self.peer_id {
-            return Err(format!(
-                "put: wrong peer (bound to {}, got {})",
-                self.peer_id, peer_id
-            ));
-        }
-        // JSON-body parsing is the embedding's concern per the trait
-        // contract. Godot punts on it for the same reason as exec —
-        // serde_json adoption is a separate slice. `put <path> <type>`
-        // without a body writes an empty entity; `put ... <json>`
-        // errors with a clear message.
-        if params_text.is_some() {
-            return Err("put: JSON body parsing not yet supported by Godot binding \
-                 (use `put <path> <type>` without a body for now)"
-                .into());
-        }
-        let peer = self.peer_node.bind();
-        let Some(ctx) = peer.peer_ctx() else {
-            return Err("put: peer not started".into());
-        };
-        // `Entity::new` rejects empty bodies, so an empty `put` writes
-        // a single-byte CBOR null (`0xF6`) — valid CBOR, smallest legal
-        // body, parses to nothing meaningful. When JSON-body support
-        // lands the embedding-side parser will replace this with the
-        // serialized CBOR.
-        let entity = entity_entity::Entity::new(entity_type, vec![0xF6])
-            .map_err(|e| format!("put: entity construct failed: {}", e))?;
-        let put = ctx.store().put_async(path, entity);
-        peer.wait_on(put)
-            .ok_or_else(|| "put: no runtime, or the write was dropped".to_string())?
-            .map_err(|e| format!("put: store write failed: {}", e))?;
-        Ok(())
-    }
-
-    // The awaited L0 removal, waited on (K-57).
-    fn remove_entity(&self, peer_id: &str, path: &str) {
-        if peer_id != self.peer_id {
-            return;
-        }
-        let peer = self.peer_node.bind();
-        let Some(ctx) = peer.peer_ctx() else {
-            return;
-        };
-        let remove = ctx.store().remove_async(path);
-        if let Some(Err(e)) = peer.wait_on(remove) {
-            godot_error!("EntityShell: remove {}: {}", path, e);
-        }
-    }
-
-    // primary_arm: defaults to "local" — matches Godot's single-peer
-    // direct-attachment story. Override later when multi-arm transport
-    // appears on the Godot side.
-
-    // remove_connection: defaults to no-op — disconnect's pre-check
-    // against connected_peers (which we return empty) means the verb
-    // reports "no action" without ever calling this.
-
-    // connect_peer / execute / query / count: default to error
-    // returns. Async wiring (closure spawner against Godot's tokio
-    // runtime + tick-driven streaming UI) is its own adoption slice.
-    // Until then the user-facing dispatch returns a "(streaming
-    // output not yet supported)" placeholder via render_output.
-
-    // -----------------------------------------------------------------
-    // Compute + Identity bridge (REQUEST-BINDING-PARITY-SWEEP-PHASE-1 §2.16)
-    // -----------------------------------------------------------------
-    //
-    // Same shape as the eGUI reference impl
-    // (`egui-entity-core-rust/src/views/shell/binding.rs:227+`). Each
-    // method extracts an `Arc<PeerContext>` from the peer-node bind
-    // guard, drops the guard, and spawns an async block owning the
-    // Arc — the SDK methods return `'static + Send` futures so this
-    // composes cleanly. The single-peer scope means we hand back
-    // "not bound to this peer" for off-peer requests.
-
-    fn compute_eval(
-        &self,
-        peer_id: &str,
-        expr_path: String,
-        budget: Option<u64>,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<String, String>> {
-        if peer_id != self.peer_id {
-            let bound = self.peer_id.clone();
-            let got = peer_id.to_string();
-            return Box::pin(async move {
-                Err(format!(
-                    "compute eval: wrong peer (bound to {}, got {})",
-                    bound, got
-                ))
-            });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async move { Err("compute eval: peer not started".into()) });
-        };
-        let fut = ctx
-            .compute()
-            .eval(expr_path, entity_sdk::compute::EvalOptions { budget });
-        Box::pin(async move {
-            fut.await
-                .map(format_compute_eval_result)
-                .map_err(|e| e.to_string())
-        })
-    }
-
-    fn compute_install(
-        &self,
-        peer_id: &str,
-        root_expression_path: String,
-        result_path: Option<String>,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<(String, String), String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Err("compute install: wrong peer".into()) });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async move { Err("compute install: peer not started".into()) });
-        };
-        let fut = ctx.compute().install(
-            root_expression_path,
-            entity_sdk::compute::InstallOptions { result_path },
-        );
-        Box::pin(async move {
-            fut.await
-                .map(|r| (r.subgraph_path, r.result_path))
-                .map_err(|e| e.to_string())
-        })
-    }
-
-    fn compute_uninstall(
-        &self,
-        peer_id: &str,
-        subgraph_path: String,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<(), String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Err("compute uninstall: wrong peer".into()) });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async move { Err("compute uninstall: peer not started".into()) });
-        };
-        let fut = ctx.compute().uninstall(subgraph_path);
-        Box::pin(async move { fut.await.map_err(|e| e.to_string()) })
-    }
-
-    // `compute_list` / `compute_show` are async on the trait so the Worker
-    // arm can satisfy them via an L1 query / on-demand Get. The SDK's
-    // `ComputeOps::{list,show}` are synchronous local-tree walks, so the
-    // Direct (Godot) arm resolves immediately: compute the owned rows under
-    // the bind guard, drop it, and hand back a ready future. Off-peer /
-    // not-started stays lenient (`Ok(empty)` / `Ok(None)`) — matching the
-    // prior sync behavior and the trait defaults.
-    fn compute_list(
-        &self,
-        peer_id: &str,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<(String, String, String)>, String>>
-    {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Ok(Vec::new()) });
-        }
-        let Some(list) = self
-            .peer_node
-            .bind()
-            .peer_ctx()
-            .map(|ctx| ctx.compute().list())
-        else {
-            return Box::pin(async move { Ok(Vec::new()) });
-        };
-        Box::pin(async move {
-            Ok(list
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|s| (s.subgraph_path, s.root_expression_path, s.status))
-                .collect())
-        })
-    }
-
-    fn compute_show(
-        &self,
-        peer_id: &str,
-        subgraph_path: String,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Option<Vec<(String, String)>>, String>>
-    {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Ok(None) });
-        }
-        let Some(show) = self
-            .peer_node
-            .bind()
-            .peer_ctx()
-            .map(|ctx| ctx.compute().show(&subgraph_path))
-        else {
-            return Box::pin(async move { Ok(None) });
-        };
-        Box::pin(async move {
-            let Some(s) = show.await.map_err(|e| e.to_string())? else {
-                return Ok(None);
-            };
-            Ok(Some(vec![
-                ("subgraph".into(), s.subgraph_path),
-                ("root expression".into(), s.root_expression_path),
-                ("result path".into(), s.result_path),
-                ("status".into(), s.status),
-                ("installed by".into(), short_hash(&s.installed_by)),
-                (
-                    "installation grant".into(),
-                    short_hash(&s.installation_grant),
-                ),
-            ]))
-        })
-    }
-
-    fn bootstrap_identity(
-        &self,
-        peer_id: &str,
-        threshold: usize,
-        label: Option<String>,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<(String, String)>, String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Err("bootstrap: wrong peer".into()) });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async move { Err("bootstrap: peer not started".into()) });
-        };
-        let opts = entity_sdk::identity_bootstrap::BootstrapOptions {
-            quorum_threshold: threshold,
-            additional_signers: vec![],
-            label,
-            properties: vec![],
-            force: false,
-        };
-        let fut = ctx.identity().bootstrap(opts);
-        Box::pin(async move {
-            fut.await
-                .map(format_bootstrap_result)
-                .map_err(|e| e.to_string())
-        })
-    }
-
-    fn bootstrap_status(
-        &self,
-        peer_id: &str,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<(String, String)>, String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async { Ok(Vec::new()) });
-        };
-        let fut = ctx.identity().bootstrap_status();
-        Box::pin(async move {
-            let s = fut.await.map_err(|e| e.to_string())?;
-            let mut rows = vec![
-                ("bootstrapped".into(), s.bootstrapped.to_string()),
-                ("identity".into(), short_hash(&s.identity_hash)),
-            ];
-            if let Some(q) = s.quorum_id {
-                rows.push(("quorum".into(), short_hash(&q)));
-            }
-            if let Some(p) = s.peer_config_path {
-                rows.push(("peer config".into(), p));
-            }
-            Ok(rows)
-        })
-    }
-
-    fn export_identity_bundle(
-        &self,
-        peer_id: &str,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<u8>, String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async { Err("bootstrap export: wrong peer".into()) });
-        }
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async { Err("bootstrap export: peer not started".into()) });
-        };
-        Box::pin(async move {
-            let bundle = ctx
-                .identity()
-                .export_bundle()
-                .await
-                .map_err(|e| e.to_string())?;
-            bundle.to_cbor().map_err(|e| e.to_string())
-        })
-    }
-
-    fn restore_identity_bundle(
-        &self,
-        peer_id: &str,
-        bundle_cbor: Vec<u8>,
-    ) -> entity_shell::runtime::BoxFuture<'static, Result<Vec<(String, String)>, String>> {
-        if peer_id != self.peer_id {
-            return Box::pin(async move { Err("bootstrap import: wrong peer".into()) });
-        }
-        let bundle = match entity_sdk::identity_bundle::IdentityBundle::from_cbor(&bundle_cbor) {
-            Ok(b) => b,
-            Err(e) => return Box::pin(async move { Err(format!("bundle decode: {}", e)) }),
-        };
-        let Some(ctx) = self.peer_node.bind().peer_ctx_arc() else {
-            return Box::pin(async move { Err("bootstrap import: peer not started".into()) });
-        };
-        let fut = ctx.identity().restore_from_bundle(&bundle);
-        Box::pin(async move {
-            fut.await
-                .map(format_bootstrap_result)
-                .map_err(|e| e.to_string())
-        })
-    }
-}
-
-fn short_hash(h: &entity_hash::Hash) -> String {
-    let hex: String = h.to_bytes().iter().map(|b| format!("{:02x}", b)).collect();
-    if hex.len() >= 8 {
-        format!("{}…{}", &hex[..4], &hex[hex.len() - 4..])
-    } else {
-        hex
-    }
-}
-
-fn format_compute_eval_result(r: entity_sdk::compute::ComputeEvalResult) -> String {
-    use entity_sdk::compute::ComputeValue;
-    let v = match &r.value {
-        ComputeValue::Null => "Null".to_string(),
-        ComputeValue::Bool(b) => format!("Bool({})", b),
-        ComputeValue::Int(n) => format!("Int({})", n),
-        ComputeValue::Uint(n) => format!("Uint({})", n),
-        ComputeValue::Float(f) => format!("Float({})", f),
-        ComputeValue::Bytes(b) => format!("Bytes({} bytes)", b.len()),
-        ComputeValue::Text(s) => format!("Text({:?})", s),
-        ComputeValue::Hash(h) => format!("Hash({})", short_hash(h)),
-        ComputeValue::Array(a) => format!("Array({} elems)", a.len()),
-        ComputeValue::Map(m) => format!("Map({} pairs)", m.len()),
-        ComputeValue::Entity(e) => format!("Entity({})", e.entity_type),
-        ComputeValue::Closure(e) => format!("Closure({})", e.entity_type),
-        ComputeValue::Error(e) => format!("Error({})", e.entity_type),
-    };
-    format!(
-        "  value: {}\n  entity type: {}",
-        v, r.result_entity.entity_type
-    )
-}
-
-fn format_bootstrap_result(
-    r: entity_sdk::identity_bootstrap::BootstrapResult,
-) -> Vec<(String, String)> {
-    use entity_sdk::identity_bootstrap::BootstrapResult::*;
-    match r {
-        AlreadyBootstrapped {
-            identity_hash,
-            quorum_id,
-        } => vec![
-            ("status".into(), "already bootstrapped".into()),
-            ("identity".into(), short_hash(&identity_hash)),
-            ("quorum".into(), short_hash(&quorum_id)),
-        ],
-        Bootstrapped {
-            identity_hash,
-            quorum_id,
-            controller_cert,
-            peer_config_path,
-            issued_caps,
-        } => {
-            let mut rows = vec![
-                ("status".into(), "bootstrapped".into()),
-                ("identity".into(), short_hash(&identity_hash)),
-                ("quorum".into(), short_hash(&quorum_id)),
-                ("controller cert".into(), short_hash(&controller_cert)),
-                ("peer config".into(), peer_config_path),
-            ];
-            if !issued_caps.is_empty() {
-                rows.push((
-                    "issued caps".into(),
-                    issued_caps
-                        .iter()
-                        .map(short_hash)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ));
-            }
-            rows
-        }
+        let ctx = self.peer_node.bind().peer_ctx_arc()?;
+        Some(Box::new(DirectPeer::new(ctx)))
     }
 }
 
@@ -554,14 +156,15 @@ impl EntityShell {
         })
     }
 
-    /// Construct a fresh `GodotPeerBinding` for a single verb call.
-    /// Constructed-per-call to match the crate's contract and to avoid
-    /// holding the peer-node bind() guard across verb execution.
-    fn binding(&self) -> GodotPeerBinding {
-        GodotPeerBinding {
+    /// A fresh binding for a single verb call: Godot's session, and the
+    /// shell's one data half over the peer's port. Constructed per call to
+    /// match the crate's contract and to avoid holding the peer-node bind()
+    /// guard across verb execution.
+    fn binding(&self) -> ShellBinding<GodotSession> {
+        ShellBinding::new(GodotSession {
             peer_id: self.shell.peer_id().to_string(),
             peer_node: self.peer_node.clone(),
-        }
+        })
     }
 
     /// Current working directory.

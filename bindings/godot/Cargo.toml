@@ -40,6 +40,9 @@ entity-sdk = { workspace = true, features = [
     "compute",
 ] }
 entity-shell.workspace = true
+# The shell's data half, once (`-09-h` step 4 C3): Godot writes only its session.
+entity-shell-port = { path = "../shell-port" }
+entity-sdk-port = { path = "../sdk-conventions/port" }
 ciborium.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 cbor-diag = "0.1"

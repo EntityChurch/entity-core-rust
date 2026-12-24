@@ -60,7 +60,9 @@ compute = ["entity-peer/compute", "dep:entity-compute"]
 handlers = ["entity-peer/handlers"]
 attestation = ["entity-peer/attestation"]
 quorum = ["entity-peer/quorum"]
-identity = ["entity-peer/identity"]
+# `identity.rs` signs and reads attestations (`crate::attestation`), so `identity` alone did not
+# compile: every consumer had named `attestation` beside it (found by `entity-shell-port`, step 4 C2).
+identity = ["entity-peer/identity", "attestation"]
 # `PeerContext::network()`: the kept-link verbs (`maintain-peer`, `release-peer`).
 network = ["entity-peer/network", "dep:entity-network"]
 # ⛔ The kernel road (`PeerContext::{peer, peer_shared}`, `PeerManager::{peer,
@@ -88,6 +90,9 @@ native-ws = ["entity-peer/websocket"]
 # subscription unsubscribe drop). Pulled in only on non-wasm targets.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true }
+# `peer_folders`: the on-disk layout every native host shares (`-09-h` step 2, A7).
+toml = { workspace = true }
+dirs = "6"
 
 # WASM dispatch uses spawn_local. wasm-bindgen-futures is the bridge to
 # JS Promises and the rAF loop the apps run on. js-sys / wasm-bindgen are

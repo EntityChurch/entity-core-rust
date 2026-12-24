@@ -69,6 +69,7 @@ members = [
     # files and what they stand on. Ours, as bindings/* is.
     "bindings/sdk-conventions/*",
     "bindings/shell",
+    "bindings/shell-port",
     # Intentionally NOT in default-members — the `make godot` lane (which
     # `make check` depends on) clippies and tests it. Reason is memory, and it
     # is measured, not assumed: `godot 0.4`'s `codegen-full` produces a single
@@ -190,6 +191,7 @@ default-members = [
     "bindings/ffi",
     "bindings/sdk",
     "bindings/shell",
+    "bindings/shell-port",
 ]
 
 [workspace.package]

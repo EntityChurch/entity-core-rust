@@ -15,6 +15,10 @@
 //! one: adopted apps' catalogs, whose records are still the app crate's (`B-341` step 3 moves them).
 //! **B has none.** `the_page_and_b_run_the_same_standard_kinds` (the page's) holds that line.
 
+/// ⭐ A native host's loop: the roster on the port's duty thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+
 use std::rc::Rc;
 
 use entity_sdk_exchange::declarations::KeptSubject;

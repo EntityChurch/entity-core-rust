@@ -545,6 +545,38 @@ async fn d_revision_auto_version_outside_revisions_grant_advances_nothing() {
     );
 }
 
+/// ⛔ **A refused head is a refusal, not a lost race** (go `-10-e` §5). The
+/// head CAS under a grant that does not cover it is `CasError::Refused`; read
+/// as a race it was retried 64 times and halted `500 internal_error` "lost 64
+/// CAS races". The trigger's cascade carries REVISION's halt with the
+/// refusal's own pair. Red with the `Refused` arm in `auto_version_once_async`
+/// folded back into the retry.
+#[tokio::test]
+async fn d_revision_a_refused_head_halts_with_its_refusal_not_as_lost_races() {
+    let w = World::new(54);
+    revision_fixture(&w).await;
+    w.narrow("system/revision").await;
+    let shared = w.peer.shared();
+    let h = shared.content_store.put(doc("one")).unwrap();
+    let cascade = shared
+        .pipeline
+        .set_async(&w.p("app/rev/f"), h, EmitContext::default())
+        .await;
+    assert!(cascade.binding_committed, "the trigger write binds");
+    let halt = cascade
+        .consumers_halted
+        .iter()
+        .chain(cascade.consumers_errored.iter())
+        .find(|h| h.consumer_name.contains("revision"))
+        .unwrap_or_else(|| panic!("REVISION halted the cascade: {cascade:?}"));
+    assert_eq!(
+        (halt.error_code, halt.wire_code.as_str()),
+        (403, "permission_denied"),
+        "⛔ a refused head halted as something else: {}",
+        halt.error_message
+    );
+}
+
 /// A prefix config written straight into the tree: the coordination hook
 /// keeps its tracking config.
 async fn config_by_put(w: &World) -> String {

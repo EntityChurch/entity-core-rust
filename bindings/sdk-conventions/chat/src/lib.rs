@@ -8,5 +8,11 @@
 
 /// A kept conversation's pass: one member's messages through the entry point.
 pub mod current;
+/// ⭐ Keeping a conversation, authored: the keep record, `keep`/`stop_keeping`, and the default an open
+/// applies.
+pub mod keep;
 /// ⭐ A kept conversation as a kind of kept subject.
 pub mod kept;
+/// ⭐ The records (message, conversation genesis, membership op, the roster fold) and the one write a
+/// client makes: [`records::send`].
+pub mod records;

@@ -35,6 +35,15 @@
 //! next look, over the link that just opened, instead of waiting for the timer. It leaves the timer's
 //! spacing alone; a full pass covers every subject, so it takes any connection event still waiting. The
 //! first look only records which links are open: the start-up pass runs anyway.
+//!
+//! ⭐ **A raised subject** (DX §6.6's *a consumer's need*; `entity-browser-rust` `B-294`): one subject
+//! queued for a pass with a trigger of the raiser's, by a consumer ([`KeptCurrent::raise`]) or by a kind's
+//! own doorbell ([`KeptKind::take_raised`], drained at every look). It runs in the next pass the duty
+//! starts, which covers only the subjects raised and the peers whose link opened, and leaves the timer's
+//! spacing alone; a full pass takes it, with the raised trigger where that reaches further. **At most one
+//! pass at a time**: a subject raised while a pass runs waits for it, whatever it is raised for, and runs
+//! once however often it was raised. A raised subject that is no longer kept is dropped. Two triggers for
+//! one subject merge to the one that may reach further (`stronger`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -187,6 +196,36 @@ pub trait KeptKind<F: PortFamily> {
         trigger: Trigger,
         now: f64,
     ) -> Option<LocalBoxFuture<'static, Status>>;
+    /// ⭐ **The subjects this kind's own doorbell raised since the last call**, each with the trigger
+    /// its pass runs with ([`KeptCurrent::raise`]'s, from inside the kind: the duty holds the kind,
+    /// so a ring cannot call back into it). The duty drains it at every look and queues what it gets.
+    /// Empty by default: a kind with no doorbell is kept by the duty's own triggers alone.
+    fn take_raised(&self) -> Vec<(KeptSubject, Trigger)> {
+        Vec::new()
+    }
+}
+
+/// ⭐ **Which trigger a subject's pass runs with when two asked for it**: the one that may reach
+/// further. A person's act first, then a consumer's need, then the duty's own (a changed declaration,
+/// start-up, a link that opened), and the timer last, because it is the one that never dials (DX §19-4):
+/// a need raised behind a timer pass must not run as one. Exhaustive, so a new trigger is placed here
+/// on purpose.
+fn stronger(a: Trigger, b: Trigger) -> Trigger {
+    fn rank(t: Trigger) -> u8 {
+        match t {
+            Trigger::Person => 5,
+            Trigger::Need => 4,
+            Trigger::DeclarationChanged => 3,
+            Trigger::Startup => 2,
+            Trigger::ConnectionEvent => 1,
+            Trigger::Timer => 0,
+        }
+    }
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
 }
 
 /// ⭐ **The kept set**, sorted: every kind's declarations in `port`'s own tree.
@@ -231,6 +270,8 @@ pub struct KeptCurrent<F: PortFamily> {
     open: Option<BTreeSet<String>>,
     /// Kept peers whose link opened since the last pass that covered them.
     opened: BTreeSet<String>,
+    /// Subjects raised since the last pass that covered them, each with its (merged) trigger.
+    raised: BTreeMap<KeptSubject, Trigger>,
 }
 
 impl<F: PortFamily> KeptCurrent<F> {
@@ -250,7 +291,19 @@ impl<F: PortFamily> KeptCurrent<F> {
             links: port.watch(&[liveness_prefix(&port.peer_id())]),
             open: None,
             opened: BTreeSet::new(),
+            raised: BTreeMap::new(),
         }
+    }
+
+    /// ⭐ **Queue one subject for a pass with `trigger`** (DX §6.6's *a consumer's need*): a consumer
+    /// that needs it now ([`Trigger::Need`], [`Trigger::Person`]) asks here instead of running a pass
+    /// beside the duty. It runs in the next pass [`Self::plan`] starts, after any pass already running;
+    /// raised again before then, it still runs once, with the stronger of the two triggers (`stronger`).
+    pub fn raise(&mut self, subject: KeptSubject, trigger: Trigger) {
+        self.raised
+            .entry(subject)
+            .and_modify(|t| *t = stronger(*t, trigger))
+            .or_insert(trigger);
     }
 
     /// ⭐ **What is due at `now`**, as one future that borrows nothing, or `None`.
@@ -279,31 +332,52 @@ impl<F: PortFamily> KeptCurrent<F> {
             // declaration's own pass reaches it.
             self.look_at_links(port, !declared);
         }
+        // Every kind's doorbell, at every look: what rang during a pass waits in `raised` for the next.
+        let rung: Vec<(KeptSubject, Trigger)> =
+            self.kinds.iter().flat_map(|k| k.take_raised()).collect();
+        for (subject, trigger) in rung {
+            self.raise(subject, trigger);
+        }
         if self.running.get() {
             return None;
         }
-        let trigger = match self.due.take() {
-            Some(t) => t,
+        // `Some`: a full pass, with its trigger. `None`: a pass over only what was raised and the
+        // peers whose link opened.
+        let full = match self.due.take() {
+            Some(t) => Some(t),
             None if self.next_timer_at.is_some_and(|at| now >= at) => {
                 self.next_timer_at = None;
-                Trigger::Timer
+                Some(Trigger::Timer)
             }
-            None if !self.opened.is_empty() => Trigger::ConnectionEvent,
+            None if !self.opened.is_empty() || !self.raised.is_empty() => None,
             None => return None,
         };
-        // A full pass covers every subject, so it takes any connection event still waiting.
-        let waiting = std::mem::take(&mut self.opened);
-        let only = (trigger == Trigger::ConnectionEvent).then_some(waiting);
-        let full = only.is_none();
+        // A full pass covers every subject, so it takes any connection event and raised subject still
+        // waiting; a raised one keeps its own trigger if that reaches further.
+        let opened = std::mem::take(&mut self.opened);
+        let raised = std::mem::take(&mut self.raised);
         let kept = kept_set::<F>(port, &self.kinds);
         // A subject no longer kept has no status: what is shown is what is kept.
         self.status
             .borrow_mut()
             .retain(|s, _| kept.iter().any(|k| &k.subject == s));
+        // A raised subject no longer kept is dropped here: only the kept set is walked.
         let jobs: Vec<(KeptSubject, LocalBoxFuture<'static, Status>)> = kept
             .iter()
-            .filter(|k| only.as_ref().is_none_or(|peers| peers.contains(k.peer())))
             .filter_map(|k| {
+                let rung = raised.get(&k.subject).copied();
+                let trigger = match full {
+                    Some(t) => rung.map_or(t, |r| stronger(t, r)),
+                    None => {
+                        let link = opened
+                            .contains(k.peer())
+                            .then_some(Trigger::ConnectionEvent);
+                        match (rung, link) {
+                            (Some(r), Some(l)) => stronger(r, l),
+                            (r, l) => r.or(l)?,
+                        }
+                    }
+                };
                 let kind = self
                     .kinds
                     .iter()
@@ -313,7 +387,8 @@ impl<F: PortFamily> KeptCurrent<F> {
             })
             .collect();
         tracing::debug!(
-            ?trigger,
+            trigger = ?full,
+            raised = raised.len(),
             kept = kept.len(),
             passes = jobs.len(),
             "kept-current: a pass"
@@ -340,8 +415,9 @@ impl<F: PortFamily> KeptCurrent<F> {
             })
             .await;
             running.set(false);
-            // A connection event's pass covers some subjects only: the timer's spacing is the full passes'.
-            if full {
+            // A pass over raised subjects and opened links covers some subjects only: the timer's spacing
+            // is the full passes'.
+            if full.is_some() {
                 ended.set(Some(busy.get()));
             }
         }))
@@ -447,10 +523,22 @@ mod tests {
         type Port<'p> = FakePort;
     }
 
-    /// One subject kept from each of `peers`; every pass it runs is logged as `(peer, trigger)`.
+    /// One subject kept from each of `peers`; every pass it runs is logged as `(peer, trigger)`. What a
+    /// test pushes on `bell` is what the kind's doorbell raised.
     struct LoggingKind {
-        peers: Vec<&'static str>,
+        peers: RefCell<Vec<&'static str>>,
         log: Rc<RefCell<Vec<(String, Trigger)>>>,
+        bell: RefCell<Vec<(KeptSubject, Trigger)>>,
+    }
+
+    impl LoggingKind {
+        fn new(peers: Vec<&'static str>, log: Rc<RefCell<Vec<(String, Trigger)>>>) -> Self {
+            LoggingKind {
+                peers: RefCell::new(peers),
+                log,
+                bell: RefCell::default(),
+            }
+        }
     }
 
     impl KeptKind<Fake> for LoggingKind {
@@ -462,6 +550,7 @@ mod tests {
         }
         fn declared(&self, _: &FakePort) -> Vec<Kept> {
             self.peers
+                .borrow()
                 .iter()
                 .map(|p| Kept {
                     subject: KeptSubject::new("test", *p, *p),
@@ -488,6 +577,9 @@ mod tests {
                 at: now,
             })))
         }
+        fn take_raised(&self) -> Vec<(KeptSubject, Trigger)> {
+            std::mem::take(&mut *self.bell.borrow_mut())
+        }
     }
 
     /// ⭐⭐ **`B-342` (1): a kept peer's link opening runs a pass over that peer's subjects, with
@@ -501,10 +593,7 @@ mod tests {
         let port = FakePort::new();
         port.open.borrow_mut().insert("ALREADY".into());
         let log = Rc::new(RefCell::new(Vec::new()));
-        let kind = LoggingKind {
-            peers: vec!["ALREADY", "LATER", "NEVER"],
-            log: log.clone(),
-        };
+        let kind = LoggingKind::new(vec!["ALREADY", "LATER", "NEVER"], log.clone());
         let mut duty = KeptCurrent::<Fake>::new(&port, vec![Rc::new(kind)]);
 
         duty.plan(&port, 0.0)
@@ -553,6 +642,171 @@ mod tests {
         assert!(
             duty.plan(&port, 4.0).is_none(),
             "a liveness change that opens no kept link runs nothing"
+        );
+    }
+
+    fn subject(peer: &str) -> KeptSubject {
+        KeptSubject::new("test", peer, peer)
+    }
+
+    /// The duty over one [`LoggingKind`] kept from `peers`, its start-up pass run, the timer set and the
+    /// log cleared.
+    async fn started(
+        port: &FakePort,
+        peers: Vec<&'static str>,
+    ) -> (
+        KeptCurrent<Fake>,
+        Rc<LoggingKind>,
+        Rc<RefCell<Vec<(String, Trigger)>>>,
+    ) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let kind = Rc::new(LoggingKind::new(peers, log.clone()));
+        let mut duty = KeptCurrent::<Fake>::new(port, vec![kind.clone() as Rc<dyn KeptKind<Fake>>]);
+        duty.plan(port, 0.0)
+            .expect("the start-up pass is due")
+            .await;
+        assert!(
+            duty.plan(port, 0.5).is_none(),
+            "nothing is due; this look sets the timer"
+        );
+        log.borrow_mut().clear();
+        (duty, kind, log)
+    }
+
+    /// ⭐ **`B-294` S1 (a): a raised subject gets a pass over only it, with the trigger it was raised
+    /// with**, and nothing else is due after it. Falsifier: `plan` not reading `raised` (the raise waits
+    /// for the timer, minutes away).
+    #[tokio::test]
+    async fn a_raised_subject_gets_a_pass_over_only_it_with_its_trigger() {
+        let port = FakePort::new();
+        let (mut duty, _kind, log) = started(&port, vec!["A", "B"]).await;
+
+        duty.raise(subject("B"), Trigger::Need);
+        duty.plan(&port, 1.0)
+            .expect("a raised subject is a pass")
+            .await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("B".to_string(), Trigger::Need)],
+            "one pass, over the raised subject only"
+        );
+        assert_eq!(duty.status()[&subject("B")].trigger, Trigger::Need);
+        assert_eq!(duty.status()[&subject("A")].trigger, Trigger::Startup);
+        assert!(duty.plan(&port, 2.0).is_none(), "nothing else is due");
+    }
+
+    /// ⭐⭐ **`B-294` S1 (b), the design's G4: a subject raised while a pass runs waits for it, and runs
+    /// once** (DX §6.6, at most one pass at a time), with the stronger of what it was raised for.
+    /// Falsifier: a raise that bypasses `running` (`plan` starts a raised pass beside the running one).
+    #[tokio::test]
+    async fn a_raise_during_a_running_pass_runs_after_it_once() {
+        let port = FakePort::new();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let kind = LoggingKind::new(vec!["A", "B"], log.clone());
+        let mut duty = KeptCurrent::<Fake>::new(&port, vec![Rc::new(kind)]);
+        let first = duty.plan(&port, 0.0).expect("the start-up pass is due");
+        log.borrow_mut().clear();
+
+        duty.raise(subject("B"), Trigger::Person);
+        duty.raise(subject("B"), Trigger::Need);
+        assert!(
+            duty.plan(&port, 1.0).is_none(),
+            "never a raised pass beside a running one"
+        );
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+
+        first.await;
+        duty.plan(&port, 2.0)
+            .expect("the raised subject runs after the pass")
+            .await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("B".to_string(), Trigger::Person)],
+            "once, with the trigger that may reach further"
+        );
+        assert!(duty.plan(&port, 3.0).is_none(), "raised twice, run once");
+    }
+
+    /// ⭐ **`B-294` S1 (c): what a kind's doorbell raised is drained at the next look and run.**
+    /// Falsifier: `plan` not calling `take_raised` (the ring is never heard).
+    #[tokio::test]
+    async fn a_kinds_doorbell_is_drained_and_run() {
+        let port = FakePort::new();
+        let (mut duty, kind, log) = started(&port, vec!["A", "B"]).await;
+
+        kind.bell.borrow_mut().push((subject("A"), Trigger::Need));
+        duty.plan(&port, 1.0).expect("the ring is a pass").await;
+        assert_eq!(*log.borrow(), vec![("A".to_string(), Trigger::Need)]);
+        assert!(kind.bell.borrow().is_empty(), "drained");
+        assert!(duty.plan(&port, 2.0).is_none(), "one ring, one pass");
+    }
+
+    /// **`B-294` S1 (d): a raised subject that is no longer kept is dropped**, not held for when it is
+    /// kept again. Falsifier: running every raised subject, kept or not.
+    #[tokio::test]
+    async fn a_raised_subject_no_longer_kept_is_dropped() {
+        let port = FakePort::new();
+        let (mut duty, kind, log) = started(&port, vec!["A", "B"]).await;
+
+        kind.peers.borrow_mut().retain(|p| *p != "B");
+        duty.raise(subject("B"), Trigger::Need);
+        if let Some(pass) = duty.plan(&port, 1.0) {
+            pass.await;
+        }
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        assert!(!duty.status().contains_key(&subject("B")));
+
+        kind.peers.borrow_mut().push("B");
+        assert!(
+            duty.plan(&port, 2.0).is_none(),
+            "dropped, not held until it is kept again"
+        );
+    }
+
+    /// ⭐ **`B-294` S1 (e): a raised pass leaves the timer where it was**, and the timer's pass is
+    /// still the next full one. Falsifier: a raised pass reporting its end as a full pass's.
+    #[tokio::test]
+    async fn a_raised_pass_leaves_the_timer_alone() {
+        let port = FakePort::new();
+        let (mut duty, _kind, log) = started(&port, vec!["A", "B"]).await;
+        let timer = duty.next_timer_at().expect("set by the start-up pass");
+
+        duty.raise(subject("A"), Trigger::Person);
+        duty.plan(&port, 1.0).expect("a raised pass").await;
+        assert!(duty.plan(&port, 2.0).is_none());
+        assert_eq!(
+            duty.next_timer_at(),
+            Some(timer),
+            "a raised pass leaves the timer where it was"
+        );
+        log.borrow_mut().clear();
+        duty.plan(&port, timer).expect("the timer's pass").await;
+        assert_eq!(log.borrow().len(), 2, "the timer's pass is a full one");
+    }
+
+    /// ⭐ **`B-294` S1: a full pass takes a raised subject, with the raised trigger when it reaches
+    /// further** — a need waiting when the timer comes due is not run as a timer pass, which never
+    /// dials. Falsifier: a full pass running every subject with its own trigger.
+    #[tokio::test]
+    async fn a_full_pass_takes_a_raised_subject_with_its_own_trigger() {
+        let port = FakePort::new();
+        let (mut duty, _kind, log) = started(&port, vec!["A", "B"]).await;
+        let timer = duty.next_timer_at().expect("set by the start-up pass");
+
+        duty.raise(subject("B"), Trigger::Need);
+        duty.plan(&port, timer).expect("the timer's pass").await;
+        let mut ran = log.borrow().clone();
+        ran.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            ran,
+            vec![
+                ("A".to_string(), Trigger::Timer),
+                ("B".to_string(), Trigger::Need)
+            ]
+        );
+        assert!(
+            duty.plan(&port, timer + 1.0).is_none(),
+            "the full pass took it"
         );
     }
 }

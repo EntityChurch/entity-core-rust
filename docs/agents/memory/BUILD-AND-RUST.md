@@ -188,6 +188,15 @@ The group is instead composed from the primitives already in the tree through `r
 `SupportedKxGroup` seam (`core/peer/src/tls13/kx.rs`), and the composition is checked against the
 published cross-stack vectors rather than trusted.
 
+## `entity-sdk`'s features are not built one at a time by any lane (2026-12-10, candidate)
+
+**Symptom:** `entity-shell-port` named `entity-sdk` `features = ["compute", "identity"]` and the SDK did not compile:
+`identity.rs` uses `crate::attestation`, gated on a feature `identity` did not enable. Every consumer (Godot, the
+browser, the worker host) named `attestation` beside it, so no build ever had `identity` alone. **Fixed:** `identity`
+enables `attestation`. **Why nothing saw it:** `make features` walks `entity-peer`'s matrix only (`-p entity-peer`),
+and every other lane builds the SDK at a consumer's unified set. **Candidate check** (once more and it earns a lane):
+`cargo check -p entity-sdk --no-default-features --features <f>` for each feature in its `[features]` table.
+
 ## A helper whose every caller is feature-gated is dead code only `make features` sees (2026-11-07)
 
 **Symptom:** `make features` fails at `--no-default-features` with `function … is never used`,
@@ -480,3 +489,58 @@ relabels a mount private to ONE container; the second container's relabel took i
 `podman run` in the Makefile uses `--security-opt label=disable` with no `:Z`, and `TARGET_CACHE` is keyed by the
 checkout's path (`CHECKOUT_KEY`), so two trees never share a target. A hand-written `podman run` (agents, probes) must
 do the same: `--security-opt label=disable`, its own target dir.
+
+## ⛔ Two seats, one tree: isolation, landing, ownership (decided 2026-12-10)
+
+browser-rust writes `bindings/` in this repo and lands on our `dev`. Collisions came from three causes, none of them
+git's: commits made **in our checkout** and left for us to push (`-09-d`/`-09-e`); our batch landing **while theirs was
+being gated** (their rebase and second gate run, `-10-e`); and **nobody owning the seam crates** (`ceb259fc` →
+revert `133ae713` → reapply `9036ea41`, 25 minutes, 12-09). The design has two halves.
+
+### 1. Isolation while working: one writer per checkout
+
+- **`entity-core-rust/` (this checkout) is ours alone.** Nobody else commits in it, and we commit in no one else's.
+- **browser-rust works in its own CLONE of this repo**, not a `git worktree add` on ours: a worktree shares our `.git`
+  (refs, objects, locks), which is writing a sibling's git. A clone isolates the same and touches nothing of ours.
+- **Our parallel agents use worktrees** (`isolation: worktree`; cut from `dev`, see *the worktree base* above) and are
+  removed at close — a worktree's target is ~30 GB once wasm and the e2e lanes have built.
+- Builds are already isolated: one target per checkout path, a shared registry cargo locks, unlabelled mounts
+  (`73e9c20c`). `Cargo.lock` is not committed, so it is never a conflict.
+
+### 2. Landing: `dev` is the one integration branch, and every push is a fast-forward
+
+1. **Start a unit with `git pull --ff-only`.**
+2. **Before pushing, `git fetch`.** If `origin/dev` moved, `git rebase origin/dev` — only commits that were never
+   pushed — and **run the gate again at the tip you will push.** The gate a landing cites is the gate of the exact tree
+   pushed (browser-rust already checks the diff hash of what it gated against what it commits).
+3. **A rejected push is step 2 again.** Never `--force`. If the rebase would touch anything already pushed, stop and ask.
+4. **Shared-file conflicts are mechanical:** `CHANGELOG.md`, keep both lines (each lander writes its own); the
+   workspace `Cargo.toml`, keep both member lines.
+5. **Every landing in the other seat's tree carries a packet** naming its commits and the gates run (both seats do).
+
+### 3. Ownership: who writes where
+
+| lane | writes |
+|---|---|
+| `core/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{shell,shell-port,godot,ffi}` | **core-rust** |
+| `bindings/sdk-conventions/*` except `port`; `bindings/wasm-worker-*` | **browser-rust** |
+| **seams:** `bindings/sdk` (`entity_sdk`), `bindings/sdk-conventions/port` | **the seat that has CLAIMED it** |
+
+- **Outside your lane, send a patch; the owner lands it.** One exception: a **mechanical call-site follow-on of your own
+  change** (a rename, a new required argument), in the same commit, named in the packet. A behaviour change in the
+  other lane is never a follow-on.
+- **A seam is claimed by packet** (*"claims `bindings/sdk-conventions/port` for step 4 C1"*) and released by the packet
+  that lands the work. One claimant at a time; the other seat sends patches meanwhile.
+- **An UNCLAIMED seam is landed by the seat that needs it**, from its own clone, gated at the tip, with a packet (added
+  2026-12-10, the first time a patch reached a seam just released). A claim serializes concurrent work in a seam; it
+  is not ownership, and between claims nobody waits on the other to land.
+- **The lander owns the green tip, every workspace caller it broke, and its CHANGELOG line.**
+- **A placement disagreement is a packet, never a revert.** The placement rule is `-09-h` §2 as `9036ea41` reads it:
+  host-neutral convention code lives in `sdk-conventions`; the browser keeps what touches the DOM, its composition
+  and its product choices. Revert only to fix a red tip.
+- **Review is after the fact:** the owner reads the other seat's landing in its lane at the next inbox run, and a
+  defect goes back as a packet.
+
+⚠ **Enforcement:** the forge enforces fast-forward (a push without `--force` cannot be anything else); **the lanes
+are prose — a candidate.** If a landing crosses a lane a second time, it earns a check over `git diff --name-only`
+against this table.

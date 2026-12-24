@@ -15,3 +15,8 @@ entity-sdk-exchange = { path = "../exchange" }
 entity-sdk-files = { path = "../files" }
 entity-sdk-feed = { path = "../feed" }
 entity-sdk-chat = { path = "../chat" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `native`: the roster's loop on the port's duty thread.
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"

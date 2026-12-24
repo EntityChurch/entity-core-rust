@@ -105,7 +105,8 @@ pub fn empty_params() -> Entity {
 /// well inside the free-consultation window a healthy meet uses.
 ///
 /// A returned `HandlerResult` — **including a 403 or 404 — is an answer** and
-/// is never retried; only a transport `Err` is.
+/// is never retried; only a transport `Err` is, and never the open-only refusal
+/// ([`DispatchError::is_no_open_link`]): it is returned at once.
 pub async fn remote_execute(
     dispatch: &DispatchHandle,
     handler_uri: String,
@@ -129,6 +130,9 @@ pub async fn remote_execute(
             .await
         {
             Ok(result) => return Ok(result),
+            // ⛔ The handle may not open a connection and none was open: asking again asks
+            // nobody again, and ten of them would read as *unreachable* (`B-352`).
+            Err(e) if e.is_no_open_link() => return Err(e),
             Err(e) => {
                 tracing::debug!(
                     "remote-read: {handler_uri} {operation} attempt {attempt} failed: {e}"
@@ -268,16 +272,36 @@ pub enum ReadOutcome {
 /// [open-only](DispatchHandle::open_only) dispatch, so nothing reached `peer`
 /// ([`RemoteReadError::NoOpenLink`]). Every other answer is [`classify`]'s.
 pub fn outcome(result: &entity_handler::HandlerResult, path: &str, peer: &str) -> ReadOutcome {
-    if result.status == entity_handler::STATUS_UNAVAILABLE
-        && entity_handler::decode_error_entity(&result.result)
-            .and_then(|(code, _)| code)
-            .is_some_and(|code| code == entity_handler::CODE_NO_OPEN_CONNECTION)
-    {
+    if is_no_open_connection(result) {
         return ReadOutcome::Refused(RemoteReadError::NoOpenLink {
             peer: peer.to_string(),
         });
     }
     classify(result.status, path)
+}
+
+/// ⭐ **Is this answer the kernel declining to dial** for an [open-only](DispatchHandle::open_only)
+/// dispatch — `503` whose error code is `no_open_connection` (`SDK-OPERATIONS` §12.6)? Then nothing
+/// reached the peer. The one test, for [`outcome`] and for every walk that reads a `HandlerResult`
+/// itself (`entity-sdk-files`' `HoldError::NoOpenLink`); another `503` is the peer's fault.
+pub fn is_no_open_connection(result: &entity_handler::HandlerResult) -> bool {
+    result.status == entity_handler::STATUS_UNAVAILABLE
+        && entity_handler::decode_error_entity(&result.result)
+            .and_then(|(code, _)| code)
+            .is_some_and(|code| code == entity_handler::CODE_NO_OPEN_CONNECTION)
+}
+
+/// A dispatch that did not land, as a read's failure: the kernel's open-only refusal is
+/// [`RemoteReadError::NoOpenLink`] whichever way it arrives, anything else
+/// [`RemoteReadError::Unreachable`].
+fn not_landed(peer: &str, detail: DispatchError) -> RemoteReadError {
+    if detail.is_no_open_link() {
+        RemoteReadError::NoOpenLink {
+            peer: peer.to_string(),
+        }
+    } else {
+        RemoteReadError::Unreachable { detail }
+    }
 }
 
 /// The mapping. See [`ReadOutcome`] for why this is not inline.
@@ -323,7 +347,7 @@ pub async fn read_entity_at(
         resource_opts(path),
     )
     .await
-    .map_err(|detail| RemoteReadError::Unreachable { detail })?;
+    .map_err(|detail| not_landed(peer, detail))?;
 
     match outcome(&result, path, peer) {
         ReadOutcome::Served => Ok(Some(result.result)),
@@ -349,7 +373,7 @@ pub async fn read_entity_once(
             resource_opts(path),
         )
         .await
-        .map_err(|detail| RemoteReadError::Unreachable { detail })?;
+        .map_err(|detail| not_landed(peer, detail))?;
     match outcome(&result, path, peer) {
         ReadOutcome::Served => Ok(Some(result.result)),
         ReadOutcome::Absent => Ok(None),
@@ -438,7 +462,7 @@ pub async fn list_keys_at(
         resource_opts(prefix),
     )
     .await
-    .map_err(|detail| RemoteReadError::Unreachable { detail })?;
+    .map_err(|detail| not_landed(peer, detail))?;
 
     match outcome(&result, prefix, peer) {
         ReadOutcome::Served => listing_keys(&result.result, prefix),
@@ -465,7 +489,7 @@ pub async fn list_children_at(
         resource_opts(prefix),
     )
     .await
-    .map_err(|detail| RemoteReadError::Unreachable { detail })?;
+    .map_err(|detail| not_landed(peer, detail))?;
     match outcome(&result, prefix, peer) {
         ReadOutcome::Served => listing_children(&result.result, prefix),
         ReadOutcome::Absent => Ok(Vec::new()),

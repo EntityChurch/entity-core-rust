@@ -5354,6 +5354,35 @@ async fn dispatch_request_unsaved(
         }
     }
 
+    // ⛔ **CONTINUATION §3.9's depth brake, in the dispatch layer** (go `-10-e`
+    // §4): a request whose inherited `chain_depth` already exceeds the cohort
+    // ceiling is answered `429 bounds_exceeded`, after authorization and
+    // before the handler runs, on both arms below (`deliver_to` included). The
+    // advance brake (CONTINUATION) stops a chain this peer extends; this one
+    // stops a sender that did not brake. No suspension handler is registered
+    // at this layer, so the answer carries no `suspended_at` (§3.9's last
+    // paragraph; `-D` Am. 5 §10.2 reads that as not-applicable).
+    if let Some(depth) = bounds
+        .as_ref()
+        .and_then(entity_handler::Bounds::over_depth_ceiling)
+    {
+        tracing::warn!(
+            request_id = %verified.request_id,
+            chain_depth = depth,
+            "inbound chain_depth exceeds the ceiling — §3.9's brake"
+        );
+        return build_error_response(
+            &verified.request_id,
+            STATUS_RATE_LIMITED,
+            "bounds_exceeded",
+            &format!(
+                "chain_depth {depth} exceeds this peer's ceiling of {} (CONTINUATION §3.9)",
+                entity_handler::MAX_ADVANCEMENT_CHAIN_DEPTH
+            ),
+        )
+        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+    }
+
     let mut builder = HandlerContext::builder(envelope.root.clone(), params)
         // §6.8 row 1's PRINCIPAL and the attribution field are the same value
         // on exactly this one dispatch kind, and different values on the other
@@ -8750,6 +8779,28 @@ fn make_execute_fn_marked(
                             }
                         }
                     }
+                }
+
+                // ⛔ CONTINUATION §3.9's depth brake on the local road too — the
+                // same predicate and answer as the wire entry, after the grant
+                // checks above and before the child runs. A sub-dispatch inherits
+                // `chain_depth` unchanged (§5.9's decrement leaves it), so a chain
+                // that arrived over the ceiling cannot run on through its children.
+                if let Some(depth) = child_bounds
+                    .as_ref()
+                    .and_then(entity_handler::Bounds::over_depth_ceiling)
+                {
+                    return Ok(entity_handler::HandlerResult::error(
+                        entity_handler::STATUS_RATE_LIMITED,
+                        entity_handler::error_entity(
+                            "bounds_exceeded",
+                            &format!(
+                                "chain_depth {depth} exceeds this peer's ceiling of {} \
+                                 (CONTINUATION §3.9)",
+                                entity_handler::MAX_ADVANCEMENT_CHAIN_DEPTH
+                            ),
+                        ),
+                    ));
                 }
 
                 // ⛔ K-85/K-86: the context is built in a frame of its own. Each

@@ -1420,8 +1420,23 @@ with something.
 ## A test path that does not reach the thing under test
 
 - ⛔ **A row that calls the checked function DIRECTLY cannot witness the call site — and the
-  escape can be invisible, because a different site may answer identically.** *(Candidate: bit us
-  once, 2026-10-20, building R-1; found by running the mutation, not by reading.)* Two unit rows
+  escape can be invisible, because a different site may answer identically.** *(**Ratified
+  2026-12-10**, four shapes: R-1 below; a frame's encoder (`WIRE-AND-ENCODING.md`); a fixture's
+  serve bound (`AUTHORIZATION-AND-CAPABILITY.md`); and `system/validate/record`, whose rows built
+  the EXECUTE by hand with a `bounds` member, while the local road's synthetic EXECUTE carries
+  none, so a resume into it answered `{}` and go's RESUME-BOUNDS-2 failed at `89fa2433`.
+  Enforcement per instance: that instance's row driving the real road; for `record`,
+  `core/peer/tests/the_record_seam_answers_over_the_wire.rs`, both roads, red with the fallback
+  removed. ⚠ **A row that builds the context or entity itself has chosen a road production may
+  not take.** Ask which road builds it in production before trusting the row.)* ⚠ **Fifth shape
+  (2026-12-10, `-09-h` step 4 C2): a stub that SPELLS a value differently from production.**
+  `inspect dump`'s stub bound hashes as bare hex and its rows typed bare hex, while every real
+  binding (Godot, the browser) spells `EntityRead::content_hash` as `Hash`'s display,
+  `sha256:<hex>` — so the verb refused the hash `inspect entity` prints, and `--paths` (a string
+  match against the typed text) found no path on any real binding, with every row green.
+  Enforcement: `inspect.rs`'s `display_spelled_fixture` rows and `entity-shell-port`'s
+  `inspect_dump_resolves_a_hash_in_either_spelling_…`, over a real peer. **Ask of a stub's
+  values: is this how production writes it?** Two unit rows
   drove `hop_authorized` with three ceilings each and were green, precise and mutation-verified
   against `DispatchCeiling::PeerRoot`. **Deleting `if !hop_authorized(..)` from
   `PeerRelayForwarder::forward` left both green** — a test path that does not reach the gate,

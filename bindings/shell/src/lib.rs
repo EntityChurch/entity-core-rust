@@ -26,6 +26,7 @@ pub mod format;
 pub mod path;
 pub mod result;
 pub mod runtime;
+pub mod session;
 pub mod shell;
 pub mod sink;
 pub mod verbs;
@@ -36,5 +37,6 @@ pub use result::{
     DispatchChunk, EntityView, ErrorCode, InfoRow, ListingSection, ShellError, StreamChunk,
     TreeEntry, TreeView, VerbOutput,
 };
+pub use session::{Attempts, BoxAttempts, NoRetry, Outcome, PeerSession, Retry, Target};
 pub use shell::Shell;
 pub use sink::SelectionSink;

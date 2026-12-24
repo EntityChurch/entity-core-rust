@@ -1,0 +1,34 @@
+[package]
+name = "entity-shell-port"
+version = "0.11.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The entity-core shell's data half, implemented once over the app SDK's port: a host supplies its session and its port, and every shell verb reads, writes and dispatches the same way on every host"
+publish = false
+
+# ⭐ `-09-h` step 4 (`DESIGN-2026-12-10-a`): a crate of its own, not a feature on `entity-shell`, so
+# what a verb does never depends on feature unification, and `entity-shell` keeps no `entity-*` dep.
+
+[dependencies]
+entity-shell = { path = "../shell" }
+entity-sdk-port = { path = "../sdk-conventions/port" }
+entity-sdk-dispatch = { path = "../sdk-conventions/dispatch" }
+# `compute`: the `compute` verbs' request and result helpers. `identity`: `bootstrap`. Both are in
+# `entity-peer`'s defaults already, so in `make test`'s unified build they add the SDK half only.
+entity-sdk = { path = "../sdk", default-features = false, features = ["compute", "identity"] }
+entity-entity = { path = "../../core/entity" }
+entity-ecf = { path = "../../core/ecf" }
+entity-hash = { path = "../../core/hash" }
+# `HandlerResult` and `decode_error_entity`: a refusal's code, for the session's ladder.
+entity-handler = { path = "../../core/handler" }
+ciborium.workspace = true
+# The shell's JSON bodies and params (`put`, `exec`): one parser, here.
+serde_json.workspace = true
+
+[dev-dependencies]
+# The rows' peer serves `system/query`: which handlers a peer serves is its host's composition, not
+# the binding's, so only the rows turn it on.
+entity-sdk = { path = "../sdk", default-features = false, features = ["query"] }
+entity-store = { path = "../../core/store" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

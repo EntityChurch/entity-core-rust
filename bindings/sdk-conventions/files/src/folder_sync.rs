@@ -503,13 +503,18 @@ struct Pass {
 /// found away** (`B-200` 1, 2).
 ///
 /// `hold(rel, record, ask)` holds one file; with `ask` false it may look only
-/// here. **The first file whose hold gives up for want of a path, or does not
-/// finish in `bound_ms`, ends the asking**: every file after it is checked in
-/// our own store only. Before this a holder that never answered wedged the pass
-/// for the whole sync's give-up, and an unreachable one cost every unheld file
-/// its full establish ladder, so about sixty files reached the ten-minute
-/// give-up each cycle. What is already here still counts as held, so *kept,
+/// here. **The first file whose hold gives up for want of a path, finds no link
+/// open through an open-only handle, or does not finish in `bound_ms`, ends the
+/// asking**: every file after it is checked in our own store only. Before this a
+/// holder that never answered wedged the pass for the whole sync's give-up, and
+/// an unreachable one cost every unheld file its full establish ladder, so about
+/// sixty files reached the ten-minute give-up each cycle. What is already here still counts as held, so *kept,
 /// not current* survives the holder being away.
+///
+/// ⭐ **No link open is *did not look*, never *failed*** (`B-352`): a run that may
+/// not dial ([`RunCause::may_dial`]) asks through an open-only handle, and a holder
+/// it could not ask is [`HoldError::NoOpenLink`] — that file, and every file after
+/// it that is not here, so a caller can say *not asked* of the whole pass.
 async fn byte_pass<F, Fut>(files: &[(String, FileRecord)], bound_ms: u32, mut hold: F) -> Pass
 where
     F: FnMut(String, FileRecord, bool) -> Fut,
@@ -538,10 +543,15 @@ where
                 pass.chunks += held.total;
             }
             Err(why) => {
-                if ask && (wedged || why.is_unreachable()) {
+                if ask && (wedged || why.is_unreachable() || why.is_no_open_link()) {
                     away = Some(why.clone());
                 }
                 let why = match (&away, ask) {
+                    (Some(first), false) if first.is_no_open_link() => HoldError::NoOpenLink {
+                        text: format!(
+                            "not asked: no link to the holder was open this sync ({first})"
+                        ),
+                    }, // i18n-ignore — a diagnostic
                     (Some(first), false) => HoldError::Failed {
                         text: format!("not asked: the holder was away this sync ({first})"),
                     }, // i18n-ignore — a diagnostic
@@ -785,10 +795,21 @@ pub async fn hold(
     let mut last = HoldError::Failed {
         text: String::new(),
     };
+    // A member with no link open was not asked (`B-352`): its *not asked* is the
+    // answer only while no member has been.
+    let mut asked = false;
     for remote in members {
         match hold_from(dispatch, remote, folder_id, rel, record).await {
             Ok(held) => return Ok(held),
-            Err(why) => last = why,
+            Err(why) if why.is_no_open_link() => {
+                if !asked {
+                    last = why;
+                }
+            }
+            Err(why) => {
+                asked = true;
+                last = why;
+            }
         }
     }
     Err(last)
@@ -2444,6 +2465,54 @@ mod within_tests {
         assert_eq!(pass.missing.len(), 4);
         assert!(pass.missing[1].1.is_refused(), "{:?}", pass.missing);
         assert!(!pass.missing[0].1.is_refused(), "{:?}", pass.missing);
+    }
+
+    /// ⭐ `B-352` (b): **a pass that may not dial, with no link open to the holder,
+    /// asked nobody, and says *did not look* — never *failed*.** A real peer, an
+    /// [open-only](DispatchHandle::open_only) handle and a holder it has no session
+    /// with: the kernel answers the byte walk's `get-request` with `503
+    /// no_open_connection`, the first file is [`HoldError::NoOpenLink`], the asking
+    /// ends there, and every file after it is *not asked* too. Before, all three were
+    /// `Failed` and every one asked again. Falsify: drop `fetch_into`'s
+    /// `HoldError::of_result` for `answered`.
+    #[tokio::test]
+    async fn an_open_only_pass_with_no_link_open_did_not_look_and_never_failed() {
+        use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+        let peer = |seed: u8| {
+            std::sync::Arc::new(
+                entity_sdk::PeerContextBuilder::new()
+                    .keypair(entity_crypto::Keypair::from_seed([seed; 32]))
+                    .build()
+                    .expect("the peer builds"),
+            )
+        };
+        let dispatch = DispatchHandle::Direct(peer(1)).open_only();
+        let members = [peer(2).peer_id().to_string()];
+        let (dispatch, members) = (&dispatch, &members[..]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let pass = super::byte_pass(&files(3), 5_000, |rel, record, ask| {
+            asked.borrow_mut().push(ask);
+            async move {
+                if ask {
+                    super::hold(dispatch, members, "folder", &rel, &record).await
+                } else {
+                    super::held_here(dispatch, "folder", &record).await
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            asked.into_inner(),
+            [true, false, false],
+            "a holder nobody could ask is asked once a pass: {:?}",
+            pass.missing
+        );
+        assert_eq!(pass.held, 0);
+        assert_eq!(pass.missing.len(), 3);
+        for (rel, why) in &pass.missing {
+            assert!(why.is_no_open_link(), "{rel}: did not look, never {why:?}");
+            assert!(!why.is_unreachable(), "{rel}: nobody tried to reach them");
+        }
     }
 }
 

@@ -4169,16 +4169,58 @@ async fn create_handler_grant(
         // this start. A record cannot un-revoke: a marked grant stays refused.
         // ⛔ A held grant that cannot be read refuses the boot: skipped, it was
         // not re-recorded, and root trust refused it with nothing said.
-        if let Some(existing) = content_store.load(&existing_hash).await? {
-            entity_handler::record_issuance_async(
-                peer_id,
-                &existing,
-                content_store.as_ref(),
-                pipeline.as_ref(),
-            )
-            .await?;
+        // ⛔ **Kept only while it grants what the handler declares now** (core
+        // `-C` Am. 8 §14.4: *"an implementation installs the grant its hooks
+        // need"*). Since a hook writes under its handler's grant, a store
+        // installed before a handler's scope changed would refuse that hook for
+        // good; a grant whose entries differ from the declared scope is minted
+        // again below. An unchanged one is kept, as Class I says.
+        // ⛔ **Only the peer's OWN self-grant is minted again** (go `-10-e` §5):
+        // a grant at this path that a caller's `register` minted (a
+        // `minted_under`, another granter or grantee) is that caller's
+        // authority, and replacing it at start would hand whatever is bound
+        // there the peer's root authority over the declared scope. It is kept,
+        // as before §14.4; so is one that does not decode (not provably ours;
+        // dispatch refuses it).
+        let existing = content_store.load(&existing_hash).await?;
+        let token = existing
+            .as_ref()
+            .map(entity_capability::CapabilityToken::from_entity);
+        let own_self_grant = |t: &entity_capability::CapabilityToken| {
+            t.minted_under.is_none()
+                && t.parent.is_none()
+                && t.granter == entity_capability::Granter::Single(identity_hash)
+                && t.grantee == identity_hash
+        };
+        let current = match &token {
+            Some(Ok(t)) => !own_self_grant(t) || t.grants == scope,
+            Some(Err(_)) => true,
+            None => false,
+        };
+        if current {
+            if let Some(existing) = existing {
+                entity_handler::record_issuance_async(
+                    peer_id,
+                    &existing,
+                    content_store.as_ref(),
+                    pipeline.as_ref(),
+                )
+                .await?;
+            }
+            return Ok(existing_hash);
         }
-        return Ok(existing_hash);
+        if existing.is_none() {
+            // Bound and not held (a read that FAILED refused the boot above).
+            tracing::warn!(
+                pattern = bare_pattern,
+                "handler grant bound but not held; minting again"
+            );
+        } else {
+            tracing::info!(
+                pattern = bare_pattern,
+                "handler grant differs from the declared scope; minting again (-C Am. 8 §14.4)"
+            );
+        }
     }
 
     let now_ms = web_time::SystemTime::now()

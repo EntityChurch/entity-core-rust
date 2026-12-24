@@ -46,10 +46,10 @@ hid one: `hash_from_wire`).
 ## Committing & pushing — standing authorization
 
 **Commit and push finished work without asking.** Gate green → `git commit -s` and
-`git push origin <branch>`; never end a turn leaving finished work uncommitted. Sibling repos pin
-our commits; an uncommitted tree is an unciteable one. The golden rules still bind: **never
-force-push**, never rewrite shared history, never push to the `codeberg` mirror (append-only,
-ADR-0014). Ask only on a non-fast-forward, or when the work is genuinely unfinished.
+`git push origin <branch>`; never end a turn with finished work uncommitted (siblings pin our
+commits). **Never force-push**, never rewrite pushed history, never push to `codeberg` (ADR-0014).
+⛔ **browser-rust lands on our `dev` too**: fetch first, rebase only the unpushed, gate the tip you
+push, write only your lane — `BUILD-AND-RUST.md` *Two seats, one tree*.
 
 ⛔ **Decide what is ours** (operator, 2026-11-28). A choice in our tree (a road, a fix's shape,
 keep-or-decline) is decided on the merits, built and its reason written — **never a multiple-choice
@@ -364,10 +364,10 @@ deliverer's grant; `subscribe` checks provenance and MUST NOT judge coverage. �
 is this peer's only if `OwnRoots` holds it** (G-24a-2): sign, serve, build on, version only
 that. Gates `a_local_delivery_presents_its_deliver_token.rs`,
 `a_peer_signs_and_serves_only_a_root_it_computed.rs`.
-⛔ **A ROW THAT CALLS THE CHECKED FUNCTION DIRECTLY CANNOT WITNESS THE CALL SITE.** *(Candidate;
-R-1.)* Two rows drove `hop_authorized` and stayed green with the call deleted from `forward`, and
-the next hop refused with the same pair. Drive the real entry point; assert what only your site
-produces.
+⛔ **A ROW THAT CALLS THE CHECKED FUNCTION DIRECTLY CANNOT WITNESS THE CALL SITE.** *(Ratified, 4
+shapes: R-1, a frame's encoder, a fixture's bound, `record`'s EXECUTE.)*
+What a row builds, production may not. Drive the real entry point; assert what only your site
+produces. `TESTING-AND-EVIDENCE.md`.
 ⛔ **AN ORDER IS A PASS STRUCTURE, NOT A COMMENT — AND AN ORDER ROW MUST FAIL TWO STEPS.**
 *(Ratified: `handlers` above `resolve_handler`; `once` above operation-existence; an **entry**-major
 boundary, so the SENDER chose the code; a chain link **decoded whole before the passes**, CHAIN-PASS-3

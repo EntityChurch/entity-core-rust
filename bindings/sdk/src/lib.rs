@@ -28,7 +28,12 @@
 /// `entity_wasm_worker_proxy::WorkerProxy`.
 pub mod body_copy;
 pub mod inspect;
+/// ⭐ The peer folders on disk (`peers/{name}/{keypair, config.toml, store.db}`): one layout and one
+/// ownership rule for every native host (`GUIDE-PERSISTENCE` §1, `SDK-OPERATIONS` §15).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod peer_folders;
 pub mod peer_manager;
+pub mod query_expression;
 pub mod register_handler;
 pub mod sdk;
 pub mod subscription;
@@ -135,6 +140,7 @@ pub use inspect::{
     InspectWireFrameDirection,
 };
 pub use peer_manager::{PeerManager, PersistedPeer};
+pub use query_expression::QueryExpression;
 pub use sdk::{
     content_remove_if_unbound, decode_tree_listing, ChangeType, ContentRemoveOutcome, EntitySDK,
     FieldInfo, HandlerInfo, HistoryQueryOptions, HistoryQueryResult, HistoryTransition,

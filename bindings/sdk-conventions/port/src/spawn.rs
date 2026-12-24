@@ -1,8 +1,9 @@
 //! ⭐ **The spawner is the HOST's — seam 4** (`DESIGN-2026-11-27-a` §4, slice 3).
 //!
 //! Which runtime exists is a fact about the host, not about the code that wants
-//! a future run. The page has `wasm_bindgen_futures`. B's duty thread has a
-//! tokio `LocalSet` (`backend/src/duty.rs`). A native test has the app's
+//! a future run. The page has `wasm_bindgen_futures`. A native host's duty
+//! thread, B's included, has a tokio `LocalSet` (`crate::runtime::DutyThread`,
+//! which installs `spawn_local` here). A native test has the app's
 //! deferred queue. Code in a package must not pick one, so a host **installs**
 //! its spawner on the thread that runs the loop, and [`run_local`] /
 //! [`write_now`] use it.

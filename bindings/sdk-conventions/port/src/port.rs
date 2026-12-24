@@ -97,6 +97,17 @@ pub trait HostPeer {
     /// answers from the map it loaded at boot (its Worker arm's synchronous read of an unwatched prefix
     /// can be empty).
     fn resolve_peer(&self, peer: &str) -> String;
+    /// ⭐ **The type and size of the entity bound at `path`, without reading its body** (`-09-h` step
+    /// 4 C1): what the shell's `cat` asks before it says *not found*. `None` when no body is held
+    /// there. The default goes through [`read`](Self::read), which is enough for a host whose read
+    /// answers every body it holds; a store that keeps bodies on disk answers a cold one
+    /// [`HeldRead::Loading`], so [`DirectPeer`] reads the store's header instead (A10: a cold `cat`
+    /// said *not found*).
+    fn header(&self, path: &str) -> Option<entity_store::Header> {
+        self.read(path)
+            .entity()
+            .map(|e| entity_store::Header::of(&e))
+    }
     /// The content hash of the entity bound at `path` in our own tree, **without reading its body**: a
     /// held copy's witness (an app bundle is far over the large-body line, and reading it to learn its
     /// hash answered *nothing held*, `B-153`).
@@ -156,6 +167,9 @@ impl HostPeer for WithBytes<'_> {
     }
     fn read(&self, path: &str) -> HeldRead {
         self.inner.read(path)
+    }
+    fn header(&self, path: &str) -> Option<entity_store::Header> {
+        self.inner.header(path)
     }
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {
         self.inner.list(prefix)
@@ -285,6 +299,11 @@ impl HostPeer for DirectPeer {
 
     fn read(&self, path: &str) -> HeldRead {
         self.ctx.store().read(path)
+    }
+
+    /// The store's own header, so a body kept on disk is never loaded to answer it.
+    fn header(&self, path: &str) -> Option<entity_store::Header> {
+        self.ctx.store().header(path)
     }
 
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {

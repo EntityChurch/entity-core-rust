@@ -30,10 +30,15 @@ entity-store = { path = "../../../core/store" }
 entity-peer = { path = "../../../core/peer", default-features = false }
 tracing = "0.1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `runtime`: the native duty thread (a current-thread runtime and a `LocalSet`).
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `spawn`: the page's spawner.
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
-# `spawn`'s gate runs a current-thread runtime with a `LocalSet`, B's model.
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+# `spawn`'s gate runs a current-thread runtime with a `LocalSet`, the native runtime's model;
+# `runtime`'s gates stop it from inside a multi-thread runtime.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }

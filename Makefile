@@ -174,8 +174,11 @@ lint: toolchain
 # Nothing read it until 2026-12-09, when the Worker dispatch arm already failed
 # `unnecessary_fallible_conversions` twice (entity-browser-rust B-348). A new sdk-conventions crate with a wasm32 arm
 # joins this list (`grep -rl 'target_arch = "wasm32"' bindings/sdk-conventions/*/src`).
+# `entity-shell` and `entity-shell-port` join it too (`-09-h` step 4 C2): the shell's futures and a
+# session's `BoxAttempts` drop `Send` on wasm32, and the page's Worker arm runs the shell there.
 WASM_SDK_CLIPPY := -p entity-sdk-dispatch -p entity-sdk-feed -p entity-sdk-files -p entity-sdk-port \
-                   -p entity-sdk-program -p entity-sdk-published -p entity-sdk-records -p entity-sdk-site
+                   -p entity-sdk-program -p entity-sdk-published -p entity-sdk-records -p entity-sdk-site \
+                   -p entity-shell -p entity-shell-port
 WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
 clippy-wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \

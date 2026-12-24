@@ -20,9 +20,11 @@ entity-sdk-port = { path = "../port" }
 # seeds keeps from it (`conversation_shares`).
 entity-sdk-files = { path = "../files" }
 entity-entity = { path = "../../../core/entity" }
+# `records`: the records' ECF bodies.
+entity-ecf = { path = "../../../core/ecf" }
+ciborium = "0.2"
 # `exchange` (the one entry point, DX §6.0). Ungated.
 entity-sdk = { path = "../../../bindings/sdk", default-features = false }
 tracing = "0.1"
-
-[dev-dependencies]
-entity-ecf = { path = "../../../core/ecf" }
+# `records::now_ms`: a message's send time on both targets.
+web-time = { workspace = true }

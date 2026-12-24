@@ -2562,3 +2562,20 @@ registration classified, every `own_grant_pipeline` use counted, both two-sided.
 it is HANDED: build it over `own_grant_pipeline("{pattern}")`, never `pipeline`.** No row for COMPUTE, QUORUM's or
 IDENTITY's keepers, or INBOX's cleanup: the first and last cannot refuse under today's grants, the keepers share an
 instance the IDENTITY rows cover but have no fixture of their own.
+
+**What happens to a REFUSED write, site by site** (go `-10-e` §5 asked; audited 2026-12-10 against `f0512aff`). Every
+refusal through `own_grant_pipeline` already logs `warn!("autonomous write refused")` at the source
+(`autonomous_writes.rs`), so none is wholly silent. What the SITE does with it:
+- **Fixed:** REVISION's head CAS read `CasError::Refused` as a lost race (`if cas.is_err() { continue }`), retried 64
+  times and halted `500` "lost 64 CAS races"; it now halts with the refusal's pair (row
+  `d_revision_a_refused_head_halts_with_its_refusal_not_as_lost_races`). NETWORK's backoff timer logged a `403` at
+  `debug`; now `warn` (no row: a log level).
+- **Open, not built:** IDENTITY's and QUORUM's sync keepers drop the keep's result (`let _ =`,
+  `identity/src/sync_keeper.rs`, `quorum/src/handler.rs`). IDENTITY's controller-cap issuance turns the `Err` into a
+  `cap_issuance_failed` event and never into `Unfinished`, and the record, signature and index entry can land with the
+  slot refused (`ops/process_attestation.rs`). SUBSCRIPTION removes a registration from memory **before** its unbind
+  (`engine.rs` `self.remove(id)`), so a refused unbind leaves it bound and deregistered. SUBSCRIPTION's `subscribe` and
+  `unsubscribe` REQUEST roads write through the own-grant pipeline, against this section's "request roads keep the
+  peer's pipeline". Its `/*/*` grant refuses nothing today, so none of these shows.
+- ⚠ **A retry loop over a `Result` is a classifier**: `is_err()` folded a refusal (nothing compared) into a race
+  (something compared). Grep `is_err() {` / `Err(_) => continue` beside every `compare_and_*`.

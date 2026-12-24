@@ -38,7 +38,7 @@
 use async_trait::async_trait;
 use entity_entity::Entity;
 use entity_handler::{
-    error_entity, ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult,
+    error_entity, Bounds, ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_INTERNAL_ERROR, STATUS_NOT_SUPPORTED,
 };
 
@@ -157,6 +157,15 @@ impl Handler for RecordHandler {
                             .map(|(_, v)| v.clone())
                     })
                 });
+        // ⛔ **A request dispatched on this peer has no wire EXECUTE**: the
+        // local road's synthetic one carries no `bounds` member, so reading only
+        // that answered `{}` to every local dispatch, a resume included (go
+        // `-10-e`'s RESUME-BOUNDS-2 at `89fa2433`). There the context's bounds
+        // ARE what arrived: the local road installs the dispatcher's own
+        // `opts.bounds` (or the parent's, decremented once for this dispatch,
+        // §5.9) and nothing else touches them. On the wire road the member is
+        // read, as the context's copy differs from what arrived.
+        let received = received.or_else(|| ctx.bounds.as_ref().and_then(Bounds::to_wire));
         let mut out = Vec::new();
         if let Some(bounds) = received {
             out.push((entity_ecf::text("bounds"), bounds));
@@ -683,34 +692,52 @@ mod tests {
         Entity::new("primitive/any", data).unwrap()
     }
 
-    async fn record_answer(h: &RecordHandler, execute: Entity) -> Vec<u8> {
-        // The context's own bounds differ from what arrived (ingress decrement,
-        // a filled member), so reading them would show.
-        let ctx = HandlerContext::builder(execute, null_entity())
-            .operation("record")
-            .bounds(entity_handler::Bounds {
-                ttl: Some(2),
-                budget: Some(99),
-                ..Default::default()
-            })
-            .build();
+    /// The context's bounds differ from any member the EXECUTE carries, so an
+    /// answer shows which one was read.
+    fn ctx_bounds() -> entity_handler::Bounds {
+        entity_handler::Bounds {
+            ttl: Some(2),
+            budget: Some(99),
+            ..Default::default()
+        }
+    }
+
+    async fn record_answer(
+        h: &RecordHandler,
+        execute: Entity,
+        bounds: Option<entity_handler::Bounds>,
+    ) -> Vec<u8> {
+        let mut b = HandlerContext::builder(execute, null_entity()).operation("record");
+        if let Some(bounds) = bounds {
+            b = b.bounds(bounds);
+        }
+        let ctx = b.build();
         let r = h.handle(&ctx).await.unwrap();
         assert_eq!(r.status, 200);
         r.result.data
     }
 
-    /// ⛔ **`record` answers the `bounds` the EXECUTE arrived with, never the
-    /// context's** (core `-D` Am. 5 §10.3): `ctx.bounds` is the value after
-    /// this peer's ingress decrement and fills, so a `record` that read it
-    /// would report `ttl` one lower and members the sender never sent. Red with
-    /// the handler reading `ctx.bounds`.
+    /// ⛔ **`record` answers the `bounds` the request arrived with** (core `-D`
+    /// Am. 5 §10.3). On the wire road that is the EXECUTE's member, never the
+    /// context's copy; on the local road (a resume among them) the synthetic
+    /// EXECUTE carries no member and the context's bounds ARE what the dispatch
+    /// was given. Neither → `{}`. Re-taken 2026-12-10: the old second half
+    /// asserted `{}` for a member-less EXECUTE beside context bounds, a pair no
+    /// wire request produces and every local one does (go's RESUME-BOUNDS-2
+    /// failed on it). The local road is driven for real in
+    /// `core/peer/tests/the_record_seam_answers_over_the_wire.rs`.
     #[tokio::test]
     async fn record_answers_the_bounds_as_received_and_nothing_for_none() {
         let h = RecordHandler::new(PID);
         let sent = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
             "bounds" => entity_ecf::cbor_map! { "ttl" => entity_ecf::integer(3) }
         });
-        let got = record_answer(&h, Entity::new("system/protocol/execute", sent).unwrap()).await;
+        let got = record_answer(
+            &h,
+            Entity::new("system/protocol/execute", sent).unwrap(),
+            Some(ctx_bounds()),
+        )
+        .await;
         assert_eq!(
             got,
             entity_ecf::to_ecf(&entity_ecf::cbor_map! {
@@ -718,7 +745,18 @@ mod tests {
             }),
             "⛔ record reported bounds other than the ones received: ttl as sent, no budget"
         );
-        let got = record_answer(&h, execute_stub()).await;
+        let got = record_answer(&h, execute_stub(), Some(ctx_bounds())).await;
+        assert_eq!(
+            got,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "bounds" => entity_ecf::cbor_map! {
+                    "budget" => entity_ecf::integer(99),
+                    "ttl" => entity_ecf::integer(2)
+                }
+            }),
+            "⛔ a local dispatch (no member) is answered its context's bounds"
+        );
+        let got = record_answer(&h, execute_stub(), None).await;
         assert_eq!(
             got,
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),

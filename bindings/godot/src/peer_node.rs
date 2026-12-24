@@ -1800,29 +1800,17 @@ impl EntityPeer {
         }
     }
 
-    /// Crate-internal accessor for the underlying `PeerContext`. Used by
-    /// `shell_node::GodotPeerBinding` to satisfy the `entity_shell`
-    /// crate's `PeerBinding` trait without going through GString round
-    /// trips for every internal Rust-to-Rust call.
+    /// Crate-internal accessor for the underlying `PeerContext`, for
+    /// Rust-to-Rust calls that would otherwise round-trip through GString.
     pub(crate) fn peer_ctx(&self) -> Option<&PeerContext> {
         self.ctx.as_deref()
     }
 
     /// Cloned `Arc<PeerContext>` for `'static + Send` async work that
-    /// outlives the bind guard. Used by `GodotPeerBinding` to produce
-    /// `BoxFuture<'static, _>` returns for shell verbs that route
-    /// through SDK scope handles (`ctx.compute()`, `ctx.identity()`).
+    /// outlives the bind guard: the shell's port (`shell_node::GodotSession`,
+    /// a `DirectPeer` over it) is built from this.
     pub(crate) fn peer_ctx_arc(&self) -> Option<Arc<PeerContext>> {
         self.ctx.clone()
-    }
-
-    /// Wait on `fut` on this peer's runtime ([`RuntimeRef::wait_on`]): for a
-    /// synchronous engine-facing call over an SDK operation that waits (K-57).
-    pub(crate) fn wait_on<T: Send + 'static>(
-        &self,
-        fut: impl std::future::Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
-        self.runtime.wait_on(fut)
     }
 
     /// Crate-internal accessor for the peer's tokio runtime handle.

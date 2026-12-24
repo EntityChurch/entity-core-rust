@@ -122,7 +122,9 @@ fn new_chain_id() -> String {
 /// global (inherited across the wire, §4), not that any specific ceiling is
 /// shared. The runaway this catches is a *synchronous* causal chain; a
 /// schedule-paced retry-forever roots fresh each tick (§5) and never reaches it.
-const MAX_CHAIN_DEPTH: u64 = 64;
+/// The dispatch layer brakes an inbound request on the same value
+/// (`Bounds::over_depth_ceiling`): one ceiling, every consumer.
+const MAX_CHAIN_DEPTH: u64 = entity_handler::MAX_ADVANCEMENT_CHAIN_DEPTH;
 
 /// §3.9 / ENTITY-CORE-PROTOCOL §5.9 (0.8.1 Ruling 1/2) default continuation
 /// resource-backstop TTL. Seeded when a chain roots with no inherited `ttl`,

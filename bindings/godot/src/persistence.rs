@@ -8,144 +8,59 @@
 //!   └── store.db     ← SQLite tree (when storage_backend = "sqlite")
 //! ```
 //!
-//! `data_root` resolution (first hit wins):
-//!   1. the explicit `data_dir` passed by GDScript — the Godot app sets
-//!      this to `ProjectSettings.globalize_path("user://entity")` so
-//!      `user://` per-OS resolution stays in the GDScript layer where it
-//!      belongs;
-//!   2. `ENTITY_DATA_DIR` env var (spec §15.3 override — tests/ops);
-//!   3. `$HOME/.entity`;
-//!   4. `./.entity` (last resort).
+//! ⭐ **The layout is the SDK's** (`entity_sdk::peer_folders`, `-09-h` step 2, A7): the root, the
+//! name rule and `config.toml` are the same code the desktop peer runs. What is Godot's here is the
+//! single named peer: the peer is indexed by the name GDScript passes, so the same name is the same
+//! folder and the same identity across runs (`GUIDE-PERSISTENCE.md` §1.2).
 //!
-//! The SDK owns no I/O; this module produces a keypair + sqlite path that
-//! the caller feeds into `PeerContextBuilder` (`.keypair()` + `.sqlite()`).
-//! egui's `src/persistence.rs` is the cross-impl reference; this is the
-//! Godot-flavored, single-named-peer subset (no PeerMode, no localStorage,
-//! no legacy-layout migration — Godot is greenfield).
+//! `data_root` resolution (first hit wins): the explicit `data_dir` passed by GDScript (the app sets
+//! it to `ProjectSettings.globalize_path("user://entity")`, so `user://` resolution stays in
+//! GDScript) · `ENTITY_DATA_DIR` · the home directory's `.entity` · `./.entity`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::{Path, PathBuf};
 
 use entity_crypto::Keypair;
+use entity_sdk::peer_folders::{self, PeerFolders};
 
 /// Resolve the configuration root. See module docs for precedence.
 pub fn resolve_data_root(explicit: Option<&str>) -> PathBuf {
-    if let Some(p) = explicit {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Ok(env) = std::env::var("ENTITY_DATA_DIR") {
-        if !env.is_empty() {
-            return PathBuf::from(env);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".entity");
-        }
-    }
-    PathBuf::from("./.entity")
-}
-
-/// Sanitize a user-chosen peer name into a filesystem-safe directory
-/// segment. Lowercases ASCII alnum/`-`/`_`, maps whitespace to `-`,
-/// drops everything else, caps at 32 chars. Mirrors egui's rule so the
-/// same name produces the same directory across frontends.
-pub fn sanitize_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter_map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                Some(c.to_ascii_lowercase())
-            } else if c.is_whitespace() {
-                Some('-')
-            } else {
-                None
-            }
-        })
-        .collect();
-    let trimmed = cleaned
-        .trim_matches(|c: char| c == '-' || c == '_')
-        .to_string();
-    if trimmed.is_empty() {
-        "peer".to_string()
-    } else {
-        trimmed.chars().take(32).collect()
-    }
+    peer_folders::data_root(explicit.map(Path::new))
 }
 
 /// `{data_root}/peers/{sanitized name}`. Creates the directory tree.
 pub fn peer_dir(data_root: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let dir = data_root.join("peers").join(sanitize_name(name));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    PeerFolders::at(data_root).named(name)
 }
 
-/// Minimal `config.toml` reader — only the two keys this binding needs
-/// (`storage_backend`, `label`). Hand-rolled instead of pulling the
-/// `toml` crate into the binding: the file is two scalar keys, and
-/// unknown lines are ignored so future spec keys don't break loading.
+/// What this binding reads from `config.toml`; every other key is kept on write (the label is
+/// written, and read back by any host through `peer_folders::label`).
 pub struct PeerConfigFile {
     pub storage_backend: String,
-    pub label: Option<String>,
-}
-
-impl Default for PeerConfigFile {
-    fn default() -> Self {
-        Self {
-            storage_backend: "sqlite".into(),
-            label: None,
-        }
-    }
-}
-
-fn unquote(v: &str) -> String {
-    let v = v.trim();
-    v.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(v)
-        .replace("\\\"", "\"")
 }
 
 pub fn read_config(dir: &Path) -> PeerConfigFile {
-    let body = match std::fs::read_to_string(dir.join("config.toml")) {
-        Ok(s) => s,
-        Err(_) => return PeerConfigFile::default(),
-    };
-    let mut cfg = PeerConfigFile::default();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "storage_backend" => cfg.storage_backend = unquote(val),
-            "label" => {
-                let l = unquote(val);
-                cfg.label = if l.is_empty() { None } else { Some(l) };
-            }
-            _ => {}
-        }
+    let cfg = peer_folders::read_config(dir);
+    PeerConfigFile {
+        storage_backend: peer_folders::storage_backend(cfg.as_ref()).to_string(),
     }
-    cfg
 }
 
+/// Record the label, and `storage_backend = "sqlite"` when the file names no backend. **Every other
+/// key is kept**, and a backend the person chose is not overwritten.
 pub fn write_config(dir: &Path, label: Option<&str>) -> std::io::Result<()> {
-    let body = format!(
-        "# entity-core-godot peer configuration\n\
-         # Spec: GUIDE-PERSISTENCE.md §1\n\
-         storage_backend = \"sqlite\"\n\
-         {}\n",
-        label
-            .map(|l| format!("label = \"{}\"", l.replace('"', "\\\"")))
-            .unwrap_or_default(),
-    );
-    std::fs::write(dir.join("config.toml"), body)
+    peer_folders::update_config(dir, |t| {
+        t.entry(peer_folders::STORAGE_BACKEND)
+            .or_insert_with(|| peer_folders::Value::String("sqlite".into()));
+        match label.filter(|l| !l.is_empty()) {
+            Some(l) => t.insert(
+                peer_folders::LABEL.into(),
+                peer_folders::Value::String(l.into()),
+            ),
+            None => t.remove(peer_folders::LABEL),
+        };
+    })
 }
 
 /// Load the peer's keypair from `{dir}/keypair`, creating + persisting a
@@ -153,7 +68,7 @@ pub fn write_config(dir: &Path, label: Option<&str>) -> std::io::Result<()> {
 /// `GUIDE-PERSISTENCE.md` startup contract: same name → same peer_id
 /// across runs.
 pub fn load_or_create_keypair(dir: &Path) -> Result<Keypair, String> {
-    let kp_path = dir.join("keypair");
+    let kp_path = dir.join(peer_folders::KEYPAIR);
     if kp_path.exists() {
         Keypair::load_from_file(&kp_path)
             .map_err(|e| format!("keypair load failed ({:?}): {}", kp_path, e))
@@ -169,7 +84,7 @@ pub fn load_or_create_keypair(dir: &Path) -> Result<Keypair, String> {
 /// `None` when the config selects a non-sqlite backend.
 pub fn store_db_path(dir: &Path, storage_backend: &str) -> Option<PathBuf> {
     if storage_backend == "sqlite" {
-        Some(dir.join("store.db"))
+        Some(dir.join(peer_folders::STORE))
     } else {
         None
     }
@@ -179,13 +94,44 @@ pub fn store_db_path(dir: &Path, storage_backend: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The name rule is the SDK's: the folder Godot opens for a name is the one every host opens.
     #[test]
-    fn sanitize_rules_match_reference() {
-        assert_eq!(sanitize_name("My Peer"), "my-peer");
-        assert_eq!(sanitize_name("  --weird!!__  "), "weird");
-        assert_eq!(sanitize_name(""), "peer");
-        assert_eq!(sanitize_name("///"), "peer");
-        assert_eq!(sanitize_name(&"x".repeat(50)).len(), 32);
+    fn a_name_opens_the_sdks_folder_for_it() {
+        let tmp = std::env::temp_dir().join(format!("ecg-name-{}", std::process::id()));
+        let dir = peer_dir(&tmp, "My Peer").unwrap();
+        assert_eq!(
+            dir,
+            tmp.join("peers")
+                .join(peer_folders::sanitize_name("My Peer"))
+        );
+        assert_eq!(dir, tmp.join("peers/my-peer"));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// ⭐ **A boot keeps what it does not own** (A7): the config written on every boot used to be
+    /// formatted whole, erasing any other key and any backend the person had chosen.
+    #[test]
+    fn a_boot_keeps_other_keys_and_the_chosen_backend() {
+        let tmp = std::env::temp_dir().join(format!("ecg-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.toml"),
+            "storage_backend = \"memory\"\nlisten_addr = \"0.0.0.0:9000\"\n",
+        )
+        .unwrap();
+        write_config(&tmp, Some("Net")).unwrap();
+        let body = std::fs::read_to_string(tmp.join("config.toml")).unwrap();
+        assert!(
+            body.contains("listen_addr"),
+            "another key must survive a boot: {body}"
+        );
+        let cfg = read_config(&tmp);
+        assert_eq!(cfg.storage_backend, "memory");
+        assert_eq!(
+            peer_folders::label(peer_folders::read_config(&tmp).as_ref()).as_deref(),
+            Some("Net")
+        );
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]
@@ -200,7 +146,10 @@ mod tests {
 
         let cfg = read_config(&tmp);
         assert_eq!(cfg.storage_backend, "sqlite");
-        assert_eq!(cfg.label.as_deref(), Some("Net \"Main\""));
+        assert_eq!(
+            peer_folders::label(peer_folders::read_config(&tmp).as_ref()).as_deref(),
+            Some("Net \"Main\"")
+        );
         assert_eq!(
             store_db_path(&tmp, &cfg.storage_backend),
             Some(tmp.join("store.db"))

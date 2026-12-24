@@ -1047,6 +1047,12 @@ pub enum HoldError {
     Missing { text: String },
     /// The holder answered `403`: the byte road is not granted to us.
     Refused { text: String },
+    /// ⭐ **Nothing was asked** (`B-352`): the walk dispatched through an
+    /// [open-only](DispatchHandle::open_only) handle, no connection to the holder
+    /// was open, and the kernel opened none (`503 no_open_connection`, detected as
+    /// [`remote_read::outcome`](entity_sdk_dispatch::remote_read::outcome) does).
+    /// Never *failed* and never *unreachable*: nobody tried to reach the holder.
+    NoOpenLink { text: String },
     /// Anything else: a local fault, another status, a body that does not
     /// hash to its address, a stalled closure, a file over the limit.
     Failed { text: String },
@@ -1072,6 +1078,12 @@ impl HoldError {
         matches!(self, HoldError::Refused { .. })
     }
 
+    /// Was the holder not asked at all — no link open, and the handle opens none?
+    /// *Did not look*, which a caller must not report as a failure to get the bytes.
+    pub fn is_no_open_link(&self) -> bool {
+        matches!(self, HoldError::NoOpenLink { .. })
+    }
+
     /// The sentence, for the person reading it.
     pub fn text(&self) -> &str {
         match self {
@@ -1079,6 +1091,7 @@ impl HoldError {
             | HoldError::NotFound { text }
             | HoldError::Missing { text }
             | HoldError::Refused { text }
+            | HoldError::NoOpenLink { text }
             | HoldError::Failed { text } => text,
         }
     }
@@ -1092,6 +1105,7 @@ impl HoldError {
             HoldError::NotFound { .. } => HoldError::NotFound { text },
             HoldError::Missing { .. } => HoldError::Missing { text },
             HoldError::Refused { .. } => HoldError::Refused { text },
+            HoldError::NoOpenLink { .. } => HoldError::NoOpenLink { text },
             HoldError::Failed { .. } => HoldError::Failed { text },
         }
     }
@@ -1102,6 +1116,17 @@ impl HoldError {
             403 => HoldError::Refused { text },
             404 => HoldError::NotFound { text },
             _ => HoldError::Failed { text },
+        }
+    }
+
+    /// [`Self::answered`], knowing one more thing a status alone cannot say: the
+    /// kernel's open-only refusal is [`HoldError::NoOpenLink`], and `nothing` is
+    /// the sentence for it.
+    fn of_result(result: &entity_handler::HandlerResult, text: String, nothing: String) -> Self {
+        if entity_sdk_dispatch::remote_read::is_no_open_connection(result) {
+            HoldError::NoOpenLink { text: nothing }
+        } else {
+            Self::answered(result.status, text)
         }
     }
 }
@@ -1122,12 +1147,16 @@ impl From<String> for HoldError {
 }
 
 /// A dispatch that did not answer: the ladder's give-up is
-/// [`HoldError::Unreachable`], anything else [`HoldError::Failed`]; the text is kept.
+/// [`HoldError::Unreachable`], the open-only refusal as an `Err`
+/// ([`DispatchError::is_no_open_link`](entity_sdk_dispatch::error::DispatchError::is_no_open_link))
+/// [`HoldError::NoOpenLink`], anything else [`HoldError::Failed`]; the text is kept.
 impl From<entity_sdk_dispatch::error::DispatchError> for HoldError {
     fn from(e: entity_sdk_dispatch::error::DispatchError) -> Self {
         let text = e.to_string();
         if e.is_unreachable() {
             HoldError::Unreachable { text }
+        } else if e.is_no_open_link() {
+            HoldError::NoOpenLink { text }
         } else {
             HoldError::Failed { text }
         }
@@ -1142,6 +1171,7 @@ impl From<HoldError> for String {
             | HoldError::NotFound { text }
             | HoldError::Missing { text }
             | HoldError::Refused { text }
+            | HoldError::NoOpenLink { text }
             | HoldError::Failed { text } => text,
         }
     }
@@ -1532,14 +1562,18 @@ async fn fetch_into(
         }
     };
     if result.status != 200 {
-        return Err(HoldError::answered(
-            result.status,
+        return Err(HoldError::of_result(
+            &result,
             match holder {
                 Holder::File { path, .. } => {
                     format!("{path}: get-request refused: status {}", result.status)
                 }
                 _ => format!("content get refused: status {}", result.status),
             },
+            format!(
+                "not asked: no connection to {} was open, and this walk opens none",
+                holder.pid(dispatch)
+            ),
         ));
     }
     let refused = keep_included(store.as_ref(), &result.included);
@@ -1664,6 +1698,38 @@ mod hold_error_tests {
             );
             assert_eq!(String::from(e), quoting);
         }
+
+        // `B-352`: the kernel's open-only refusal is *nothing asked*, and only that one `503`.
+        let no_link = HoldError::of_result(
+            &entity_handler::no_open_connection_result("P"),
+            "content get refused: status 503".into(),
+            "not asked".into(),
+        );
+        assert!(
+            no_link.is_no_open_link() && !no_link.is_unreachable(),
+            "{no_link:?}"
+        );
+        assert_eq!(no_link.text(), "not asked");
+        let busy = HoldError::of_result(
+            &entity_handler::HandlerResult::error(
+                entity_handler::STATUS_UNAVAILABLE,
+                entity_handler::error_entity("rate_limited", "try later"),
+            ),
+            "content get refused: status 503".into(),
+            "not asked".into(),
+        );
+        assert_eq!(
+            busy,
+            HoldError::Failed {
+                text: "content get refused: status 503".into()
+            }
+        );
+        let refused_err = DispatchError::Peer {
+            status: Some(entity_handler::STATUS_UNAVAILABLE),
+            code: Some(entity_handler::CODE_NO_OPEN_CONNECTION.into()),
+            text: "connect_to(x): an open-only handle opens no connection".into(),
+        };
+        assert!(HoldError::from(refused_err).is_no_open_link());
 
         let once = DispatchError::worker("the channel dropped".into());
         let gave_up = DispatchError::Unreachable {

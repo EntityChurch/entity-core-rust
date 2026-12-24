@@ -4689,51 +4689,10 @@ pub fn build_authenticated_execute_with(
     // `system/bounds` is a **typed-struct field → a bare CBOR map** (like
     // `deliver_to`), not a `{type,data}` entity wrapper (AGENTS
     // interop invariant). Optional fields are absent when unset (SHOULD-absent).
-    if let Some(b) = bounds {
-        let mut bounds_fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::new();
-        if let Some(ttl) = b.ttl {
-            bounds_fields.push((entity_ecf::text("ttl"), entity_ecf::integer(ttl as i64)));
-        }
-        if let Some(budget) = b.budget {
-            bounds_fields.push((
-                entity_ecf::text("budget"),
-                entity_ecf::integer(budget as i64),
-            ));
-        }
-        if let Some(cd) = b.cascade_depth {
-            bounds_fields.push((
-                entity_ecf::text("cascade_depth"),
-                entity_ecf::integer(cd as i64),
-            ));
-        }
-        if let Some(chd) = b.chain_depth {
-            bounds_fields.push((
-                entity_ecf::text("chain_depth"),
-                entity_ecf::integer(chd as i64),
-            ));
-        }
-        if let Some(ref cid) = b.chain_id {
-            bounds_fields.push((entity_ecf::text("chain_id"), entity_ecf::text(cid)));
-        }
-        if let Some(ref pcid) = b.parent_chain_id {
-            bounds_fields.push((entity_ecf::text("parent_chain_id"), entity_ecf::text(pcid)));
-        }
-        if !b.visited.is_empty() {
-            let visited_arr: Vec<entity_ecf::Value> =
-                b.visited.iter().map(entity_ecf::text).collect();
-            bounds_fields.push((
-                entity_ecf::text("visited"),
-                entity_ecf::Value::Array(visited_arr),
-            ));
-        }
-        // Only attach `bounds` when it carries something — an all-absent bounds
-        // is indistinguishable from no bounds and stays off the wire.
-        if !bounds_fields.is_empty() {
-            fields.push((
-                entity_ecf::text("bounds"),
-                entity_ecf::Value::Map(bounds_fields),
-            ));
-        }
+    // Only attached when it carries something (`Bounds::to_wire`, the one
+    // encoder): an all-absent bounds is no bounds and stays off the wire.
+    if let Some(b) = bounds.and_then(entity_handler::Bounds::to_wire) {
+        fields.push((entity_ecf::text("bounds"), b));
     }
 
     // §3.4's inline params entity `{content_hash, data, type}`, spliced by

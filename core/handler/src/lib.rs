@@ -206,6 +206,12 @@ pub struct DeliverySpec {
     pub operation: String,
 }
 
+/// ⛔ **CONTINUATION §3.9's ceiling on `chain_depth`**: *"peer-local but MUST
+/// be uniform across the cohort"* (go and py brake at 64). One value: the
+/// continuation's advance brake and the dispatch layer's
+/// ([`Bounds::over_depth_ceiling`]) both read this constant.
+pub const MAX_ADVANCEMENT_CHAIN_DEPTH: u64 = 64;
+
 /// Execution bounds for an operation (§3.11, §5.9).
 ///
 /// Bounds travel with operations through the system. TTL decrements at each
@@ -233,6 +239,51 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// CONTINUATION §3.9's dispatch-layer brake: the request's `chain_depth`
+    /// when it exceeds [`MAX_ADVANCEMENT_CHAIN_DEPTH`], else `None`. ⛔ Read on
+    /// **every road that hands a handler its bounds** (the wire entry, both its
+    /// synchronous and `deliver_to` arms, and the local sub-dispatch), after
+    /// authorization and before the handler runs, answering `429
+    /// bounds_exceeded`. An inbound value over the ceiling means a sender that
+    /// did not brake; serving it let the chain run on (go `-10-e` §4).
+    pub fn over_depth_ceiling(&self) -> Option<u64> {
+        self.chain_depth
+            .filter(|d| *d > MAX_ADVANCEMENT_CHAIN_DEPTH)
+    }
+
+    /// ⛔ **The one encoder of a `system/bounds` value**, [`Self::from_wire`]'s
+    /// pair: a bare CBOR map (a typed-struct field, never an entity wrapper),
+    /// each member absent when unset and `visited` absent when empty. `None`
+    /// when nothing is set: an all-absent bounds is no bounds and stays off the
+    /// wire. Read by the outbound EXECUTE and by `system/validate/record`.
+    pub fn to_wire(&self) -> Option<ciborium::Value> {
+        use entity_ecf::{integer, text, Value};
+        let mut fields: Vec<(Value, Value)> = Vec::new();
+        for (name, v) in [
+            ("ttl", self.ttl),
+            ("budget", self.budget),
+            ("cascade_depth", self.cascade_depth),
+            ("chain_depth", self.chain_depth),
+        ] {
+            if let Some(n) = v {
+                fields.push((text(name), integer(n as i64)));
+            }
+        }
+        if let Some(ref cid) = self.chain_id {
+            fields.push((text("chain_id"), text(cid)));
+        }
+        if let Some(ref pcid) = self.parent_chain_id {
+            fields.push((text("parent_chain_id"), text(pcid)));
+        }
+        if !self.visited.is_empty() {
+            fields.push((
+                text("visited"),
+                Value::Array(self.visited.iter().map(text).collect()),
+            ));
+        }
+        (!fields.is_empty()).then_some(Value::Map(fields))
+    }
+
     /// ⛔ **The one decoder of a `system/bounds` value** (core §3.11): a bare
     /// CBOR map, its seven members each optional. Read by the receive path
     /// (an EXECUTE's `bounds`) and by `system/continuation:resume` (§2.6's

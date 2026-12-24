@@ -50,7 +50,7 @@ so entities it called valid can now be invalid.
 **Content v3.9 changes every blob hash once.** `system/content/blob` gains a required `sizes`, and every producer
 writes FastCDC at 1 MiB, so every blob hash, and every hash built over a blob (a file tree, a site root), changes; a
 blob without `sizes` is refused for reassembly and chunk selection. `entity_content::VerifyError` gained two variants
-(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_compute::ComputeValue` gained a variant (`Placed`, hidden from the docs and never returned by `eval::evaluate`,
+(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_peer::PeerLink` gained a required method, `own_code_execute`. `entity_compute::ComputeValue` gained a variant (`Placed`, hidden from the docs and never returned by `eval::evaluate`,
 `dispatch_builtin` or `dispatch_builtin_alias`), which breaks an exhaustive `match`, and
 `EvalContext::constructed_in_flight` is removed. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
 and no longer with a struct literal. `HandlerContext::caller_capability` changed its documented meaning at a
@@ -294,15 +294,36 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   removed. Every message reads as it did. A `TreeSource` implementation changes its two signatures (`From<String>` and
   `From<&str>` let its `Err(…)` take `.into()`, and `?` converts).
 - **API (`entity-sdk-files`):** a byte walk fails with `HoldError`, not `String`: `Unreachable` (the establish ladder
-  gave up), `NotFound` (the holder answered `404`), `Missing` (it answered and left the blob out), `Refused` (`403`)
-  and `Failed`. `file_offer::hold_into`, `hold_from` and `pull_file`, and `folder_sync::hold`, return it, and
-  `SyncReport::missing` carries it. `HoldError::is_unreachable`, `is_not_served` and `is_refused` answer from the
-  variant, and the folder sync's byte pass branches on them. `file_offer::is_not_served(&str)` and `is_refused(&str)`,
+  gave up), `NotFound` (the holder answered `404`), `Missing` (it answered and left the blob out), `Refused` (`403`),
+  `NoOpenLink` (an open-only walk asked nobody) and `Failed`. `file_offer::hold_into`, `hold_from` and `pull_file`,
+  and `folder_sync::hold`, return it, and `SyncReport::missing` carries it. `HoldError::is_unreachable`,
+  `is_not_served`, `is_refused` and `is_no_open_link` answer from the variant, and the folder sync's byte pass branches
+  on them. `file_offer::is_not_served(&str)` and `is_refused(&str)`,
   which matched a sentence, are removed. Every message reads as it did, and `From<HoldError> for String` keeps a `?`
   into a `String` error compiling.
 
 ### Added
 
+- **`entity_sdk::QueryExpression`:** a `system/query/expression` built in one place, for `find` and `count`. Setters
+  for `type_filter`, `path_prefix`, `path_filter`, `ref_filter`, `limit`, `cursor` and `include_entities`; a member not
+  set is absent, and a text member set to `""` is not set.
+- **`HostPeer::header` (`entity-sdk-port`):** the type and size bound at a path without reading its body. The default
+  goes through `read`; `DirectPeer` answers from the store's header, so a body kept on disk and not yet loaded still
+  has one. Additive: a provided method.
+- **`entity-shell-port`, a new crate: the shell's data half, implemented once.** `ShellBinding` is a whole
+  `entity_shell::PeerBinding` over a host's session and the port of each peer it holds (`HostPeers::host_peer`): reads
+  and listings through `HostPeer`, a cold body through `DispatchHandle::load_at`, `inspect dump` through
+  `content_get`, `put` and `rm` awaited and reported through `DispatchHandle::put` and `remove_reporting`, `query`
+  and `count` over `QueryExpression`, `exec` and `compute` through `DispatchHandle::execute`, `bootstrap` on a
+  peer this process owns. A JSON body or `exec` params text is parsed once (`entity_shell_port::json`) into canonical
+  ECF. The result formatting both shells copied is in `entity_shell_port::format`.
+- **`entity_shell::PeerSession`:** the session half a host writes: its peers, labels and connections, and
+  `attempts`, which hands the data half a per-dispatch `Attempts` built when the dispatch is. `exec` calls
+  `Attempts::observe` after every attempt and `Attempts::retry` at most once, after a `403` or a failed dispatch, so
+  a host's renew-and-redial policy runs without the shell re-implementing `exec`. Additive: `PeerBinding` is
+  unchanged.
+- `entity_sdk_duties::native::roster`: the roster `native::start` runs (the standard kinds, no extra), so a native
+  host's gate asserts what runs rather than a copy (entity-browser-rust, its step-2 review).
 - **`DispatchHandle` is the one transport switch for a write engine and an awaited read (`entity-sdk-dispatch`):**
   `put_over` and `remove_over` (a write bound to what was read, answering `Over::Bound` or `Over::Moved`), `load_at`
   and `bound_paths_under` (a cold body read with an await; every binding under a prefix), and the content forms
@@ -323,6 +344,12 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `KeepHost` and their companions keep a declared set of subjects current, one pass at a time, on start-up, a changed
   declaration, a kept peer's link opening and a self-spaced timer. The `entity-sdk-*` convention crates under
   `bindings/sdk-conventions/` build on it.
+- **`KeptCurrent::raise` and `KeptKind::take_raised` (`entity_sdk::keep`):** one kept subject queued for a pass with a
+  trigger of the caller's, by a consumer (`raise`) or by a kind's own doorbell (`take_raised`, a provided method that
+  answers nothing, drained at every look). It runs in the next pass, which covers only what was raised and the peers
+  whose link opened and leaves the timer's spacing alone, or in a full pass with the raised trigger where that may reach
+  further; never beside a running pass, and once however often it was raised. A raised subject no longer kept is
+  dropped. Additive; from entity-browser-rust's patch (`B-294`, its `DESIGN-2026-12-10-e` S1).
 - **`HostPeer::read_for_write` and `WriteBase` (`entity-sdk-port`), and `StoreAccess::bound_hash`:** what a
   read-modify-write may build on, `Here`, `Absent` or `NotYet`, a required method with no default derived from
   `read`. A native peer answers `Absent` only when nothing is bound at the path: a binding whose body the store does
@@ -388,6 +415,40 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **The Godot shell writes, reads and dispatches the way every other host does.** Its `EntityShell` now runs
+  `entity_shell_port::ShellBinding` over the peer's port. `put` and `rm` report the outcome (*kept*, *removed*,
+  *nothing there*, or the refusal) where they reported nothing; `put` takes a JSON body, written as canonical ECF,
+  where it refused one; `cat` reads a body kept on disk where it said *not found*; and `exec`, `query` and `count`
+  answer where they said *not supported*. Writes go through the peer's dispatch, not straight to its store.
+- **`inspect dump` accepts the hash `inspect entity` prints, and `--paths` finds its bindings.** The verb accepted
+  only bare hex, while a binding prints a hash as `<format>:<hex>`; and `--paths` compared the typed text against each
+  binding's hash, so on a binding that spells hashes that way it found no path. Both spellings are accepted, and paths
+  are matched in the spelling the binding resolved the hash to.
+- **`entity-sdk`'s `identity` feature builds on its own.** It uses the `attestation` module, which it did not enable,
+  so a consumer naming `identity` without `attestation` did not compile; `identity` now enables `attestation`.
+- **A request whose `chain_depth` already exceeds the ceiling is refused before its handler runs**
+  (`EXTENSION-CONTINUATION` §3.9): an EXECUTE received over the wire, or dispatched on this peer, carrying a
+  `bounds.chain_depth` above 64 is answered `429 bounds_exceeded`, with no `suspended_at` (this peer registers no
+  suspension handler at the dispatch layer). Before, only a continuation's own advance braked, so a chain from a sender
+  that did not brake was served. The ceiling is public as `entity_handler::MAX_ADVANCEMENT_CHAIN_DEPTH`, and
+  `Bounds::over_depth_ceiling` is the check.
+- **`system/validate/record` answers the bounds of a request dispatched on this peer.** The handler read only the
+  EXECUTE's `bounds` member, which a request dispatched on the serving peer (a `resume` among them) does not carry, so it
+  answered `{}` there. It now answers the bounds the dispatch was given. `entity_handler::Bounds::to_wire` is the one
+  encoder of a `system/bounds` value, beside `from_wire`.
+- **An auto-version whose head write is refused now reports the refusal.** REVISION took a refused head write for a lost
+  race with another writer, retried it 64 times and halted `500 internal_error` ("lost 64 CAS races"). It now halts at
+  once with the refusal's own status and code (`403 permission_denied` when REVISION's grant does not cover the head).
+- **Security: a write a handler's own code makes is judged against that handler's grant** (core `-C` Amendment 8 §14,
+  row 64 arm (d)): a hook, sync keeper, arrival pass, sweep, engine, watcher or timer (IDENTITY, ROLE, QUORUM, REVISION,
+  SUBSCRIPTION, COMPUTE, CLOCK, HISTORY, the tree's root tracker, LOCAL-FILES, INBOX, NETWORK). A write the grant does
+  not cover is refused `403 permission_denied` and nothing is written; before, every such write went through the peer's
+  pipeline unchecked. NETWORK's backoff timer dispatches under the network handler's grant, never as the peer.
+  IDENTITY, ROLE, QUORUM and HISTORY now declare a scope covering exactly what their hooks write, and REVISION's adds
+  `system/revision/*` and `system/tree/tracking-config/*`. **A stored handler grant that differs from the scope its
+  handler declares is minted again at start**, so a store installed earlier is not left refusing its own hooks. Only a grant
+  the peer issued itself is replaced; one a caller's `register` minted under its own capability is kept, so a restart
+  never gives a registered handler the peer's authority over the declared scope.
 - **Security: a record read from the tree, or a bare hash, no longer takes a closure's road from an in-flight record with
   the same bytes.** COMPUTE kept the roads of records it had built in a table keyed by content hash, so a guessed record
   confirmed a closure environment the code had no authority to read. A road is now kept with the value that carries it,
@@ -444,6 +505,8 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   not the length `sizes[i]` names is now refused before any of it is used, with
   `VerifyError::ChunkSizeMismatch`'s message. A ranged read reads only the chunks `chunks_covering` names, on the
   first read of a file as on later ones.
+- **An open-only byte walk with no link open is `HoldError::NoOpenLink`, not `Failed`, and ends the pass's asking**
+  (`entity-sdk-files`, `entity-sdk-dispatch` `remote_read::is_no_open_connection`; entity-browser-rust `B-352` (b)).
 - **Security: a closure runs with authority only if it came by a road with authority**, never because its bytes match
   one the evaluation built. A closure read from the tree that reproduced the caller's own closure ran with the
   caller's authority, so an answer confirmed a guessed environment. The road now travels on the in-flight value; a
@@ -546,6 +609,12 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   its own on a local or sub-dispatch too, as over the wire; it was refused `403 permission_denied`.
 - The SDK's `role().unassign(context, peer, None)` names the all-roles assignment as EXTENSION-ROLE spells
   it, `…/assignment/{peer}`; it sent `…/assignment/{peer}/`, which the trailing-`/` rule refuses.
+- **`PeerFolders::create` no longer adopts a folder that is not the host's** (`entity_sdk::peer_folders`). Given a
+  keypair a folder at the chosen name already holds under another tool's marker, or none, it stamped the host's marker
+  on it and rewrote its config, after which the host's `delete` removed it. It now leaves that folder byte for byte and
+  fails with `io::ErrorKind::AlreadyExists`; a folder under the host's own marker is reused as before. `list` logs
+  each folder it skips for a keypair that will not read, as the hosts it replaced did. From entity-browser-rust's
+  patch (its step 2/3 review).
 
 ## [0.11.0] — 2026-12-03
 

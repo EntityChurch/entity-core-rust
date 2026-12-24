@@ -372,3 +372,113 @@ fn handler_cap_grant_hash_stable_across_restart() {
         "cap grant hash MUST be stable across restart (Class I — install-once)"
     );
 }
+
+/// ⛔ **A stored handler grant that no longer matches the handler's declared
+/// scope is minted again at start** (core `-C` Am. 8 §14.4; hooks write under
+/// their handler's grant since the row-64 (d) change). A store installed when
+/// ROLE declared nothing holds an empty grant; kept, ROLE's exclusion sweep would
+/// be refused on that store for good. Red with the install-once branch restored
+/// unconditionally (the planted empty grant survives the restart).
+#[tokio::test]
+async fn a_handler_grant_that_differs_from_the_declared_scope_is_minted_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("peer.sqlite");
+    let (pid, planted) = {
+        let peer = build_peer(&db);
+        let pid = peer.peer_id().to_string();
+        let identity = peer.shared().identity_hash;
+        let old = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(identity),
+            grantee: identity,
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .expect("an empty grant encodes");
+        let planted = old.content_hash;
+        peer.tree()
+            .put_async(&format!("/{pid}/system/capability/grants/system/role"), old)
+            .await
+            .expect("an older store's empty ROLE grant is planted");
+        (pid, planted)
+    };
+    let peer = build_peer(&db);
+    let path = format!("/{pid}/system/capability/grants/system/role");
+    let now = peer
+        .location_index()
+        .get(&path)
+        .expect("ROLE's grant is bound");
+    assert_ne!(
+        now, planted,
+        "⛔ the empty grant an older store held was kept"
+    );
+    let token = entity_capability::CapabilityToken::from_entity(
+        &peer
+            .content_store()
+            .load(&now)
+            .await
+            .unwrap()
+            .expect("held"),
+    )
+    .expect("decodes");
+    assert!(
+        !token.grants.is_empty(),
+        "re-minted to ROLE's declared scope"
+    );
+}
+
+/// ⛔ Only the peer's OWN self-grant is minted again at start (go `-10-e` §5).
+/// A grant at a handler's path that a caller's `register` minted carries a
+/// `minted_under`; it is that caller's authority, and replacing it would give
+/// whatever is bound there the peer's root authority over the declared scope.
+/// Red with the `own_self_grant` test removed from `create_handler_grant`.
+#[tokio::test]
+async fn a_handler_grant_minted_under_a_callers_capability_is_not_minted_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("peer.sqlite");
+    let (pid, planted) = {
+        let peer = build_peer(&db);
+        let pid = peer.peer_id().to_string();
+        let identity = peer.shared().identity_hash;
+        let callers = entity_capability::CapabilityToken {
+            // Any hash stands for the presented capability: the predicate
+            // reads the field's presence, never its target.
+            minted_under: Some(identity),
+            grants: vec![],
+            granter: entity_capability::Granter::Single(identity),
+            grantee: identity,
+            parent: None,
+            created_at: 1,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .expect("a caller-minted grant encodes");
+        let planted = callers.content_hash;
+        peer.tree()
+            .put_async(
+                &format!("/{pid}/system/capability/grants/system/role"),
+                callers,
+            )
+            .await
+            .expect("a caller-minted grant is planted at ROLE's grant path");
+        (pid, planted)
+    };
+    let peer = build_peer(&db);
+    let now = peer
+        .location_index()
+        .get(&format!("/{pid}/system/capability/grants/system/role"))
+        .expect("ROLE's grant path is bound");
+    assert_eq!(
+        now, planted,
+        "⛔ a grant minted under a caller's capability was replaced by the peer's own at start"
+    );
+}
