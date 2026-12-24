@@ -213,6 +213,8 @@ pub fn share_entity(share: &Share) -> Result<Entity, String> {
     // grant at a wider scope is what widened every viewer.
     if share.unsettled {
         fields.push((text("unsettled"), Value::Bool(true)));
+    } else if let Some(head) = &share.settled_at {
+        fields.push((text("settled_at"), Value::Bytes(head.to_bytes().to_vec())));
     }
 
     Entity::new(share.audience.entity_type(), to_ecf(&Value::Map(fields)))
@@ -300,6 +302,11 @@ pub fn decode_share(entity: &Entity, publisher: &str) -> Result<Share, ShareDeco
     let unsettled = field("unsettled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // Anything but a hash is no stamp: the carry it gates then does not happen.
+    let settled_at = field("settled_at")
+        .and_then(|v| v.as_bytes())
+        .and_then(|b| entity_hash::Hash::from_bytes(b).ok())
+        .filter(|_| !unsettled);
 
     Ok(Share {
         title,
@@ -311,5 +318,6 @@ pub fn decode_share(entity: &Entity, publisher: &str) -> Result<Share, ShareDeco
         size: None,
         from: publisher.to_string(),
         unsettled,
+        settled_at,
     })
 }

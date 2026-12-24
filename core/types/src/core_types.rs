@@ -2115,7 +2115,8 @@ fn system_revision_cherry_pick_result() -> TypeDefinition {
         .field("conflicts", opt("primitive/uint"))
         .field("source", t("system/hash"))
         .field("status", t("primitive/string"))
-        .field("version", t("system/hash"))
+        // Absent on `stale_local_head_retry` (kept-version §3q.3).
+        .field("version", opt("system/hash"))
         .build()
 }
 
@@ -2128,7 +2129,8 @@ fn system_revision_revert_result() -> TypeDefinition {
         .field("conflicts", opt("primitive/uint"))
         .field("reverted", t("system/hash"))
         .field("status", t("primitive/string"))
-        .field("version", t("system/hash"))
+        // Absent on `stale_local_head_retry` (kept-version §3q.3).
+        .field("version", opt("system/hash"))
         .build()
 }
 

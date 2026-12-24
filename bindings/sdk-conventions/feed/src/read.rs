@@ -874,7 +874,7 @@ pub async fn finish_entry<S: TreeSource + ?Sized>(
     // attributable, and still has an authored fallback to draw. What must not
     // happen is the three situations rendering as one (AP40).
     let (body_blob, body) = match &entry.body.data.payload {
-        EmbedPayload::Pointer(h) => match src.blob_closure(*h).await {
+        EmbedPayload::Pointer(h) => match src.blob_closure(key.to_string(), *h).await {
             Ok(Some(closure)) => match reassemble(*h, &closure) {
                 Ok(bytes) => (BodyBlob::Resolved(bytes), closure),
                 Err(miss) => (BodyBlob::Unresolved(miss), Vec::new()),

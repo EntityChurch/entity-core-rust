@@ -11,6 +11,8 @@ publish = false
 
 [dependencies]
 entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+# CONTENT §4.2–§4.4's serve, shared with every convention handler that serves the bytes its records name.
+entity-sdk-content-handler = { path = "../content-handler" }
 entity-capability = { path = "../../../core/capability" }
 entity-ecf = { path = "../../../core/ecf" }
 entity-entity = { path = "../../../core/entity" }
@@ -19,5 +21,8 @@ entity-hash = { path = "../../../core/hash" }
 entity-content = { path = "../../../extensions/content" }
 # `decode_hash_record` / `value_to_u64`: the file record's `content` and `size` are decoded by theirs.
 entity-local-files = { path = "../../../extensions/local-files" }
+# FILES A18-1: a past version is one of the folder's history (`dag`) and its tree is read by key (`trie`).
+entity-revision = { path = "../../../extensions/revision" }
+entity-tree = { path = "../../../core/tree" }
 ciborium = "0.2"
 tracing = "0.1"

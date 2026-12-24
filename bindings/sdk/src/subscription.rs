@@ -1854,7 +1854,23 @@ pub(crate) async fn sweep_previous_sessions(
         if !delivers_here {
             continue;
         }
-        index.remove(&entry.path);
+        let swept = index.remove(&entry.path);
+        // ⛔ The record ends here, and its proof with it (binding-admission
+        // §24.1, ARM-REPLAY-1): `subscribe` armed it, so its bytes bound again
+        // by a `put` would re-arm at the next boot load. One that fails stays
+        // armed: logged, as the handler's own disarms are.
+        if let Some(swept) = swept {
+            if let Err(e) = entity_handler::disarm_record_async(
+                peer_id,
+                &entry.path,
+                &swept,
+                shared.pipeline.as_ref(),
+            )
+            .await
+            {
+                tracing::warn!(path = %entry.path, error = %e, "sdk: a swept subscription stays armed");
+            }
+        }
         shared.retentions.release_bound_at(&entry.path);
         #[cfg(feature = "subscription")]
         if let Some(engine) = engine {
@@ -3074,6 +3090,96 @@ mod tests {
         #[allow(clippy::disallowed_methods)]
         let after = ctx.peer_shared().location_index.list(&prefix);
         assert_eq!(after.len(), 1, "nothing it could not read was removed");
+    }
+
+    /// ⛔ **ARM-REPLAY-1, the SDK's sweep** (binding-admission §24.1: *"the
+    /// proof ends with the record. An operation that consumes, replaces or
+    /// removes the record withdraws its proof, so the same bytes bound again
+    /// arm nothing"*). A previous session's subscription — written and armed
+    /// by `subscribe` — is removed by [`sweep_previous_sessions`]. Its bytes
+    /// then bound again by a raw `put`: the boot load re-arms nothing, and a
+    /// write under its pattern matches nothing. Control: before the sweep, the
+    /// boot load re-arms the same record and the same write matches it.
+    ///
+    /// Before the fix the sweep unbound the record and left its armed binding
+    /// (RED: the load re-armed 1, and the write matched it); every swept
+    /// subscription also left one armed binding behind for good.
+    ///
+    /// Mutation (executed 2026-12-12): the sweep's `disarm_record_async`
+    /// deleted → RED (the load re-armed 1).
+    #[cfg(feature = "subscription")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn arm_replay_1_the_sweep_removes_a_subscription_and_its_bytes_re_arm_nothing() {
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .build()
+            .unwrap();
+        let pid = ctx.peer_id().to_string();
+        // The last session's subscription, its handle never dropped (as a page
+        // unload leaves it).
+        std::mem::forget(
+            ctx.subscribe(format!("/{pid}/app/test/ar1/*"), |_| {})
+                .await
+                .unwrap(),
+        );
+        let shared = ctx.peer_shared();
+        let prefix = format!("/{pid}/system/subscription/");
+        #[allow(clippy::disallowed_methods)] // the fixture's census, not a decision
+        let bound = shared.location_index.list(&prefix);
+        assert_eq!(bound.len(), 1, "fixture: one subscription bound");
+        let (path, record) = (bound[0].path.clone(), bound[0].hash);
+        let engine = ctx.peer().subscription_engine().unwrap().clone();
+        let matched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let m = matched.clone();
+        engine.add_emit_hook("arm-replay-1", move |ev| {
+            m.lock().unwrap().push(ev.subscription_id.clone());
+        });
+        let write = |n: &str| {
+            let (ctx, pid, n) = (&ctx, &pid, n.to_string());
+            async move {
+                ctx.store()
+                    .put_async(
+                        &format!("/{pid}/app/test/ar1/{n}"),
+                        make_entity("test/v", &n),
+                    )
+                    .await
+                    .unwrap();
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
+        // Control: before the sweep, the boot load re-arms it, and it acts.
+        assert_eq!(
+            engine.load_async().await.unwrap(),
+            1,
+            "control: the boot load re-arms the subscription subscribe wrote"
+        );
+        write("w1").await;
+        // (Counted as "any": loaded over the live engine that already held it,
+        // it is registered twice and matches twice — a boot loads an empty one.)
+        let id = path.rsplit('/').next().unwrap().to_string();
+        assert!(matched.lock().unwrap().contains(&id), "control: it matches");
+        matched.lock().unwrap().clear();
+
+        // The sweep removes the record; the replay binds its bytes again.
+        sweep_previous_sessions(ctx.peer(), &shared, &pid)
+            .await
+            .unwrap();
+        #[allow(clippy::disallowed_methods)]
+        let swept = shared.location_index.get(&path);
+        assert!(swept.is_none(), "control: the sweep unbound it");
+        #[allow(clippy::disallowed_methods)]
+        shared.location_index.set(&path, record);
+        let rearmed = engine.load_async().await.unwrap();
+        write("w2").await;
+        assert_eq!(
+            (rearmed, matched.lock().unwrap().clone()),
+            (0, Vec::<String>::new()),
+            "⛔ ARM-REPLAY-1: a subscription the sweep removed, bound again, re-armed at the \
+             boot load and matched a write"
+        );
     }
 
     /// ⛔ `B-153` H3: the sweep that removes a previous session's subscriptions

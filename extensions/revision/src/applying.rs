@@ -272,12 +272,41 @@ impl RevisionHandler {
                 .await;
             return Err(HandlerError::Internal(format!("arm the apply: {e}")).into());
         }
-        self.bind(&path, record.content_hash).await?;
+        // ⛔ The proof ends with the record (binding-admission §24.1,
+        // ARM-REPLAY-1): a record this bind replaces is disarmed, and one this
+        // bind fails to make reachable is disarmed too, so neither arms when a
+        // `put` binds its bytes later.
+        let replaced = self.location_index.lookup(&path).await?;
+        if let Err(e) = self.bind(&path, record.content_hash).await {
+            self.disarm(&path, &record.content_hash).await;
+            let _ = generation
+                .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+                .await;
+            return Err(e);
+        }
+        if let Some(old) = replaced.filter(|old| *old != record.content_hash) {
+            self.disarm(&path, &old).await;
+        }
         generation
             .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
             .await?;
         entity_store::scope::commit_now().await?;
         Ok(Some(Armed { path }))
+    }
+
+    /// Disarm `record` at `path`: where it ends without the unbind
+    /// [`Self::end_record`] makes. A disarm that fails leaves it armed: logged.
+    async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.location_index.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "revision: an applying record stays armed");
+        }
     }
 
     /// A `system/signature` by this peer over `e`'s content hash — an entity
@@ -427,16 +456,7 @@ impl RevisionHandler {
     /// replay: the head it moved to would be rebound over later writes).
     pub(crate) async fn end_record(&self, path: &str) -> Result<(), RevError> {
         if let Some(removed) = self.unbind(path).await? {
-            if let Err(e) = entity_handler::disarm_record_async(
-                &self.local_peer_id,
-                path,
-                &removed,
-                self.location_index.as_ref(),
-            )
-            .await
-            {
-                tracing::warn!(path, error = %e, "revision: an ended applying record stays armed");
-            }
+            self.disarm(path, &removed).await;
         }
         Ok(())
     }

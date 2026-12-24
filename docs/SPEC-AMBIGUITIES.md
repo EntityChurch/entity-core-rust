@@ -8636,7 +8636,8 @@ A14-7; built with L1. The rest is interim, routed in `-10-s`.
 **Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` Amendment 4 §14.1 (*"`check_relationship` … answers `diverged` only when
 neither walk reached a version whose parents are not all held. Otherwise it has no answer. Every operation that
 returns it or acts on it answers `409 shallow_history`"*), beside R-3 §12.1 (*"A common boundary below every member of
-the held M decides nothing"*). **Status:** built as written (go builds it the same way); reading **R-11i-1** routed.
+the held M decides nothing"*). **Status: RULED as we read it** (arch `-12-a` §1.2, FOLLOWING Am. 6 §16.2), built
+2026-12-12; go built the same (`9d37a439`).
 
 **The ambiguity.** Two diverged heads `a`, `b` over a common `X` whose parent is not held. The merge base is `X`, by
 §12.1. But both relationship walks reach `X`, so §14.1 withholds `diverged`, and `merge`, which runs the relationship
@@ -8649,5 +8650,8 @@ content-hashed parents exclude. So such a boundary cannot hide either head, and 
 asked, which is §14.1's own test (*an absence is an answer only when the walk was complete*). REV-SHALLOW-RELATION-1
 and -2 answer the same under both readings; only §12.1's input moves.
 
-**Interim:** the text. `dag::check_relationship`; row `r2_a_boundary_below_the_base_decides_nothing` asserts the
-`409`, with the base still `X` at `find-ancestor`.
+**Ruled (§16.2):** `check_relationship` answers `diverged` only when every boundary either walk reached was reached
+by both; `version` is the smallest boundary reached by exactly one. `dag::check_relationship` takes the symmetric
+difference; row `rev_shallow_relation_3_a_boundary_both_walks_reach_hides_neither_head` (REV-SHALLOW-RELATION-3 and
+COMMON-1's second control at `merge`), its control a boundary only one walk reaches, built larger than the common one.
+The same amendment (§16.1) took `status` out of §14.1: it walks nothing (REV-SHALLOW-RELATION-1/-2 moved to `merge`).

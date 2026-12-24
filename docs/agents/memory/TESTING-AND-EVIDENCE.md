@@ -979,6 +979,29 @@ same unverifiable shape, which must still reach verification and answer `401`. G
 `the_address_is_refused_before_verification_on_an_established_connection`; mutation reds all three
 rows at `401 authentication_failed`.
 
+⚠ **A NEW check inserted on a road is an order decision too, and its own rows are single-step** (2026-12-12,
+W9). G-10g-3 put CONTINUATION's arming check (`armed()`) ahead of the existing W9 refusal (`missing_dispatch_capability`).
+Every arming row planted a record that NAMED a capability, so each failed one step; §22.2 had said *"refused as
+malformed first"*. go's `w9_rejected` (a planted record naming none) answered `200` at the next oracle. **When a new
+gate lands on a road, list the refusals already on it and drive one input that fails the new gate AND each existing
+one.** Row: `w9_a_planted_record_naming_no_capability_is_malformed_before_it_is_unarmed` (`6d933f13`).
+
+⚠ **A site gate that pins CALLS of a helper cannot see a site that never calls it** (2026-12-12, ARM-REPLAY-1; the
+ratified *a gate is only as wide as the shapes in it*). `armed_record_sites.rs` pins every caller of
+`disarm_record_async` by file. The SDK's start-up sweep (`sweep_previous_sessions`) removed `subscribe`'s armed records
+with a bare `index.remove` and never called it, so the gate was green while every swept subscription stayed armed and
+re-armed when its bytes were put back. **When rowing a rule "every X that ends a record does Y", enumerate the
+ENDERS (every `remove`/`compare_and_remove` of an armed kind's path), not the callers of Y.** Row
+`arm_replay_1_the_sweep_removes_a_subscription_and_its_bytes_re_arm_nothing` (`04f47ba5`).
+
+⚠ **A brace inside a doc comment unbalances every brace-counting scanner** (2026-12-12). A row's mutation note,
+``(`if !opts.force {` → `if true {`)``, left `identity_bootstrap.rs`'s test module with two unmatched `{`.
+`floor_constructor_sites.rs`'s `strip_test_modules` then stopped stripping, read the whole module as production, and
+counted two test `Hash::compute(` calls as new floor sites. The symptom was a red gate naming the wrong cause; the
+quieter one is a scanner that stops early without saying so. **Write a mutation as prose ("the `!force` condition
+replaced by `true`"), never as a code fragment with an unmatched brace.** One-off check over a diff's files:
+re-count each `#[cfg(test)] mod` block's braces to zero.
+
 ## A negative-test corpus can be systematically biased, and nine rows can all share one blind spot
 
 **Symptom.** A classifier gives two codes to one kind of input and a suite with nine negative rows
@@ -2161,6 +2184,24 @@ of AGENTS.md's *"a step wired into one road"* as well (§4.0 *Close* ran on the 
 peer fails to do. When building a step, re-run the rows of the step before it. **Enforcement:** the rows
 themselves, mutation-checked: making the accept writer send `CLOSE` before its drain turns both re-taken rows red.
 
+
+## ⛔ A refusal wired into one WRITER of a record, and a boolean that folds two states, hid the second writer (2026-12-12, ARM-UNPROVED-WRITER-1)
+
+**Symptom.** A writer that writes only where nothing is bound refuses over an unproved record (binding-admission
+§24.2), its row is green, and a second writer of the same record writes over it unasked.
+
+**Mechanism.** G-10g-3 gave `IdentityOps::bootstrap` the three-state read (`identity_bootstrap::peer_config_at`:
+absent / unproved / configured) and the refusal. `IdentityOps::restore_from_bundle` has the same contract (it
+short-circuits `AlreadyBootstrapped` over a configured record) but read `bootstrap_status_owned`, whose
+`bootstrapped: false` answers both *absent* and *unproved*, so it restored over a planted record. The bootstrap
+ceremony's own refusal even named restore as the way out. The thirteenth shape of AGENTS.md's *"a step wired into
+one road"*.
+
+**Do.** For a rule about a record, list every writer of that record, not only the one the finding names:
+`grep -rn 'peer-config' bindings/sdk/src`. A writer decides on the three-state read, never on a boolean that folds
+two of its states. Each writer's explicit act is its own entry point (`BootstrapOptions::force`,
+`restore_from_bundle_replacing`). **Enforcement:** `arm_unproved_writer_1_*` in `identity_bootstrap.rs` and
+`identity_bundle.rs`, mutation-checked (dropping either refusal or ignoring either explicit act turns its row red).
 
 ## ⚠ A mutation that wraps the call in `if false {} else …` still MAKES the call (2026-12-11, G-10g-3)
 

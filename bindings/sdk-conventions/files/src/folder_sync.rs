@@ -385,7 +385,7 @@ where
                     dispatch,
                     folder_id,
                     record.clone(),
-                    hold(dispatch, from, folder_id, &rel, &record),
+                    hold(dispatch, from, folder_id, &rel, &record, None),
                 )
                 .await
             } else {
@@ -473,7 +473,16 @@ async fn hold_their_sides(dispatch: &DispatchHandle, folder_id: &str, remote: &s
         let Ok(person_files::Record::File(record)) = person_files::read_record(&side) else {
             continue;
         };
-        if let Err(why) = hold(dispatch, &from, folder_id, &key, &record).await {
+        if let Err(why) = hold(
+            dispatch,
+            &from,
+            folder_id,
+            &key,
+            &record,
+            Some(conflict.version_remote),
+        )
+        .await
+        {
             tracing::info!(folder_id, path = %key, %why, "folder-sync: the other side of a conflict is not held yet");
         }
     }
@@ -700,13 +709,14 @@ async fn their_copy_is_unsettled(dispatch: &DispatchHandle, folder_id: &str, rem
         .unwrap_or(false)
 }
 
-/// What `remote`'s own share of the folder says of its conflicts: `None` when
-/// it could not be read, which is no answer either way.
-async fn their_share_says_unsettled(
+/// What `remote`'s own share of the folder says of its conflicts: whether any
+/// are open, and the head it last settled at. `None` when it could not be read,
+/// which is no answer either way.
+async fn their_conflicts(
     dispatch: &DispatchHandle,
     folder_id: &str,
     remote: &str,
-) -> Option<bool> {
+) -> Option<(bool, Option<Hash>)> {
     let id = crate::share::Share::folder_share_id(remote, folder_id);
     let path = entity_sdk_convention::app_paths::share_path(
         entity_sdk_convention::app_paths::CONVENTION_NS,
@@ -717,9 +727,33 @@ async fn their_share_says_unsettled(
     match entity_sdk_dispatch::remote_read::read_entity_once(dispatch, remote, &path).await {
         Ok(Some(entity)) => crate::share::decode_share(&entity, remote)
             .ok()
-            .map(|s| s.unsettled),
+            .map(|s| (s.unsettled, s.settled_at)),
         _ => None,
     }
+}
+
+/// Whether `remote`'s share says it has conflicts open on the folder.
+async fn their_share_says_unsettled(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    remote: &str,
+) -> Option<bool> {
+    their_conflicts(dispatch, folder_id, remote)
+        .await
+        .map(|(open, _)| open)
+}
+
+/// This folder's head here, whole (`person_files::folder_head` is its log form).
+async fn folder_head_hash(dispatch: &DispatchHandle, folder_id: &str) -> Option<Hash> {
+    let me = dispatch.local_peer_id();
+    person_files::read_own_entity(
+        dispatch,
+        &person_files::revision_head_path(&me, &person_files::folder_prefix(&me, folder_id)),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|e| e.content_hash)
 }
 
 /// ⭐ **The person on the other side settled a conflict we hold too: carry
@@ -735,9 +769,16 @@ async fn their_share_says_unsettled(
 ///
 /// So: when this pull left us **at their head** (`fast_forward` or
 /// `already_in_sync`; never `already_ahead`, where our head carries what they
-/// have not seen), their share, **read after the pull**, says nothing is open,
+/// have not seen), their share, **read after the pull**, says nothing is open
+/// **and that they settled at the head we are at** ([`crate::share::Share::settled_at`]),
 /// and our conflicted path still binds the merge's bound side (`local`), it is
-/// resolved to that side. The binding does not move, the person's choice is
+/// resolved to that side.
+///
+/// ⛔ **A share that says nothing open and names no settlement at our head is no
+/// answer** (`B-371`'s leg, 12-12): both members merge the pair into one head,
+/// and each reads the other's share before the other's flag goes up. Read as
+/// *settled*, both carried a settlement nobody made and the person was never
+/// asked. The binding does not move, the person's choice is
 /// carried and not made again, and the resolve commits like any other.
 ///
 /// ⚠ **Sound only where every member that holds a conflicted merge records
@@ -767,10 +808,13 @@ async fn carry_their_settlement(
         .into_iter()
         .filter(|k| !k.is_empty() && !is_record(k))
         .collect();
-    if open.is_empty()
-        || their_share_says_unsettled(dispatch, folder_id, remote).await != Some(false)
-    {
+    if open.is_empty() {
         return;
+    }
+    let here = folder_head_hash(dispatch, folder_id).await;
+    match their_conflicts(dispatch, folder_id, remote).await {
+        Some((false, Some(at))) if Some(at) == here => {}
+        _ => return,
     }
     for rel in open {
         let Ok(Some(entity)) =
@@ -821,6 +865,7 @@ pub(crate) async fn mark_unsettled(dispatch: &DispatchHandle, folder_id: &str) {
     let Ok(keys) = person_files::list_keys(dispatch, None, &prefix).await else {
         return;
     };
+    let head = folder_head_hash(dispatch, folder_id).await;
     for key in keys
         .into_iter()
         .filter(|k| !k.is_empty() && !k.contains('/'))
@@ -837,7 +882,9 @@ pub(crate) async fn mark_unsettled(dispatch: &DispatchHandle, folder_id: &str) {
         {
             continue;
         }
-        match crate::share::share_entity(&share.with_unsettled(open)) {
+        // Settled now: say at which head, so a member carries only this settlement.
+        let settled_at = if open { None } else { head };
+        match crate::share::share_entity(&share.with_unsettled(open).with_settled_at(settled_at)) {
             Ok(entity) => match dispatch.put(path, entity).await {
                 Ok(()) => {
                     tracing::info!(folder_id, open, "folder-sync: marked our share's conflicts")
@@ -854,15 +901,19 @@ pub(crate) async fn mark_unsettled(dispatch: &DispatchHandle, folder_id: &str) {
 /// in turn — the grant on that path is the authority — into our own store, from
 /// the first that serves it. Whatever we already hold is read here and not asked for.
 ///
-/// ⚠ **Their CURRENT file at `rel`.** A version they have moved past is
-/// answered `missing`, as not held (`A-23b-1`): the read road serves what the folder holds now, and an older version's
-/// bytes are the versions grant's to serve (`FILES` F-14, H-3, not built).
+/// ⭐ **Their current file at `rel` first, then the record in `version`** (`B-371`,
+/// FILES A18-1). `get-request` serves what the folder holds now (A5-1), so a side
+/// a merge displaced — bound at the path in no member's current tree — is read
+/// through `get-version-request` at the version that named it, under the
+/// versions grant. `None` where no version is known: the byte pass, which holds
+/// what is bound now.
 pub async fn hold(
     dispatch: &DispatchHandle,
     members: &[String],
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
+    version: Option<Hash>,
 ) -> Result<crate::file_offer::Held, HoldError> {
     // The record's size first, free: a file over the limit costs no round trip.
     // `hold_into` checks the manifest's own size too, which is the authority —
@@ -889,7 +940,7 @@ pub async fn hold(
     // answer only while no member has been.
     let mut asked = false;
     for remote in members {
-        match hold_from(dispatch, remote, folder_id, rel, record).await {
+        match hold_from(dispatch, remote, folder_id, rel, record, version).await {
             Ok(held) => return Ok(held),
             Err(why) if why.is_no_open_link() => {
                 if !asked {
@@ -913,8 +964,9 @@ async fn hold_from(
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
+    version: Option<Hash>,
 ) -> Result<crate::file_offer::Held, HoldError> {
-    let held = hold_from_unmarked(dispatch, remote, folder_id, rel, record).await?;
+    let held = hold_from_unmarked(dispatch, remote, folder_id, rel, record, version).await?;
     person_files::mark_delivered(dispatch, folder_id, &record.content).await?;
     Ok(held)
 }
@@ -925,14 +977,53 @@ async fn hold_from_unmarked(
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
+    version: Option<Hash>,
 ) -> Result<crate::file_offer::Held, HoldError> {
     use crate::file_offer::{hold_into, Holder};
     let path = person_files::file_path(remote, folder_id, rel);
-    let source = Holder::File {
-        peer: remote,
-        path: &path,
-        blob: record.content,
+    let source = Holder::file(remote, &path, record.content);
+    let why = match hold_into(
+        dispatch,
+        source,
+        "",
+        person_files::NAMESPACE,
+        &record.content,
+    )
+    .await
+    {
+        Ok(held) => return Ok(held),
+        Err(why) if why.is_not_served() => why,
+        Err(why) => return Err(why),
     };
+    // ⭐ **Our path is not always theirs.** A merge that keeps both sides binds
+    // their version under a new name here (`….keep-both-…`), and they may have
+    // renamed since. So ask which of THEIR paths holds this blob now, and read
+    // it through that one — the grant still decides; nothing is asked by hash.
+    if let Ok(theirs) = person_files::read_peer_folder(dispatch, remote, folder_id).await {
+        if let Some(at) = theirs
+            .files
+            .iter()
+            .find(|f| f.record.content == record.content)
+        {
+            let path = person_files::file_path(remote, folder_id, &at.rel);
+            let source = Holder::file(remote, &path, record.content);
+            return hold_into(
+                dispatch,
+                source,
+                "",
+                person_files::NAMESPACE,
+                &record.content,
+            )
+            .await;
+        }
+    }
+    // ⭐ **`B-371`: bound at no path of theirs now — the version that named it.**
+    // A refusal there is a share without the versions grant (A18-2), and to the
+    // person that is still *not served*: the first answer stands.
+    let Some(version) = version else {
+        return Err(why);
+    };
+    let source = Holder::file_at(remote, &path, record.content, version);
     match hold_into(
         dispatch,
         source,
@@ -943,37 +1034,11 @@ async fn hold_from_unmarked(
     .await
     {
         Ok(held) => Ok(held),
-        // ⭐ **Our path is not always theirs.** A merge that keeps both sides binds
-        // their version under a new name here (`….keep-both-…`), and they may have
-        // renamed since. So ask which of THEIR paths holds this blob now, and read
-        // it through that one — the grant still decides; nothing is asked by hash.
-        Err(why) if why.is_not_served() => {
-            let theirs = person_files::read_peer_folder(dispatch, remote, folder_id)
-                .await
-                .map_err(|_| why.clone())?;
-            let Some(at) = theirs
-                .files
-                .iter()
-                .find(|f| f.record.content == record.content)
-            else {
-                return Err(why);
-            };
-            let path = person_files::file_path(remote, folder_id, &at.rel);
-            let source = Holder::File {
-                peer: remote,
-                path: &path,
-                blob: record.content,
-            };
-            hold_into(
-                dispatch,
-                source,
-                "",
-                person_files::NAMESPACE,
-                &record.content,
-            )
-            .await
+        Err(later) if later.is_refused() => {
+            tracing::debug!(folder_id, %rel, %later, "folder-sync: the version road was refused");
+            Err(why)
         }
-        Err(why) => Err(why),
+        Err(later) => Err(later),
     }
 }
 
@@ -1339,7 +1404,15 @@ pub async fn resolve(
             .await?
             .ok_or("this peer no longer holds their version")?;
         if let Ok(person_files::Record::File(record)) = person_files::read_record(&entity) {
-            hold(dispatch, members, folder_id, &conflict.path, &record).await?;
+            hold(
+                dispatch,
+                members,
+                folder_id,
+                &conflict.path,
+                &record,
+                Some(conflict.theirs_version),
+            )
+            .await?;
         }
         let taken: std::collections::BTreeSet<String> =
             person_files::read_own_folder(dispatch, folder_id)
@@ -1369,7 +1442,18 @@ pub async fn resolve(
         if let Some(Ok(person_files::Record::File(record))) =
             bound.as_ref().map(person_files::read_record)
         {
-            hold(dispatch, members, folder_id, &conflict.path, &record).await?;
+            // Theirs, chosen, is bound here now and at no path of theirs if their
+            // merge kept the other side: its version is the road (`B-371`).
+            let version = (side == Side::Theirs).then_some(conflict.theirs_version);
+            hold(
+                dispatch,
+                members,
+                folder_id,
+                &conflict.path,
+                &record,
+                version,
+            )
+            .await?;
         }
     }
     mark_unsettled(dispatch, folder_id).await;
@@ -1489,7 +1573,7 @@ async fn version(
         return Err("that version is not a file".into());
     };
     if let Some(members) = from {
-        hold(dispatch, members, folder_id, rel, &record).await?;
+        hold(dispatch, members, folder_id, rel, &record, Some(at)).await?;
     }
     version_of(dispatch, folder_id, &record).await.map(Some)
 }
@@ -2000,7 +2084,7 @@ mod within_tests {
             asked.borrow_mut().push(ask);
             async move {
                 if ask {
-                    super::hold(dispatch, members, "folder", &rel, &record).await
+                    super::hold(dispatch, members, "folder", &rel, &record, None).await
                 } else {
                     super::held_here(dispatch, "folder", &record).await
                 }

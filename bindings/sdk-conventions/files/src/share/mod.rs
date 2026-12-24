@@ -414,6 +414,15 @@ pub struct Share {
     /// absent or anything but `true` decodes to `false` — the hold is a courtesy
     /// a malformed record cannot turn into a stall.
     pub unsettled: bool,
+    /// ⭐ **The folder head at which the sharer last SETTLED** — written when
+    /// [`Self::unsettled`] goes from `true` to `false`, cleared when it goes up
+    /// (`B-371`'s leg). Without it *not unsettled* is two facts: *settled*, and
+    /// *has not marked yet*. A merge is visible to a member before the sharer's
+    /// flag goes up, so a member that read the flag in that window carried a
+    /// settlement nobody made ([`crate::folder_sync`]'s `carry_their_settlement`
+    /// takes only a settlement made at its own head). ⚠ Provisional, as
+    /// `unsettled` is; emitted only when present.
+    pub settled_at: Option<entity_hash::Hash>,
 }
 
 impl Share {
@@ -578,6 +587,15 @@ impl Share {
             (ShareTarget::Prefix(p), None) if person_folder_id(p, owner).is_some() => {
                 Some(entity_sdk_files_handler::read_grant(p))
             }
+            // ⭐ **`B-364`: the feed's posts serve their own bodies, the same way.** A long post's
+            // text is a blob its entry points at; the feed handler's `get-request` on the entry's
+            // path is CONTENT §4.1's road, so whoever may read a post may read its body and still
+            // nothing in `system/content` is granted (`B-188` stands).
+            (ShareTarget::Prefix(p), None)
+                if *p == entity_sdk_convention::feed::feed_prefix(owner) =>
+            {
+                Some(entity_sdk_feed_handler::read_grant(p))
+            }
             (ShareTarget::Prefix(_), None) => None,
             (ShareTarget::Blob(_), None) => {
                 unreachable!("a blob share's bytes are always a namespace's")
@@ -700,6 +718,15 @@ impl Share {
                 vec![resource],
                 &["fetch", "fetch-entities"],
             ));
+            // ⭐ **`B-371`, FILES A18-2: a past version's BYTES ride the same grant.** The two
+            // above serve the records in a past version; what those records name is read
+            // through the folder, `app/files` `get-version-request`, and only here: a share
+            // without the versions grant cannot reach a displaced or deleted file's bytes.
+            if let ShareTarget::Prefix(p) = &self.target {
+                if person_folder_id(p, owner).is_some() {
+                    out.push(entity_sdk_files_handler::version_grant(p));
+                }
+            }
         }
         out
     }
@@ -813,6 +840,7 @@ impl Share {
             size: Some(offer.size),
             from: offer.from.clone(),
             unsettled: false,
+            settled_at: None,
         }
     }
 
@@ -865,6 +893,7 @@ impl Share {
             size: None,
             from: owner.to_string(),
             unsettled: false,
+            settled_at: None,
         }
     }
 
@@ -931,6 +960,7 @@ impl Share {
             size: None,
             from: owner.to_string(),
             unsettled: false,
+            settled_at: None,
         }
     }
 
@@ -1011,6 +1041,15 @@ impl Share {
     pub fn with_unsettled(&self, unsettled: bool) -> Share {
         Share {
             unsettled,
+            ..self.clone()
+        }
+    }
+
+    /// The same share, saying its conflicts are settled as of `head`
+    /// ([`Self::settled_at`]); `None` while they are open.
+    pub fn with_settled_at(&self, head: Option<entity_hash::Hash>) -> Share {
+        Share {
+            settled_at: head,
             ..self.clone()
         }
     }
@@ -1118,6 +1157,7 @@ impl Share {
             size: None,
             from: owner.to_string(),
             unsettled: false,
+            settled_at: None,
         }
     }
 
@@ -1157,6 +1197,7 @@ impl Share {
             size: None,
             from: owner.to_string(),
             unsettled: false,
+            settled_at: None,
         }
     }
 }

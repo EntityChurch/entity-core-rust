@@ -51,6 +51,19 @@
 //! from the member whose version named them. The lasting answer is still writes
 //! through this handler (`B-189` S6) or `EXTENSION-REVISION` §8.6a.
 //!
+//! ## A past version: `get-version-request` (`APP-CONVENTION-FILES` A18-1, `B-371`)
+//!
+//! `get-request` serves the record bound **now**. A side a merge displaced is
+//! bound nowhere now, at either member, so its bytes had no road (`B-371`). The
+//! second operation takes `version` too and judges **the record at the path in
+//! that version's tree**: the version must be one of this folder's history (the
+//! head or an ancestor of it), the entry there must name `blob_hash`, and then
+//! step 4, unchanged — the ledger is keyed by `(folder, blob)` and never by
+//! path, so it answers for a record in any version (A18-3). Every *no* is
+//! `missing`, as step 2 answers it; only a resource outside a folder is `404`.
+//! ⛔ **Granted only with the versions grant** ([`version_grant`], A18-2): a past
+//! version holds files the person deleted.
+//!
 //! ⚠ **Registered at boot, asynchronously** on the Direct arm (`shell/app`): a peer that
 //! authenticates in the moment before it lands has the byte grant dropped by the
 //! kernel's advertisement filter until it re-handshakes.
@@ -64,18 +77,18 @@
 //! when the main thread names [`PATTERN`] in `InitParams.handlers`. Nothing
 //! here names the app, so the Worker does not link the app library (P8).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use entity_capability::{GrantEntry, IdScope, PathScope};
-use entity_ecf::{bytes as ecf_bytes, text, to_ecf, Value};
+use entity_ecf::{to_ecf, Value};
 use entity_entity::Entity;
 use entity_handler::{
-    error_entity, require_single_resource_path, HandlerContext, HandlerResult, STATUS_BAD_REQUEST,
+    require_single_resource_path, HandlerContext, HandlerResult, STATUS_BAD_REQUEST,
     STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
 };
 use entity_hash::Hash;
 use entity_sdk::register_handler::{HandlerBody, HandlerSpec, OperationSpec, RegisteredHandler};
+use entity_sdk_content_handler::{not_served, refuse};
 
 use entity_sdk::PeerContext;
 
@@ -85,18 +98,24 @@ use entity_sdk::PeerContext;
 pub const PATTERN: &str = "app/files";
 
 /// The operation — CONTENT §4.2's convention, LOCAL-FILES v1.6's name.
-pub const GET_REQUEST: &str = "get-request";
+pub const GET_REQUEST: &str = entity_sdk_content_handler::GET_REQUEST;
 
 /// The request's type, `{handler}/get-request` as LOCAL-FILES spells it.
 pub const GET_REQUEST_TYPE: &str = "app/files/get-request";
 
-/// The answer's type (CONTENT §4.2).
-pub const CONTENT_RESPONSE: &str = "system/content/content-response";
+/// The version road's operation (`APP-CONVENTION-FILES` A18-1).
+pub const GET_VERSION_REQUEST: &str = "get-version-request";
 
-/// Payload bytes one answer carries before the rest are `missing` (CONTENT §4.2's
-/// frame budget). The follower asks a few chunks at a time
-/// (`file_offer::FETCH_BATCH`), so this binds only a caller asking for more.
-const FRAME_BUDGET: usize = 8 * 1024 * 1024;
+/// Its input type: `{version, blob_hash, hashes}`.
+pub const GET_VERSION_REQUEST_TYPE: &str = "app/files/get-version-request";
+
+/// How far back a version is looked for in the folder's history. A displaced
+/// side is a parent of the merge that displaced it, so it sits at the top unless
+/// the folder was committed this often since; past it, *not held*.
+pub const VERSION_DEPTH: usize = 1024;
+
+/// The answer's type (CONTENT §4.2).
+pub const CONTENT_RESPONSE: &str = entity_sdk_content_handler::CONTENT_RESPONSE;
 
 /// `entity://{owner}/app/files` — what a reader dispatches to.
 pub fn handler_uri(owner: &str) -> String {
@@ -120,6 +139,16 @@ pub fn read_grant(prefix: &str) -> GrantEntry {
         peers: None,
         constraints: None,
         allowances: None,
+    }
+}
+
+/// The grant entry for the version road on every file under `prefix`
+/// (A18-2): **written only into a share that carries the versions grant**,
+/// beside [`read_grant`], never instead of it.
+pub fn version_grant(prefix: &str) -> GrantEntry {
+    GrantEntry {
+        operations: IdScope::new(vec![GET_VERSION_REQUEST.to_string()]),
+        ..read_grant(prefix)
     }
 }
 
@@ -217,14 +246,22 @@ pub async fn admit_what_is_bound(peer: &PeerContext, peer_id: &str) -> Result<us
 /// `get-request` params: the blob the caller expects at the path, and the
 /// hashes it wants (the blob itself, its chunks).
 pub fn get_request_params(blob: &Hash, hashes: &[Hash]) -> Result<Entity, String> {
-    let data = to_ecf(&Value::Map(vec![
-        (text("blob_hash"), ecf_bytes(blob.to_bytes())),
-        (
-            text("hashes"),
-            Value::Array(hashes.iter().map(|h| ecf_bytes(h.to_bytes())).collect()),
-        ),
-    ]));
-    Entity::new(GET_REQUEST_TYPE, data).map_err(|e| format!("get-request params: {e}"))
+    entity_sdk_content_handler::get_request_params(PATTERN, blob, hashes)
+}
+
+/// `get-version-request` params: the file's bytes as the record at its path in
+/// `version` names them (A18-1).
+pub fn get_version_request_params(
+    version: &Hash,
+    blob: &Hash,
+    hashes: &[Hash],
+) -> Result<Entity, String> {
+    entity_sdk_content_handler::request_params(
+        GET_VERSION_REQUEST_TYPE,
+        Some(version),
+        blob,
+        hashes,
+    )
 }
 
 /// Register the handler on a peer's own context, on either arm. **Hold the returned
@@ -248,9 +285,14 @@ pub async fn install_on(
     let spec = HandlerSpec::new(
         PATTERN,
         "files",
-        vec![OperationSpec::new(GET_REQUEST)
-            .with_input(GET_REQUEST_TYPE)
-            .with_output(CONTENT_RESPONSE)],
+        vec![
+            OperationSpec::new(GET_REQUEST)
+                .with_input(GET_REQUEST_TYPE)
+                .with_output(CONTENT_RESPONSE),
+            OperationSpec::new(GET_VERSION_REQUEST)
+                .with_input(GET_VERSION_REQUEST_TYPE)
+                .with_output(CONTENT_RESPONSE),
+        ],
     )
     .with_description("the person's files: a file's bytes, to a caller who may read its path");
     let body = body(Arc::downgrade(ctx), peer_id.to_string());
@@ -263,12 +305,24 @@ pub async fn install_on(
 /// strong reference would keep the peer alive through its own handler.
 fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
     Arc::new(move |ctx: &HandlerContext| {
+        let versioned = ctx.operation == GET_VERSION_REQUEST;
         let path = require_single_resource_path(
             ctx.resource_target.as_ref(),
             &local_pid,
-            "app/files:get-request (the file's path)",
+            "app/files (the file's path)",
         );
-        let params = decode_params(&ctx.params);
+        let params = entity_sdk_content_handler::decode_request(
+            if versioned {
+                GET_VERSION_REQUEST_TYPE
+            } else {
+                GET_REQUEST_TYPE
+            },
+            &ctx.params,
+        )
+        .and_then(|r| match (versioned, r.version) {
+            (true, None) => Err("version required".to_string()),
+            _ => Ok(r),
+        });
         let peer = peer.upgrade();
         let local_pid = local_pid.clone();
         Box::pin(async move {
@@ -276,10 +330,10 @@ fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
                 Ok(p) => p,
                 Err(refused) => return Ok(refused),
             };
-            let (blob_hash, hashes) = match params {
-                Ok(v) => v,
+            let request = match params {
+                Ok(r) => r,
                 Err(why) => {
-                    tracing::debug!(%why, "app/files:get-request: refused, invalid params");
+                    tracing::debug!(%why, versioned, "app/files: refused, invalid params");
                     return Ok(refuse(STATUS_BAD_REQUEST, "invalid_params", &why));
                 }
             };
@@ -290,7 +344,20 @@ fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
                     "the peer is gone",
                 ));
             };
-            Ok(serve(&peer, &local_pid, &path, &blob_hash, &hashes).await)
+            Ok(match request.version {
+                Some(version) if versioned => {
+                    serve_version(
+                        &peer,
+                        &local_pid,
+                        &path,
+                        &version,
+                        &request.blob,
+                        &request.hashes,
+                    )
+                    .await
+                }
+                _ => serve(&peer, &local_pid, &path, &request.blob, &request.hashes).await,
+            })
         })
     })
 }
@@ -327,8 +394,22 @@ async fn serve(
     };
 
     // 2. The blob is the one the record names — else nothing is admissible.
-    // 4. ...and it was delivered into this folder (F-6). Answered exactly as a
-    //    blob not held, so the answer is no oracle for what is held elsewhere.
+    if record.content != *blob_hash {
+        return not_served(hashes);
+    }
+    serve_delivered(peer, local_pid, path, blob_hash, hashes).await
+}
+
+/// Step 4 and the answer, for a blob a record at `path` names: served only if
+/// it was delivered into that folder (F-6). Answered exactly as a blob not
+/// held, so the answer is no oracle for what is held elsewhere.
+async fn serve_delivered(
+    peer: &PeerContext,
+    local_pid: &str,
+    path: &str,
+    blob_hash: &Hash,
+    hashes: &[Hash],
+) -> HandlerResult {
     let delivered = match folder_of(local_pid, path) {
         Some(folder) => peer
             .store()
@@ -338,111 +419,121 @@ async fn serve(
         None => Ok(false),
     };
     match delivered {
-        Ok(true) if record.content == *blob_hash => {}
-        Err(e) => return unreadable("the delivery record", &e),
-        _ => {
-            return answer(
-                Vec::new(),
-                hashes.iter().map(|h| ecf_bytes(h.to_bytes())).collect(),
-                HashMap::new(),
-            )
-        }
+        Ok(true) => entity_sdk_content_handler::serve_admitted(peer, blob_hash, hashes).await,
+        Ok(false) => not_served(hashes),
+        Err(e) => refuse(
+            STATUS_INTERNAL_ERROR,
+            "storage_error",
+            &format!("the delivery record is held and could not be read: {e}"),
+        ),
     }
-    let blob = match peer.store().load_by_hash(blob_hash).await {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return answer(
-                Vec::new(),
-                hashes.iter().map(|h| ecf_bytes(h.to_bytes())).collect(),
-                HashMap::new(),
-            )
-        }
-        Err(e) => return unreadable("the blob", &e),
-    };
-    let chunks = match entity_content::blob_entity_chunk_hashes(&blob) {
-        Ok((_, chunks)) => chunks,
-        Err(e) => return unreadable("the blob", &e),
-    };
-
-    let mut found = Vec::new();
-    let mut missing = Vec::new();
-    let mut included: HashMap<Hash, Entity> = HashMap::new();
-    let mut used = 0usize;
-    for h in hashes {
-        // 3. A hash that is neither the blob nor one of its chunks.
-        if h != blob_hash && !chunks.contains(h) {
-            missing.push(ecf_bytes(h.to_bytes()));
-            continue;
-        }
-        let entity = if h == blob_hash {
-            Some(blob.clone())
-        } else {
-            match peer.store().load_by_hash(h).await {
-                Ok(e) => e,
-                Err(e) => return unreadable("a chunk", &e),
-            }
-        };
-        match entity {
-            Some(e) if used + e.data.len() <= FRAME_BUDGET || included.is_empty() => {
-                used += e.data.len();
-                found.push(ecf_bytes(h.to_bytes()));
-                included.insert(*h, e);
-            }
-            _ => missing.push(ecf_bytes(h.to_bytes())),
-        }
-    }
-    answer(found, missing, included)
 }
 
-/// The `content-response`: `found` / `missing`, the found entities `included`.
-fn answer(
-    found: Vec<Value>,
-    missing: Vec<Value>,
-    included: HashMap<Hash, Entity>,
+/// A18-1: what the record at `path` **in `version`** names, judged as
+/// [`serve`] judges the record bound now. Items 1 and 2 (not this folder's
+/// version, no file there, another blob) are each `missing`, as not held.
+async fn serve_version(
+    peer: &PeerContext,
+    local_pid: &str,
+    path: &str,
+    version: &Hash,
+    blob_hash: &Hash,
+    hashes: &[Hash],
 ) -> HandlerResult {
-    let data = to_ecf(&Value::Map(vec![
-        (text("found"), Value::Array(found)),
-        (text("missing"), Value::Array(missing)),
-    ]));
-    match Entity::new(CONTENT_RESPONSE, data) {
-        Ok(result) => HandlerResult::ok_with_included(result, included),
-        Err(e) => refuse(STATUS_INTERNAL_ERROR, "internal_error", &e.to_string()),
+    let Some(folder) = folder_of(local_pid, path) else {
+        return refuse(STATUS_NOT_FOUND, "not_found", "no file at that path");
+    };
+    let prefix = format!("/{local_pid}/files/{folder}/");
+    let rel = &path[prefix.len()..];
+    match entry_in_version(peer, local_pid, &prefix, rel, version).await {
+        Ok(Some(entity)) => match FileRecord::from_entity(&entity) {
+            Ok(record) if record.content == *blob_hash => {
+                serve_delivered(peer, local_pid, path, blob_hash, hashes).await
+            }
+            _ => not_served(hashes),
+        },
+        Ok(None) => not_served(hashes),
+        Err(e) => refuse(
+            STATUS_INTERNAL_ERROR,
+            "storage_error",
+            &format!("the folder's history is held and could not be read: {e}"),
+        ),
     }
 }
 
-fn refuse(status: u32, code: &str, message: &str) -> HandlerResult {
-    HandlerResult::error(status, error_entity(code, message))
-}
-
-fn decode_params(params: &Entity) -> Result<(Hash, Vec<Hash>), String> {
-    if params.entity_type != GET_REQUEST_TYPE {
-        return Err(format!(
-            "expected {GET_REQUEST_TYPE}, got {}",
-            params.entity_type
-        ));
+/// The entity bound at `rel` in `version`'s tree, when `version` is the
+/// folder's head or an ancestor of it within [`VERSION_DEPTH`]; `None` for a
+/// version outside the history, one not held, or no binding at `rel`.
+async fn entry_in_version(
+    peer: &PeerContext,
+    local_pid: &str,
+    prefix: &str,
+    rel: &str,
+    version: &Hash,
+) -> Result<Option<Entity>, String> {
+    use entity_revision::dag::decode_revision_entry;
+    use entity_tree::trie::{trie_step, SnapshotNodeData, TrieStep};
+    let store = peer.store();
+    let head_path = format!(
+        "/{local_pid}/system/revision/{}/head",
+        entity_revision::prefix_hash(prefix)
+    );
+    let Some(head) = store.load(&head_path).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    // 1. Is `version` one of this folder's history: the head, or reached from it.
+    let mut queue = std::collections::VecDeque::from([head]);
+    let mut seen = std::collections::HashSet::new();
+    let mut root = None;
+    while let Some(entity) = queue.pop_front() {
+        if !seen.insert(entity.content_hash) || seen.len() > VERSION_DEPTH {
+            break;
+        }
+        let Some(entry) = decode_revision_entry(&entity) else {
+            continue;
+        };
+        if entity.content_hash == *version {
+            root = Some(entry.root);
+            break;
+        }
+        for parent in entry.parents {
+            if seen.contains(&parent) {
+                continue;
+            }
+            if let Some(p) = store
+                .load_by_hash(&parent)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                queue.push_back(p);
+            }
+        }
     }
-    let value: Value =
-        ciborium::from_reader(params.data.as_slice()).map_err(|e| format!("params: {e}"))?;
-    let field = |key: &str| {
-        value.as_map().and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.as_text() == Some(key))
-                .map(|(_, v)| v)
-        })
+    let Some(mut node_hash) = root else {
+        return Ok(None);
     };
-    let hash = |v: &Value| {
-        v.as_bytes()
-            .ok_or("a hash is not a bstr")
-            .and_then(|b| Hash::from_bytes(b).map_err(|_| "a hash does not decode"))
-    };
-    let blob = hash(field("blob_hash").ok_or("blob_hash required")?)?;
-    let hashes = field("hashes")
-        .and_then(Value::as_array)
-        .ok_or("hashes required")?
-        .iter()
-        .map(hash)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((blob, hashes))
+    // 2. The binding at `rel` in that version's tree.
+    let mut level = 0;
+    loop {
+        let Some(node) = store
+            .load_by_hash(&node_hash)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|e| SnapshotNodeData::from_cbor(&e.data))
+        else {
+            return Ok(None);
+        };
+        match trie_step(&node, rel, level) {
+            TrieStep::Found(h) => {
+                return store.load_by_hash(&h).await.map_err(|e| e.to_string());
+            }
+            TrieStep::Absent => return Ok(None),
+            TrieStep::Descend(sub) => {
+                node_hash = sub;
+                level += 1;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +733,7 @@ mod a14_tests {
     //! codec's rows, in `entity-local-files`. The listing and writer rows drive a
     //! peer and live in `entity-sdk-files`' and entity-browser-rust's tests.
     use super::*;
-    use entity_ecf::integer;
+    use entity_ecf::{bytes as ecf_bytes, integer, text};
 
     fn blob() -> Hash {
         Hash::compute_format(

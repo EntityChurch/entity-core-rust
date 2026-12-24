@@ -9318,3 +9318,61 @@ async fn a_replaced_peer_config_bound_again_anchors_nothing() {
         "a replaced peer_config, bound again by `put`, re-armed"
     );
 }
+
+/// ⛔ **ARM-REPLAY-1 (IDENTITY)** (binding-admission §24.1: *"an operation that
+/// consumes, replaces or removes the record withdraws its proof, so the same
+/// bytes bound again arm nothing"*). Observed through the real road, an
+/// arriving controller cert under `process_attestation`, not the reader:
+///
+/// 1. `configure` under Q (record A); **control**: a cert by Q arriving now
+///    mints its controller capability — A arms, and acts.
+/// 2. `configure` under Q′ (record B) replaces A — the validating operation.
+/// 3. A raw location-index `set` binds A's bytes back at the same path.
+/// 4. A second cert by Q arrives: **nothing is minted**. A arms nothing.
+///
+/// Mutation (executed 2026-12-12): drop `configure`'s disarm of what it
+/// replaced (`self.disarm(&expected, &old).await;` in `ops/configure.rs`) →
+/// RED: step 4 mints `ctrl_late`'s capability under the replayed A.
+#[tokio::test]
+async fn arm_replay_1_identity_a_replaced_peer_config_bound_again_mints_nothing() {
+    let minted = |h: &Harness, who: &str| {
+        h.location_index
+            .get(&h.qualify(&format!(
+                "system/capability/grants/identity/peer-to-controller/{}",
+                entity_attestation::hex_segment(&h.peer(who))
+            )))
+            .is_some()
+    };
+    let (mut h, q, q2, _) = d15_fixture();
+    h.add_peer("ctrl_late", 22);
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+
+    // 1. A, and the control: it arms and acts.
+    let _ = configure_grantees(&h, &handler, q).await;
+    let a = h.location_index.get(&pc_path).expect("configured under Q");
+    let cert = f_controller_cert(&mut h, q, "ctrl_new", None);
+    assert_eq!(process(&h, &handler, cert).await, (STATUS_OK, None));
+    assert!(
+        minted(&h, "ctrl_new"),
+        "control: A, before it is replaced, mints for an arriving controller"
+    );
+
+    // 2. B replaces A through `configure`.
+    let _ = configure_grantees(&h, &handler, q2).await;
+    let b = h.location_index.get(&pc_path).expect("configured under Q′");
+    assert_ne!(a, b, "the fixture's two records are distinct");
+
+    // 3. A's bytes, bound again by a raw `set`.
+    h.location_index.set(&pc_path, a);
+    assert_eq!(h.location_index.get(&pc_path), Some(a));
+
+    // 4. The arrival that A would mint under.
+    let cert = f_controller_cert(&mut h, q, "ctrl_late", None);
+    let _ = process(&h, &handler, cert).await;
+    assert!(
+        !minted(&h, "ctrl_late"),
+        "§24.1: a peer_config `configure` replaced, bound again by `put`, minted a \
+         controller capability — the replaced record's proof survived its replacement"
+    );
+}

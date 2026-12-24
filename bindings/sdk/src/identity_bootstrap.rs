@@ -351,9 +351,22 @@ pub(crate) async fn peer_config_at(
     })
 }
 
+/// ⛔ **The answer of a writer that writes only where nothing is bound, over
+/// an unproved peer-config** (binding-admission §24.2): it treats the record
+/// as present, writes nothing, and reports the record as unproved. The
+/// owner's explicit acts that replace it: [`BootstrapOptions::force`],
+/// `IdentityOps::restore_from_bundle_replacing`.
+pub(crate) fn unproved_refusal(writer: &str, path: &str) -> SdkError {
+    SdkError::HandlerError(format!(
+        "{writer}: {path} is bound but unproved: this peer's `configure` did not write it, so \
+         it configures nothing (binding-admission §23.4, §24.2). Nothing written: replace it \
+         with bootstrap `force` or `restore_from_bundle_replacing`"
+    ))
+}
+
 /// Read `trusts_quorum` out of a peer-config entity. Returns `None`
 /// if the entity is malformed.
-fn decode_peer_config_trusts_quorum(entity: &Entity) -> Option<Hash> {
+pub(crate) fn decode_peer_config_trusts_quorum(entity: &Entity) -> Option<Hash> {
     let val: Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
     let map = val.as_map()?;
     for (k, v) in map {
@@ -432,13 +445,9 @@ async fn run_bootstrap(
                 });
             }
             // ⛔ Neither *bootstrapped* (§23.4: it configures nothing) nor
-            // written over unasked: a ceremony here mints a new quorum.
+            // written over unasked (§24.2): a ceremony here mints a new quorum.
             PeerConfigAt::Unproved => {
-                return Err(SdkError::HandlerError(format!(
-                    "bootstrap: {peer_config_path} is bound, but not by this peer's \
-                     `configure`, so it configures nothing (binding-admission §23.4). Nothing \
-                     written: restore this identity from its bundle, or bootstrap with `force`"
-                )))
+                return Err(unproved_refusal("bootstrap", &peer_config_path));
             }
         }
     }
@@ -820,7 +829,7 @@ fn decode_configure_result(entity: &Entity) -> Result<(Option<String>, Vec<Hash>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sdk::{PeerContext, PeerContextBuilder};
 
@@ -968,6 +977,130 @@ mod tests {
             Some(hash),
             "the ceremony wrote over it"
         );
+    }
+
+    /// An unproved peer-config: bound by a raw location-index `set`, never
+    /// armed. Returns its path and hash.
+    pub(crate) fn plant_unproved_peer_config(ctx: &PeerContext) -> (String, Hash) {
+        #![allow(clippy::disallowed_methods)]
+        let planted = Entity::new(
+            "system/identity/peer-config",
+            entity_ecf::to_ecf(&Value::Map(vec![
+                (Value::Text("bindings".into()), Value::Array(vec![])),
+                (
+                    Value::Text("controller_grants".into()),
+                    Value::Array(vec![]),
+                ),
+                (
+                    Value::Text("trusts_quorum".into()),
+                    Value::Bytes(Hash::compute("t", b"unproved").to_bytes().to_vec()),
+                ),
+            ])),
+        )
+        .unwrap();
+        let hash = ctx.peer().content_store().put(planted).unwrap();
+        let path = format!("/{}/system/identity/peer-config", ctx.peer_id());
+        ctx.peer().location_index().set(&path, hash);
+        (path, hash)
+    }
+
+    /// What a refused writer must have left alone: the planted record still
+    /// bound, and no quorum and no controller cert written.
+    pub(crate) fn assert_nothing_written(ctx: &PeerContext, path: &str, planted: Hash) {
+        #![allow(clippy::disallowed_methods)]
+        let li = ctx.peer().location_index();
+        assert_eq!(li.get(path), Some(planted), "the writer wrote over it");
+        for prefix in ["system/quorum/", "system/identity/internal/cert/"] {
+            let under = li.list(&format!("/{}/{prefix}", ctx.peer_id()));
+            assert!(
+                under.is_empty(),
+                "the writer bound under {prefix}: {under:?}"
+            );
+        }
+    }
+
+    /// ⛔ **ARM-UNPROVED-WRITER-1 (the bootstrap ceremony)** (binding-admission
+    /// §24.2: *"an operation that writes only where nothing is bound treats an
+    /// unproved record as present. It writes over the record only on an
+    /// explicit act of the record's owner, and it reports the record as
+    /// unproved"*). The ceremony is that writer (`AlreadyBootstrapped` where a
+    /// configured record is bound); `configure` is not.
+    ///
+    /// 1. An unproved peer-config on a fresh peer, then `bootstrap`: nothing is
+    ///    written, and the answer names the record as unproved.
+    /// 2. **The owner's explicit act** (`BootstrapOptions::force`): the record
+    ///    is replaced, the new one is proved (armed), and readers act on it —
+    ///    the status reports it, and the ceremony now answers
+    ///    `AlreadyBootstrapped` with its quorum.
+    ///
+    /// Mutation (executed 2026-12-12): the refusal falls through (`return
+    /// Err(unproved_refusal("bootstrap", …))` → `let _ = unproved_refusal(…)`)
+    /// → RED: the ceremony writes over the unproved record.
+    /// Mutation (executed 2026-12-12): `force` is not the owner's act (the
+    /// `!opts.force` condition replaced by `true`) → RED: step 2 is refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn arm_unproved_writer_1_the_ceremony_writes_over_an_unproved_record_only_on_force() {
+        #![allow(clippy::disallowed_methods)]
+        let ctx = make_ctx();
+        let (path, planted) = plant_unproved_peer_config(&ctx);
+
+        // 1. Unasked: refused, reported unproved, nothing written.
+        let r = ctx.identity().bootstrap(BootstrapOptions::default()).await;
+        match &r {
+            Err(SdkError::HandlerError(msg))
+                if msg.contains(&path) && msg.contains("is bound but unproved") => {}
+            other => panic!("expected the record reported unproved, got {other:?}"),
+        }
+        assert_nothing_written(&ctx, &path, planted);
+
+        // 2. The owner's explicit act.
+        let r = ctx
+            .identity()
+            .bootstrap(BootstrapOptions {
+                force: true,
+                ..BootstrapOptions::default()
+            })
+            .await
+            .expect("the owner's explicit act replaces the unproved record");
+        let quorum = match r {
+            BootstrapResult::Bootstrapped {
+                quorum_id,
+                peer_config_path,
+                ..
+            } => {
+                assert_eq!(peer_config_path, path);
+                quorum_id
+            }
+            other => panic!("expected Bootstrapped, got {other:?}"),
+        };
+        let replaced = ctx.peer().location_index().get(&path).expect("bound");
+        assert_ne!(replaced, planted, "force left the unproved record");
+        let identity = ctx.peer().keypair().peer_entity().unwrap();
+        assert!(
+            entity_handler::is_armed_async(
+                ctx.peer_id(),
+                &identity,
+                &path,
+                &replaced,
+                ctx.peer().content_store().as_ref(),
+                ctx.peer().location_index().as_ref(),
+            )
+            .await
+            .unwrap(),
+            "the record the owner's act wrote is not proved"
+        );
+        let st = ctx.identity().bootstrap_status().await.unwrap();
+        assert!(
+            st.bootstrapped,
+            "the proved record does not read as configured"
+        );
+        assert_eq!(st.quorum_id, Some(quorum));
+        match ctx.identity().bootstrap(BootstrapOptions::default()).await {
+            Ok(BootstrapResult::AlreadyBootstrapped { quorum_id, .. }) => {
+                assert_eq!(quorum_id, quorum)
+            }
+            other => panic!("expected AlreadyBootstrapped over the proved record, got {other:?}"),
+        }
     }
 
     /// Re-running bootstrap on a peer that already has peer-config

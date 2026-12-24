@@ -377,7 +377,7 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 12 shapes, rows all on the
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 13 shapes, rows all on the
 wired road.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
 Ingestion: lazy, not `connect_to`. `-L`: `write`, not the reverse write. §6.8's absent grant: wire,
 not local. H1: chain verifier, not creator check. Revocation: dispatch, not compute's reactive road.

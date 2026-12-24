@@ -142,6 +142,7 @@ impl<B: BinSource + 'static> TreeSource for OriginFeedSource<B> {
     /// address the content store directly instead of going through the trie.
     fn blob_closure(
         &self,
+        _relative_key: String,
         blob: Hash,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<Entity>>, BlobMiss>>>> {
         let bin = Rc::clone(&self.bin);

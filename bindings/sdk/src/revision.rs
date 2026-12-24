@@ -2847,12 +2847,20 @@ mod tests {
     ///    relaxed nothing. The lazy `get_or_connect` road always did.
     ///
     /// Only the OWNER is opened (`debug_open_grants`), so it serves the fetch.
-    /// The follower runs the default config: its handler grant is exactly
-    /// what `revision` declares. **Mutations RUN:** delete `internal_scope`,
-    /// or the `keep_the_held_connection_grant` call in `connect_and_pool` —
-    /// each reds this row with a `502` (`remote_fetch_failed` then, `remote_refused` since R4).
+    ///
+    /// ⛔ **Re-taken 2026-12-12: the follower's REVISION grant is NARROWED to name
+    /// no `peers`** (an operator's posture, bound as `create_handler_grant` binds
+    /// one). REVISION now declares `peers: ["*"]` on its fetch entry, under which
+    /// the credential relaxes nothing and this row's second mutation stayed
+    /// green. Narrowed, the held credential is again the only thing that lets the
+    /// fetch reach the owner. **Mutations RUN:** delete `internal_scope`, or the
+    /// `keep_the_held_connection_grant` call in `connect_and_pool` — each reds this
+    /// row with a `502` (`remote_fetch_failed` then, `remote_refused` since R4);
+    /// the second re-run 2026-12-12 under the narrowed grant.
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The operator's narrowed grant is installed with the synchronous writes.
+    #[allow(clippy::disallowed_methods)]
     async fn a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records() {
         use entity_peer::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
         use entity_peer::PeerConfig;
@@ -2875,6 +2883,57 @@ mod tests {
             .expect("owner");
         let owner_pid = owner.peer_id().to_string();
         let follower_pid = follower.peer_id().to_string();
+        {
+            // The operator's narrowed REVISION grant: the declared fetch entry
+            // less its `peers`, signed by the follower, read at every dispatch.
+            use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
+            let fs = follower.peer_shared();
+            let identity = fs.identity_hash;
+            let grant = CapabilityToken {
+                minted_under: None,
+                grants: vec![GrantEntry {
+                    readable: true,
+                    handlers: PathScope::new(vec!["system/revision".into()]),
+                    operations: IdScope::new(vec!["fetch".into(), "fetch-entities".into()]),
+                    resources: PathScope::new(vec!["/*/*".into()]),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                }],
+                granter: Granter::Single(identity),
+                grantee: identity,
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            }
+            .to_entity()
+            .expect("grant entity");
+            let sig = entity_types::SignatureData {
+                target: grant.content_hash,
+                signer: identity,
+                signature: follower
+                    .peer()
+                    .keypair()
+                    .sign(&grant.content_hash.to_bytes())
+                    .to_vec(),
+            }
+            .to_entity()
+            .expect("signature entity");
+            let (gh, sh) = (grant.content_hash, sig.content_hash);
+            fs.content_store.put(grant).expect("grant put");
+            fs.content_store.put(sig).expect("sig put");
+            fs.location_index.set(
+                &format!("/{follower_pid}/system/capability/grants/system/revision"),
+                gh,
+            );
+            fs.location_index.set(
+                &entity_hash::invariant_signature_path(&follower_pid, &gh),
+                sh,
+            );
+        }
         let listener = MemoryListener::bind(owner_pid.clone(), reg.clone()).expect("bind");
         let shared = owner.peer_shared();
         let server = tokio::spawn(async move {

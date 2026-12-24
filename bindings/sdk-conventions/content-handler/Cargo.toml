@@ -1,0 +1,21 @@
+# CONTENT §4.1–§4.4's handler-centric serve, once: a record's bytes are read through the record's path. Every
+# convention handler that serves the bytes its records name stands on this (`app/files`, `app/feed`); each keeps
+# only its own §4.4 step 1, *which record at this path names this blob*. Light on purpose: the Worker links it.
+[package]
+name = "entity-sdk-content-handler"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — CONTENT §4.2 get-request: serve an admitted blob and its chunks within the frame budget"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+entity-hash = { path = "../../../core/hash" }
+entity-content = { path = "../../../extensions/content" }
+# The reader's half (`client`): one `get-request` through the arm-agnostic handle.
+entity-sdk-dispatch = { path = "../dispatch" }
+ciborium = "0.2"

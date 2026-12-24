@@ -815,7 +815,7 @@ pub async fn pull_in(
 /// ⭐ **A file's bytes, read through its folder** at `peer` (`B-189`): the
 /// file at `path` must hold `blob`, and the grant on `path` is the whole of
 /// the authority. Into a scratch store, kept nowhere — see [`hold_into`] with
-/// [`Holder::File`] to keep them.
+/// [`Holder::file`] to keep them.
 pub async fn pull_file(
     dispatch: &DispatchHandle,
     peer: &str,
@@ -824,11 +824,7 @@ pub async fn pull_file(
 ) -> Result<Vec<u8>, HoldError> {
     walk_closure(
         dispatch,
-        Holder::File {
-            peer,
-            path,
-            blob: *blob,
-        },
+        Holder::file(peer, path, *blob),
         "",
         blob,
         |_, _| {},
@@ -1226,9 +1222,10 @@ pub async fn hold_into(
     // for another folder: walking it locally answered *held* for bytes they
     // never had (2026-11-29). Their serving the manifest at their path is the
     // delivery — the chunks it lists may then come from here, as before (`B-60`).
-    // Only through a FOLDER (`Holder::File`): a rebind is this peer's own
-    // bytes, and an offer's namespace read binds into no folder.
-    if !blob_was_held || matches!(source, Holder::File { .. }) {
+    // Only through a RECORD (`Holder::Record`, a folder's file the case that
+    // binds): a rebind is this peer's own bytes, and an offer's namespace read
+    // binds into no folder.
+    if !blob_was_held || matches!(source, Holder::Record { .. }) {
         let into: Arc<dyn ContentStore> = if blob_was_held {
             Arc::new(MemoryContentStore::new())
         } else {
@@ -1331,15 +1328,48 @@ pub enum Holder<'a> {
     Local,
     /// A remote peer, dispatched through the connection pool.
     Peer(&'a str),
-    /// ⭐ **A file in one of a remote peer's folders, read through the folder**
-    /// (`B-189`): `get-request` on the file's own `path` at that peer's
-    /// [`entity_sdk_files_handler`], under the grant on the path. No content
-    /// namespace is asked or granted; `blob` is the one the record names.
-    File {
+    /// ⭐ **A record's bytes, read through the record** (CONTENT §4.1, `B-189`,
+    /// `B-364`): `get-request` on the record's own `path` at `peer`'s `handler`
+    /// (`app/files` for a file in a folder, [`Holder::file`]; `app/feed` for a
+    /// post), under the grant on the path. No content namespace is asked or
+    /// granted; `blob` is the one the record names.
+    ///
+    /// ⭐ With `version`, the record at `path` **in that version** (`B-371`, FILES
+    /// A18-1): `app/files` `get-version-request`, under the versions grant. A side
+    /// a merge displaced is bound at the path in no current tree, so this is the
+    /// only road to its bytes.
+    Record {
+        handler: &'a str,
         peer: &'a str,
         path: &'a str,
         blob: Hash,
+        version: Option<Hash>,
     },
+}
+
+impl<'a> Holder<'a> {
+    /// A file in one of `peer`'s folders, read through the folder's handler.
+    pub fn file(peer: &'a str, path: &'a str, blob: Hash) -> Self {
+        Holder::Record {
+            handler: entity_sdk_files_handler::PATTERN,
+            peer,
+            path,
+            blob,
+            version: None,
+        }
+    }
+
+    /// A file as the record at `path` in `version` of `peer`'s folder names it
+    /// (FILES A18-1).
+    pub fn file_at(peer: &'a str, path: &'a str, blob: Hash, version: Hash) -> Self {
+        Holder::Record {
+            handler: entity_sdk_files_handler::PATTERN,
+            peer,
+            path,
+            blob,
+            version: Some(version),
+        }
+    }
 }
 
 impl Holder<'_> {
@@ -1347,7 +1377,7 @@ impl Holder<'_> {
     fn pid(&self, dispatch: &DispatchHandle) -> String {
         match self {
             Holder::Local => dispatch.local_peer_id(),
-            Holder::Peer(pid) | Holder::File { peer: pid, .. } => pid.to_string(),
+            Holder::Peer(pid) | Holder::Record { peer: pid, .. } => pid.to_string(),
         }
     }
 }
@@ -1471,7 +1501,7 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
                     "peer {pid} did not return the offered blob {} — the offer is stale",
                     blob.to_hex()
                 ),
-                Holder::File { peer, path, .. } => format!(
+                Holder::Record { peer, path, .. } => format!(
                     "peer {peer} {NOT_SERVED} at {path} ({}) — it may have changed",
                     blob.to_hex()
                 ),
@@ -1552,12 +1582,35 @@ async fn fetch_into(
     #[cfg(any(test, feature = "test-rig"))]
     FETCHED.with(|f| f.set(f.get() + hashes.len()));
     let result = match holder {
-        Holder::File { peer, path, blob } => {
+        Holder::Record {
+            handler,
+            peer,
+            path,
+            blob,
+            version: None,
+        } => {
             remote_execute(
                 dispatch,
-                entity_sdk_files_handler::handler_uri(peer),
-                entity_sdk_files_handler::GET_REQUEST.to_string(),
-                entity_sdk_files_handler::get_request_params(&blob, hashes)?,
+                entity_sdk_content_handler::handler_uri(peer, handler),
+                entity_sdk_content_handler::GET_REQUEST.to_string(),
+                entity_sdk_content_handler::get_request_params(handler, &blob, hashes)?,
+                resource_opts(path),
+            )
+            .await?
+        }
+        // A18-1: the version road is the files handler's own operation.
+        Holder::Record {
+            handler,
+            peer,
+            path,
+            blob,
+            version: Some(version),
+        } => {
+            remote_execute(
+                dispatch,
+                entity_sdk_content_handler::handler_uri(peer, handler),
+                entity_sdk_files_handler::GET_VERSION_REQUEST.to_string(),
+                entity_sdk_files_handler::get_version_request_params(&version, &blob, hashes)?,
                 resource_opts(path),
             )
             .await?
@@ -1587,8 +1640,18 @@ async fn fetch_into(
         return Err(HoldError::of_result(
             &result,
             match holder {
-                Holder::File { path, .. } => {
+                Holder::Record {
+                    path,
+                    version: None,
+                    ..
+                } => {
                     format!("{path}: get-request refused: status {}", result.status)
+                }
+                Holder::Record { path, .. } => {
+                    format!(
+                        "{path}: get-version-request refused: status {}",
+                        result.status
+                    )
                 }
                 _ => format!("content get refused: status {}", result.status),
             },

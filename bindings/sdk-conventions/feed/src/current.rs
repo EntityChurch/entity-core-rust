@@ -218,7 +218,9 @@ impl Source<Raw> for LiveLeg {
             let src = match renew {
                 Some(r) => PeerTreeSource::with_renew(dispatch, self.author.clone(), r),
                 None => PeerTreeSource::new(dispatch, self.author.clone()),
-            };
+            }
+            // A long post's body, through the post (`B-364`).
+            .reading_bytes_through(entity_sdk_feed_handler::PATTERN);
             // No link open: this read is a dial, and a dial is one attempt (`PeerTreeSource::dialing`).
             let src = if self.link_open { src } else { src.dialing() };
             let read = read_feed(&src, &self.author, WINDOW).await;
@@ -1048,6 +1050,7 @@ impl TreeSource for HeldSource<'_> {
     /// again), and the Worker arm, whose content is not readable synchronously.
     fn blob_closure(
         &self,
+        _relative_key: String,
         blob: Hash,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Option<Vec<Entity>>, crate::body::BlobMiss>>>,

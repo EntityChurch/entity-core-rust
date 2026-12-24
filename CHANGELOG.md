@@ -74,16 +74,19 @@ wires both.
 replaces. A record bound any other way configures nothing, for every reader. It arms no controller-capability mint and
 is no agent anchor, so it anchors no recognition, and ROLE's recognize-on-attestation mints no initial role from its
 quorum. The arrival mint now takes its grants from the same record its anchor came from. The SDK reports such a peer
-as not bootstrapped (`BootstrapStatus::bootstrapped`). `IdentityOps::bootstrap` without `force` refuses to write over
-such a record rather than mint a new quorum. `IdentityCtx` gains `local_identity`, `entity_role::PolicyResolverDeps`
+as not bootstrapped (`BootstrapStatus::bootstrapped`). `IdentityOps::bootstrap` without `force` and
+`IdentityOps::restore_from_bundle` refuse to write over such a record and report it as unproved (§24.2); `restore_from_bundle`
+used to restore over it. The owner replaces it explicitly with `force` or with the new
+`IdentityOps::restore_from_bundle_replacing`. `IdentityCtx` gains `local_identity`, `entity_role::PolicyResolverDeps`
 gains `local_identity` (with `None`, no `peer-config` is configured), and `entity_handler::is_armed_over` decides the
 same predicate inside a read-ahead pass.
 
 **A stored subscription is re-armed at start only if `system/subscription:subscribe` stored it** (the
 binding-admission draft §20.1 and §22.2). `subscribe` and a renewal arm the record they bind. The start-up load
 re-arms only an armed record. Re-deciding from the capability a record names is not enough, because its
-`deliver_uri` and `deliver_token` are parameters that capability does not check. `unsubscribe`, a renewal and a
-subscription's liveness or limit end each disarm the record they end. An `entity_subscription::engine::Engine` built
+`deliver_uri` and `deliver_token` are parameters that capability does not check. `unsubscribe`, a renewal, a
+subscription's liveness or limit end, and the SDK's removal of a previous session's subscriptions at start each
+disarm the record they end. An `entity_subscription::engine::Engine` built
 without `with_arm_signer` re-arms nothing, and its `subscribe` answers `500`. The peer wires it.
 
 **An unfinished `revision` apply completes only if its own apply recorded it, and only once.** The
@@ -95,7 +98,8 @@ head moved) now disarms it.
 ⚠ **A record stored by an earlier release carries no proof and reads as absent**: a continuation, a `network`
 graph, a `compute` subgraph, a `peer-config`, a subscription or an unfinished apply's `applying` record. Run the
 operation that writes it again (`install`, `maintain-peer`, `configure`, `subscribe`). An unfinished apply is
-withdrawn and completes nothing. For an SDK peer whose `peer-config` predates this release, restore the identity from its bundle.
+withdrawn and completes nothing. For an SDK peer whose `peer-config` predates this release, restore the identity from its bundle with
+`IdentityOps::restore_from_bundle_replacing` (`restore_from_bundle` refuses to write over the old record).
 
 **A root the `local/files` handler's grant does not cover is not mounted** (the local-files draft *writing a root
 is administration, and the handler's grant covers every root it serves*, LF-2 and LF-3). A root is mounted only where
@@ -118,7 +122,8 @@ conditional: it is written only where the path still holds what the head being r
 since that head is kept rather than overwritten, and a merge no longer diffs against the live tree. A path is unbound
 only where the version applied binds the deletion marker; a path the replaced head binds and the applied version does
 not mention is kept (absence is not deletion). A head that moved answers `200` with status `stale_local_head_retry`;
-for `cherry-pick` and `revert` its `version` is the version built and not adopted. `revision` operations on one
+for `cherry-pick` and `revert` that answer carries no `version`, since nothing was adopted (`source` and `reverted` are
+still the version the request named), and `version` is optional in both result types. `revision` operations on one
 prefix named bare (`data/`) and absolute (`/{peer}/data/`) now exclude each other, which they did not. A program that
 builds `RevisionHandler` and `RevisionEngine` itself must hand both the same `Transcribing`
 (`with_transcribing`), or each binding a merge writes is versioned. `Transcribing` and both `with_transcribing` are new.
@@ -187,6 +192,14 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 `entity-sdk-files`, `file_offer::ChunkLengths` is removed and `file_offer::read_range_in` and
 `person_files::read_range` no longer take one: a blob's `sizes` say which chunks a range covers.
 
+- **A file's past version is read through its folder** (`entity-sdk-files`, `entity-sdk-content-handler`;
+  browser-rust `B-371`, `APP-CONVENTION-FILES` A18-1). `folder_sync::hold` takes the version that named the record
+  as a last argument (`None` for what is bound now); `file_offer::Holder::Record` has a `version` field, and
+  `Holder::file_at(peer, path, blob, version)` builds one with it. `share::Share` has a `settled_at` field.
+- **A pointer body's bytes are read through the record that names them** (`entity-sdk-exchange`,
+  `entity-sdk-files`; browser-rust `B-364`, CONTENT §4.1). `TreeSource::blob_closure` takes the naming record's
+  relative key before the blob hash; a source that serves by hash ignores it. `file_offer::Holder::File` is now
+  `Holder::Record { handler, peer, path, blob }`, built for a folder's file with `Holder::file(peer, path, blob)`.
 - **The shell's binding is two halves, and its write and remove are always awaited** (`entity-shell`,
   `entity-shell-port`, `entity-sdk-port`):
   - `entity_shell::PeerBinding` is now `PeerSession + PeerData`, implemented for every type that has both. A binding
@@ -630,6 +643,28 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **`entity-sdk-content-handler`: CONTENT §4.2's `get-request`, served and read once** (browser-rust `B-364`). The
+  serve half (`serve_admitted`: a blob the handler admitted at the request's resource, every hash asked checked
+  against its chunk list, the answer within the frame budget; `not_served` for one it did not) and the reader's half
+  (`client::closure_through`: the blob a record at a path names and every chunk, each served body re-hashed). Each
+  convention handler keeps only §4.4 step 1. `entity-sdk-files-handler` stands on it, unchanged in behaviour.
+- **`app/files` `get-version-request`: the bytes a record names in a past version of the folder** (browser-rust
+  `B-371`, `APP-CONVENTION-FILES` Amendment 18). A side a merge displaced is bound at no member's path now, so
+  `get-request` could not serve it and *compare* and *keep both* failed for the member whose side held the path. The
+  version must be the folder's head or an ancestor of it; the entry at the path there must name the blob; the delivery
+  ledger, keyed by `(folder, blob)` and never by path, admits it as before. Granted only beside F-12's versions grant
+  (`Share::grants_for`, `version_grant`). `folder_sync::hold` falls back to it where `get-request` does not serve. The
+  content handler's request codec carries the optional `version` (`request_params`, `decode_request`).
+- **A member carries another's settlement only if it was made at the head they share** (`entity-sdk-files`;
+  browser-rust `B-371`'s leg). A folder share says `settled_at`, the head at which its owner's conflicts went from
+  open to settled. `carry_their_settlement` read a share with nothing open as settled; both members merge one pair
+  into one head and read each other's share before either flag goes up, so each carried a settlement nobody made and
+  the person was never asked. Now a share that names no settlement at our head is no answer.
+- **`entity-sdk-feed-handler`: a long post's body is served on the post's own path** (`app/feed:get-request`,
+  browser-rust `B-364`). A post over EMBED §3's inline ceiling names a blob; whoever may read the post may now read
+  it, with no grant in `system/content`. Admission is the entry bound at the path naming the blob, under the owner's
+  own feed prefix, where nobody else binds. `Share::feed` grants the handler on the feed prefix, and
+  `PeerTreeSource::reading_bytes_through` reads through it; the feed's live pass does.
 - **`entity_handler::armed`: a stored record arms only while this peer signed it at its path and still holds it armed**
   (the binding-admission draft §20.1). `arm_record_async` signs the statement `{path, record}` over a record entity
   whose hash it recomputes, keeps the signature, and binds `system/runtime/armed/{hex}`; `disarm_record_async` removes
@@ -814,11 +849,22 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   settled, whoever recorded it, unless the new version is itself a merge that leaves the path conflicted. A
   settlement that keeps the value the path already holds is not visible to the other member and settles nothing there.
 
-- **`system/revision:status` and `merge` answer `409 shallow_history` where the walk to the other head stopped at a
-  version whose parents are not held** (FOLLOWING Am. 4 §14.1). A follower whose fetch was shallower than its distance
-  behind read `diverged`. `status` now checks every remote pointer and names the smallest such version; `merge` answers
-  before it looks for a merge base, so a diverged merge over a common boundary whose parents are not held is `409` too.
-  `behind`, `ahead` and `in_sync` are still answered whenever a walk finds the other head. **Breaking:**
+- **A `pull` from a remote that minted this peer no credential is no longer refused by this peer's own gate.**
+  `system/revision`'s grant now declares `peers: ["*"]` on its `fetch`/`fetch-entities` entry: a pull's remote is the
+  caller's argument, so it cannot be named when the handler is installed. Before, a pull reached only a remote whose
+  policy had already granted this peer something at the handshake, and any other answered `502 remote_refused` (our own
+  `403`) without asking it; an unreachable remote answered the same instead of `503 service_unavailable`. The grant is
+  otherwise unchanged (this handler, those two operations), and what a pull writes is still admitted under the caller's
+  capability. A stored grant that no longer matches the declared one is minted again at the next start, so an existing
+  peer takes the change when it restarts. An operator who wants the old reach narrows the stored grant at
+  `system/capability/grants/system/revision` to name no `peers`.
+- **`system/revision:merge` answers `409 shallow_history` where the walk to the other head stopped at a version
+  whose parents are not held** (FOLLOWING Am. 4 §14.1, Am. 6 §16.2). A follower whose fetch was shallower than its
+  distance behind read `diverged`. `merge` answers before it looks for a merge base and names the smallest such version
+  reached by only one of the two walks. A version both walks reach is an ancestor of both heads and hides neither, so a
+  diverged merge over a common version whose parents are not held merges on it. `behind`, `ahead` and `in_sync` are
+  still answered whenever a walk finds the other head. `status` returns no relationship, so it walks nothing and
+  answers `200` however shallow the history (Am. 6 §16.1). **Breaking:**
   `entity_revision::dag::check_relationship` returns the new `RelationshipAnswer` (`Found(Relationship)` or
   `Shallow(version)`).
 - **A subscription's delivery to another peer is sent under `system/subscription`'s own grant**, through the

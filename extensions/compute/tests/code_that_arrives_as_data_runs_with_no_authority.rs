@@ -2208,3 +2208,232 @@ async fn a_frozen_records_active_bytes_bound_again_run_nothing() {
         "a frozen record's active bytes, bound again, re-evaluated: {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ARM-REPLAY-1 — the proof ends with the record (binding-admission §24.1)
+// ---------------------------------------------------------------------------
+
+impl Peer {
+    /// A tree write at `path` reaching the reactive engine at cascade depth
+    /// `depth`, as the pipeline delivers one deep in a cascade.
+    async fn fire_at_depth(&self, path: &str, depth: u32) {
+        let q = self.q(path);
+        let hash = self.li.get(&q).expect("fire: bound");
+        let event = TreeChangeEvent {
+            path: q,
+            hash,
+            previous_hash: None,
+            new_hash: Some(hash),
+            change_type: ChangeType::Modified,
+            context: None,
+        };
+        let mut ctx = ExecutionContext {
+            cascade_depth: depth,
+            ..Default::default()
+        };
+        self.engine
+            .on_tree_change_async(&event, &mut ctx)
+            .await
+            .expect("the cascade completes");
+    }
+
+    /// A restart: a FRESH engine over this peer's stores, with this peer's
+    /// signer, after its boot rebuild. Returns it and what the rebuild
+    /// registered.
+    async fn restart(&self) -> (ComputeEngine, usize) {
+        let signer = Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                entity_crypto::Keypair::from_seed([0x11; 32]),
+            ))
+            .unwrap(),
+        );
+        let engine = ComputeEngine::new(
+            self.cs.clone(),
+            entity_store::Unhooked::over(self.li.clone()),
+            self.pid.clone(),
+            self.identity.content_hash,
+        )
+        .with_arm_signer(signer);
+        let registered = engine
+            .rebuild_index_async()
+            .await
+            .expect("the boot rebuild");
+        (engine, registered)
+    }
+
+    /// Rebind `path` to `entity` and fire the change at `engine`.
+    async fn write_on(&self, engine: &ComputeEngine, path: &str, entity: Entity) {
+        let hash = self.bind(path, entity);
+        let event = TreeChangeEvent {
+            path: self.q(path),
+            hash,
+            previous_hash: None,
+            new_hash: Some(hash),
+            change_type: ChangeType::Modified,
+            context: None,
+        };
+        engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
+            .expect("the cascade completes");
+    }
+}
+
+/// ⛔ **ARM-REPLAY-1, a freeze** (binding-admission §24.1: *"the proof ends
+/// with the record. An operation that consumes, replaces or removes the record
+/// withdraws its proof, so the same bytes bound again arm nothing"*). A change
+/// reaching the reaction at cascade depth 16 freezes the installation
+/// `cascade_limit` (§7.3): the reaction REPLACES the active record with a
+/// frozen one. The ACTIVE record's bytes then bound again by a raw `put` at the
+/// same path: a dependency change writes nothing at the result path, which
+/// keeps the frozen error. Control: the same installation, never frozen,
+/// evaluates on a dependency change and writes its result.
+///
+/// The freeze is go's case (a frozen installation re-evaluated and wrote its
+/// result path when the active bytes were put back);
+/// `a_frozen_records_active_bytes_bound_again_run_nothing` is the
+/// rebound-root freeze through the same `freeze_subgraph_async`.
+///
+/// Mutation (executed 2026-12-12): `freeze_subgraph_async`'s
+/// `self.disarm(&qualified_subgraph, &sg_hash)` deleted → RED (the put-back
+/// active record re-evaluated and wrote `4` over the frozen error).
+#[tokio::test(flavor = "multi_thread")]
+async fn arm_replay_1_a_cascade_freeze_replaces_the_record_and_its_active_bytes_evaluate_nothing() {
+    let p = Peer::new();
+    p.bind("app/ar1/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind("app/ar1/r", Peer::tree("app/ar1/d"));
+    p.install("app/ar1/r").await;
+    let sg = Peer::subgraph_of("app/ar1/r");
+    let active = p.at(&sg).await.expect("the subgraph is bound");
+
+    // Control: never frozen, it evaluates.
+    p.write("app/ar1/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    let result = p.at("app/ar1/r/result").await.expect("control: a result");
+    assert_eq!(value_of(&result), Some(entity_ecf::integer(2)), "control");
+
+    // The validating road replaces the record: a cascade-depth freeze.
+    p.bind("app/ar1/d", Peer::lit(entity_ecf::integer(3)));
+    p.fire_at_depth("app/ar1/d", CASCADE_DEPTH_COMPUTE_FREEZE)
+        .await;
+    assert_eq!(p.status_of("app/ar1/r").await, "frozen", "control: frozen");
+    let result = p.at("app/ar1/r/result").await.expect("the frozen error");
+    assert_eq!(
+        code_of(&result).as_deref(),
+        Some("cascade_limit"),
+        "control: {result:?}"
+    );
+
+    // The replay: the ACTIVE record's bytes, bound again by a raw put.
+    p.bind(&sg, active);
+    assert_eq!(p.status_of("app/ar1/r").await, "active", "the put-back");
+    p.write("app/ar1/d", Peer::lit(entity_ecf::integer(4)))
+        .await;
+    let result = p
+        .at("app/ar1/r/result")
+        .await
+        .expect("the frozen error stays");
+    assert_eq!(
+        code_of(&result).as_deref(),
+        Some("cascade_limit"),
+        "⛔ ARM-REPLAY-1: a frozen installation's active bytes, bound again, re-evaluated \
+         and wrote its result path: {result:?}"
+    );
+}
+
+/// ⛔ **ARM-REPLAY-1, a re-install** (binding-admission §24.1). `install` of
+/// the same root under a second installation grant REPLACES the subgraph
+/// record (the record names the grant). The FIRST record's bytes bound again
+/// by a raw `put`: a dependency change writes nothing at the result path.
+/// Control: the record that replaced it evaluates on a dependency change.
+///
+/// Mutation (executed 2026-12-12): `handle_install`'s
+/// `self.disarm(&qualified_subgraph, &old)` (what it replaced) deleted → RED
+/// (the first record evaluated and wrote `3`).
+#[tokio::test(flavor = "multi_thread")]
+async fn arm_replay_1_a_reinstall_replaces_the_record_and_its_old_bytes_evaluate_nothing() {
+    let p = Peer::new();
+    let root = "app/ar2/r";
+    p.bind("app/ar2/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind(root, Peer::tree("app/ar2/d"));
+    p.install(root).await;
+    let sg = Peer::subgraph_of(root);
+    let first = p.at(&sg).await.expect("the subgraph is bound");
+
+    // The validating operation replaces the record: install again, under a
+    // second grant.
+    let mut second = Peer::installer_grants(root);
+    second.push(entry(&["system/tree"], &["get"], &["/*/*"]));
+    let r = p.install_under(root, second).await;
+    assert_eq!(r.status, 200, "control: the re-install: {:?}", r.result);
+    let replaced = p.at(&sg).await.expect("the subgraph is bound");
+    assert_ne!(
+        replaced.content_hash, first.content_hash,
+        "control: the re-install replaced the record"
+    );
+
+    // Control: the record that replaced it evaluates.
+    p.write("app/ar2/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    let result = p.at("app/ar2/r/result").await.expect("control: a result");
+    assert_eq!(value_of(&result), Some(entity_ecf::integer(2)), "control");
+
+    // The replay: the first record's bytes, bound again by a raw put.
+    p.bind(&sg, first);
+    let before = p.li.get(&p.q("app/ar2/r/result"));
+    p.write("app/ar2/d", Peer::lit(entity_ecf::integer(3)))
+        .await;
+    assert_eq!(
+        p.li.get(&p.q("app/ar2/r/result")),
+        before,
+        "⛔ ARM-REPLAY-1: a replaced installation record, bound again, re-evaluated: {:?}",
+        p.at("app/ar2/r/result").await
+    );
+}
+
+/// ⛔ **ARM-REPLAY-1, `uninstall`, across a restart** (binding-admission
+/// §24.1). `uninstall` removes the subgraph record. Its bytes bound again by a
+/// raw `put`, then a restart (a fresh engine's boot rebuild) and a dependency
+/// change: the rebuild registers nothing, and nothing is written at the result
+/// path. Control: before the uninstall, a restart registers the installed
+/// record and the same change evaluates and writes its result.
+///
+/// Mutation (executed 2026-12-12): `handle_uninstall`'s
+/// `self.disarm(&qualified, &subgraph.content_hash)` deleted → RED (the
+/// rebuild registered 1, and the change wrote `3`).
+#[tokio::test(flavor = "multi_thread")]
+async fn arm_replay_1_uninstall_removes_the_record_and_its_bytes_evaluate_nothing_after_a_restart()
+{
+    let p = Peer::new();
+    let root = "app/ar3/r";
+    p.bind("app/ar3/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind(root, Peer::tree("app/ar3/d"));
+    p.install(root).await;
+    let sg = Peer::subgraph_of(root);
+    let installed = p.at(&sg).await.expect("the subgraph is bound");
+
+    // Control: the installed record survives a restart and evaluates.
+    let (engine, registered) = p.restart().await;
+    assert_eq!(registered, 1, "control: install's record registers at boot");
+    p.write_on(&engine, "app/ar3/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    let result = p.at("app/ar3/r/result").await.expect("control: a result");
+    assert_eq!(value_of(&result), Some(entity_ecf::integer(2)), "control");
+
+    // The validating operation removes the record; the replay binds its bytes
+    // again by a raw put; then a restart.
+    p.uninstall(root).await;
+    assert!(p.at(&sg).await.is_none(), "control: unbound");
+    p.bind(&sg, installed);
+    let (engine, registered) = p.restart().await;
+    let before = p.li.get(&p.q("app/ar3/r/result"));
+    p.write_on(&engine, "app/ar3/d", Peer::lit(entity_ecf::integer(3)))
+        .await;
+    assert_eq!(
+        (registered, p.li.get(&p.q("app/ar3/r/result"))),
+        (0, before),
+        "⛔ ARM-REPLAY-1: an uninstalled record, bound again, re-armed at the restart and \
+         evaluated: {:?}",
+        p.at("app/ar3/r/result").await
+    );
+}

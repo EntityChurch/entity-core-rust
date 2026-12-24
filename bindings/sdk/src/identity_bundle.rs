@@ -67,7 +67,8 @@ use crate::identity::{
     IdentityOps,
 };
 use crate::identity_bootstrap::{
-    bootstrap_status_owned, execute_owned, BootstrapInputs, BootstrapResult,
+    bootstrap_status_owned, decode_peer_config_trusts_quorum, execute_owned, peer_config_at,
+    unproved_refusal, BootstrapInputs, BootstrapResult, PeerConfigAt,
 };
 use crate::sdk::SdkError;
 use ciborium::Value;
@@ -390,7 +391,7 @@ impl<'a> IdentityOps<'a> {
     ) -> impl std::future::Future<Output = Result<BootstrapResult, SdkError>> + Send + 'static {
         let inputs = BootstrapInputs::from_ctx(self.ctx_ref());
         let bundle = bundle.clone();
-        future_boxed(run_restore_from_bundle(inputs, bundle))
+        future_boxed(run_restore_from_bundle(inputs, bundle, false))
     }
 
     /// WASM variant — no `Send` bound.
@@ -401,7 +402,36 @@ impl<'a> IdentityOps<'a> {
     ) -> impl std::future::Future<Output = Result<BootstrapResult, SdkError>> + 'static {
         let inputs = BootstrapInputs::from_ctx(self.ctx_ref());
         let bundle = bundle.clone();
-        future_boxed(run_restore_from_bundle(inputs, bundle))
+        future_boxed(run_restore_from_bundle(inputs, bundle, false))
+    }
+
+    /// [`Self::restore_from_bundle`] as **the owner's explicit act of
+    /// replacing** whatever peer-config is bound (binding-admission §24.2),
+    /// the restore's counterpart of [`BootstrapOptions::force`]: no
+    /// `AlreadyBootstrapped` short-circuit, and a peer-config this peer's
+    /// `configure` did not write — which `restore_from_bundle` refuses to
+    /// write over — is replaced by the bundle's. Same precondition and result.
+    ///
+    /// [`BootstrapOptions::force`]: crate::identity_bootstrap::BootstrapOptions::force
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn restore_from_bundle_replacing(
+        &self,
+        bundle: &IdentityBundle,
+    ) -> impl std::future::Future<Output = Result<BootstrapResult, SdkError>> + Send + 'static {
+        let inputs = BootstrapInputs::from_ctx(self.ctx_ref());
+        let bundle = bundle.clone();
+        future_boxed(run_restore_from_bundle(inputs, bundle, true))
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn restore_from_bundle_replacing(
+        &self,
+        bundle: &IdentityBundle,
+    ) -> impl std::future::Future<Output = Result<BootstrapResult, SdkError>> + 'static {
+        let inputs = BootstrapInputs::from_ctx(self.ctx_ref());
+        let bundle = bundle.clone();
+        future_boxed(run_restore_from_bundle(inputs, bundle, true))
     }
 }
 
@@ -411,6 +441,7 @@ impl<'a> IdentityOps<'a> {
 async fn run_restore_from_bundle(
     inputs: BootstrapInputs,
     bundle: IdentityBundle,
+    replace: bool,
 ) -> Result<BootstrapResult, SdkError> {
     let BootstrapInputs {
         shared,
@@ -444,18 +475,38 @@ async fn run_restore_from_bundle(
     }
 
     // Short-circuit on already-bootstrapped: matches the
-    // bootstrap idempotency shape.
-    let st =
-        bootstrap_status_owned(&pid, local_id, tree.as_ref(), cs.as_ref(), li.as_ref()).await?;
-    if st.bootstrapped {
-        return Ok(BootstrapResult::AlreadyBootstrapped {
-            identity_hash: local_id,
-            quorum_id: st.quorum_id.ok_or_else(|| {
-                SdkError::HandlerError(
-                    "bundle restore: existing peer-config missing trusts_quorum".into(),
-                )
-            })?,
-        });
+    // bootstrap idempotency shape. ⛔ **A writer that writes only where
+    // nothing is bound treats an unproved record as present** (binding-
+    // admission §24.2): `bootstrap_status`'s `false` folds *unproved* into
+    // *absent*, so this reads the three states, and writes over an unproved
+    // record only on the owner's explicit act (`replace`).
+    let peer_config_path = format!("/{}/system/identity/peer-config", pid);
+    if !replace {
+        match peer_config_at(
+            &pid,
+            local_id,
+            &peer_config_path,
+            tree.as_ref(),
+            cs.as_ref(),
+            li.as_ref(),
+        )
+        .await?
+        {
+            PeerConfigAt::Absent => {}
+            PeerConfigAt::Configured(existing) => {
+                return Ok(BootstrapResult::AlreadyBootstrapped {
+                    identity_hash: local_id,
+                    quorum_id: decode_peer_config_trusts_quorum(&existing).ok_or_else(|| {
+                        SdkError::HandlerError(
+                            "bundle restore: existing peer-config missing trusts_quorum".into(),
+                        )
+                    })?,
+                });
+            }
+            PeerConfigAt::Unproved => {
+                return Err(unproved_refusal("restore", &peer_config_path));
+            }
+        }
     }
 
     // 1. Identity entity. Same content hash; put is idempotent.
@@ -572,7 +623,6 @@ async fn run_restore_from_bundle(
         constraints: None,
         allowances: None,
     }];
-    let peer_config_path = format!("/{}/system/identity/peer-config", pid);
     let params_data = entity_ecf::to_ecf(&Value::Map(vec![
         (
             entity_ecf::text("controller_grants"),
@@ -1073,6 +1123,97 @@ mod tests {
         // Status confirms.
         let st = ctx_b.identity().bootstrap_status().await.unwrap();
         assert!(st.bootstrapped);
+        assert_eq!(st.quorum_id, Some(qid_a));
+    }
+
+    /// ⛔ **ARM-UNPROVED-WRITER-1 (the restore road)** (binding-admission
+    /// §24.2). `restore_from_bundle` is the second SDK writer that writes only
+    /// where nothing is bound (`AlreadyBootstrapped` over a configured record),
+    /// so it treats an unproved record as present too:
+    ///
+    /// 1. A fresh peer holding A's keypair, an unproved peer-config bound, then
+    ///    `restore_from_bundle`: nothing is written, and the answer names the
+    ///    record as unproved.
+    /// 2. **The owner's explicit act** (`restore_from_bundle_replacing`): the
+    ///    bundle's identity replaces the record, the new record is proved
+    ///    (armed), and the status reads it as configured with the bundle's
+    ///    quorum.
+    ///
+    /// Red before its fix (2026-12-12): step 1 restored over the unproved
+    /// record — the short-circuit read `bootstrap_status`, whose `false`
+    /// folds *unproved* into *absent*.
+    /// Mutation (executed 2026-12-12): the refusal falls through (`return
+    /// Err(unproved_refusal("restore", …))` → `let _ = unproved_refusal(…)`)
+    /// → RED: the restore writes over the unproved record.
+    /// Mutation (executed 2026-12-12): the explicit act is ignored (the
+    /// `!replace` condition replaced by `true`) → RED: step 2 is refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn arm_unproved_writer_1_restore_writes_over_an_unproved_record_only_when_replacing() {
+        #![allow(clippy::disallowed_methods)]
+        use crate::identity_bootstrap::tests::{
+            assert_nothing_written, plant_unproved_peer_config,
+        };
+        let ctx_a = make_ctx();
+        let pem = ctx_a.peer().keypair().to_pem();
+        let qid_a = match ctx_a
+            .identity()
+            .bootstrap(BootstrapOptions::default())
+            .await
+            .expect("bootstrap A")
+        {
+            BootstrapResult::Bootstrapped { quorum_id, .. } => quorum_id,
+            other => panic!("expected Bootstrapped, got {other:?}"),
+        };
+        let bundle = ctx_a.identity().export_bundle().await.expect("export A");
+        let ctx_b = PeerContextBuilder::new()
+            .keypair(Keypair::from_pem(&pem).expect("pem decode"))
+            .build()
+            .expect("ctx B build");
+        let (path, planted) = plant_unproved_peer_config(&ctx_b);
+
+        // 1. Unasked: refused, reported unproved, nothing written.
+        let r = ctx_b.identity().restore_from_bundle(&bundle).await;
+        match &r {
+            Err(SdkError::HandlerError(msg))
+                if msg.contains(&path) && msg.contains("is bound but unproved") => {}
+            other => panic!("expected the record reported unproved, got {other:?}"),
+        }
+        assert_nothing_written(&ctx_b, &path, planted);
+
+        // 2. The owner's explicit act.
+        match ctx_b
+            .identity()
+            .restore_from_bundle_replacing(&bundle)
+            .await
+            .expect("the owner's explicit act replaces the unproved record")
+        {
+            BootstrapResult::Bootstrapped { quorum_id, .. } => assert_eq!(quorum_id, qid_a),
+            other => panic!("expected Bootstrapped, got {other:?}"),
+        }
+        let replaced = ctx_b.peer().location_index().get(&path).expect("bound");
+        assert_ne!(
+            replaced, planted,
+            "the explicit act left the unproved record"
+        );
+        let identity = ctx_b.peer().keypair().peer_entity().unwrap();
+        assert!(
+            entity_handler::is_armed_async(
+                ctx_b.peer_id(),
+                &identity,
+                &path,
+                &replaced,
+                ctx_b.peer().content_store().as_ref(),
+                ctx_b.peer().location_index().as_ref(),
+            )
+            .await
+            .unwrap(),
+            "the record the owner's act wrote is not proved"
+        );
+        let st = ctx_b.identity().bootstrap_status().await.unwrap();
+        assert!(
+            st.bootstrapped,
+            "the proved record does not read as configured"
+        );
         assert_eq!(st.quorum_id, Some(qid_a));
     }
 }

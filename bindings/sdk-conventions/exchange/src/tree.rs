@@ -316,11 +316,16 @@ pub trait TreeSource {
     /// bytes sat published and verified at the origin. See
     /// [`BodyBlob`](crate::body::BodyBlob) for the corpus measurement.
     #[allow(clippy::type_complexity)] // the boxed-future shape of a dyn-compatible async trait method; implementors spell the same type
+    ///
+    /// `relative_key` is the record that names the blob (a feed entry's key): a live source asks
+    /// for the bytes **through that record** (CONTENT §4.1, `B-364`), so the grant on the record's
+    /// path is the authority. A source that serves by hash ignores it.
     fn blob_closure(
         &self,
+        relative_key: String,
         blob: Hash,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<Entity>>, BlobMiss>>>> {
-        let _ = blob;
+        let _ = (relative_key, blob);
         Box::pin(std::future::ready(Ok(None)))
     }
 }
@@ -340,6 +345,9 @@ pub struct PeerTreeSource {
     renew: Rc<RefCell<Option<Renewing>>>,
     /// One attempt, no establish ladder: see [`Self::dialing`].
     one_shot: bool,
+    /// The author's handler that serves the bytes a record here names: see
+    /// [`Self::reading_bytes_through`]. `None`: this source cannot resolve blobs.
+    bytes_through: Option<&'static str>,
 }
 
 impl PeerTreeSource {
@@ -365,6 +373,7 @@ impl PeerTreeSource {
             author: author.into(),
             renew: Rc::new(RefCell::new(None)),
             one_shot: false,
+            bytes_through: None,
         }
     }
 
@@ -375,6 +384,15 @@ impl PeerTreeSource {
     /// pass finds the link open. With a link open the first attempt answers and the ladder never runs.
     pub fn dialing(mut self) -> Self {
         self.one_shot = true;
+        self
+    }
+
+    /// ⭐ **A pointer body's bytes, read through the record that names them** (`B-364`, CONTENT
+    /// §4.1): [`TreeSource::blob_closure`] asks the author's handler at `pattern` (`app/feed`) for
+    /// the blob and its chunks with the record's own path as the resource, so whoever may read the
+    /// record may read its bytes, and no content namespace is asked or granted.
+    pub fn reading_bytes_through(mut self, pattern: &'static str) -> Self {
+        self.bytes_through = Some(pattern);
         self
     }
 
@@ -404,6 +422,7 @@ impl PeerTreeSource {
             author: author.into(),
             renew: Rc::new(RefCell::new(Some(renew))),
             one_shot: false,
+            bytes_through: None,
         }
     }
 
@@ -416,6 +435,28 @@ impl PeerTreeSource {
 }
 
 impl TreeSource for PeerTreeSource {
+    fn blob_closure(
+        &self,
+        relative_key: String,
+        blob: Hash,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<Entity>>, BlobMiss>>>> {
+        let Some(pattern) = self.bytes_through else {
+            return Box::pin(std::future::ready(Ok(None)));
+        };
+        let dispatch = self.dispatch.clone();
+        let author = self.author.clone();
+        let path = self.path_for(&relative_key);
+        Box::pin(async move {
+            use entity_sdk_content_handler::client::{closure_through, ClosureMiss};
+            match closure_through(&dispatch, &author, pattern, &path, &blob).await {
+                Ok(closure) => Ok(Some(closure)),
+                // Theirs: they answered, and do not serve it.
+                Err(ClosureMiss::NotServed) => Err(BlobMiss::Absent),
+                Err(other) => Err(BlobMiss::Failed(other.to_string())),
+            }
+        })
+    }
+
     fn get(
         &self,
         relative_key: String,

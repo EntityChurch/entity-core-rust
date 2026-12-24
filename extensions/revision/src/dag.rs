@@ -472,17 +472,20 @@ pub enum RelationshipAnswer {
     /// A walk found the other head (`in_sync`, `behind`, `ahead`; a found answer is never
     /// refused), or both walks were complete (`diverged`).
     Found(Relationship),
-    /// Neither walk found the other head, and one reached a version whose parents are not all
-    /// held: of those, the one whose hash is smallest as unsigned bytes (§11.3's payload).
+    /// Neither walk found the other head, and a version whose parents are not all held was
+    /// reached by exactly one walk: of those, the one whose hash is smallest as unsigned bytes
+    /// (§11.3's payload; FOLLOWING Am. 6 §16.2).
     Shallow(Hash),
 }
 
 /// ⛔ **The relationship between `local` and `remote`, and only from a walk that can give it**
 /// (§3.4; FOLLOWING Am. 4 §14.1 `[MUST]`). `in_sync`, `behind` and `ahead` are found: the walk
 /// reached the other head, and nothing it did not reach can undo that. `diverged` is an absence,
-/// so it is an answer only when neither walk reached a version whose parents are not all held
-/// (`EXTENSION-TREE` §3.8: *the absence of a node is never an answer*). A follower whose fetch was
-/// shallower than its distance behind read `diverged` here, and three-way merged.
+/// so it is an answer only when every version whose parents are not all held that either walk
+/// reached was reached by both (`EXTENSION-TREE` §3.8: *the absence of a node is never an answer*;
+/// FOLLOWING Am. 6 §16.2: a boundary both reach is an ancestor of both heads, so it hides
+/// neither). A follower whose fetch was shallower than its distance behind read `diverged` here,
+/// and three-way merged.
 pub async fn check_relationship(
     store: &dyn ContentStore,
     local: Hash,
@@ -500,8 +503,14 @@ pub async fn check_relationship(
     if ahead {
         return Ok(Found(Relationship::Ahead));
     }
+    // ⛔ FOLLOWING Am. 6 §16.2 (R-11i-1): a boundary BOTH walks reached is an ancestor of both
+    // heads, and a head behind it would be its own ancestor, so it hides neither: only a boundary
+    // reached by exactly one walk leaves the question open.
     Ok(
-        match from_remote.union(&from_local).min_by_key(|v| v.to_bytes()) {
+        match from_remote
+            .symmetric_difference(&from_local)
+            .min_by_key(|v| v.to_bytes())
+        {
             Some(v) => Shallow(*v),
             None => Found(Relationship::Diverged),
         },

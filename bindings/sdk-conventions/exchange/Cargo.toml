@@ -7,6 +7,8 @@ description = "entity-core app SDK — what this peer keeps current, and the dut
 publish = false
 
 [dependencies]
+# A record's bytes through the record (`PeerTreeSource::reading_bytes_through`, `B-364`).
+entity-sdk-content-handler = { path = "../content-handler" }
 # The port: every kind reads its declarations through it (`DESIGN-2026-12-08-j`).
 entity-sdk-port = { path = "../port" }
 # `tree`: the live transport reads through the dispatch floor's remote reads (step 2).

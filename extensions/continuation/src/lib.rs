@@ -979,6 +979,11 @@ impl ContinuationHandler {
         // `advance_join_slot`.
         let at_path = match at_path {
             Some((hash, entity)) if entity.entity_type == entity_types::TYPE_CONTINUATION => {
+                if let Some(refused) = refused_as_malformed(
+                    decode_continuation(&entity).map(|c| c.dispatch_capability),
+                ) {
+                    return Ok(refused);
+                }
                 match self.armed(path, &hash).await {
                     Ok(true) => Some(entity),
                     Ok(false) => {
@@ -1968,6 +1973,11 @@ impl ContinuationHandler {
         // ⛔ **Only a join `install` (or its own rebind) wrote arms a slot
         // advance** (binding-admission §22.2): one a tree `put` bound is read as
         // absent, under the lock, so it accumulates and dispatches nothing.
+        if let Some(refused) =
+            refused_as_malformed(decode_join(&join_entity).map(|j| j.dispatch_capability))
+        {
+            return Ok(refused);
+        }
         match self.armed(parent_path, &join_hash).await {
             Ok(true) => {}
             Ok(false) => return Ok(advancement_not_found()),
@@ -3976,6 +3986,22 @@ fn decode_advance_request(params_data: &[u8]) -> Result<AdvanceRequestFields, Ha
     }
 
     Ok((result_bytes, status, round_id))
+}
+
+/// ⛔ **A record naming no `dispatch_capability` is refused as malformed FIRST**, before the
+/// arming check (binding-admission §22.2's CONTINUATION row; W9): no `install` could have stored
+/// it, so the answer does not depend on who bound it. Read as absent instead, it answered `200`
+/// to go's `w9_rejected`. A record that does not decode is left to the road's own decode.
+fn refused_as_malformed(
+    dispatch_capability: Result<Option<Hash>, HandlerError>,
+) -> Option<HandlerResult> {
+    matches!(dispatch_capability, Ok(None)).then(|| {
+        error_result(
+            STATUS_BAD_REQUEST,
+            "missing_dispatch_capability",
+            "continuation must have dispatch_capability to dispatch",
+        )
+    })
 }
 
 fn decode_continuation(entity: &Entity) -> Result<ContinuationData, HandlerError> {
@@ -12130,6 +12156,66 @@ mod tests {
         );
     }
 
+    /// ⛔ **W9 before the arming check** (binding-admission §22.2's CONTINUATION row: *"a record
+    /// naming no `dispatch_capability` is still refused as malformed first, because no `install`
+    /// could have stored it"*; go's `w9_rejected`). An ORDER row: each input fails both steps (a
+    /// `put` bound it, so it is unarmed; it names no capability), and the answer is the malformed
+    /// one, `400 missing_dispatch_capability`, on the forward advance and on the join slot.
+    /// Control: the same planted record naming the retained capability is read as absent (`200`,
+    /// nothing dispatched) — `continuation_plant_1_…`.
+    ///
+    /// Mutations (executed 2026-12-12): `refused_as_malformed` answering `None` → RED (the
+    /// forward arm answered `200`, read as absent; go's `w9_rejected` failed the same way); the
+    /// join road's call alone handed a capability → RED at the join arm.
+    #[tokio::test]
+    async fn w9_a_planted_record_naming_no_capability_is_malformed_before_it_is_unarmed() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/w9-order", test_peer_id());
+        let author = install_standing_cont(&h, &path).await;
+        let bound = h.location_index.get(&path).unwrap();
+        let mut cont =
+            decode_continuation(&h.content_store.load(&bound).await.unwrap().unwrap()).unwrap();
+        cont.dispatch_capability = None;
+        let planted =
+            Entity::new(entity_types::TYPE_CONTINUATION, encode_continuation(&cont)).unwrap();
+        h.location_index
+            .set(&path, h.content_store.put(planted).unwrap());
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (r.status, code_of(&r.result.data).as_deref()),
+            (STATUS_BAD_REQUEST, Some("missing_dispatch_capability")),
+            "forward: malformed first — assert the PAIR"
+        );
+        assert!(uris.lock().unwrap().is_empty(), "nothing dispatched");
+
+        let path = format!("/{}/system/continuation/w9-order-join", test_peer_id());
+        let author = install_join(&h, &path, "app/sink", &["a"], None, None).await;
+        let mut join = loaded_join(&h, &path).await;
+        join.dispatch_capability = None;
+        let planted =
+            Entity::new(entity_types::TYPE_CONTINUATION_JOIN, encode_join(&join)).unwrap();
+        h.location_index
+            .set(&path, h.content_store.put(planted).unwrap());
+        let params = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = join_slot_advance_ctx(
+            author,
+            &format!("{path}/a"),
+            200,
+            None,
+            entity_ecf::text("a-arrives"),
+            capturing_params_mock(params.clone()),
+        );
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (r.status, code_of(&r.result.data).as_deref()),
+            (STATUS_BAD_REQUEST, Some("missing_dispatch_capability")),
+            "join slot: malformed first — assert the PAIR"
+        );
+        assert!(params.lock().unwrap().is_empty(), "nothing fired");
+    }
+
     /// **CONTINUATION-PLANT-1, the join-slot advance.** A join bound by `put`
     /// over an installed one accumulates nothing and fires nothing: a slot
     /// advance finds no join. Control: the installed join takes the slot.
@@ -12260,5 +12346,414 @@ mod tests {
             "the planted record was rebound"
         );
         assert!(!h.armed(&path, &bound).await.unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // ⛔ ARM-REPLAY-1 (binding-admission §24.1, ruled 2026-12-12): "The proof
+    // ends with the record. An operation that consumes, replaces or removes
+    // the record withdraws its proof, so the same bytes bound again arm
+    // nothing." Our proof is keyed by (path, record hash), so it SURVIVES the
+    // handler's own replacing write unless that write disarms the OLD record.
+    // Each row arms a record through its validating operation, lets the
+    // operation consume or replace it, binds the OLD bytes back with a raw
+    // `set` (a `put`-holder), and counts dispatches through the real entry
+    // point (`advance`). Control in each: the record, before it ended, armed
+    // and acted. Every site that ends a continuation record has a row: the
+    // forward decrement (a), the forward consume and the exhausted join (b),
+    // the join's round reset (c), and `install` over an installed record (d).
+    // -----------------------------------------------------------------------
+
+    /// Install, through `install`, a forward continuation dispatching to
+    /// `target`, `remaining` times (`None`: standing). Returns the author and
+    /// the record `install` bound.
+    async fn install_counted(
+        h: &ContinuationHandler,
+        path: &str,
+        target: &str,
+        remaining: Option<u64>,
+    ) -> (Hash, Entity) {
+        let author = Hash::compute("test", path.as_bytes());
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cont = ContinuationData {
+            target: target.into(),
+            operation: "process".into(),
+            resource: None,
+            params: None,
+            result_field: None,
+            result_merge: false,
+            result_transform: None,
+            on_error: None,
+            deliver_to: None,
+            remaining_executions: remaining,
+            dispatch_capability: Some(cap.content_hash),
+        };
+        let record =
+            Entity::new(entity_types::TYPE_CONTINUATION, encode_continuation(&cont)).unwrap();
+        let ctx = make_install_ctx(
+            author,
+            path,
+            record.clone(),
+            [(cap.content_hash, cap)].into(),
+        );
+        assert_eq!(
+            h.handle(&ctx).await.unwrap().status,
+            STATUS_OK,
+            "control: the install answers 200"
+        );
+        assert_eq!(
+            h.location_index.get(path),
+            Some(record.content_hash),
+            "install binds the record it was given"
+        );
+        (author, record)
+    }
+
+    /// Install, through `install`, a join over `expected` slots dispatching to
+    /// `target`, `remaining` rounds. Returns the author.
+    async fn install_counted_join(
+        h: &ContinuationHandler,
+        path: &str,
+        target: &str,
+        expected: &[&str],
+        remaining: u64,
+    ) -> Hash {
+        let author = Hash::compute("test", path.as_bytes());
+        let cap = make_cap_entity_for_install(author, author, None);
+        let params = Entity::new(
+            entity_types::TYPE_CONTINUATION_JOIN,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("operation"), entity_ecf::text("put")),
+                (entity_ecf::text("target"), entity_ecf::text(target)),
+                (
+                    entity_ecf::text("dispatch_capability"),
+                    entity_ecf::Value::Bytes(cap.content_hash.to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("expected"),
+                    entity_ecf::Value::Array(
+                        expected.iter().map(|s| entity_ecf::text(*s)).collect(),
+                    ),
+                ),
+                (
+                    entity_ecf::text("remaining_executions"),
+                    entity_ecf::integer(remaining as i64),
+                ),
+            ])),
+        )
+        .unwrap();
+        let ctx = make_install_ctx(author, path, params, [(cap.content_hash, cap)].into());
+        assert_eq!(
+            h.handle(&ctx).await.unwrap().status,
+            STATUS_OK,
+            "control: the install answers 200"
+        );
+        author
+    }
+
+    /// A slot advance at `{path}/{slot}`, each fire's params into `fired`.
+    fn arrive(
+        author: Hash,
+        path: &str,
+        slot: &str,
+        fired: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) -> HandlerContext {
+        join_slot_advance_ctx(
+            author,
+            &format!("{path}/{slot}"),
+            200,
+            None,
+            entity_ecf::text(format!("{slot}-arrives")),
+            capturing_params_mock(fired.clone()),
+        )
+    }
+
+    /// ⛔ **ARM-REPLAY-1 (a), the forward decrement** (binding-admission
+    /// §24.1). A continuation installed for two executions advances once;
+    /// `advance`'s decrement replaces the record (count 2) with its successor
+    /// (count 1). The count-2 bytes bound back by `put` arm nothing: the
+    /// advance dispatches nothing and the record is neither consumed nor
+    /// rebound. The successor, bound back, runs the second execution and is
+    /// consumed: two installed, two run (go's kernel ran three).
+    ///
+    /// Control: the count-2 record, before the decrement replaced it, armed
+    /// and dispatched; the successor arms and runs.
+    ///
+    /// Mutation (executed 2026-12-12): drop the decrement's
+    /// `self.disarm(path, &current_hash)` after its compare-and-swap →
+    /// RED (the replayed count-2 record dispatched a second time).
+    #[tokio::test]
+    async fn arm_replay_1_a_the_count_the_decrement_replaced_bound_again_dispatches_nothing() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/arm-replay-fwd", test_peer_id());
+        let (author, installed) = install_counted(&h, &path, "app/sink", Some(2)).await;
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let advance = || advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "control: the installed record arms and dispatches"
+        );
+        let successor = h.location_index.get(&path).expect("the decrement rebinds");
+        assert_ne!(
+            successor, installed.content_hash,
+            "control: the decrement replaced the record"
+        );
+        let successor_record = h.content_store.load(&successor).await.unwrap().unwrap();
+        assert_eq!(
+            decode_continuation(&successor_record)
+                .unwrap()
+                .remaining_executions,
+            Some(1),
+            "control: the successor carries the decremented count"
+        );
+
+        // A `put`-holder binds the pre-decrement bytes back.
+        h.location_index.set(&path, installed.content_hash);
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "the count the decrement replaced, bound again, dispatched: a continuation \
+             installed for two executions runs three"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(installed.content_hash),
+            "the replayed record is read as absent: neither consumed nor rebound"
+        );
+
+        // Control: the successor, bound back, is the live record.
+        h.location_index.set(&path, successor);
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            2,
+            "control: the successor arms and runs the second execution"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            None,
+            "control: the second execution consumed it"
+        );
+    }
+
+    /// ⛔ **ARM-REPLAY-1 (b), a consumed one-shot** (binding-admission §24.1).
+    /// A one-shot continuation runs and its consume unbinds it; its bytes
+    /// bound back by `put` run nothing (the site
+    /// [`a_consumed_continuation_bound_again_dispatches_nothing`] rows,
+    /// re-taken under §24.1).
+    ///
+    /// Control: the one-shot, before it was consumed, armed and dispatched.
+    ///
+    /// Mutation (executed 2026-12-12): drop the consume's
+    /// `self.disarm(path, &current_hash)` after its compare-and-remove →
+    /// RED (the consumed one-shot ran a second time).
+    #[tokio::test]
+    async fn arm_replay_1_b_a_consumed_one_shot_bound_again_runs_nothing() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/arm-replay-once", test_peer_id());
+        let (author, one_shot) = install_counted(&h, &path, "app/sink", Some(1)).await;
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let advance = || advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "control: the one-shot arms and runs"
+        );
+        assert_eq!(h.location_index.get(&path), None, "control: consumed");
+
+        h.location_index.set(&path, one_shot.content_hash);
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "the consumed one-shot, bound again, ran a second time"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(one_shot.content_hash),
+            "the replayed one-shot is read as absent: not consumed again"
+        );
+    }
+
+    /// ⛔ **ARM-REPLAY-1 (b), an exhausted join** (binding-admission §24.1).
+    /// A join installed for one round takes slot `a` (the mid-round record),
+    /// fires on slot `b`, and its round end unbinds it. The mid-round bytes
+    /// bound back by `put` take slot `b` and fire nothing.
+    ///
+    /// Control: the mid-round record, before the round end removed it, armed
+    /// and fired on slot `b`.
+    ///
+    /// Mutation (executed 2026-12-12): drop the round end's
+    /// `self.disarm(parent_path, &ended)` in `finish_join_round` → RED (the
+    /// exhausted join fired a second round on slot `b` alone).
+    #[tokio::test]
+    async fn arm_replay_1_b_an_exhausted_joins_mid_round_record_bound_again_fires_nothing() {
+        let h = make_handler();
+        let path = format!(
+            "/{}/system/continuation/arm-replay-join-once",
+            test_peer_id()
+        );
+        let author = install_counted_join(&h, &path, "app/sink", &["a", "b"], 1).await;
+        let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let r = h.handle(&arrive(author, &path, "a", &fired)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        let mid_round = h.location_index.get(&path).expect("slot a recorded");
+        assert_eq!(
+            loaded_join(&h, &path).await.received.len(),
+            1,
+            "control: the mid-round record holds slot a"
+        );
+        let r = h.handle(&arrive(author, &path, "b", &fired)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "control: the mid-round record arms and fires on slot b"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            None,
+            "control: its one round exhausted it"
+        );
+
+        h.location_index.set(&path, mid_round);
+        let _ = h.handle(&arrive(author, &path, "b", &fired)).await.unwrap();
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "the exhausted join's mid-round record, bound again, fired on slot b alone"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(mid_round),
+            "the replayed record is read as absent: not consumed again"
+        );
+    }
+
+    /// ⛔ **ARM-REPLAY-1 (c), a join's earlier round** (binding-admission
+    /// §24.1). A standing join takes slot `a` (the mid-round record), fires on
+    /// slot `b`, and its round reset replaces the record. The mid-round bytes
+    /// bound back by `put` take slot `b` and fire nothing (go's kernel fired
+    /// the round again on `b` alone).
+    ///
+    /// Control: the mid-round record, before the reset replaced it, armed and
+    /// fired; the reset record, bound back, serves a whole next round.
+    ///
+    /// Mutation (executed 2026-12-12): drop `store_join_on`'s
+    /// `self.disarm(path, &old)` for the record it replaces → RED (the
+    /// earlier round fired again on slot `b` alone).
+    #[tokio::test]
+    async fn arm_replay_1_c_a_joins_earlier_round_bound_again_fires_nothing() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/arm-replay-join", test_peer_id());
+        let author = install_join(&h, &path, "app/sink", &["a", "b"], None, None).await;
+        let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let r = h.handle(&arrive(author, &path, "a", &fired)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        let mid_round = h.location_index.get(&path).expect("slot a recorded");
+        let r = h.handle(&arrive(author, &path, "b", &fired)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "control: the mid-round record arms and fires on slot b"
+        );
+        let reset = h.location_index.get(&path).expect("a standing join stays");
+        assert_ne!(reset, mid_round, "control: the round reset replaced it");
+        assert!(
+            loaded_join(&h, &path).await.received.is_empty(),
+            "control: the reset round holds no slot"
+        );
+
+        h.location_index.set(&path, mid_round);
+        let _ = h.handle(&arrive(author, &path, "b", &fired)).await.unwrap();
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "the join's earlier round, bound again, fired on slot b alone"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(mid_round),
+            "the replayed round is read as absent: not reset or rebound"
+        );
+
+        // Control: the reset record, bound back, is the live join.
+        h.location_index.set(&path, reset);
+        for slot in ["a", "b"] {
+            let r = h
+                .handle(&arrive(author, &path, slot, &fired))
+                .await
+                .unwrap();
+            assert_eq!(r.status, STATUS_OK);
+        }
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            2,
+            "control: the reset record arms and serves its next round"
+        );
+    }
+
+    /// ⛔ **ARM-REPLAY-1 (d), `install` over an installed continuation**
+    /// (binding-admission §24.1). A second `install` at the same path
+    /// replaces the first record; the first's bytes bound back by `put`
+    /// dispatch nothing.
+    ///
+    /// Control: the first record, before it was replaced, armed and
+    /// dispatched to its target; the second, bound back, dispatches to its own.
+    ///
+    /// Mutation (executed 2026-12-12): drop `handle_install`'s
+    /// `self.disarm(&qualified_path, &old)` for the record it replaces →
+    /// RED (the replaced record dispatched to its target again).
+    #[tokio::test]
+    async fn arm_replay_1_d_a_record_install_replaced_bound_again_dispatches_nothing() {
+        let h = make_handler();
+        let path = format!(
+            "/{}/system/continuation/arm-replay-reinstall",
+            test_peer_id()
+        );
+        let (author, first) = install_counted(&h, &path, "app/first", None).await;
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let advance = || advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "control: the first record arms and dispatches"
+        );
+        let (_, second) = install_counted(&h, &path, "app/second", None).await;
+
+        h.location_index.set(&path, first.content_hash);
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        let dispatched = uris.lock().unwrap().clone();
+        assert_eq!(
+            dispatched.len(),
+            1,
+            "the record install replaced, bound again, dispatched: {dispatched:?}"
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(first.content_hash),
+            "the replaced record is read as absent: not rebound"
+        );
+
+        // Control: the second record, bound back, is the live one.
+        h.location_index.set(&path, second.content_hash);
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        let dispatched = uris.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2, "{dispatched:?}");
+        assert!(dispatched[0].ends_with("app/first"), "{dispatched:?}");
+        assert!(
+            dispatched[1].ends_with("app/second"),
+            "control: the second record arms and dispatches: {dispatched:?}"
+        );
     }
 }

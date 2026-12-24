@@ -19,6 +19,8 @@ entity-sdk-port = { path = "../port" }
 entity-sdk-exchange = { path = "../exchange" }
 entity-sdk-dispatch = { path = "../dispatch" }
 entity-sdk-files-handler = { path = "../files-handler" }
+entity-sdk-content-handler = { path = "../content-handler" }
+entity-sdk-feed-handler = { path = "../feed-handler" }
 entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["revision", "content", "subscription"] }
 entity-capability = { path = "../../../core/capability" }
 entity-crypto = { path = "../../../core/crypto" }

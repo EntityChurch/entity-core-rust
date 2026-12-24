@@ -951,3 +951,27 @@ consumer's green flow the creating half would break, by name.
 
 **Enforcement:** `b370_a_settlement_that_keeps_the_bound_side_rebinds_nothing_and_settles_nothing` pins the residual;
 branch `ff-records-own-conflict` holds the record half. Routed `-11-j` (`CR-11j-1`, `R-11j-1`).
+
+## ⚠ A reading TAKEN as we recommended owes a build when we carried the interim — "taken" is not "nothing to do" (2026-12-12, R-11e-1)
+
+**Candidate (one instance).** Our `-11-e` R-11e-1 recommended that a stale `cherry-pick`/`revert` omit `version`; until
+arch ruled we sent the version built and not adopted (the result type required one). Arch's `-11-o` **took it**, and
+our tracker closed the row *"R-11e-1 taken … closed: nothing to do"*. The wire kept the interim for a day, the
+descriptor still said required, and go moved to `omitzero` the same day. **Found only because go's in-process row
+REV-STALE-PICK-1 asserted *no `version`* and we built its twin** (`rev_stale_pick_1_…`, `a708c918`).
+
+**Why it slipped.** The interim was in a code comment (*"our `-11-e` reading"*) and the CHANGELOG, **never in
+`docs/SPEC-AMBIGUITIES.md`**, so the ruling had no entry to resolve and the tracker had no build to point at. A reading
+we filed and also BUILT AN INTERIM FOR has two states, and *"ruled as recommended"* flips the spec to our
+recommendation, not the code.
+
+**So, on every ruling of a reading of ours:**
+- Ask *did we build the recommendation or the interim?* Only the first closes with nothing to do.
+- `grep -rn "R-<id>\|our \`-<date>-<letter>\` reading" --include=*.rs` before closing the row; every hit is a site.
+- File the interim in `SPEC-AMBIGUITIES.md` when the reading goes out, so the ruling has an entry to resolve.
+
+**Sweep owed** (`grep -rn -i "until arch rules\|interim[:,]\|until it is ruled"`, 2026-12-12; each still to be checked
+against what has been ruled since): `core/handler/src/lib.rs` (cache-miss policy), `extensions/registry/src/
+registration.rs` (`-09-03-c` §3a hold), `extensions/network/src/lib.rs` (never-connected curve), `core/peer/src/
+liveness.rs`, `extensions/relay/src/store.rs`, `bindings/sdk/src/identity_bundle.rs`; browser-rust's lane (theirs to
+check): `convention/src/app_paths.rs`, `published/src/publish_layout.rs`, `files/src/share/mod.rs`.

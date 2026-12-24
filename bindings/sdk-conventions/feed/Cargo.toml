@@ -7,6 +7,8 @@ description = "entity-core app SDK — reading a feed (APP-CONVENTION-FEED): its
 publish = false
 
 [dependencies]
+# The live source reads a long post's body through the post (`B-364`).
+entity-sdk-feed-handler = { path = "../feed-handler" }
 entity-sdk-convention = { path = "../convention" }
 entity-sdk-dispatch = { path = "../dispatch" }
 # `kept_current::Status`: what one kept feed's pass came to, for the duty.

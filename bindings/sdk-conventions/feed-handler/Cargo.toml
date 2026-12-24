@@ -1,0 +1,22 @@
+# A post's bytes, read through the post (`B-364`, `DESIGN-2026-12-12-a`, browser-rust): `app/feed:get-request` on an
+# entry's own path, CONTENT §4.1. In a package of its own, beside `files-handler`, so the Worker registers the same
+# body without linking the feed's reader and writer.
+[package]
+name = "entity-sdk-feed-handler"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — a feed post's body bytes, served on the post's own path (app/feed:get-request), on either arm"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+entity-sdk-content-handler = { path = "../content-handler" }
+entity-sdk-records = { path = "../records" }
+entity-capability = { path = "../../../core/capability" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+entity-hash = { path = "../../../core/hash" }
+ciborium = "0.2"
+tracing = "0.1"

@@ -254,6 +254,20 @@ impl Fixture {
         include_payload: bool,
         target: &str,
     ) -> entity_handler::HandlerResult {
+        self.subscribe_limited(handler, cap, cap_sig, include_payload, target, None)
+            .await
+    }
+
+    /// `subscribe` on `target`, its params carrying `limits` when given.
+    async fn subscribe_limited(
+        &self,
+        handler: &SubscriptionHandler,
+        cap: &Entity,
+        cap_sig: &Entity,
+        include_payload: bool,
+        target: &str,
+        limits: Option<entity_ecf::Value>,
+    ) -> entity_handler::HandlerResult {
         let (token, token_sig, [root, root_sig]) = self.deliver_token();
         let mut fields = vec![
             (
@@ -273,6 +287,9 @@ impl Fixture {
                 entity_ecf::text("include_payload"),
                 entity_ecf::bool_val(true),
             ));
+        }
+        if let Some(limits) = limits {
+            fields.push((entity_ecf::text("limits"), limits));
         }
         let params = Entity::new(
             "system/subscription/params",
@@ -442,6 +459,16 @@ impl Fixture {
         cap: &Entity,
         cap_sig: &Entity,
     ) -> (entity_handler::HandlerResult, Vec<DeliveryRequest>) {
+        self.subscribe_limited_and_write(cap, cap_sig, None).await
+    }
+
+    /// [`Self::subscribe_and_write`], `subscribe`'s params carrying `limits`.
+    async fn subscribe_limited_and_write(
+        &self,
+        cap: &Entity,
+        cap_sig: &Entity,
+        limits: Option<entity_ecf::Value>,
+    ) -> (entity_handler::HandlerResult, Vec<DeliveryRequest>) {
         let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
             self.index.clone(),
             Arc::new(|_| {}),
@@ -454,7 +481,9 @@ impl Fixture {
             self.pid.clone(),
         )
         .with_local_identity(self.local_identity.content_hash);
-        let r = self.subscribe(&handler, cap, cap_sig, false).await;
+        let r = self
+            .subscribe_limited(&handler, cap, cap_sig, false, "app/*", limits)
+            .await;
         (
             r,
             Self::write_through(engine, notifying, &self.store, &self.pid).await,
@@ -735,6 +764,205 @@ async fn a_renewed_records_old_bytes_bound_again_re_arm_nothing() {
     f.index.set(&first.path, first.hash);
     let (armed, _) = f.reload_and_write().await;
     assert_eq!(armed, 0, "a replaced record, bound again, re-armed");
+}
+
+// ---------------------------------------------------------------------------
+// ARM-REPLAY-1 — the proof ends with the record (binding-admission §24.1)
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// Unbind what the last [`Self::reload_and_write`] wrote, so the next one's
+    /// write is a change: the same bytes bound again at the same path are no
+    /// change, notify nobody, and a `delivered` of zero would then measure
+    /// nothing.
+    fn unwrite(&self) {
+        self.index.remove(&format!("/{}/app/x", self.pid));
+    }
+}
+
+/// `subscribe`'s `limits` param: `{max_events}`.
+fn max_events(n: i64) -> entity_ecf::Value {
+    entity_ecf::Value::Map(vec![(
+        entity_ecf::text("max_events"),
+        entity_ecf::integer(n),
+    )])
+}
+
+/// ⛔ **ARM-REPLAY-1, a renewal** (binding-admission §24.1: *"the proof ends
+/// with the record. An operation that consumes, replaces or removes the record
+/// withdraws its proof, so the same bytes bound again arm nothing"*). A
+/// renewal with other `limits` REPLACES the subscription record. The FIRST
+/// record's bytes then bound again by a raw `put` over the renewed one: the
+/// restart re-arms nothing, and the write after it delivers nothing. Control:
+/// before the renewal, the unrenewed subscription re-arms at a restart and
+/// delivers; after it, the renewed one does.
+///
+/// go's case (its kernel re-armed the earlier record at the next restart).
+///
+/// Mutation (executed 2026-12-12): `bind_subscription`'s
+/// `self.engine.disarm(sub_path, &old)` (what the renewal replaced) deleted →
+/// RED (the restart re-armed 1 and delivered 1).
+#[tokio::test]
+async fn arm_replay_1_a_renewal_with_other_limits_replaces_the_record_and_its_old_bytes_re_arm_nothing(
+) {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let handler = f.handler();
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let r = f.subscribe(&handler, &cap, &sig, true).await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let first = f.index.list(&prefix).into_iter().next().expect("bound");
+
+    // Control: unrenewed, it re-arms at a restart and delivers.
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(
+        (armed, delivered.len()),
+        (1, 1),
+        "control: an unrenewed subscription re-arms at a restart"
+    );
+
+    // The validating operation replaces the record: a renewal, other limits.
+    let r = f
+        .subscribe_limited(&handler, &cap, &sig, true, "app/*", Some(max_events(1000)))
+        .await;
+    assert_eq!(r.status, STATUS_OK, "control: the renewal");
+    let renewed = f.index.list(&prefix);
+    assert_eq!(renewed.len(), 1, "control: renewed in place");
+    assert_ne!(
+        renewed[0].hash, first.hash,
+        "control: the renewal rebound it"
+    );
+    let body = f.store.load(&renewed[0].hash).await.unwrap().unwrap();
+    assert_eq!(
+        crate::decode_subscription_entity(&body)
+            .and_then(|s| s.limits)
+            .and_then(|l| l.max_events),
+        Some(1000),
+        "control: the renewed record carries the other limits"
+    );
+    f.unwrite();
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(
+        (armed, delivered.len()),
+        (1, 1),
+        "control: the renewed record re-arms at a restart"
+    );
+
+    // The replay: the first record's bytes, bound again by a raw put.
+    f.index.set(&first.path, first.hash);
+    f.unwrite();
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(
+        (armed, delivered.len()),
+        (0, 0),
+        "⛔ ARM-REPLAY-1: a record a renewal replaced, bound again, re-armed at the restart"
+    );
+}
+
+/// ⛔ **ARM-REPLAY-1, `unsubscribe`** (binding-admission §24.1).
+/// `unsubscribe` consumes the record. Its bytes bound again by a raw `put`:
+/// the restart re-arms nothing, and the write after it delivers nothing.
+/// Control: before the `unsubscribe`, the same record re-arms at a restart
+/// and delivers.
+///
+/// Mutation (executed 2026-12-12): `handle_unsubscribe`'s
+/// `self.engine.disarm(&sub_path, &removed)` deleted → RED (the restart
+/// re-armed 1 and delivered 1).
+#[tokio::test]
+async fn arm_replay_1_unsubscribe_consumes_the_record_and_its_bytes_re_arm_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let handler = f.handler();
+    let r = f.subscribe(&handler, &cap, &sig, true).await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let entry = f.index.list(&prefix).into_iter().next().expect("bound");
+    let id = entry.path.strip_prefix(&prefix).unwrap().to_string();
+
+    // Control: before it is consumed, it re-arms at a restart and delivers.
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(
+        (armed, delivered.len()),
+        (1, 1),
+        "control: the record re-arms at a restart"
+    );
+
+    // The validating operation consumes the record; the replay binds it again.
+    let r = f.unsubscribe(&handler, &id).await;
+    assert_eq!(r.status, STATUS_OK, "control: unsubscribe");
+    assert!(f.index.get(&entry.path).is_none(), "control: unbound");
+    f.index.set(&entry.path, entry.hash);
+    f.unwrite();
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(
+        (armed, delivered.len()),
+        (0, 0),
+        "⛔ ARM-REPLAY-1: an unsubscribed record, bound again, re-armed at the restart"
+    );
+}
+
+/// ⛔ **ARM-REPLAY-1, a limit end** (binding-admission §24.1, through
+/// `terminate_subscription_async`). A subscription `subscribe` wrote with
+/// `max_events: 0`, on the live road: the first matching write ends it and
+/// unbinds the record. Its bytes bound again by a raw `put`: the restart
+/// re-arms nothing. Control: the same subscription with a limit not reached
+/// (`max_events: 1000`) delivers on the live road, stays bound, and re-arms at
+/// a restart.
+///
+/// Mutation (executed 2026-12-12): `terminate_subscription_async`'s
+/// `self.disarm(&path, &removed)` deleted → RED (the restart re-armed 1).
+#[tokio::test]
+async fn arm_replay_1_a_limit_end_consumes_the_record_and_its_bytes_re_arm_nothing() {
+    let prefix = |f: &Fixture| format!("/{}/system/subscription/", f.pid);
+
+    // Control: a limit not reached.
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(false).await;
+    let (r, delivered) = f
+        .subscribe_limited_and_write(&cap, &sig, Some(max_events(1000)))
+        .await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    assert_eq!(delivered.len(), 1, "control: it delivers");
+    assert_eq!(f.index.list(&prefix(&f)).len(), 1, "control: still bound");
+    f.unwrite();
+    let (armed, _) = f.reload_and_write().await;
+    assert_eq!(armed, 1, "control: it re-arms at a restart");
+
+    // The validating road consumes the record: the limit ends it.
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(false).await;
+    let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+        f.index.clone(),
+        Arc::new(|_| {}),
+    ));
+    let engine = Arc::new(f.engine_over(notifying.clone()));
+    let handler = SubscriptionHandler::new(
+        engine.clone(),
+        f.store.clone(),
+        f.index.clone(),
+        f.pid.clone(),
+    )
+    .with_local_identity(f.local_identity.content_hash);
+    let r = f
+        .subscribe_limited(&handler, &cap, &sig, false, "app/*", Some(max_events(0)))
+        .await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let entry = f.index.list(&prefix(&f)).into_iter().next().expect("bound");
+    let delivered = Fixture::write_through(engine, notifying, &f.store, &f.pid).await;
+    assert!(delivered.is_empty(), "control: its limit is reached");
+    assert!(
+        f.index.get(&entry.path).is_none(),
+        "control: the limit ended it"
+    );
+
+    // The replay: its bytes, bound again by a raw put.
+    f.index.set(&entry.path, entry.hash);
+    f.unwrite();
+    let (armed, _) = f.reload_and_write().await;
+    assert_eq!(
+        armed, 0,
+        "⛔ ARM-REPLAY-1: a record a limit ended, bound again, re-armed at the restart"
+    );
 }
 
 /// Row 5: `include_payload` under a capability that grants `subscribe` and

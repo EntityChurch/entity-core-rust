@@ -80,7 +80,7 @@
 //! 1. by [`place_stream`] / [`place_bytes`], whose caller supplies the bytes;
 //! 2. by a move from a folder it was delivered into (`app_fs::move_entry`);
 //! 3. by `folder_sync::hold`, when the member whose version names it **served
-//!    its manifest at its own path** (`file_offer::hold_into`, `Holder::File`);
+//!    its manifest at its own path** (`file_offer::hold_into`, `Holder::file`);
 //! 4. once, at the ledger's beginning, for every record already bound
 //!    (`entity_sdk_files_handler::admit_what_is_bound`) — what was served
 //!    before is still served.
@@ -2145,11 +2145,7 @@ async fn complete_peer_entry(
     }
     if record.size.is_none() {
         let path = format!("{root}{rel}");
-        let holder = file_offer::Holder::File {
-            peer,
-            path: &path,
-            blob: record.content,
-        };
+        let holder = file_offer::Holder::file(peer, &path, record.content);
         record.size = file_offer::declared_size(dispatch, holder, "", &record.content)
             .await
             .map_err(|why| tracing::debug!(%path, %why, "files: a size not read"))

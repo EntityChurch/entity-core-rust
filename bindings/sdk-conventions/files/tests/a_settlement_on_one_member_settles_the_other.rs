@@ -21,224 +21,12 @@
 //! follower records nothing, its share says *settled*, and our conflict is
 //! resolved with nobody having chosen (red).
 
-use std::sync::Arc;
+mod common;
 
-use entity_peer::transport::{Connector, MemoryConnector, MemoryListener, MemoryTransportRegistry};
-use entity_peer::PeerConfig;
-use entity_sdk::{PeerContext, PeerContextBuilder};
-use entity_sdk_convention::app_paths::{self, CONVENTION_NS};
+use common::{bound, edit, open_conflicts, says_unsettled, sync, two, NAME};
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
-use entity_sdk_files::folder_sync::{self, Conflict, Hold, Side, SyncReport};
-use entity_sdk_files::members;
+use entity_sdk_files::folder_sync::{self, Hold, Side};
 use entity_sdk_files::person_files::{self, PullOutcome};
-use entity_sdk_files::share::{self, AudienceMember, Share};
-
-const NAME: &str = "notes.txt";
-
-fn peer(seed: u8, dials: &Arc<MemoryTransportRegistry>) -> Arc<PeerContext> {
-    let ctx = Arc::new(
-        PeerContextBuilder::new()
-            .keypair(entity_crypto::Keypair::from_seed([seed; 32]))
-            .config(PeerConfig {
-                debug_open_grants: false,
-                ..PeerConfig::default()
-            })
-            .connector(Arc::new(MemoryConnector::new(dials.clone())) as Arc<dyn Connector>)
-            .build()
-            .expect("the peer builds"),
-    );
-    ctx.start_engines();
-    ctx
-}
-
-fn listen(
-    ctx: &Arc<PeerContext>,
-    on: &Arc<MemoryTransportRegistry>,
-) -> tokio::task::JoinHandle<()> {
-    let listener = MemoryListener::bind(ctx.peer_id().to_string(), on.clone()).expect("bind");
-    let serving = ctx.serve(listener);
-    tokio::spawn(async move {
-        let _ = serving.await;
-    })
-}
-
-/// `at` records `other`'s address and keeps the folder with it.
-async fn keep(at: &Arc<PeerContext>, other: &str, folder: &str) {
-    let d = DispatchHandle::Direct(at.clone());
-    let hex = entity_crypto::PeerId::from(other)
-        .identity_hex_local()
-        .expect("an identity-form id");
-    let path = format!("/{}/system/peer/transport/{hex}/primary", at.peer_id());
-    let profile = entity_peer::transport_profile::TcpProfileData::for_local_listener_no_clock(
-        other,
-        format!("memory://{other}"),
-    );
-    d.put(path, profile.to_entity())
-        .await
-        .expect("the address is recorded");
-    members::add_member(&d, folder, other, "Notes")
-        .await
-        .expect("the folder is kept");
-}
-
-async fn sync(d: &DispatchHandle, folder: &str, remote: &str, hold: Hold) -> SyncReport {
-    let renew = d.renew(remote.to_string());
-    folder_sync::sync_member(
-        d,
-        folder,
-        remote,
-        async move { renew.await.map_err(|e| e.to_string()) },
-        hold,
-    )
-    .await
-}
-
-async fn edit(d: &DispatchHandle, folder: &str, bytes: &[u8]) -> entity_hash::Hash {
-    let bound = person_files::read_own_folder(d, folder)
-        .await
-        .expect("listed")
-        .files
-        .into_iter()
-        .find(|f| f.rel == NAME)
-        .map(|f| f.record);
-    person_files::place_bytes(d, folder, NAME, bytes, None, None, bound.as_ref())
-        .await
-        .expect("edited")
-        .content
-}
-
-async fn open_conflicts(d: &DispatchHandle, folder: &str) -> Vec<Conflict> {
-    let me = d.local_peer_id();
-    let prefix = folder_sync::conflicts_prefix(&me, folder);
-    let mut out = Vec::new();
-    for key in person_files::list_keys(d, None, &prefix)
-        .await
-        .expect("the conflicts list")
-        .into_iter()
-        .filter(|k| !k.is_empty() && !folder_sync::is_record(k))
-    {
-        let entity = person_files::read_own_entity(d, &format!("{prefix}{key}"))
-            .await
-            .expect("read")
-            .expect("the conflict");
-        let record = entity_sdk::RevisionConflict::decode(&entity).expect("a conflict");
-        let sides = record.caller_sides("deterministic");
-        out.push(Conflict {
-            path: key,
-            ours: sides.mine,
-            theirs: sides.theirs,
-            prefix: person_files::folder_prefix(&me, folder),
-            ours_version: record.version_local,
-            theirs_version: record.version_remote,
-        });
-    }
-    out
-}
-
-async fn says_unsettled(d: &DispatchHandle, folder: &str) -> bool {
-    let me = d.local_peer_id();
-    let path = app_paths::share_path(CONVENTION_NS, &me, &Share::folder_share_id(&me, folder));
-    let entity = person_files::read_own_entity(d, &path)
-        .await
-        .expect("read")
-        .expect("this member's share of the folder");
-    share::decode_share(&entity, &me)
-        .expect("a share")
-        .unsettled
-}
-
-async fn bound(d: &DispatchHandle, folder: &str) -> Option<entity_hash::Hash> {
-    person_files::read_own_entity(
-        d,
-        &person_files::file_path(&d.local_peer_id(), folder, NAME),
-    )
-    .await
-    .expect("read")
-    .map(|e| e.content_hash)
-}
-
-/// Two members, A and B, of one *Let me choose* folder holding `notes.txt`,
-/// each keeping it with the other, in step.
-struct Two {
-    a: DispatchHandle,
-    b: DispatchHandle,
-    pa: String,
-    pb: String,
-    folder: String,
-    _held: (
-        entity_sdk::register_handler::RegisteredHandler,
-        entity_sdk::register_handler::RegisteredHandler,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    ),
-}
-
-async fn two(seed: u8) -> Two {
-    let reg = MemoryTransportRegistry::new();
-    let (a, b) = (peer(seed, &reg), peer(seed + 1, &reg));
-    let (pa, pb) = (a.peer_id().to_string(), b.peer_id().to_string());
-    let held = (
-        entity_sdk_files_handler::install_on(&a, &pa)
-            .await
-            .expect("A serves app/files"),
-        entity_sdk_files_handler::install_on(&b, &pb)
-            .await
-            .expect("B serves app/files"),
-        listen(&a, &reg),
-        listen(&b, &reg),
-    );
-    let (ad, bd) = (
-        DispatchHandle::Direct(a.clone()),
-        DispatchHandle::Direct(b.clone()),
-    );
-    let made = person_files::create_folder(&ad, "Notes")
-        .await
-        .expect("a folder");
-    ad.put(
-        person_files::merge_rule_path(&pa, &made.id),
-        person_files::MergeRule::choose()
-            .to_record()
-            .expect("the rule"),
-    )
-    .await
-    .expect("Let me choose");
-    person_files::place_bytes(&ad, &made.id, NAME, b"from A", None, None, None)
-        .await
-        .expect("placed");
-    let now = share::now_epoch_ms();
-    let s = Share::folder(
-        &pa,
-        &made.id,
-        "Notes",
-        vec![AudienceMember::direct(&pb, now)],
-        now,
-    )
-    .with_versions(true);
-    ad.put(
-        app_paths::share_path(CONVENTION_NS, &pa, &s.id()),
-        share::share_entity(&s).expect("encodes"),
-    )
-    .await
-    .expect("A shares the folder");
-    keep(&b, &pa, &made.id).await;
-    keep(&a, &pb, &made.id).await;
-    for _ in 0..4 {
-        let _ = share::reconcile::reconcile_pass(&ad, &pa).await;
-        let _ = share::reconcile::reconcile_pass(&bd, &pb).await;
-    }
-    let joined = sync(&bd, &made.id, &pa, Hold::Respect).await;
-    assert!(joined.kept(), "B's first run: {joined:?}");
-    let back = sync(&ad, &made.id, &pb, Hold::Respect).await;
-    assert!(back.current(), "A's first run from B: {back:?}");
-    Two {
-        a: ad,
-        b: bd,
-        pa,
-        pb,
-        folder: made.id,
-        _held: held,
-    }
-}
 
 /// Which arm one run took: did B's settlement rebind `notes.txt`?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -388,4 +176,58 @@ async fn a_member_that_followed_our_merge_without_choosing_settles_nothing() {
         "B's conflict was settled, and nobody chose"
     );
     assert!(says_unsettled(bd, folder).await);
+}
+
+/// ⛔ **A share that has not marked yet is not a settlement** (`B-371`'s leg, 12-12). Both
+/// merge the pair into one head; B's flag is not up yet when A reads it (here B's share is put
+/// back to exactly that state: nothing open, no settlement named). A must keep its conflict:
+/// nobody chose. **Falsify:** accept a share with no `settled_at` in `carry_their_settlement`
+/// (red: A's conflict is resolved with nobody having chosen).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_share_that_has_not_marked_yet_settles_nothing() {
+    use entity_sdk_convention::app_paths::{self, CONVENTION_NS};
+    use entity_sdk_files::share::{self, Share};
+    let t = two(80).await;
+    let (ad, bd, folder) = (&t.a, &t.b, t.folder.as_str());
+    edit(ad, folder, b"A's edit").await;
+    edit(bd, folder, b"B's edit").await;
+    let (at_a, at_b) = tokio::join!(
+        sync(ad, folder, &t.pb, Hold::Respect),
+        sync(bd, folder, &t.pa, Hold::Respect)
+    );
+    assert!(
+        at_a.conflicts == [NAME] && at_b.conflicts == [NAME],
+        "fixture: the two pulls did not overlap: A<-B {:?} | B<-A {:?}",
+        at_a.pull,
+        at_b.pull
+    );
+    // B's flag, as A could read it in the window: down, and no settlement named.
+    let path = app_paths::share_path(CONVENTION_NS, &t.pb, &Share::folder_share_id(&t.pb, folder));
+    let mine = share::decode_share(
+        &person_files::read_own_entity(bd, &path)
+            .await
+            .unwrap()
+            .unwrap(),
+        &t.pb,
+    )
+    .unwrap();
+    bd.put(
+        path,
+        share::share_entity(&mine.with_unsettled(false).with_settled_at(None)).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let again = sync(ad, folder, &t.pb, Hold::Respect).await;
+    assert!(
+        matches!(&again.pull, PullOutcome::NothingToBringOver { status } if status == "already_in_sync")
+            || matches!(&again.pull, PullOutcome::Merged { status, .. } if status == "fast_forward"),
+        "fixture: A is not at B's head, so the carry is not reached: {:?}",
+        again.pull
+    );
+    assert_eq!(
+        open_conflicts(ad, folder).await.len(),
+        1,
+        "A carried a settlement nobody made"
+    );
 }

@@ -1039,3 +1039,23 @@ whole sequence; the full run afterwards ran it twice on dirty state (two false r
 **Start a fresh peer home for every full run, on both arms.** And arm the multi-sig rows: `ENTITY_VALIDATE_PEER_KEY=
 <home>/peers/<name>/keypair`, else `keytype_multi_granter_*` SKIPs on posture. Under `timeout <s> entity peer start …`
 the peer stops itself — no `kill`, no task to stop.
+
+## ⛔ A WARN that says NOT MEASURED is a row that never ran here — diff our WARN set against go's own run (2026-12-12)
+
+**Symptom.** go's oracle `e95e3bb2` at our tip: `2090 · 2055 P · 33 W · 2 F`. We read the two F and moved on; go's own run
+of the same check set was **9 W**. Twelve of our extra WARNs were REVISION wire rows printing `NOT MEASURED: the target's
+pull … answered 502 remote_refused without asking the validator's scripted remote`, and three of them were
+REV-SHALLOW-RELATION-1/-2/-3, the rows for the code we had just built and called done.
+
+**Cause.** REVISION's grant named no `peers`, so our own outbound gate refused every fetch to a peer that had minted us
+no credential, and the validator mints none. go declares `peers: ["*"]`. Same posture, opposite declarations, and the
+harness files a pull that never left our peer as WARN, not FAIL.
+
+**Rules.**
+- **Quote WARNs as a difference from go's own run of the same digest**, never as a bare count. A WARN a sibling does
+  not have is ours to explain before the number goes in a packet.
+- **`NOT MEASURED` is not a pass.** A row we cite as evidence for a build must PASS at the wire, or the packet says it
+  ran in process only.
+- **Measure the cause before routing it.** `validate-peer -category <c>` A/B on one tip (as is vs one changed
+  declaration), plus a grep of our peer's log (`outbound sub-dispatch denied`), took 10 minutes and turned a reading
+  into a decision: 122 P · 12 W · 1 F → 135 P (`22b6d2c3`).

@@ -4870,4 +4870,108 @@ mod tests {
         assert_eq!(pair(&r), (502, Some("connection_failed".to_string())));
         assert_eq!(*link.schedules.lock().unwrap(), 0, "a retry was armed");
     }
+
+    /// ⛔ **ARM-REPLAY-1 (NETWORK)** (binding-admission §24.1: *"an operation
+    /// that consumes, replaces or removes the record withdraws its proof, so
+    /// the same bytes bound again arm nothing"*). Observed through the real
+    /// road, a restarted handler's `maintain-peer` reading the tree for a
+    /// relationship (`has_tree_resident_graph`), never the predicate:
+    ///
+    /// 1. `maintain-peer` connects and binds the graph (the standing
+    ///    continuations).
+    /// 2. **Control:** a restarted handler, the peer unreachable — the graph
+    ///    is a relationship, so maintenance resumes: `200`, the retry
+    ///    scheduled.
+    /// 3. `release-peer` removes the graph — the validating operation.
+    /// 4. A raw location-index `set` binds every graph record's bytes back at
+    ///    its own path.
+    /// 5. Another restarted handler, unreachable peer: **`502
+    ///    connection_failed` and nothing scheduled.** The released graph arms
+    ///    nothing.
+    ///
+    /// Mutation (executed 2026-12-12): drop `release-peer`'s disarm of each
+    /// resident it removed (`self.disarm(&entry.path, …)`) → RED: step 5
+    /// adopts the replayed graph, answers `200` and schedules a retry.
+    #[tokio::test]
+    async fn arm_replay_1_network_a_released_graph_bound_again_resumes_nothing() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let store = Arc::new(entity_store::MemoryContentStore::new());
+        let grant = Some(Hash::compute("t", b"grant"));
+        let maintain = || op_ctx("maintain-peer", maintain_params(&remote), grant);
+
+        // 1. The graph, bound by `maintain-peer`.
+        let h = barrier_handler_over(
+            index.clone(),
+            store.clone(),
+            &local,
+            Arc::new(BarrierLink::new(1, true)),
+        );
+        let r = h.handle(&maintain()).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", pair(&r));
+
+        // 2. Control: a restart adopts it, and maintenance resumes.
+        let link = Arc::new(BarrierLink::new(1, false));
+        let h2 = barrier_handler_over(index.clone(), store.clone(), &local, link.clone());
+        let r = h2.handle(&maintain()).await.unwrap();
+        assert_eq!(
+            r.status,
+            STATUS_OK,
+            "control: the graph before release is a relationship: {:?}",
+            pair(&r)
+        );
+        assert_eq!(
+            *link.schedules.lock().unwrap(),
+            1,
+            "control: maintenance resumes on the graph before release"
+        );
+
+        // What is bound now (the control's re-arm may have rebound the backoff).
+        let paths = [
+            h2.on_disconnect_path(&remote),
+            h2.on_reconnect_path(&remote),
+            h2.backoff_path(&remote),
+        ];
+        let records: Vec<(String, Hash)> = paths
+            .iter()
+            .map(|p| {
+                let bound = index
+                    .get(p)
+                    .unwrap_or_else(|| panic!("{p} is not bound before release"));
+                (p.clone(), bound)
+            })
+            .collect();
+
+        // 3. `release-peer` removes it.
+        let r = h2
+            .handle(&op_ctx("release-peer", release_params(&remote), grant))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", pair(&r));
+        for (p, _) in &records {
+            assert!(index.get(p).is_none(), "release-peer left {p} bound");
+        }
+
+        // 4. The same bytes, bound again by a raw `set`.
+        for (p, bound) in &records {
+            index.set(p, *bound);
+        }
+
+        // 5. A restart reads the tree: no relationship.
+        let link = Arc::new(BarrierLink::new(1, false));
+        let h3 = barrier_handler_over(index.clone(), store, &local, link.clone());
+        let r = h3.handle(&maintain()).await.unwrap();
+        assert_eq!(
+            pair(&r),
+            (502, Some("connection_failed".to_string())),
+            "§24.1: a graph `release-peer` removed, bound again by `put`, was adopted as a \
+             relationship"
+        );
+        assert_eq!(
+            *link.schedules.lock().unwrap(),
+            0,
+            "§24.1: maintenance resumed on a released graph bound again"
+        );
+    }
 }

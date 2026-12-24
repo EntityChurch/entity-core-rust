@@ -19,7 +19,11 @@
 //!
 //! ⚠ **What this does not see:** a NEW reader of an armed kind that never
 //! called the helper. Each site's `*-PLANT-1` row (§22.3) is its witness; a new
-//! reader owes a line here and a row in the same edit.
+//! reader owes a line here and a row in the same edit. ⚠ **Nor a remover that
+//! never called `disarm_record_async`** (§24.1): from the day `subscribe`
+//! armed its records (G-10g-3 step 5) the SDK's start-up sweep unbound them
+//! and left them armed, every row here green, found only by its ARM-REPLAY-1
+//! row. Each consumer's witness is an `arm_replay_1_*` row.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +66,13 @@ const ARMS: &[(&str, usize, &str)] = &[
 /// `file → disarm_record_async( calls`, and which end each one is.
 const DISARMS: &[(&str, usize, &str)] = &[
     ("core/handler/src/armed.rs", 1, "the definition"),
+    (
+        "bindings/sdk/src/subscription.rs",
+        1,
+        "`sweep_previous_sessions`: a previous session's subscription removed at start \
+         (ARM-REPLAY-1, `arm_replay_1_the_sweep_removes_a_subscription_and_its_bytes_re_arm_\
+         nothing`)",
+    ),
     (
         "extensions/continuation/src/lib.rs",
         1,

@@ -522,13 +522,21 @@ impl Handler for RevisionHandler {
     /// - **`operations` is exactly the two this handler sends** — `grep
     ///   'execute_fn('` in this file: `fetch` and `fetch-entities`. Not `pull`
     ///   (local) and not `merge`.
-    /// - **`peers` is absent, like every other extension's.** Dimension 4 is
-    ///   relaxed by the handshake credential the target minted for us (§1.4
-    ///   PD-2), so the remote this peer may pull from is the one that granted
-    ///   it. ⚠ That relaxation needs the credential's chain resolvable HERE, and
-    ///   the explicit-dial road did not keep it — the second half of `K-27`,
-    ///   fixed at `remote::keep_the_held_connection_grant`. A wildcard here
-    ///   would have hidden that and deleted the check.
+    /// - ⛔ **`peers` is `*` on this entry** (2026-12-12; go declares the same).
+    ///   A `pull`'s remote is the caller's argument (§4.4.8), unknowable at
+    ///   manifest time, so §1.4's peers axis cannot be named here. Absent, it
+    ///   was relaxed only by a credential the target minted for us at a
+    ///   handshake, so a remote serving its history to anyone could not be
+    ///   pulled from: our own gate refused it (`502 remote_refused` wrapping
+    ///   `403`), and twelve of go's REVISION wire rows were NOT MEASURED at our
+    ///   peer (A/B at `e95e3bb2`: 122 P · 12 W · 1 F → 135 P). The other axes
+    ///   stay narrow (this handler, `fetch`/`fetch-entities`), the remote judges
+    ///   the fetch against its own grants, and what lands is admitted under the
+    ///   caller's capability (§9.5). An operator who narrows the stored grant
+    ///   gets KEPT §3p.2's own-gate refusal (`REV-PULL-OWN-GATE`). ⚠ The old
+    ///   reason for absent was diagnostic, not a bound: a wildcard would have
+    ///   hidden K-27's lost credential chain, fixed and rowed at
+    ///   `remote::keep_the_held_connection_grant`.
     /// - **`resources` is `/*/*`:** a person may pull any prefix, so it cannot
     ///   be named at bootstrap; the remote bounds what it serves against its
     ///   own grant.
@@ -554,7 +562,7 @@ impl Handler for RevisionHandler {
                     "fetch-entities".into(),
                 ]),
                 resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
-                peers: None,
+                peers: Some(entity_capability::IdScope::all()),
                 constraints: None,
                 allowances: None,
             },
@@ -1512,28 +1520,10 @@ impl RevisionHandler {
         let remote_entries =
             entity_store::scan_all(self.location_index.as_ref(), &remotes_prefix).await?;
 
-        // ⛔ FOLLOWING Am. 4 §14.1 `[MUST]`: the relationship a follower reads
-        // to each remote pointer is a walk too, and `status` answers `409
-        // shallow_history` where one has no answer — the smallest boundary over
-        // every pointer, as go builds it. A null head is `behind` every pointer
-        // (§3.4), a found answer. `status` declares no relationship member
-        // (go's G-11i-1 asks arch), so where every walk answers, nothing is added.
-        if let Some(head) = head_hash {
-            let mut shallow: Option<Hash> = None;
-            for entry in &remote_entries {
-                if let RelationshipAnswer::Shallow(v) =
-                    check_relationship(self.content_store.as_ref(), head, entry.hash).await?
-                {
-                    shallow = Some(match shallow {
-                        Some(s) if s.to_bytes() <= v.to_bytes() => s,
-                        _ => v,
-                    });
-                }
-            }
-            if let Some(v) = shallow {
-                return Ok(shallow_history_result(v)?);
-            }
-        }
+        // ⛔ FOLLOWING Am. 6 §16.1: `status` returns no relationship, so it
+        // walks nothing and never answers `409 shallow_history` (§14.1 no
+        // longer names it). The relationship is observable where something
+        // acts on it: `merge` (REV-SHALLOW-RELATION-1/-2).
         let mut remote_pairs = Vec::new();
         for entry in &remote_entries {
             // Path format: /{pid}/system/revision/{ph}/remotes/{peer_id}
@@ -3228,8 +3218,8 @@ impl RevisionHandler {
             .await?;
         }
 
-        // ⚠ Stale: `version` is the version built and NOT adopted (the
-        // result type requires one; our `-11-e` reading).
+        // ⛔ Stale: no `version` (kept-version §3q.3, our R-11e-1 taken): the
+        // version built was not adopted, and the answer names none.
         let status = if stale {
             STALE_LOCAL_HEAD_RETRY
         } else if conflicts.is_empty() {
@@ -3244,11 +3234,13 @@ impl RevisionHandler {
                 entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
             ),
             (entity_ecf::text("status"), entity_ecf::text(status)),
-            (
+        ];
+        if !stale {
+            fields.push((
                 entity_ecf::text("version"),
                 entity_ecf::Value::Bytes(new_vh.to_bytes().to_vec()),
-            ),
-        ];
+            ));
+        }
         if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
             fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
         }
@@ -3436,8 +3428,8 @@ impl RevisionHandler {
             .await?;
         }
 
-        // ⚠ Stale: `version` is the version built and NOT adopted (the
-        // result type requires one; our `-11-e` reading).
+        // ⛔ Stale: no `version` (kept-version §3q.3, our R-11e-1 taken): the
+        // version built was not adopted, and the answer names none.
         let status = if stale {
             STALE_LOCAL_HEAD_RETRY
         } else if conflicts.is_empty() {
@@ -3452,11 +3444,13 @@ impl RevisionHandler {
                 entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
             ),
             (entity_ecf::text("status"), entity_ecf::text(status)),
-            (
+        ];
+        if !stale {
+            fields.push((
                 entity_ecf::text("version"),
                 entity_ecf::Value::Bytes(new_vh.to_bytes().to_vec()),
-            ),
-        ];
+            ));
+        }
         if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
             fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
         }
@@ -8493,6 +8487,149 @@ mod tests {
         }
     }
 
+    /// ⛔ **ARM-REPLAY-1 at `arm_apply`'s replacing bind** (binding-admission §24.1): an
+    /// `applying` record the next apply's bind REPLACES is disarmed, so its bytes bound again by
+    /// a `put` arm nothing. Normal roads end the old record first (§3l: completed before the
+    /// prefix is next served); this row is the bind's own guarantee, found by the enders sweep
+    /// (2026-12-12), where `bind` was a bare set that never read what it replaced. Control: the
+    /// first record arms before it is replaced.
+    ///
+    /// Mutation (executed 2026-12-12): the disarm of `replaced` removed → RED (`Armed`).
+    #[tokio::test]
+    async fn arm_replay_1_an_applying_record_the_next_apply_replaces_arms_nothing() {
+        let (store, li) = make_stores();
+        let keypair = entity_crypto::Keypair::from_seed([42u8; 32]);
+        let identity = keypair.peer_entity().unwrap();
+        let handler = make_handler(store.clone(), li.clone())
+            .with_signer(entity_crypto::IdentityKeypair::Ed25519(keypair));
+        let ph = test_ph("data/");
+        let abs = qualify_tree_prefix("data/", &test_peer_id());
+        let ctx = owner_ctx("merge", make_params("data/", vec![]));
+        let pending = || async {
+            applying::pending_at(
+                li.as_ref(),
+                store.as_ref(),
+                &test_peer_id(),
+                Some(&identity),
+                &ph,
+            )
+            .await
+            .unwrap()
+        };
+        let first = handler
+            .arm_apply(&ctx, &abs, &ph, None, Hash::compute("test/type", b"v1"))
+            .await
+            .unwrap()
+            .expect("a signer is wired");
+        let old = li.get(&first.path).unwrap();
+        assert!(
+            matches!(pending().await, applying::Pending::Armed(_)),
+            "control: the first record arms"
+        );
+        handler
+            .arm_apply(&ctx, &abs, &ph, None, Hash::compute("test/type", b"v2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(li.get(&first.path), Some(old), "the next apply replaced it");
+        li.set(&first.path, old);
+        assert!(
+            matches!(pending().await, applying::Pending::Unarmed(_)),
+            "⛔ §24.1: a record the next apply replaced, bound again, arms"
+        );
+    }
+
+    /// ⛔ **REV-STALE-PICK-1** (kept-version §3q.3; in process by §3s.2, since no wire caller
+    /// can order a head move between the read and the swap): a `cherry-pick` or `revert` whose
+    /// head moved after it was read answers `200 stale_local_head_retry` with **no `version`**
+    /// (the version built was not adopted, so the answer names none), `source` / `reverted` as
+    /// the request named them, and head where the other writer put it. What was applied before
+    /// the move is `transcribe`'s conditional bindings (§3n.3), rowed for the pre-check by
+    /// `a_head_that_moved_before_the_apply_answers_stale_and_applies_nothing`.
+    ///
+    /// Head is read more than once on the way to the swap, so every read is tried as the one
+    /// after which head moves; the row requires one to land stale, and asserts each that does.
+    ///
+    /// Mutation (2026-12-12): the stale answers fill `version` with the version built → RED.
+    #[tokio::test]
+    async fn rev_stale_pick_1_a_stale_cherry_pick_or_revert_names_no_version() {
+        for (op, named) in [("cherry-pick", "source"), ("revert", "reverted")] {
+            let mut landed = 0;
+            for at in 1..=8 {
+                let (store, inner) = make_stores();
+                let handler = make_handler(store.clone(), inner.clone());
+                let pid = test_peer_id();
+                let head = rev_head_path(&pid, &test_ph("data/"));
+                let commit = || async {
+                    extract_version_hash(
+                        &handler
+                            .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                            .await
+                            .unwrap()
+                            .result,
+                    )
+                };
+                put_entity(store.as_ref(), inner.as_ref(), "data/b", "b1");
+                let v1 = commit().await;
+                put_entity(store.as_ref(), inner.as_ref(), "data/b", "b2");
+                let v2 = commit().await;
+                // cherry-pick: head at v1, pick v2's change. revert: head at v2, revert it.
+                if op == "cherry-pick" {
+                    inner.set(&head, v1);
+                    put_entity(store.as_ref(), inner.as_ref(), "data/b", "b1");
+                }
+                let other = Hash::new(0, [0x77; 32]);
+                let li: Arc<dyn entity_store::LocationIndex> = Arc::new(HeadMovesAt {
+                    inner: inner.clone(),
+                    head: head.clone(),
+                    moved: other,
+                    at,
+                    reads: Default::default(),
+                });
+                let handler = RevisionHandler::new(
+                    store.clone(),
+                    entity_store::Unhooked::over(li),
+                    pid.clone(),
+                );
+                let params = make_params(
+                    "data/",
+                    vec![("version", entity_ecf::Value::Bytes(v2.to_bytes().to_vec()))],
+                );
+                // A move before head is first read leaves an unheld head to start from: not
+                // the window this row is about.
+                let Ok(r) = handler.handle(&owner_ctx(op, params)).await else {
+                    continue;
+                };
+                let status = decode_result_field(&r.result, "status");
+                if status.as_ref().and_then(|s| s.as_text()) != Some(STALE_LOCAL_HEAD_RETRY) {
+                    continue;
+                }
+                landed += 1;
+                assert_eq!(r.status, STATUS_OK, "{op} at read {at}");
+                assert_eq!(
+                    decode_result_field(&r.result, "version"),
+                    None,
+                    "⛔ {op} at read {at}: a stale answer names no version"
+                );
+                assert_eq!(
+                    decode_result_field(&r.result, named)
+                        .and_then(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok())),
+                    Some(v2),
+                    "{op} at read {at}: `{named}` as the request named it"
+                );
+                assert_eq!(
+                    inner.get(&head),
+                    Some(other),
+                    "{op} at read {at}: the other writer's head stays"
+                );
+            }
+            assert!(
+                landed > 0,
+                "{op}: no read of head landed stale — the row reached nothing"
+            );
+        }
+    }
+
     /// ⛔ **§4.4.4 invariant (2), §3f.3: a head that moved since the merge read
     /// it answers `200 stale_local_head_retry` before anything is applied**,
     /// and the head another writer put there stays.
@@ -11295,19 +11432,14 @@ mod tests {
             .unwrap()
     }
 
-    /// ⛔ **REV-SHALLOW-RELATION-1** (FOLLOWING Am. 4 §14.1): a follower two versions behind,
-    /// fetched at depth 1, asks `status` → `409 shallow_history` naming the boundary. Its walk
-    /// to the pointer stopped at `r`, and an absence read from a cut walk is no `diverged`.
-    /// Control: the same at full depth answers (`200`; `status` declares no relationship
-    /// member, go's G-11i-1), and the relationship is `behind`.
+    /// ⛔ **REV-SHALLOW-RELATION-1** (FOLLOWING Am. 4 §14.1, Am. 6 §16.1): a follower two
+    /// versions behind, fetched at depth 1, asks `merge` of the pointer → `409 shallow_history`
+    /// naming the boundary: its walk stopped at `r`, and an absence read from a cut walk is no
+    /// `diverged`. `status` at the same state → `200`: it returns no relationship, so it walks
+    /// nothing. Control: the same at full depth, `merge` answers `fast_forward` to `r`.
     #[tokio::test]
-    async fn rev_shallow_relation_1_status_at_a_boundary_is_409_shallow_history() {
-        let (handler, _li, v0, r) = rel_fixture(true);
-        assert_eq!(
-            rel_status(&handler).await.status,
-            STATUS_OK,
-            "control: full depth"
-        );
+    async fn rev_shallow_relation_1_merge_at_a_boundary_is_409_and_status_walks_nothing() {
+        let (handler, li, v0, r) = rel_fixture(true);
         assert_eq!(
             check_relationship(handler.content_store.as_ref(), v0, r)
                 .await
@@ -11315,18 +11447,17 @@ mod tests {
             RelationshipAnswer::Found(Relationship::Behind),
             "control: the walk from the pointer reaches the head"
         );
+        let merged = handler.handle(&h7_merge_ctx(r, &[])).await.unwrap();
+        assert_eq!(merged.status, STATUS_OK, "control: full depth");
+        assert_eq!(h7_status(&merged), "fast_forward", "control: full depth");
+        assert_eq!(h7_head(&li), Some(r), "control: head moved to the pointer");
 
-        let (handler, _li, v0, r) = rel_fixture(false);
+        let (handler, li, v0, r) = rel_fixture(false);
         let got = rel_status(&handler).await;
         assert_eq!(
-            (got.status, h7_code(&got).as_deref()),
-            (STATUS_CONFLICT, Some("shallow_history")),
-            "⛔ a cut walk has no relationship to report — assert the PAIR"
-        );
-        assert_eq!(
-            r2_shallow_version(&got),
-            Some(r),
-            "the boundary the walk reached"
+            (got.status, h7_code(&got)),
+            (STATUS_OK, None),
+            "⛔ §16.1: `status` walks nothing, so a cut walk does not refuse it"
         );
         assert_eq!(
             check_relationship(handler.content_store.as_ref(), v0, r)
@@ -11339,13 +11470,20 @@ mod tests {
         assert_eq!(
             (merged.status, h7_code(&merged).as_deref()),
             (STATUS_CONFLICT, Some("shallow_history")),
-            "merge, at the same boundary"
+            "⛔ a cut walk has no relationship to act on — assert the PAIR"
         );
+        assert_eq!(
+            r2_shallow_version(&merged),
+            Some(r),
+            "the boundary the walk reached"
+        );
+        assert_eq!(h7_head(&li), Some(v0), "nothing moved");
     }
 
-    /// **REV-SHALLOW-RELATION-2** (§14.1): a follower whose head descends from the pointer,
-    /// its own history below the pointer not held, is `ahead`: the walk from its head finds
-    /// the pointer, and a found answer is never refused for a boundary below it.
+    /// **REV-SHALLOW-RELATION-2** (§14.1, Am. 6 §16.1): a follower whose head descends from the
+    /// pointer, its own history below the pointer not held, is `ahead`: the walk from its head
+    /// finds the pointer, and a found answer is never refused for a boundary below it. `merge`
+    /// of the pointer answers `already_ahead`; `status` answers `200` beside it.
     #[tokio::test]
     async fn rev_shallow_relation_2_a_found_answer_is_never_refused() {
         let (store, li) = make_stores();
@@ -11364,6 +11502,10 @@ mod tests {
             check_relationship(store.as_ref(), p, l).await.unwrap(),
             RelationshipAnswer::Found(Relationship::Behind)
         );
+        let merged = handler.handle(&h7_merge_ctx(p, &[])).await.unwrap();
+        assert_eq!(merged.status, STATUS_OK);
+        assert_eq!(h7_status(&merged), "already_ahead");
+        assert_eq!(h7_head(&li), Some(l), "nothing moved");
         assert_eq!(rel_status(&handler).await.status, STATUS_OK);
     }
 
@@ -11431,18 +11573,15 @@ mod tests {
         assert_eq!(r2_shallow_version(&got), Some(a1));
     }
 
-    /// A boundary AT or below the base decides nothing **for the base**: `X`'s
-    /// parent is not held, but both heads descend from `X`, so `find-ancestor`
-    /// answers `X` (R-3 §12.1).
-    ///
-    /// ⚠ **`merge` answers `409 shallow_history` naming `X`** (FOLLOWING Am. 4
-    /// §14.1, as written and as go builds it): its relationship check runs
-    /// first, and two walks that each reached `X` withhold `diverged`. Our
-    /// reading R-11i-1 recommends that a boundary BOTH walks reach withhold
-    /// nothing (it is an ancestor of both heads, so it hides neither); until
-    /// arch rules, the text's answer.
+    /// ⛔ **REV-SHALLOW-RELATION-3** (FOLLOWING Am. 6 §16.2), and **REV-SHALLOW-COMMON-1's
+    /// second control** at `find-ancestor` and `merge`: two diverged heads over a common `X`
+    /// whose parent is not held, `X` the only held maximal common ancestor. Both walks reach
+    /// `X`, and a boundary both reach is an ancestor of both heads, so it hides neither:
+    /// `find-ancestor` answers `X` and `merge` merges on it, no `409`. Control: `b2 → {X, Y}`,
+    /// `Y`'s parent not held, so only `b2`'s walk reaches `Y` → `409 shallow_history` naming
+    /// `Y`, never `X` (both walks reach `X`; the union this replaced named the smaller).
     #[tokio::test]
-    async fn r2_a_boundary_below_the_base_decides_nothing() {
+    async fn rev_shallow_relation_3_a_boundary_both_walks_reach_hides_neither_head() {
         let (store, li) = make_stores();
         let handler = make_handler(store.clone(), li.clone());
         let missing = Hash::compute("test/type", b"older than anything fetched");
@@ -11450,16 +11589,63 @@ mod tests {
         let a = r2_version(&store, &[("f", "a"), ("g", "x")], &[x]);
         let b = r2_version(&store, &[("f", "x"), ("g", "b")], &[x]);
         r2_anchor(&li, a, &[b]);
+        assert_eq!(
+            check_relationship(store.as_ref(), a, b).await.unwrap(),
+            RelationshipAnswer::Found(Relationship::Diverged)
+        );
         let got = r2_find_ancestor(&handler, a, b).await;
+        assert_eq!((got.status, h7_code(&got)), (STATUS_OK, None));
         assert_eq!(r2_ancestor(&got), Some(x));
         let merged = handler.handle(&h7_merge_ctx(b, &[])).await.unwrap();
         assert_eq!(
+            (merged.status, h7_code(&merged)),
+            (STATUS_OK, None),
+            "⛔ §16.2: X is reached by both walks, so no 409"
+        );
+        assert_eq!(
+            h7_status(&merged),
+            "merged",
+            "merged on X, nothing conflicts"
+        );
+        let bound = handler
+            .get_version_bindings(h7_head(&li).unwrap())
+            .await
+            .unwrap();
+        let value = |v: &str| {
+            Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(v)))
+                .unwrap()
+                .content_hash
+        };
+        assert_eq!(bound.get("f"), Some(&value("a")), "a's side, against X");
+        assert_eq!(bound.get("g"), Some(&value("b")), "b's side, against X");
+
+        // Control: a boundary only one walk reaches. `Y` is built LARGER than `X`, and `X` is
+        // still a boundary both reach, so a rule that names the smallest of the union answers
+        // `X` and is seen.
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let x = r2_version(&store, &[("f", "x"), ("g", "x")], &[missing]);
+        let other = Hash::compute("test/type", b"below Y, never fetched");
+        let y = (0..)
+            .map(|salt| r2_version(&store, &[("y", &salt.to_string())], &[other]))
+            .find(|y| y.to_bytes() > x.to_bytes())
+            .unwrap();
+        let a = r2_version(&store, &[("f", "a"), ("g", "x")], &[x]);
+        let b2 = r2_version(&store, &[("f", "x"), ("g", "b")], &[x, y]);
+        r2_anchor(&li, a, &[b2]);
+        assert_eq!(
+            check_relationship(store.as_ref(), a, b2).await.unwrap(),
+            RelationshipAnswer::Shallow(y),
+            "control: only b2's walk reaches Y"
+        );
+        let merged = handler.handle(&h7_merge_ctx(b2, &[])).await.unwrap();
+        assert_eq!(
             (merged.status, h7_code(&merged).as_deref()),
             (STATUS_CONFLICT, Some("shallow_history")),
-            "§14.1: the relationship check runs before the base"
+            "control"
         );
-        assert_eq!(r2_shallow_version(&merged), Some(x));
-        assert_eq!(h7_head(&li), Some(a), "nothing moved");
+        assert_eq!(r2_shallow_version(&merged), Some(y), "control: Y, never X");
+        assert_eq!(h7_head(&li), Some(a), "control: nothing moved");
     }
 
     /// ⛔ R-3 (`A-RV-6`): a boundary that IS a common ancestor still decides when
@@ -11468,7 +11654,7 @@ mod tests {
     /// `{B, z}`, but `z` may lie under `Y1`'s missing parent, and a peer holding
     /// it answers `B`. `z` is built smaller than `B`, so the answer this
     /// replaced (`Base(z)`) is seen; now `409 shallow_history` naming `Y1`, at
-    /// `find-ancestor` and at `merge`. Control: `r2_a_boundary_below_the_base_decides_nothing`.
+    /// `find-ancestor` and at `merge`. Control: `rev_shallow_relation_3_a_boundary_both_walks_reach_hides_neither_head`.
     #[tokio::test]
     async fn r2_a_common_boundary_that_may_hide_an_ancestor_is_409_shallow_history() {
         let (store, li) = make_stores();
