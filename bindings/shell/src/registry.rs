@@ -701,6 +701,7 @@ pub const SHELL_COMMANDS: &[Command] = &[
         Needs::Peer,
     ),
     Command::new("disconnect", Core, S::Connection, Act, "Close a remote connection.", &[Param::req("peer", Peer)], Needs::Peer),
+    Command::new("network", Extension, S::Connection, Navigate, "Every connected peer by what it serves: native access or a browser peer, and what it offers.", &[Param::opt("peer", Peer)], Needs::Peer),
     // Live subscriptions
     Command::new("tail", Core, S::Live, Navigate, "Stream tree change events under prefix.", &[Param::req("prefix", Path)], Needs::Host("tails")),
     Command::new("tails", Core, S::Live, Navigate, "List active tail subscriptions.", &[], Needs::Host("tails")),
@@ -799,9 +800,10 @@ pub const SHELL_COMMANDS: &[Command] = &[
             sub("group", Act, "Start a room with these peers; each finds it with chat shared.", &[Param::req("peer", Peer), Param::rest("peer", Peer), Param::flag("-t", Text)]),
             sub("shared", Navigate, "The rooms a peer shared with this one.", &[Param::req("peer", Peer)]),
             sub("join", Act, "Hold a room a peer shared: our side shared with its members, theirs kept.", &[Param::req("peer/id", Text)]),
+            sub("lobby", Act, "Join the lobby room; with peers, they may read it and it is kept from them.", &[Param::rest("peer", Peer)]),
             sub("send", Act, "Write a message into a conversation, a room or a 1:1.", &[Param::req("id", Text), Param::rest("text", Text)]),
         ],
-        ..Command::new("chat", Extension, S::Chat, Act, "Group conversations on this peer: start, find, join, send.", &[], Needs::Peer)
+        ..Command::new("chat", Extension, S::Chat, Act, "Group conversations and the lobby room on this peer: start, find, join, send.", &[], Needs::Peer)
     },
     // Builds and jobs
     Command {

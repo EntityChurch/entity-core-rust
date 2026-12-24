@@ -906,9 +906,9 @@ An item kept "for outside callers" is never latent.
 **Enforcement:** none yet beyond this entry (candidate, bit once). The natural check is a step in the packet
 checklist; it becomes a gate only if it bites again.
 
-## ⚠ A property computed over the HELD part of a graph is not the whole graph's, and a literal sentence can bless the gap (2026-12-10, R2 / `A-RV-6`)
+## ⛔ A property computed over the HELD part of a graph is not the whole graph's, and a literal sentence can bless the gap (2026-12-10, R2 / `A-RV-6`; ratified 2026-12-20, R-19e-1)
 
-*Candidate (first occurrence).* R2's merge base removed every parent of a held common ancestor. That is exact only
+*Ratified: second bite, a different shape (below).* R2's merge base removed every parent of a held common ancestor. That is exact only
 where every edge below *C* is held. Where a common version was itself a shallow boundary, a held "maximal" member
 could be its ancestor through versions not held, and two peers picked two bases. §11.3 read literally (*"M is
 established once every path … has reached a member of C"*) called it established. The row set had a boundary below
@@ -919,6 +919,34 @@ root is not an empty root"* is the same shape over a disk). Route the reading wi
 text.
 
 **Enforcement:** `r2_a_common_boundary_that_may_hide_an_ancestor_is_409_shallow_history`. Routed `R-10q-1`.
+
+**Second shape (2026-12-20, R-19e-1, per-file).** A **shortcut justified by generation order** is the same claim. A
+generation that met a boundary is a *cut* one, a lower bound a deeper history raises, so "popped after everything above
+it" holds only along held links. Three readers leaned on it at a boundary: `reaches` pruned on a cut generation (a
+descent through a version not held read as *no*; go hit it too, `5eef93f9`); `maximal` stopped at its last member,
+before the boundary that put one member under another; `frontier_of` stopped once nothing was uncovered, while a
+covered road cut at a boundary hid that a version it judged uncovered lay beneath a write. A fourth read **before it
+needed to**: the field merge computed the per-path base, below the boundary, before seeing that the edits were not map
+data. And go's fix (*a boundary writes what it binds*) answers for history it does not hold: two deep histories that
+look the same shallow go in to two versions (`perfile_rev_shallow_base_at_a_boundary_…`). **Do:** prune or stop early only on an EXACT generation;
+let a walk report the boundaries it met and judge them (a version that does not descend from one may be beneath it);
+decide from what is held before reading toward a boundary; where the answer still depends on what is not held, refuse
+naming THE BOUNDARY (§3.5), never the missing parent. **Then build two deep histories with one shallow view**: if they
+answer differently, no shallow answer exists. Never "the entity is the same, only the identity differs" without that.
+
+**Built as ruled (per-file Am. 14 §23.2–§23.3, arch `-20-a`, which reached the same counterexample the same day):**
+a descent test answers yes/no/unknown (`PfWalk::descends`); a walk never asks a boundary what it writes; the state is
+found only where every boundary reached is superseded, where every cover member descends from the open boundary and
+binds one entity (`state_over`), or where one writing boundary stands for a one-member base and the rule's result
+leaves the path OPEN (`base_or_boundary`, `FieldPlan::at_boundary`; a handler's `base` too). Step 1 (`0af3f67a`)
+refused that third case: sound, but it answered less than the ruling, and a sibling building the ruling would read
+our refusal as a defect. **Sound is not enough where a ruling says when to answer.**
+
+**Enforcement (second shape):** the rows in `extensions/revision` `perfile::tests` named for REV-SHALLOW-RELATION-3,
+REV-SHALLOW-BASE-AT-A-BOUNDARY, the descent test (unknown, and its *no* control), the second case, §23.3's smallest
+name (both byte orders), a handler's base at a boundary, `maximal`'s early stop and a frontier cut at a boundary,
+each red under its mutation (2026-12-20); and `parent_reader_sites.rs`, which makes every new parent reader declare
+itself. Routed `-20-b`.
 
 ## A gap our own build needs closed is ours to close, then report — "not ours to invent" is the wrong test
 
@@ -1014,3 +1042,14 @@ sees it (`WL-GROUP-BUILDS-SIBLINGS`, R-19c-2).
 **Check:** for each prefix the chosen segment appears in, list that prefix's fixed children, and refuse them as the
 segment (interim, logged) or route the gap. **Built:** `records::GROUP_RESERVED`, row
 `a_name_23_1_reserves_and_a_group_that_is_an_instance_are_refused`. Bit once: a candidate, not a rule.
+
+## ⚠ A fold that "moves nothing" still moves the pin we state (candidate, 2026-12-20)
+
+**Symptom:** our README, `docs/STATUS.md`, `AGENTS.md` and the changelog's opening said `ENTITY-CORE-PROTOCOL` 0.8.4.15
+for five days after 0.8.4.16 (core `-P`) folded, and through 0.8.4.17. The code was right: `-P` had been built
+before its fold. Each fold packet said *nothing moves at any kernel*, and we read that as *nothing to edit*. But the
+pin is a **claim about which text we implement**, in published files, and nothing reads it against the fold. **Do:**
+on every packet that names a core fold, *wording only* included, run
+`grep -n 'ENTITY-CORE-PROTOCOL\` 0\.8' README.md AGENTS.md docs/STATUS.md CHANGELOG.md` and move all four in one edit.
+The changelog line says what each fold changed. **Enforcement:** that grep, at the fold packet. It is a candidate: bit
+once, and no gate reads the arch tree to make it a check.

@@ -49,3 +49,5 @@ thiserror.workspace = true
 entity-store = { workspace = true, features = ["testing"] }
 # The binary-driven `host/process` row reads the answer's CBOR.
 ciborium.workspace = true
+# `PROC-31` (process Am. 11 22.10): a screen rebuilds in a second terminal, never the bridge's own.
+alacritty_terminal = "0.26"

@@ -15,6 +15,7 @@ entity-sdk = { path = "../../../bindings/sdk", default-features = false }
 entity-ecf = { path = "../../../core/ecf" }
 entity-entity = { path = "../../../core/entity" }
 ciborium = "0.2"
+thiserror.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

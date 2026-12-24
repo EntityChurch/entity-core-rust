@@ -22,6 +22,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use entity_capability::{
     decode_grant_entry, is_attenuated, mint_within_presented, CapabilityToken, GrantEntry, Granter,
+    Unissuable,
 };
 use entity_crypto::IdentityKeypair;
 use entity_entity::{Entity, TYPE_SIGNATURE};
@@ -2162,60 +2163,58 @@ fn grants_list_shape_refusal(params: &Entity) -> Option<HandlerResult> {
 }
 
 fn issuable_grants_refusal(grants: &[GrantEntry]) -> Option<HandlerResult> {
-    // Rung 2 — readability, before any dimension and before the `peers` value.
-    // ⚠ The SHAPE flag, not `grant_readable` (which also judges `peers`
-    // values): §3.6 rule 1 answers a value that is not a peer-id at rung 3a or
-    // 3b, by whether it decodes, never here.
-    if let Some(i) = grants.iter().position(|g| !g.readable) {
-        return Some(HandlerResult::error(
-            STATUS_BAD_REQUEST,
-            error_entity(
-                "invalid_request",
-                &format!(
-                    "grant entry {i} is unreadable — a required dimension is missing, null \
-                     or ill-typed, a scope is not a map of text-string arrays, or \
-                     `constraints`/`allowances` is present and not a map (§3.6, §5.2 grant_readable, 0.8.3.24). A grant \
-                     the verifier cannot read grants nothing, so minting one is refused \
-                     before the subset bound"
+    // Rungs 2, 3a and 3b, in their order (`entity_capability::unissuable`).
+    // ⚠ Rung 2 reads the SHAPE flag, not `grant_readable` (which also judges
+    // `peers` values): §3.6 rule 1 answers a value that is not a peer-id at rung
+    // 3a or 3b, by whether it decodes, never at rung 2. 3b is below 2 because
+    // P-2 orders it there (a grant both unreadable and non-canonical gets
+    // `invalid_request`), and below 3a for the same reason.
+    match entity_capability::unissuable(grants) {
+        None => {}
+        Some(Unissuable::Unreadable(i)) => {
+            return Some(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "invalid_request",
+                    &format!(
+                        "grant entry {i} is unreadable — a required dimension is missing, null \
+                         or ill-typed, a scope is not a map of text-string arrays, or \
+                         `constraints`/`allowances` is present and not a map (§3.6, §5.2 grant_readable, 0.8.3.24). A grant \
+                         the verifier cannot read grants nothing, so minting one is refused \
+                         before the subset bound"
+                    ),
                 ),
-            ),
-        ));
-    }
-
-    // Rung 3a — §3.6 rule 1: a `peers` value that does not DECODE as a
-    // peer-id is a defect other than a form, so `invalid_request` (arch
-    // `-08-r` §3). This answered `unsupported_key_type` for every value that
-    // was not canonical, decodable or not.
-    if let Some(bad) = entity_capability::undecodable_peers_value(grants) {
-        return Some(HandlerResult::error(
-            STATUS_BAD_REQUEST,
-            error_entity(
-                "invalid_request",
-                &format!(
-                    "`peers` value {bad:?} is neither `*` nor a peer-id: it does not decode \
-                     as one (§3.6 grant readability rule 1, §1.5)"
+            ))
+        }
+        // Rung 3a — §3.6 rule 1: a `peers` value that does not DECODE as a
+        // peer-id is a defect other than a form (arch `-08-r` §3).
+        Some(Unissuable::NotAPeerId(bad)) => {
+            return Some(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "invalid_request",
+                    &format!(
+                        "`peers` value {bad:?} is neither `*` nor a peer-id: it does not decode \
+                         as one (§3.6 grant readability rule 1, §1.5)"
+                    ),
                 ),
-            ),
-        ));
-    }
-
-    // Rung 3b — §1.5 / §3.6: a `peers` value that decodes as a peer-id in a
-    // form §1.5 does not admit, as the only defect, carries the KEY-TYPE code,
-    // not `invalid_request`. It is below rung 2 because P-2 orders it there:
-    // an unreadable grant is a shape defect and answers first, so a grant that
-    // is both gets `invalid_request` — and below 3a for the same reason.
-    if let Some(bad) = entity_capability::non_canonical_peers_value(grants) {
-        return Some(HandlerResult::error(
-            STATUS_BAD_REQUEST,
-            error_entity(
-                "unsupported_key_type",
-                &format!(
-                    "`peers` value {bad:?} is not a peer-id in the one form §1.5 admits \
-                     for its key_type — each identity has exactly one peer-id string \
-                     (§1.5, §3.6, 0.8.3.21)"
+            ))
+        }
+        // Rung 3b — §1.5 / §3.6: decodes as a peer-id in a form §1.5 does not
+        // admit, as the only defect: the KEY-TYPE code.
+        Some(Unissuable::PeerIdForm(bad)) => {
+            return Some(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "unsupported_key_type",
+                    &format!(
+                        "`peers` value {bad:?} is not a peer-id in the one form §1.5 admits \
+                         for its key_type — each identity has exactly one peer-id string \
+                         (§1.5, §3.6, 0.8.3.21)"
+                    ),
                 ),
-            ),
-        ));
+            ))
+        }
     }
 
     // Rung 4 — §5.4's unmatchable-pattern refusal (0.8.2.21). Ours, not P-2's,

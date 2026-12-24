@@ -25,14 +25,16 @@ use entity_sdk_exchange::kept_current::{HostPorts, KeptCurrent, KeptKind, Status
 use entity_sdk_files::share::reconcile::ShareSync;
 use entity_sdk_port::port::HostPeer;
 
-/// ⭐ **The kinds every host keeps**: a followed feed, a kept folder, a kept conversation, and a
-/// repository kept from its publisher (`B-408`, keeping §8.5).
+/// ⭐ **The kinds every host keeps**: a followed feed, a kept folder, a kept conversation, a
+/// repository kept from its publisher (`B-408`, keeping §8.5), and a named room followed from each
+/// connected holder (the lobby room, `B-415`, CHAT §6a.3).
 pub fn standard_kinds() -> Vec<Rc<dyn KeptKind<HostPorts>>> {
     vec![
         Rc::new(entity_sdk_feed::kept::FeedKind),
         Rc::new(entity_sdk_files::kept::FolderKind::new()),
         Rc::new(entity_sdk_chat::kept::ConversationKind::new()),
         Rc::new(entity_sdk_repos::kept::RepositoryKind),
+        Rc::new(entity_sdk_chat::lobby::FollowKind::new()),
     ]
 }
 
@@ -90,7 +92,7 @@ impl Duties {
 
     /// ⭐ **Queue one kept subject for a pass now** (DX §6.6's *a consumer's need*): a surface that needs it
     /// (a conversation opened, a message sent, *Reconnect*) asks here and never runs a pass beside the duty.
-    /// It runs at the next [`tick`](Self::tick), after any pass already running (`KeptCurrent::raise`).
+    /// It runs at the next [`tick`](Self::tick), after a pass already running over it (`KeptCurrent::raise`).
     pub fn raise(&mut self, subject: KeptSubject, trigger: entity_sdk::exchange::Trigger) {
         self.current.raise(subject, trigger);
     }
@@ -112,8 +114,17 @@ mod tests {
 
     /// The standard kinds, by name and in order: what every host keeps.
     #[test]
-    fn the_standard_kinds_are_feed_folder_conversation_and_repository() {
+    fn the_standard_kinds_are_feed_folder_conversation_repository_and_named_room_follow() {
         let names: Vec<&str> = standard_kinds().iter().map(|k| k.kind()).collect();
-        assert_eq!(names, ["feed", "folder", "conversation", "repository"]);
+        assert_eq!(
+            names,
+            [
+                "feed",
+                "folder",
+                "conversation",
+                "repository",
+                "named-room-follow"
+            ]
+        );
     }
 }

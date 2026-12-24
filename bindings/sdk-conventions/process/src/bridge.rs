@@ -5,7 +5,13 @@
 //!
 //! **A process is named by its place under `host/process/`, `{prefix}{id}`** (Am. 7 18.2), called
 //! `rel` below: the record is at `host/process/{rel}` and its output at
-//! `host/process-output/{rel}/output` (Am. 8 19.1). The record's `id` is the last segment alone (Am. 9).
+//! `host/process-output/{rel}/output` (Am. 8 19.1), a terminal's screen beside it at
+//! `host/process-output/{rel}/screen` (Am. 11 22.4). The record's `id` is the last segment alone (Am. 9).
+//!
+//! **A terminal has one screen, and the bridge keeps it** (Am. 11): its reader logs a `resize` where
+//! the size changed (22.2); an emulator ([`crate::emulator`]) is fed each page as it is bound, answers
+//! the program's questions (22.3), and is bound as the screen before `oldest` passes it and at the end
+//! (22.4).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -21,13 +27,15 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::time::{sleep_until, Instant};
 
 use crate::authority::{Authority, CODE_CAPABILITY_DENIED};
-use crate::exec::{self, Spec};
+use crate::emulator::Emulator;
+use crate::exec::{self, Out, Spec};
 use crate::pty::Master;
+use crate::records::{decode_item, Item, Screen};
 use crate::records::{
-    output_item, InputRequest, ProcessRecord, RunRequest, SpawnRequest, ENDED_BY_BRIDGE,
-    ENDED_BY_CALLER, ENDED_BY_HANGUP, ENDED_BY_PROCESS, ENDED_BY_TIMEOUT, OVERFLOW_DROP_OLDEST,
-    OVERFLOW_PAUSE, STATE_EXITED, STATE_LOST, STATE_RUNNING, STATE_SIGNALLED, STATE_STARTING,
-    TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE, TYPE_RECORD,
+    output_item, resize_item, InputRequest, ProcessRecord, RunRequest, SpawnRequest,
+    ENDED_BY_BRIDGE, ENDED_BY_CALLER, ENDED_BY_HANGUP, ENDED_BY_PROCESS, ENDED_BY_TIMEOUT,
+    OVERFLOW_DROP_OLDEST, OVERFLOW_PAUSE, STATE_EXITED, STATE_LOST, STATE_RUNNING, STATE_SIGNALLED,
+    STATE_STARTING, TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE, TYPE_RECORD,
 };
 
 // Every code this bridge emits, each defined in a specification (§3.3's force).
@@ -102,6 +110,9 @@ pub struct BridgeConfig {
     pub input_hold_ms: u64,
     /// The most bytes one `input` may carry.
     pub max_input_bytes: u64,
+    /// How many lines above a terminal's screen its emulator keeps and its screen carries (Am. 11
+    /// 22.5: the bridge's configuration).
+    pub screen_scrollback_lines: usize,
 }
 
 impl Default for BridgeConfig {
@@ -134,6 +145,7 @@ impl Default for BridgeConfig {
             max_idle_hangup_ms: 24 * 3600 * 1000,
             input_hold_ms: 2_000,
             max_input_bytes: 64 * 1024,
+            screen_scrollback_lines: 1_000,
         }
     }
 }
@@ -172,6 +184,8 @@ struct Live {
     pgid: u32,
     stdin: Mutex<Option<ChildStdin>>,
     master: Option<Arc<Master>>,
+    /// A terminal's reader, which applies a size between two reads (22.2).
+    resize: Option<tokio::sync::mpsc::Sender<exec::Resize>>,
     /// Per author (the record's `author` form): each caller numbers its own input from 0.
     input: Mutex<HashMap<String, Seq>>,
     applied: Notify,
@@ -202,6 +216,8 @@ struct Policy {
     timeout_ms: Option<u64>,
     max_inline: Option<u64>,
     idle_hangup_ms: Option<u64>,
+    /// A terminal's starting size: it has an emulator and a screen (22.3, 22.4).
+    terminal: Option<(u16, u16)>,
     live: Option<Arc<Live>>,
 }
 
@@ -259,6 +275,12 @@ impl Bridge {
     /// own, so a grant over the records reads none of it.
     pub fn output_path(&self, rel: &str) -> String {
         format!("/{}/{}/{rel}/output", self.peer_id, crate::OUTPUT_PATTERN)
+    }
+
+    /// A terminal's screen (Am. 11 22.4): `/{peer}/host/process-output/{rel}/screen`, beside its log, so
+    /// a grant that reads the output reads it and no other grant does (22.7).
+    pub fn screen_path(&self, rel: &str) -> String {
+        format!("/{}/{}/{rel}/screen", self.peer_id, crate::OUTPUT_PATTERN)
     }
 
     /// A fresh process id: 128 random bits, never the host's process id (§6 question 6).
@@ -366,6 +388,7 @@ impl Bridge {
             timeout_ms: Some(req.timeout_ms),
             max_inline: Some(max_inline),
             idle_hangup_ms: None,
+            terminal: None,
             live: None,
         };
         let (record, started, output_log) = self.start(&peer, &spec, &rel, record, &policy).await?;
@@ -439,6 +462,7 @@ impl Bridge {
             pgid: started.pgid,
             stdin: Mutex::new(started.stdin.take()),
             master: started.master.clone(),
+            resize: started.resize.clone(),
             input: Mutex::new(HashMap::new()),
             applied: Notify::new(),
             last_input: StdMutex::new(Instant::now()),
@@ -547,6 +571,7 @@ impl Bridge {
             timeout_ms: None,
             max_inline: None,
             idle_hangup_ms: req.idle_hangup_ms,
+            terminal: req.terminal.as_ref().map(|t| (t.cols, t.rows)),
             live: None,
         })
     }
@@ -718,6 +743,16 @@ impl Bridge {
     ) -> (ProcessRecord, Option<Vec<Value>>) {
         let log_prefix = self.output_path(rel);
         let tags = output_tags();
+        let mut screen = policy.terminal.map(|(cols, rows)| Kept {
+            path: self.screen_path(rel),
+            emulator: Emulator::new(cols, rows, self.config.screen_scrollback_lines),
+            answers: started
+                .master
+                .as_ref()
+                .map(|m| answerer(m, self.config.drain_ms)),
+            at: None,
+            bound: None,
+        });
         let mut inline: Option<Vec<Value>> = policy.max_inline.map(|_| Vec::new());
         let max_inline = policy.max_inline.unwrap_or(0);
         let mut total = 0u64;
@@ -745,7 +780,14 @@ impl Bridge {
             let log_due = log.deadline().map(instant_of).unwrap_or(far);
             tokio::select! {
                 got = started.output.recv(), if output_open => match got {
-                    Some((channel, bytes)) => {
+                    // 22.2: where the reader applied a size; what it reads next follows.
+                    Some(Out::Resized(cols, rows)) => {
+                        if let Ok(Ok(flushes)) = log.push(resize_item(cols, rows), now_ms()) {
+                            self.bind_kept(&log_prefix, &tags, &flushes, screen.as_mut(), false).await;
+                        }
+                        quiet_at = quiet.map(|q| Instant::now() + q);
+                    }
+                    Some(Out::Bytes(channel, bytes)) => {
                         total += bytes.len() as u64;
                         let item = output_item(channel, &bytes);
                         if let Some(items) = &mut inline {
@@ -757,7 +799,7 @@ impl Bridge {
                         }
                         // drop-oldest or none: a push is never paused, and nothing follows the end.
                         if let Ok(Ok(flushes)) = log.push(item, now_ms()) {
-                            self.bind_all(&log_prefix, &tags, &flushes).await;
+                            self.bind_kept(&log_prefix, &tags, &flushes, screen.as_mut(), false).await;
                         }
                         quiet_at = quiet.map(|q| Instant::now() + q);
                     }
@@ -766,12 +808,12 @@ impl Bridge {
                 _ = sleep_until(quiet_at.unwrap_or(far)), if quiet_at.is_some() => {
                     quiet_at = None;
                     if let Some(f) = log.close_now(now_ms()) {
-                        self.bind_all(&log_prefix, &tags, &[f]).await;
+                        self.bind_kept(&log_prefix, &tags, &[f], screen.as_mut(), false).await;
                     }
                 }
                 _ = sleep_until(log_due), if log.deadline().is_some() => {
                     if let Some(f) = log.due(now_ms()) {
-                        self.bind_all(&log_prefix, &tags, &[f]).await;
+                        self.bind_kept(&log_prefix, &tags, &[f], screen.as_mut(), false).await;
                     }
                 }
                 s = started.child.wait(), if status.is_none() => {
@@ -781,7 +823,7 @@ impl Bridge {
                 _ = sleep_until(timeout_at.unwrap_or(far)), if timeout_at.is_some() && !timed_out && status.is_none() => {
                     // §5.4: the timeout ends the process and its group, then a grace, then a kill.
                     timed_out = true;
-                    exec::signal_group(pgid, libc::SIGTERM);
+                    exec::signal_group(pgid, crate::records::SIGTERM);
                     kill_at = Some(Instant::now() + Duration::from_millis(self.config.grace_ms));
                 }
                 _ = sleep_until(idle_at.unwrap_or(far)), if idle_at.is_some() && !hung_up && status.is_none() => {
@@ -795,12 +837,12 @@ impl Bridge {
                     } else {
                         // §5.4: no input and nobody watching — hang it up, and end what ignores it.
                         hung_up = true;
-                        live.end_by(ENDED_BY_HANGUP, libc::SIGHUP);
+                        live.end_by(ENDED_BY_HANGUP, crate::records::SIGHUP);
                         kill_at = Some(Instant::now() + Duration::from_millis(self.config.grace_ms));
                     }
                 }
                 _ = sleep_until(kill_at.unwrap_or(far)), if kill_at.is_some() && status.is_none() => {
-                    exec::signal_group(pgid, libc::SIGKILL);
+                    exec::signal_group(pgid, crate::records::SIGKILL);
                     kill_at = None;
                 }
                 _ = sleep_until(drain_until.unwrap_or(far)), if drain_until.is_some() && output_open => {
@@ -811,7 +853,7 @@ impl Bridge {
         }
         if timed_out {
             // Whatever of the group outlived its leader ends with it.
-            exec::signal_group(pgid, libc::SIGKILL);
+            exec::signal_group(pgid, crate::records::SIGKILL);
         }
         // Closing the bridge's end of a terminal hangs up whatever of its session is left: the reader
         // holding it is stopped, since a job left behind may hold the terminal open indefinitely.
@@ -847,9 +889,11 @@ impl Bridge {
             }
             .into(),
         );
-        // §5.2: the last page, then the head ended with the record's end fields; then the record.
+        // §5.2: the last page, then (22.4 ②) the screen at the log's last item, then the head ended with
+        // the record's end fields; then the record.
         if let Ok(flushes) = log.end(record.end_value(), now_ms()) {
-            self.bind_all(&log_prefix, &tags, &flushes).await;
+            self.bind_kept(&log_prefix, &tags, &flushes, screen.as_mut(), true)
+                .await;
         }
         if let Some(live) = &policy.live {
             *live.record.lock().expect("record") = record.clone();
@@ -1036,11 +1080,17 @@ impl Bridge {
                 self.record_path(rel)
             )));
         }
-        if let Some(master) = self.held(rel).and_then(|l| l.master.clone()) {
-            master
-                .resize(cols, rows)
-                .map_err(|e| refused(403, CODE_OS_REFUSED, format!("resize: {e}")))?;
+        // 22.2: the reader applies it, between two reads, and logs it where it changed the size. One
+        // that has stopped reading has a process that has ended: there is nothing to resize.
+        if let Some(reader) = self.held(rel).and_then(|l| l.resize.clone()) {
+            let (answer, applied) = tokio::sync::oneshot::channel();
+            if reader.send((cols, rows, answer)).await.is_ok() {
+                if let Ok(Err(e)) = applied.await {
+                    return Err(refused(403, CODE_OS_REFUSED, format!("resize: {e}")));
+                }
+            }
         }
+        // 22.1: the record's `terminal` stays the size the process started at.
         Ok(record)
     }
 
@@ -1055,7 +1105,7 @@ impl Bridge {
     ) -> Result<ProcessRecord, Refusal> {
         let record = self.existing(rel).await?;
         if let Some(live) = self.held(rel) {
-            if signal == libc::SIGINT {
+            if signal == crate::records::SIGINT {
                 exec::signal_group(live.pgid, signal);
             } else {
                 // `terminate`, `hangup`, `kill` end a process: one that ends of it was ended by its caller.
@@ -1098,7 +1148,7 @@ impl Bridge {
     pub async fn shutdown(&self) {
         let held: Vec<Arc<Live>> = self.live.lock().expect("live").values().cloned().collect();
         for l in &held {
-            l.end_by(ENDED_BY_BRIDGE, libc::SIGTERM);
+            l.end_by(ENDED_BY_BRIDGE, crate::records::SIGTERM);
         }
         let grace = Duration::from_millis(self.config.grace_ms);
         for l in &held {
@@ -1107,13 +1157,56 @@ impl Bridge {
                 .await
                 .is_err()
             {
-                exec::signal_group(l.pgid, libc::SIGKILL);
+                exec::signal_group(l.pgid, crate::records::SIGKILL);
             }
         }
         let bound = Duration::from_millis(self.config.drain_ms + 1_000);
         for l in &held {
             let mut ended = l.ended.subscribe();
             let _ = tokio::time::timeout(bound, ended.wait_for(|e| *e)).await;
+        }
+    }
+
+    /// Bind `flushes` in order, keeping a terminal's screen as they go (22.3, 22.4): each page is fed to
+    /// the emulator as it is bound, so the emulator stands at the last item of the newest page bound;
+    /// ⛔ **① a screen is bound between a page and the head that raises `oldest` past the screen's page**
+    /// — after the page, since the page just closed is the one a drop never takes — and **② when
+    /// `ending`, before the ended head**. A pipe process (`kept` none) binds as [`Self::bind_all`].
+    async fn bind_kept(
+        &self,
+        prefix: &str,
+        tags: &Tags,
+        flushes: &[Flush],
+        mut kept: Option<&mut Kept>,
+        ending: bool,
+    ) {
+        let Some(peer) = self.peer.upgrade() else {
+            return;
+        };
+        for f in flushes {
+            for step in steps(f, kept.as_ref().map(|k| k.bound), ending) {
+                match step {
+                    Step::Page => {
+                        let page = f.page.as_ref().expect("a page step has a page");
+                        if let Some(k) = kept.as_deref_mut() {
+                            k.feed(page.page, &page.items);
+                        }
+                        if let Err(e) = append_log::bind_page(&peer, prefix, tags, page).await {
+                            tracing::warn!(prefix, "host/process: output not bound: {e}");
+                        }
+                    }
+                    Step::Screen => {
+                        if let Some(k) = kept.as_deref_mut() {
+                            k.bind(&peer).await;
+                        }
+                    }
+                    Step::Head => {
+                        if let Err(e) = append_log::bind_head(&peer, prefix, tags, f).await {
+                            tracing::warn!(prefix, "host/process: output not bound: {e}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1150,6 +1243,122 @@ impl Bridge {
                 .then(|| (p[prefix.len()..].to_string(), r))
         }))
     }
+}
+
+/// One write of [`Bridge::bind_kept`]'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Page,
+    Screen,
+    Head,
+}
+
+/// ⛔ **The order one flush is bound in, as a pass structure** (22.4): its page, then — ① when the
+/// head raises `oldest` past the screen's page (`screen`: the page of the screen bound last, for a
+/// terminal; `None` for a pipe process), or ② when `ending` and this is the ended head — the screen,
+/// then the head. A reader that reads the head and then the screen never finds the screen below the
+/// `oldest` it read, and an ended head always has its screen beside it.
+fn steps(f: &Flush, screen: Option<Option<u64>>, ending: bool) -> Vec<Step> {
+    let mut out = Vec::with_capacity(3);
+    if f.page.is_some() {
+        out.push(Step::Page);
+    }
+    if let Some(bound) = screen {
+        let oldest = f.dropped.last().map(|n| n + 1);
+        let passed = oldest.is_some_and(|o| bound.is_none_or(|p| p < o));
+        if passed || ending && f.page.is_none() {
+            out.push(Step::Screen);
+        }
+    }
+    out.push(Step::Head);
+    out
+}
+
+/// A terminal's emulator and its screen (22.3, 22.4), kept by the task that writes its log.
+struct Kept {
+    path: String,
+    emulator: Emulator,
+    /// Where the program's questions are answered: the terminal, as its input (22.3).
+    answers: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// `(page, item)` the emulator stands after: the last item fed.
+    at: Option<(u64, u64)>,
+    /// The page of the screen bound last.
+    bound: Option<u64>,
+}
+
+impl Kept {
+    /// One page, in log order: its bytes fed and its sizes taken; each question answered once (22.3).
+    fn feed(&mut self, page: u64, items: &[Value]) {
+        for (i, item) in items.iter().enumerate() {
+            match decode_item(item) {
+                Ok(Item::Bytes { bytes, .. }) => {
+                    for answer in self.emulator.feed(&bytes) {
+                        if let Some(to) = &self.answers {
+                            // A program not reading its input does not read its answers either.
+                            if to.try_send(answer).is_err() {
+                                tracing::debug!("host/process: an answer not written: input full");
+                            }
+                        }
+                    }
+                }
+                Ok(Item::Resize { cols, rows }) => self.emulator.resize(cols, rows),
+                Err(e) => tracing::warn!("host/process: an item the emulator cannot read: {e}"),
+            }
+            self.at = Some((page, i as u64));
+        }
+    }
+
+    /// Bind the screen as the emulator stands (22.4), in place: an older screen is not kept. Before any
+    /// item there is nothing to stand after, and the log from page 0 is the screen.
+    async fn bind(&mut self, peer: &PeerContext) {
+        let Some((page, item)) = self.at else {
+            return;
+        };
+        let snap = self.emulator.snapshot();
+        let screen = Screen {
+            page,
+            item,
+            cols: snap.cols,
+            rows: snap.rows,
+            bytes: snap.bytes,
+            scrollback: snap.scrollback,
+            // Every item of 22.5's list is carried (`crate::emulator`).
+            omitted: Vec::new(),
+            // This bridge never adopts a running process (15.6): its emulator read from the start.
+            whole: true,
+            written_at: now_ms(),
+        };
+        let put = match screen.to_entity() {
+            Ok(e) => peer
+                .store()
+                .put_async(&self.path, e)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match put {
+            Ok(_) => self.bound = Some(page),
+            Err(e) => tracing::warn!(path = %self.path, "host/process: screen not bound: {e}"),
+        }
+    }
+}
+
+/// The task that writes a terminal's answers to its questions, in order (22.3). Each write is bounded:
+/// a program that has stopped reading holds no task, and no reference to the terminal, past it.
+fn answerer(master: &Arc<Master>, bound_ms: u64) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let master = Arc::downgrade(master);
+    tokio::spawn(async move {
+        while let Some(answer) = rx.recv().await {
+            let Some(m) = master.upgrade() else { return };
+            let wrote =
+                tokio::time::timeout(Duration::from_millis(bound_ms), m.write_all(&answer)).await;
+            if !matches!(wrote, Ok(Ok(()))) {
+                tracing::debug!("host/process: an answer not written");
+            }
+        }
+    });
+    tx
 }
 
 /// Each with its `rel`.
@@ -1247,4 +1456,62 @@ fn now_ms() -> u64 {
 /// A wall-clock deadline in ms as a tokio instant.
 fn instant_of(deadline_ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()))
+}
+
+#[cfg(test)]
+mod a_flush_is_bound_in_order {
+    use super::*;
+    use entity_sdk_append_log::Page;
+
+    fn flush(page: Option<u64>, dropped: Vec<u64>) -> Flush {
+        Flush {
+            page: page.map(|page| Page {
+                page,
+                items: Vec::new(),
+                written_at: 0,
+            }),
+            head: Value::Null,
+            dropped,
+        }
+    }
+
+    /// ① The screen between the page and the head that raises `oldest` past it; ② before the ended
+    /// head; neither for a pipe process, nor where the screen is already at or above the new `oldest`.
+    #[test]
+    fn the_screen_falls_between_the_page_and_the_head_that_would_pass_it() {
+        use Step::*;
+        // A drop with no screen yet, and one past the screen's page: page, screen, head.
+        assert_eq!(
+            steps(&flush(Some(5), vec![0, 1]), Some(None), false),
+            [Page, Screen, Head]
+        );
+        assert_eq!(
+            steps(&flush(Some(9), vec![3]), Some(Some(3)), false),
+            [Page, Screen, Head]
+        );
+        // A drop the screen is already past (oldest 4, screen at 4), and no drop at all.
+        assert_eq!(
+            steps(&flush(Some(9), vec![3]), Some(Some(4)), false),
+            [Page, Head]
+        );
+        assert_eq!(
+            steps(&flush(Some(9), vec![]), Some(Some(4)), false),
+            [Page, Head]
+        );
+        // ② The end: the last page as any, then the screen before the ended head.
+        assert_eq!(
+            steps(&flush(Some(9), vec![]), Some(Some(4)), true),
+            [Page, Head]
+        );
+        assert_eq!(
+            steps(&flush(None, vec![]), Some(Some(4)), true),
+            [Screen, Head]
+        );
+        // A pipe process has no screen.
+        assert_eq!(
+            steps(&flush(Some(5), vec![0, 1]), None, false),
+            [Page, Head]
+        );
+        assert_eq!(steps(&flush(None, vec![]), None, true), [Head]);
+    }
 }

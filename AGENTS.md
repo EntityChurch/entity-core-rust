@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.15, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.17, replacing `entity-core-rs`. It
 **implements** the spec. Three roles from one codebase: data toolkit,
 embedded peer, standalone server. Crate DAG: `docs/ARCHITECTURE.md`; WASM and the worker stack:
 `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -108,15 +108,15 @@ skips the ratchet.
 
 - **Cargo workspace**, built by `make` over podman (host needs `make` + podman). **Edition 2021;
   toolchain 1.94.1** (`rust-toolchain.toml`: `clippy`, `rustfmt`, `wasm32-unknown-unknown`).
-- ⛔ **What we create on the host is bounded by `make`, not memory** (meta BND: ~440 GB was ours). Every build
-  verb runs `scripts/reclaim.sh`: one target key `~/.cache/cargo-target-entity-core-rust-<key>[-native]` per checkout, **≤ 80 GB, removed with its checkout**; the shared registry (~1 GB); in-tree `target/` holds only the
-  A/B `entity` binary. **Scratch is `~/.cache/scratch/entity-core-rust-<purpose>`**, deleted at close, swept after 2
+- ⛔ **What we create on the host is bounded by `make`, not memory** (meta BND). Every build
+  verb runs `scripts/reclaim.sh`: one target key `~/.cache/cargo-target-entity-core-rust-<key>[-native]` per checkout, **≤ 80 GB, removed with its checkout**; the shared registry (~1 GB); in-tree `target/` only the A/B
+  `entity` binary. **Scratch is `~/.cache/scratch/entity-core-rust-<purpose>`**, deleted at close, swept after 2
   days. `make reclaim` shows it all; `make clean` removes this checkout's.
 
 ## Build & test
 
-**The gate: `make test` · `make lint` · `make godot` · `make wasm`, plus `make test-browser` for a
-store or SDK-barrier change** (`make check` = all but `wasm`; its browser image needs the network).
+**The gate: `make test` · `make lint` · `make godot` · `make wasm` · `make windows`, plus `make
+test-browser` for a store or SDK-barrier change** (`check` = no `wasm`/`windows`; it needs network).
 **`make features` on top whenever a change adds or moves a `cfg` guard.** Two members are out of
 `default-members` on purpose; each exclusion names its lane. ⛔ **`test` is `--release`; hosts run us
 UNOPTIMIZED** (ratified, K-85/86), so it ends with `test-stack` (debug, 2 MiB).
@@ -124,7 +124,8 @@ UNOPTIMIZED** (ratified, K-85/86), so it ends with `test-stack` (debug, 2 MiB).
 **Where the gate does not reach is written down — read `BUILD-AND-RUST.md` before adding a `cfg`
 guard, a crate or a `make` verb**: the cfg matrix (a `#[cfg(feature)]` symbol can remove a security
 guard; `make features` never compiles tests), `default-members` as the coverage boundary, the wasm
-features and worker `-p` flags, podman `os error 13` (re-run). Check WASM for async, time, net, spawn.
+features and worker `-p` flags, podman `os error 13` (re-run). Check WASM for async, time, net, spawn;
+a unix call needs its Windows arm (`make windows` compiles; runs nothing).
 
 ⚠ **The wasm lane excludes `websocket` and `tls13` entirely** (neither builds for wasm32), and
 ⛔ **`signaling`/`network` are IN it while their TCP wiring is not** (`punch_establisher`,

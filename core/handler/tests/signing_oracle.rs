@@ -145,6 +145,7 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("bindings/sdk/src/identity_bootstrap.rs", "(a) the controller cert — **takes the entity and `validate()`s it**, which is the S-11 fix: the parameter was a bare `cert_hash` and the shape, not the caller, was the defect (go's F-2)"),
     ("bindings/sdk/src/register_handler.rs", "(a) `cap_entity.content_hash` — the handler grant built from the manifest being registered"),
     ("bindings/sdk/src/sdk.rs", "(a) `cap_entity.content_hash` — caps the SDK mints from the local peer's own policy"),
+    ("bindings/sdk-conventions/records/src/signer.rs", "(a) `detached` takes the ENTITY, recomputes its address from its own bytes and refuses every `system/` type, then signs that address as the signer's own statement about an app record (a chat message or self-add, CHAT DRAFT 4 §6a.3); `Signer for PeerContext` is (p) pass-through to the peer's key; plus inline-test fixtures (browser-rust, 2026-12-20)"),
     ("bindings/sdk-conventions/repos/src/commit.rs", "(a) `e.content_hash` — a commit or listing record built in the same module from its typed fields (`Commit::to_entity`, `Listing::to_entity`) and signed as this peer's own statement about a version (REPOS §3.3.1, §13a.1); a commit naming another author is refused before anything is signed (browser-rust, 2026-12-13)"),
     ("bindings/sdk/src/subscription.rs", "(a) `token_entity.content_hash` — the deliver token this peer mints"),
     ("core/capability/src/mint.rs", "(a) `cap_entity.content_hash` — the mint primitive builds the token it signs"),

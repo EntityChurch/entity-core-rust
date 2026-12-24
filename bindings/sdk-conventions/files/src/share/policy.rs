@@ -187,6 +187,14 @@ pub fn signature_pointers(owner: &str) -> String {
     format!("/{owner}/system/signature/*")
 }
 
+/// `/{owner}/system/signature/` — the LISTING address of [`signature_pointers`], excluded beside it
+/// (CHAT DRAFT 5 §6a.4, §13; arch `-20-g` A-20g-1). A listing is a `get` at the prefix with its
+/// trailing `/` (core §1.4), and §5.4's subtree arm admits it under `p/*`; an exclude without a
+/// trailing `*` takes the exact-match arm, so it refuses the listing and nothing below it.
+pub fn signature_listing(owner: &str) -> String {
+    format!("/{owner}/system/signature/")
+}
+
 /// Build the `configure`-op params entity for one policy key. Same body shape
 /// as `adapters::desktop::backend_auth::build_authorize_params` (the app) — a `grants` array plus
 /// the `peer_pattern` the writer keys by — but authored on **our own** tree

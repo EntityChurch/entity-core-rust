@@ -1186,3 +1186,453 @@ fn perfile_a_kept_generation_is_one_a_deeper_history_cannot_raise() {
     assert_eq!(gen(v2), 3, "kept: v0 dropped since, and v2 is still 3");
     h.put(&e0);
 }
+
+// ---------------------------------------------------------------------------
+// A shallow boundary (4.0 §3.4, §3.5; go `-19-e` G-19e-1, R-19e-1)
+// ---------------------------------------------------------------------------
+
+/// A record with map `data`: what the field merge reads.
+fn fields3(content: i64, k1: i64, k2: i64) -> Entity {
+    rec(&[("content", content), ("k1", k1), ("k2", k2)])
+}
+
+/// What `heads` go in to, over a walk of `h`'s store: the root and the paths left open.
+fn going_in(h: &Hist, heads: &[Hash]) -> PfResult<(Option<Hash>, Vec<String>)> {
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    w.sync_merge(heads).map(|m| (m.root, m.open))
+}
+
+/// ⛔ **REV-SHALLOW-RELATION-3's case: a merge whose decision needs nothing below a boundary
+/// completes, and as a peer holding the history computes it.** `w ← X ← {a, b}`, each writing `f`
+/// as text, `w` not held. Text does not field-merge, so the per-path base is never needed and
+/// nothing below `X` is read. Mutation (2026-12-20): `field_merge_n` reading the base before it
+/// looks at the writes (as it did) → RED, `Shallow(X)`.
+#[test]
+fn perfile_a_merge_whose_decision_reads_nothing_below_a_boundary_completes() {
+    let h = Hist::new();
+    let w = h.commit(None, vec![("f", Ch::Put(doc("w")))]);
+    let x = h.commit(Some(w), vec![("f", Ch::Put(doc("X")))]);
+    let a = h.commit(Some(x), vec![("f", Ch::Put(doc("a")))]);
+    let b = h.commit(Some(x), vec![("f", Ch::Put(doc("b")))]);
+    let deep = going_in(&h, &[a, b]).unwrap();
+    assert_eq!(
+        deep.1,
+        vec!["f".to_string()],
+        "fixture: two text edits leave f open"
+    );
+    let we = h.read()(&w).unwrap();
+    h.store.remove(&w);
+    assert_eq!(
+        going_in(&h, &[a, b]),
+        Ok(deep),
+        "the shallow merge is the deep one"
+    );
+    h.put(&we);
+}
+
+/// ⛔ **A per-path base above every boundary is found without reading below it**
+/// (REV-SHALLOW-COMMON-1 control 2's shape, in map data: `Y1 ← B ← {a2, b2}`, `Y1`'s parent not
+/// held). The heads change different keys of `f` over `B`'s write: the field merge resolves from
+/// the base `B`, as a peer holding the history computes it. Mutation (2026-12-20): the base's paint
+/// not stopping once nothing queued can be found → RED, a `Shallow` from below `B`.
+#[test]
+fn perfile_a_base_above_every_boundary_is_found_without_reading_below_it() {
+    let h = Hist::new();
+    let x = h.commit(None, vec![("f", Ch::Put(fields3(0, 0, 0)))]);
+    let y1 = h.commit(Some(x), vec![("f", Ch::Put(fields3(1, 0, 0)))]);
+    let bb = h.commit(Some(y1), vec![("f", Ch::Put(fields3(2, 0, 0)))]);
+    let a2 = h.commit(Some(bb), vec![("f", Ch::Put(fields3(2, 2, 0)))]);
+    let b2 = h.commit(Some(bb), vec![("f", Ch::Put(fields3(2, 0, 3)))]);
+    let deep = going_in(&h, &[a2, b2]).unwrap();
+    assert!(
+        deep.1.is_empty(),
+        "fixture: the field merge resolves: {deep:?}"
+    );
+    let xe = h.read()(&x).unwrap();
+    h.store.remove(&x);
+    assert_eq!(going_in(&h, &[a2, b2]), Ok(deep));
+    h.put(&xe);
+}
+
+/// ⛔ **A descent through a version not held is unknown, never *no*** (go `5eef93f9`'s hole, which
+/// ours had too). `a ← a2 ← a3 ← u ← b`, `u` not held: `b` descends from `a`, and a walk that pruned
+/// on `b`'s generation (1, cut at `u`) against `a`'s (2) answered *does not*. Mutation (2026-12-20):
+/// `reaches` not judging the boundaries it met → RED, `Ok(false)`.
+#[test]
+fn perfile_a_descent_through_a_version_not_held_is_unknown_never_no() {
+    let h = Hist::new();
+    let r = h.commit(None, vec![("f", Ch::Put(doc("r")))]);
+    let a = h.commit(Some(r), vec![("f", Ch::Put(doc("a")))]);
+    let a2 = h.commit(Some(a), vec![("f", Ch::Put(doc("a2")))]);
+    let a3 = h.commit(Some(a2), vec![("f", Ch::Put(doc("a3")))]);
+    let u = h.commit(Some(a3), vec![("f", Ch::Put(doc("u")))]);
+    let b = h.commit(Some(u), vec![("f", Ch::Put(doc("b")))]);
+    let ue = h.read()(&u).unwrap();
+    h.store.remove(&u);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert_eq!(
+        w.reaches(b, a),
+        Err(PfStop::Shallow(b)),
+        "b is the boundary"
+    );
+    assert_eq!(w.reaches(b, b), Ok(true), "found is never refused");
+    drop(w);
+    h.put(&ue);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert_eq!(w.reaches(b, a), Ok(true), "held: found");
+    assert_eq!(w.reaches(a, b), Ok(false), "held: an exact no");
+}
+
+/// ⛔ **`maximal` does not stop at its last member where a generation met a boundary**
+/// (§3.4's `maximal`: *a shallow boundary answers SHALLOW*). `z ← … ← X ← Y1 ← B`, `X` not held, `z`
+/// held to its root with a long history: its generation (6) puts it above `B` (2, cut at `X`), so it
+/// pops first, and the walk that stopped once every member popped never met `Y1`, and kept `z`
+/// beside `B`, which descends from it. Mutation (2026-12-20): the walk stopping at its last member
+/// whatever the generations (`while pending > 0`) → RED, `Ok([B, z])`.
+#[test]
+fn perfile_maximal_does_not_stop_at_its_last_member_above_a_boundary() {
+    let h = Hist::new();
+    let mut z = h.commit(None, vec![("f", Ch::Put(doc("0")))]);
+    for i in 1..6 {
+        z = h.commit(Some(z), vec![("f", Ch::Put(doc(&i.to_string())))]);
+    }
+    let x = h.commit(Some(z), vec![("f", Ch::Put(doc("X")))]);
+    let y1 = h.commit(Some(x), vec![("f", Ch::Put(doc("Y1")))]);
+    let bb = h.commit(Some(y1), vec![("f", Ch::Put(doc("B")))]);
+    {
+        let read = h.read();
+        let mut w = PfWalk::new(&read, None);
+        assert_eq!(
+            w.maximal(&[bb, z]),
+            Ok(vec![bb]),
+            "fixture: held, z is under B"
+        );
+    }
+    h.store.remove(&x);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert!(
+        w.generation(z) > w.generation(bb),
+        "fixture: z pops before B"
+    );
+    assert_eq!(w.maximal(&[bb, z]), Err(PfStop::Shallow(y1)));
+}
+
+/// ⛔ **A frontier whose covered road ends at a boundary refuses where a version found uncovered
+/// may lie beneath it.** `Z ← u ← Y ← W ← a` and `Y ← Y′`, `Z ← Z2`, `b` derived over `{Z2, Y′}`, `u`
+/// not held. `W` writes `q`, so `Z` lies under a write, but the road from `W` stops at `Y`, and `Z`,
+/// reached from `b` by a road with no write on it, read as uncovered: the frontier `{W, Z}` where a
+/// peer holding the history has `{W}`. Mutation (2026-12-20): `frontier_of` not judging its covered
+/// cuts → RED, `Ok([W, Z])`.
+#[test]
+fn perfile_a_frontier_under_a_write_cut_at_a_boundary_is_no_answer() {
+    let h = Hist::new();
+    let r = h.commit(None, vec![("q", Ch::Put(doc("r")))]);
+    let zz = h.commit(Some(r), vec![("q", Ch::Put(doc("Z")))]);
+    let u = h.commit(Some(zz), vec![("g", Ch::Put(doc("u")))]);
+    let y = h.commit(Some(u), vec![("h", Ch::Put(doc("Y")))]);
+    let ww = h.commit(Some(y), vec![("q", Ch::Put(doc("W")))]);
+    let a = h.commit(Some(ww), vec![("k", Ch::Put(doc("a")))]);
+    let z2 = h.commit(Some(zz), vec![("m", Ch::Put(doc("Z2")))]);
+    let y2 = h.commit(Some(y), vec![("n", Ch::Put(doc("Y2")))]);
+    let mut ps = vec![z2, y2];
+    trie::sorted_parents(&mut ps);
+    let root = h.read()(&y2).and_then(|e| decode_entry(&e)).unwrap().root;
+    let b = h.put(&derived_entry(root, &ps));
+    {
+        let read = h.read();
+        let mut w = PfWalk::new(&read, None);
+        assert_eq!(
+            w.frontier_of("q", &[a, b]),
+            Ok(vec![ww]),
+            "fixture: held, Z is under W"
+        );
+    }
+    h.store.remove(&u);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert_eq!(w.frontier_of("q", &[a, b]), Err(PfStop::Shallow(y)));
+}
+
+/// ⛔ **A cover through a derived version whose parent is not held names that version** (§3.4's
+/// `under`: *a parent not held: SHALLOW*, and the boundary is what a refusal names, §3.5).
+/// Mutation (2026-12-20): `writing_under` extending with the parents unjudged → RED,
+/// `Shallow(p2)`, the parent not held.
+#[test]
+fn perfile_a_cover_through_a_derived_version_whose_parent_is_not_held_names_it() {
+    let h = Hist::new();
+    let r = h.commit(None, vec![("f", Ch::Put(doc("r")))]);
+    let p1 = h.commit(Some(r), vec![("f", Ch::Put(doc("1")))]);
+    let p2 = h.commit(Some(r), vec![("g", Ch::Put(doc("2")))]);
+    let d = h.go_in(&[p1, p2]);
+    assert!(
+        h.read()(&d)
+            .and_then(|e| decode_entry(&e))
+            .unwrap()
+            .is_derived(),
+        "fixture: two members go in to a derived version"
+    );
+    let other = h.commit(Some(r), vec![("h", Ch::Put(doc("o")))]);
+    h.store.remove(&p2);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert_eq!(w.cover(&[d, other]), Err(PfStop::Shallow(d)));
+}
+
+/// ⛔⛔ **REV-SHALLOW-RELATION-3, restated** (per-file Am. 14 §23.5; §23.2's third case). `w ← X ←
+/// {a, b}`, `w` not held, map data. `f`: both changed `content` two ways, so the field merge leaves it
+/// open over any base, and the boundary's binding as a one-member base decides it: open, its record
+/// naming the two writes, the root a peer holding `w` computes. `h`: one head wrote it, that write.
+/// `g`: neither did, the members' binding. Mutation (2026-12-20): `base_or_boundary` refusing a
+/// boundary (step 1's `per_path_base`) → RED, `Shallow(X)`.
+#[test]
+fn perfile_rev_shallow_relation_3_completes_over_a_base_at_one_writing_boundary() {
+    let h = Hist::new();
+    let w = h.commit(None, vec![("f", Ch::Put(fields3(0, 0, 0)))]);
+    let x = h.commit(
+        Some(w),
+        vec![("f", Ch::Put(fields3(1, 0, 0))), ("g", Ch::Put(doc("X")))],
+    );
+    let a = h.commit(
+        Some(x),
+        vec![("f", Ch::Put(fields3(2, 0, 0))), ("h", Ch::Put(doc("a")))],
+    );
+    let b = h.commit(Some(x), vec![("f", Ch::Put(fields3(3, 0, 0)))]);
+    let deep = going_in(&h, &[a, b]).unwrap();
+    assert_eq!(
+        deep.1,
+        vec!["f".to_string()],
+        "fixture: content changed two ways, f open"
+    );
+    let we = h.read()(&w).unwrap();
+    h.store.remove(&w);
+    let shallow = going_in(&h, &[a, b]);
+    assert_eq!(
+        shallow,
+        Ok(deep.clone()),
+        "the shallow root is the deep one"
+    );
+    // Stored, as the operation stores it, still shallow.
+    let d = h.go_in(&[a, b]);
+    let rec = h.record(d, "f").expect("f's record");
+    let mut named: Vec<Hash> = rec.frontier.iter().map(|(v, _)| *v).collect();
+    named.sort();
+    let mut two = vec![a, b];
+    two.sort();
+    assert_eq!(named, two, "its record names the two writes");
+    assert_eq!(
+        h.at(d, "h"),
+        h.at(a, "h"),
+        "a path one head wrote: that write"
+    );
+    assert_eq!(
+        h.at(d, "g"),
+        h.at(x, "g"),
+        "a path neither wrote: the members' binding"
+    );
+    h.put(&we);
+}
+
+/// ⛔⛔ **REV-SHALLOW-BASE-AT-A-BOUNDARY** (per-file Am. 14 §23.5; §23.2's third case refusing). The
+/// same heads changing different fields of `f` over `X`, in three deep histories one shallow view
+/// cannot tell apart: `X` wrote `f` (deep: resolved); `X` binds what a sync merge field-merged from two
+/// writes below it, with no record (arch's DAG; deep: open, a base of two); `X` binds what two
+/// identical concurrent saves gave (deep: open). Under the default rule (`three-way`) and under
+/// `keep-both`. The shallow peer refuses all six naming `X`, and once `w` is held again each gives the
+/// deep peer's version. Mutations (2026-12-20): a resolved plan over a boundary kept, in `decide`'s
+/// three-way arm → RED (`three-way`, histories 1 and 2 resolve shallow); in its keep-both arm → RED
+/// (`keep-both`, the same).
+#[test]
+fn perfile_rev_shallow_base_at_a_boundary_refuses_where_the_field_merge_would_resolve() {
+    let f4 =
+        |c: i64, k1: i64, k2: i64, z: i64| rec(&[("content", c), ("k1", k1), ("k2", k2), ("z", z)]);
+    let run = |history: u8, keep_both: bool| {
+        let h = Hist::new();
+        let mut first = vec![("f", Ch::Put(f4(0, 0, 0, 0)))];
+        if keep_both {
+            first.push((crate::merge::MERGE_RULE_PATH, Ch::Put(keep_both_rule())));
+        }
+        let r = h.commit(None, first);
+        // What X binds at f; in history 0 X writes it, in 1 and 2 it binds w's.
+        let (w, z) = match history {
+            0 => (h.commit(Some(r), vec![("g", Ch::Put(doc("w")))]), 0),
+            1 => {
+                // Arch's DAG: two writes to different fields, field-merged by
+                // a sync merge, which decides without a write or a record.
+                let w1 = h.commit(Some(r), vec![("f", Ch::Put(f4(1, 0, 0, 0)))]);
+                let w2 = h.commit(
+                    Some(r),
+                    vec![("f", Ch::Put(f4(0, 0, 0, 1))), ("g", Ch::Put(doc("w")))],
+                );
+                (h.go_in(&[w1, w2]), 1)
+            }
+            _ => {
+                // Two identical concurrent saves.
+                let w1 = h.commit(Some(r), vec![("f", Ch::Put(f4(1, 0, 0, 0)))]);
+                let w2 = h.commit(
+                    Some(r),
+                    vec![("f", Ch::Put(f4(1, 0, 0, 0))), ("g", Ch::Put(doc("w")))],
+                );
+                (h.go_in(&[w1, w2]), 0)
+            }
+        };
+        let x = h.commit(Some(w), vec![("f", Ch::Put(f4(1, 0, 0, z)))]);
+        assert!(
+            h.record(x, "f").is_none(),
+            "history {history}, fixture: no record under X"
+        );
+        let a = h.commit(Some(x), vec![("f", Ch::Put(f4(1, 2, 0, z)))]);
+        let b = h.commit(Some(x), vec![("f", Ch::Put(f4(1, 0, 3, z)))]);
+        let deep = going_in(&h, &[a, b]).unwrap();
+        let we = h.read()(&w).unwrap();
+        h.store.remove(&w);
+        let shallow = going_in(&h, &[a, b]);
+        h.put(&we);
+        (deep, shallow, going_in(&h, &[a, b]).unwrap(), x)
+    };
+    for keep_both in [false, true] {
+        for (history, deep_open) in [(0u8, false), (1, true), (2, true)] {
+            let (deep, shallow, deepened, x) = run(history, keep_both);
+            let at = format!("keep-both {keep_both}, history {history}");
+            assert_eq!(!deep.1.is_empty(), deep_open, "{at}, fixture: {deep:?}");
+            assert_eq!(
+                shallow,
+                Err(PfStop::Shallow(x)),
+                "{at}: no answer, naming X"
+            );
+            assert_eq!(deepened, deep, "{at}: deepened, the deep peer's version");
+        }
+    }
+}
+
+/// ⛔ **§23.2's descent test, its *no* at a boundary** (REV-SHALLOW-DESCENT-UNKNOWN's control): `u ←
+/// x ← t`, `u` not held: `descends(x, t)` is *no*, since the line ends at `x` and `t` descends from
+/// `x`; and `descends(t, x)` is *yes*. Mutation (2026-12-20): every line ending at a boundary read as
+/// unanswered (`descends` not asking whether the target descends from it) → RED, `Unknown({x})`.
+#[test]
+fn perfile_a_descent_that_ends_at_a_boundary_the_target_descends_from_is_no() {
+    let h = Hist::new();
+    let u = h.commit(None, vec![("f", Ch::Put(doc("u")))]);
+    let x = h.commit(Some(u), vec![("f", Ch::Put(doc("x")))]);
+    let t = h.commit(Some(x), vec![("f", Ch::Put(doc("t")))]);
+    h.store.remove(&u);
+    let read = h.read();
+    let mut w = PfWalk::new(&read, None);
+    assert_eq!(w.descends(x, t), Ok(Descent::No));
+    assert_eq!(w.descends(t, x), Ok(Descent::Yes));
+}
+
+/// ⛔ **§23.2's second case**: a boundary not superseded, every member of the cover descending from it
+/// and binding one entity at `g`, none a record: that binding, with nothing below read. Where a member
+/// does not descend from it, no answer naming the boundary. (A member that WRITES the path over the
+/// boundary supersedes it: the first case, not this one.) Mutation (2026-12-20): `state_over`
+/// refusing wherever the frontier walk met an open boundary → RED, `Shallow(X)` at `g`.
+#[test]
+fn perfile_a_state_over_an_open_boundary_every_member_descends_from_is_their_binding() {
+    let h = Hist::new();
+    let w = h.commit(None, vec![("g", Ch::Put(doc("w")))]);
+    let x = h.commit(
+        Some(w),
+        vec![("g", Ch::Put(doc("X"))), ("k", Ch::Put(doc("X")))],
+    );
+    let a = h.commit(Some(x), vec![("k", Ch::Put(doc("a")))]);
+    let b = h.commit(Some(x), vec![("k", Ch::Put(doc("b")))]);
+    h.store.remove(&w);
+    let read = h.read();
+    let mut wk = PfWalk::new(&read, None);
+    let roots: Vec<Hash> = [a, b].iter().map(|v| wk.entry(*v).unwrap().root).collect();
+    let (_, st) = wk.state_over("g", &[a, b], &roots, None).unwrap();
+    assert_eq!(st.bind, h.at(x, "g"), "the members' binding");
+    assert!(st.record.is_none());
+    drop(wk);
+    let c = h.commit(None, vec![("g", Ch::Put(doc("c")))]);
+    let read = h.read();
+    let mut wk = PfWalk::new(&read, None);
+    let rc = wk.entry(c).unwrap().root;
+    let ra = wk.entry(a).unwrap().root;
+    assert_eq!(
+        wk.state_over("g", &[a, c], &[ra, rc], None)
+            .map(|(_, st)| st.bind),
+        Err(PfStop::Shallow(x)),
+        "c does not descend from X: no answer"
+    );
+}
+
+/// ⛔ **§23.3: of several boundaries a case failed on, the smallest as unsigned bytes**, a function of
+/// the history and never of walk order: two heads, each over its own boundary, a path neither wrote,
+/// in both byte orders of the two boundaries. Mutation (2026-12-20): `smallest` taking the largest →
+/// RED in both orders.
+#[test]
+fn perfile_a_refusal_names_the_smallest_boundary_whichever_order() {
+    let mut seen = Vec::new();
+    for salt in ["one", "two", "three", "four"] {
+        let h = Hist::new();
+        let w1 = h.commit(None, vec![("g", Ch::Put(doc(&format!("w1{salt}"))))]);
+        let x1 = h.commit(Some(w1), vec![("k", Ch::Put(doc(&format!("x1{salt}"))))]);
+        let w2 = h.commit(None, vec![("g", Ch::Put(doc(&format!("w2{salt}"))))]);
+        let x2 = h.commit(Some(w2), vec![("k", Ch::Put(doc(&format!("x2{salt}"))))]);
+        h.store.remove(&w1);
+        h.store.remove(&w2);
+        let read = h.read();
+        let mut wk = PfWalk::new(&read, None);
+        let small = if x1.to_bytes() < x2.to_bytes() {
+            x1
+        } else {
+            x2
+        };
+        assert_eq!(wk.frontier_of("g", &[x1, x2]), Err(PfStop::Shallow(small)));
+        seen.push(x1.to_bytes() < x2.to_bytes());
+    }
+    assert!(
+        seen.contains(&true) && seen.contains(&false),
+        "fixture: both orders built"
+    );
+}
+
+/// ⛔ **§23.2's third case on a peer's own road**: a handler handed a boundary's binding as its base
+/// (§5.1, `base`) that resolves the path gives no answer, since a base of several would have left it
+/// open. RELATION-3's shape, its merge open at `f`; a handler's resolution of `f` over it. Shallow: no
+/// answer, naming `X`. Held: minted. Mutation (2026-12-20): `own_resolution` not asking where its
+/// base stood → RED, `Ok(Some(_))` at the shallow peer.
+#[test]
+fn perfile_a_handlers_resolution_over_a_base_at_a_boundary_is_no_answer() {
+    let h = Hist::new();
+    let w = h.commit(None, vec![("f", Ch::Put(fields3(0, 0, 0)))]);
+    let x = h.commit(Some(w), vec![("f", Ch::Put(fields3(1, 0, 0)))]);
+    let a = h.commit(Some(x), vec![("f", Ch::Put(fields3(2, 0, 0)))]);
+    let b = h.commit(Some(x), vec![("f", Ch::Put(fields3(3, 0, 0)))]);
+    let d = h.go_in(&[a, b]);
+    let resolved = h.put(&fields3(4, 0, 0));
+    let mut f = vec![a, b];
+    f.sort();
+    let c = own::OwnCandidate {
+        path: "f".into(),
+        frontier: f,
+        edits: Vec::new(),
+        delete: false,
+        base_members: 1,
+        base: h.at(x, "f"),
+    };
+    let decisions = vec![(c, own::OwnDecision::Resolved(resolved))];
+    let mint = |h: &Hist| {
+        let read = h.read();
+        let mut wk = PfWalk::new(&read, None);
+        wk.own_resolution(d, &decisions).map(|o| o.is_some())
+    };
+    assert_eq!(
+        mint(&h),
+        Ok(true),
+        "held: the handler's resolution is minted"
+    );
+    let we = h.read()(&w).unwrap();
+    h.store.remove(&w);
+    assert_eq!(
+        mint(&h),
+        Err(PfStop::Shallow(x)),
+        "shallow: no answer, naming X"
+    );
+    h.put(&we);
+}

@@ -1513,7 +1513,8 @@ pub async fn find_merge_strategy(
 /// ⛔ **§5.1 steps 1 and 2 alone: this peer's own configuration at `path`**,
 /// per-type over `types` in the order given, then per-path. `None` where it
 /// names nothing: the default three-way is no configuration, so a peer's own
-/// resolution (per-file §9.3) never reads it as one.
+/// resolution (per-file §9.3) never reads it as one. The first of
+/// [`peer_merge_entries`].
 pub async fn find_peer_merge_strategy(
     path: &str,
     types_to_check: &[String],
@@ -1521,6 +1522,30 @@ pub async fn find_peer_merge_strategy(
     store: &dyn ContentStore,
     local_peer_id: &str,
 ) -> Result<Option<MergeStrategy>, StoreError> {
+    Ok(
+        peer_merge_entries(path, types_to_check, location_index, store, local_peer_id)
+            .await?
+            .into_iter()
+            .next(),
+    )
+}
+
+/// ⛔ **§5.1's *Which configuration*, in its order** (`EXTENSION-REVISION` 4.1
+/// §5.1, per-file §23.4): the per-type entry of each of `types_to_check` that
+/// has one, in the order given (content order, for a peer's own resolution),
+/// then the most specific per-path entry at `path`. **A peer's own resolution
+/// tries each until one decides**; the one that exists first is not the one that
+/// decides (`REV-OWN-RESOLUTION-WHICH-CONFIG`: a per-type handler that returns
+/// none hands the path to the per-path entry). Empty where nothing is
+/// configured.
+pub async fn peer_merge_entries(
+    path: &str,
+    types_to_check: &[String],
+    location_index: &dyn LocationIndex,
+    store: &dyn ContentStore,
+    local_peer_id: &str,
+) -> Result<Vec<MergeStrategy>, StoreError> {
+    let mut entries = Vec::new();
     for type_name in types_to_check {
         let type_config_path = format!(
             "/{}/system/revision/config/merge/type/{}",
@@ -1532,7 +1557,7 @@ pub async fn find_peer_merge_strategy(
                 // carries no `pattern` — requiring one here silently skipped
                 // step 1 for every canonically-shaped per-type config.
                 if let Some(strategy) = decode_merge_config(&config_entity.data).strategy {
-                    return Ok(Some(strategy));
+                    entries.push(strategy);
                 }
             }
         }
@@ -1567,7 +1592,8 @@ pub async fn find_peer_merge_strategy(
             }
         }
     }
-    Ok(best_match.map(|(_, _, _, strategy)| strategy))
+    entries.extend(best_match.map(|(_, _, _, strategy)| strategy));
+    Ok(entries)
 }
 
 /// The fields of a `system/revision/merge-config` entity this module reads.

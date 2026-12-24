@@ -126,6 +126,13 @@ fn rows(me: &str, srv: &str, addr: &str, src: &str) -> Vec<Row> {
             "← room ",
         ),
         row("chat", "chat rooms", "Weekend plans"),
+        // The lobby room joined, as the Chat window joins it by default; with a peer, granted and followed.
+        row("chat", "chat lobby", "members held here: "),
+        row(
+            "chat",
+            format!("chat lobby {srv}"),
+            format!("following: {srv}"),
+        ),
         row("peer", "peer list", "local (1)"),
         row("peers", "peers", "local (1)"),
         row(
@@ -133,6 +140,14 @@ fn rows(me: &str, srv: &str, addr: &str, src: &str) -> Vec<Row> {
             format!("connect tcp://{addr}"),
             format!("← connected to {}", short(srv)),
         ),
+        // The peer network, as the Peer Network window reads it: the server is a native peer (it serves its disk),
+        // and asked about alone it lists what it serves.
+        row(
+            "network",
+            "network",
+            format!("{}  native access · disk", short(srv)),
+        ),
+        row("network", format!("network {srv}"), "  host/filesystem  "),
         row(
             "process",
             // Under the prefix that is the caller's own peer id (Am. 7 18.2), which `:terminal`'s read

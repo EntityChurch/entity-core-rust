@@ -482,10 +482,12 @@ pub fn items(v: &Value) -> Vec<(String, Vec<u8>)> {
                     .1
                     .clone()
             };
-            (
-                f("channel").as_text().unwrap().to_string(),
-                f("bytes").as_bytes().unwrap().clone(),
-            )
+            let channel = f("channel").as_text().unwrap().to_string();
+            // Am. 11 22.2: a `resize` item carries a size, no bytes; it is named by its channel.
+            if channel == entity_sdk_process::CHANNEL_RESIZE {
+                return (channel, Vec::new());
+            }
+            (channel, f("bytes").as_bytes().unwrap().clone())
         })
         .collect()
 }

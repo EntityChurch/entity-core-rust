@@ -484,19 +484,21 @@ impl PodmanImages {
 
 /// Remove a context [`crate::bundle::materialize`] laid out, whose directories it left read-only.
 async fn remove_laid_out(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     if tokio::fs::symlink_metadata(dir).await.is_err() {
         return Ok(());
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let _ = tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).await;
+        let _ = crate::host_fs::set_mode_async(&d, 0o755).await;
         let mut read = tokio::fs::read_dir(&d)
             .await
             .map_err(|e| format!("{}: {e}", d.display()))?;
         while let Ok(Some(entry)) = read.next_entry().await {
             if entry.file_type().await.is_ok_and(|t| t.is_dir()) {
                 stack.push(entry.path());
+            } else if cfg!(not(unix)) {
+                // Windows: a presented file is read-only, which a removal there may stop at.
+                let _ = crate::host_fs::set_mode_async(&entry.path(), 0o644).await;
             }
         }
     }

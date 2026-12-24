@@ -9,7 +9,7 @@ use entity_hash::Hash;
 
 use entity_tree::trie::IncompleteWalk;
 
-use super::{keep_both_copy, PfResult, PfStop, PfWalk};
+use super::{keep_both_copy, Base, PfResult, PfStop, PfWalk};
 use crate::merge::{fields, BaseRule, DeletionResolution, MergeStrategy};
 
 // ---------------------------------------------------------------------------
@@ -143,6 +143,9 @@ impl PfWalk<'_> {
             MergeStrategy::ThreeWay => {
                 if let Some(plan) = self.field_merge_n(q, &f)? {
                     if plan.conflicts.is_empty() {
+                        if let Some(x) = plan.at_boundary {
+                            return Err(PfStop::Shallow(x));
+                        }
                         let h = self.author(&plan, None)?;
                         return Ok(PfState::bound(Some(h)));
                     }
@@ -157,6 +160,9 @@ impl PfWalk<'_> {
                             .is_none_or(|names| names.iter().any(|n| n == k))
                     });
                     if !named {
+                        if let Some(x) = plan.at_boundary {
+                            return Err(PfStop::Shallow(x));
+                        }
                         let h = self.author(&plan, st.bind)?;
                         return Ok(PfState::bound(Some(h)));
                     }
@@ -311,19 +317,13 @@ impl PfWalk<'_> {
     /// none, `B`'s; one, it; more than one, the key conflicts. Reads the set,
     /// never an order. `None` where it does not run.
     fn field_merge_n(&mut self, q: &str, f: &[Hash]) -> PfResult<Option<FieldPlan>> {
-        let b = self.per_path_base(q, f)?;
-        let [base] = b.as_slice() else {
-            return Ok(None);
-        };
-        let Some((bh, bnode)) = self.ent_declared(*base, q)? else {
-            return Ok(None);
-        };
-        let be = self.entity(bh, bnode)?;
-        let Some(base_map) = fields(&be.data) else {
-            return Ok(None);
-        };
+        // ⛔ The writes first: where they are not one type with map `data`
+        // the merge does not run, and the base, which may lie below a shallow
+        // boundary, is never read (4.0 §3.5: a walk refuses only where it
+        // meets one before it decides).
         let mut maps = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut entity_type: Option<String> = None;
         for v in f {
             let Some((h, node)) = self.ent_declared(*v, q)? else {
                 return Ok(None);
@@ -332,7 +332,7 @@ impl PfWalk<'_> {
                 continue;
             }
             let e = self.entity(h, node)?;
-            if e.entity_type != be.entity_type {
+            if entity_type.get_or_insert_with(|| e.entity_type.clone()) != &e.entity_type {
                 return Ok(None);
             }
             let Some(m) = fields(&e.data) else {
@@ -340,11 +340,31 @@ impl PfWalk<'_> {
             };
             maps.push(m);
         }
+        // ⛔ §23.2's third case: a boundary may stand for the base, and then
+        // only an open result is kept (`at_boundary`, read by `decide`).
+        let (base, at_boundary) = match self.base_or_boundary(q, f)? {
+            Base::Writes(b) => match b.as_slice() {
+                [one] => (*one, None),
+                _ => return Ok(None),
+            },
+            Base::Boundary(x) => (x, Some(x)),
+        };
+        let Some((bh, bnode)) = self.ent_declared(base, q)? else {
+            return Ok(None);
+        };
+        let be = self.entity(bh, bnode)?;
+        if entity_type.as_ref() != Some(&be.entity_type) {
+            return Ok(None);
+        }
+        let Some(base_map) = fields(&be.data) else {
+            return Ok(None);
+        };
         let mut keys: BTreeSet<String> = base_map.keys().cloned().collect();
         for m in &maps {
             keys.extend(m.keys().cloned());
         }
         let mut plan = FieldPlan {
+            at_boundary,
             entity_type: be.entity_type.clone(),
             decided: BTreeMap::new(),
             conflicts: BTreeSet::new(),
@@ -416,6 +436,10 @@ impl PfWalk<'_> {
 
 /// What the N-way field merge decided.
 struct FieldPlan {
+    /// The boundary that stood for a one-member base (per-file Am. 14 §23.2's
+    /// third case): a plan that resolves the path is then no answer, since a
+    /// base of several members would leave it open (§5.2).
+    at_boundary: Option<Hash>,
     entity_type: String,
     decided: BTreeMap<String, ciborium::Value>,
     conflicts: BTreeSet<String>,

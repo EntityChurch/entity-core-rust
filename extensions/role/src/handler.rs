@@ -23,6 +23,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use entity_capability::{
     is_attenuated, mint_within_presented, CapabilityToken, GrantEntry, Granter, IdScope, PathScope,
+    Unissuable,
 };
 use entity_crypto::IdentityKeypair;
 use entity_ecf::{text, to_ecf, Value};
@@ -1223,6 +1224,48 @@ impl RoleHandler {
             Ok(g) => g,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
+        // ⛔ **Each proposed grant is judged readable BEFORE RL2** (ROLE Am. 3
+        // 10.3, arch A-20c-2; core §3.6 *A grant the verifier cannot read grants
+        // nothing*, at mint): a definition is where a mint's grants are written
+        // down, so it is judged where the core's mint judges them, in the same
+        // order (`entity_capability::unissuable`). A definer whose capability
+        // covers everything has the authority, and RL2's `403
+        // scope_exceeds_authority` would tell them they lack it. A `peers`
+        // template (`["{peer_id}"]`) is rung 3a: §5.2 substitutes nothing into
+        // `peers` (10.2). Nothing is written.
+        match entity_capability::unissuable(&grants) {
+            None => {}
+            Some(Unissuable::Unreadable(i)) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    "invalid_request",
+                    &format!(
+                        "role:define: grant entry {i} is unreadable (core §3.6, §5.2 \
+                         grant_readable): a grant the verifier cannot read grants nothing"
+                    ),
+                ))
+            }
+            Some(Unissuable::NotAPeerId(bad)) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    "invalid_request",
+                    &format!(
+                        "role:define: `peers` value {bad:?} is neither `*` nor a peer-id (core \
+                         §3.6 rule 1); `peers` takes no template (ROLE §5.2, Am. 3 10.2)"
+                    ),
+                ))
+            }
+            Some(Unissuable::PeerIdForm(bad)) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    "unsupported_key_type",
+                    &format!(
+                        "role:define: `peers` value {bad:?} is not a peer-id in the one form \
+                         §1.5 admits for its key_type (core §3.6)"
+                    ),
+                ))
+            }
+        }
         let metadata = match get_field(&map, "metadata") {
             None | Some(ciborium::Value::Null) => None,
             Some(ciborium::Value::Map(m)) => Some(m.clone()),

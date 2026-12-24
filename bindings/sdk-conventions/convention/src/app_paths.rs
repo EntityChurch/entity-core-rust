@@ -188,6 +188,12 @@ pub fn conversation_keeps_prefix(app_id: &str, peer_id: &str) -> String {
     format!("/{}/app/{}/conversation-keeps/", peer_id, app_id)
 }
 
+/// Every named room this peer follows a holder in (`B-415`): one record per room and holder,
+/// `{conversation_id}/{holder}`, of type [`crate::chat::NAMED_ROOM_FOLLOW_TYPE`]. Host-local.
+pub fn named_room_follows_prefix(app_id: &str, peer_id: &str) -> String {
+    format!("/{}/app/{}/named-room-follows/", peer_id, app_id)
+}
+
 /// One keep: this peer keeps `other`'s side of `conversation_id` current.
 pub fn conversation_keep_path(
     app_id: &str,

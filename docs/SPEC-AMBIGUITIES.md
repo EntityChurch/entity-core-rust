@@ -9173,3 +9173,31 @@ Rows `a_name_23_1_reserves_and_a_group_that_is_an_instance_are_refused`.
 *Recommendation:* 23.1's list gains every member `app/builds/` has flat: *"a group is never `offered`, nor a name
 `app/builds/` binds beside its groups (`provenance`, and `runs` and `inputs` while 16.2's flat index is written)."* The
 alternative, `provenance` moving under the group too, also closes it, but it moves a published path PACKAGE §2 names.
+
+## `HP-WINDOWS-HOST` — `host/process` §4.4, §5.4 and 15.6, and HOST-FILESYSTEM §8.5a, on a Windows host
+
+**OPEN, interim built 2026-12-20; not yet routed.** Every passage below was written for a unix host. A Windows peer
+(browser-rust's desktop) serves both extensions, and each needs a reading the text does not give.
+
+1. **§4.4's four variables.** *"`PATH`, `HOME`, `USER`, `LANG`"* names unix's. On Windows `HOME` and `USER` are
+   rarely set (the host account's are `USERPROFILE`, `USERNAME`), names are case-blind (`Path`), and a program
+   started with no `SYSTEMROOT` cannot load most system libraries or reach the network. **Interim:** on Windows the
+   four, plus `USERPROFILE`, `USERNAME` and `SYSTEMROOT`, matched case-blind (`exec::FROM_THE_HOST_ACCOUNT`); a start
+   with no `cwd` runs in `HOME`, else `USERPROFILE`.
+2. **A terminal on a host with no pseudo-terminal.** 13.4 says a browser peer serves no `host/process/`; nothing
+   says what a native host with no pty answers. **Interim:** `spawn` with `terminal` is 15.6's *"a program the OS
+   refused to start"*, `403 os_refused`, its record ended `bridge` (`pty_none.rs`). Pipes work.
+3. **Signals with no process group.** §5.4 and 15.6 say a signal *"reaches the process group"*. Windows has none.
+   **Interim:** `terminate`, `hangup` and `kill` end the program's process tree at once (`taskkill /T /F`), so a
+   `terminate` gets no grace; `interrupt` reaches nothing (a console interrupt is a terminal's byte, and there is no
+   terminal). The record's `signal` stays absent, since Windows reports only an exit code.
+4. **§8.5a and the names Win32 rewrites.** A trailing dot or space is stripped (`a.` is `a`), `\` is a separator,
+   `:` names a stream (`a:s` is a stream of `a`), and `CON`, `NUL`, `COM1`… are devices whatever follows the first dot.
+   Each binds a tree name to another entry, or to none. **Interim:** on Windows a tree name holding one is §8.5a's
+   *cannot hold apart*, `409 conflict` (`names::windows_holds`). A character Win32 refuses outright (`<>"|?*`) is left
+   to the OS (§4.0).
+
+*Recommendation:* §4.4 names the host account's variables by meaning (*its search path, its home, its account name,
+its locale*) and lets each host name them, with Windows's `SYSTEMROOT` listed as a host's own requirement; 15.6 names
+`os_refused` for *"a terminal on a host that has none"*; §8.5a's reading 2 says *"a name the disk rewrites, or holds as
+a device"*. None of these moves anything on a unix host.

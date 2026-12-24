@@ -15,6 +15,9 @@ entity-hash = { path = "../../../core/hash" }
 # `attribution`: a detached signature checked against the key the signer's peer id derives to.
 entity-crypto = { path = "../../../core/crypto" }
 entity-types = { path = "../../../core/types" }
+# `signer`'s `Signer for PeerContext`, behind `peer-context`: the one seam where a host that holds the
+# peer signs as it. Off, this crate stays a pure codec (the site format links it so).
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, optional = true }
 
 [dev-dependencies]
 ciborium = "0.2"
@@ -23,3 +26,4 @@ ciborium = "0.2"
 # The reference builders app-crate tests construct with (`with_seen`, `with_via`, `with_at`,
 # `Hint::new`). `cfg(test)` does not cross a crate; the app's dev-dependency turns this on.
 test-support = []
+peer-context = ["dep:entity-sdk"]

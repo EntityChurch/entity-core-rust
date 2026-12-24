@@ -8,7 +8,7 @@ use entity_hash::Hash;
 use entity_tree::trie;
 
 use super::decide::PfState;
-use super::{copy_owner, PfResult, PfStop, PfWalk, CONFLICTS_DIR};
+use super::{copy_owner, Descent, PfResult, PfStop, PfWalk, CONFLICTS_DIR};
 use crate::merge::{BaseRule, MERGE_RULE_PATH};
 
 /// A sync merge's answer (§3 step 4).
@@ -137,8 +137,7 @@ impl PfWalk<'_> {
         // at `.conflicts/.merge-rule`, while the default decides the rest.
         let mut rule_state = None;
         let rule = if paths.contains(MERGE_RULE_PATH) {
-            let f = self.frontier_of(MERGE_RULE_PATH, &cover)?;
-            let st = self.state_at(MERGE_RULE_PATH, &f, &cover, &roots, None)?;
+            let (f, st) = self.state_over(MERGE_RULE_PATH, &cover, &roots, None)?;
             let rule = match (&st.record, st.bind) {
                 (None, Some(h)) if h != canonical_deletion_marker_hash() => {
                     // ⛔ A rule record not held is no answer, never the
@@ -161,10 +160,7 @@ impl PfWalk<'_> {
         for p in &paths {
             let st = match rule_state.take_if(|_| p == MERGE_RULE_PATH) {
                 Some(st) => st,
-                None => {
-                    let f = self.frontier_of(p, &cover)?;
-                    self.state_at(p, &f, &cover, &roots, rule.as_ref())?
-                }
+                None => self.state_over(p, &cover, &roots, rule.as_ref())?.1,
             };
             set.insert(p.clone(), (st.bind, st.del));
             if let Some(rec) = &st.record {
@@ -224,6 +220,66 @@ impl PfWalk<'_> {
             open,
             differ,
         })
+    }
+
+    /// ⛔ **The state at `p` over the cover, at a shallow boundary too**
+    /// (per-file Am. 14 §23.2), with the writes it was read from: where every
+    /// boundary the frontier walk reaches is superseded, [`Self::state_at`]
+    /// over the frontier (the first case, and the third inside the rule).
+    /// ⛔ **Where a boundary is not superseded, the second case**: every
+    /// member of the cover descends from it and holds every write the walk
+    /// found, so it holds every write below it (fact 1), and where every
+    /// member binds one entity at `p` and none a record there, that binding;
+    /// the writes are the cover's. Otherwise no answer, naming the smallest
+    /// boundary a case failed on (§23.3).
+    pub(crate) fn state_over(
+        &mut self,
+        p: &str,
+        cover: &[Hash],
+        roots: &[Hash],
+        rule: Option<&BaseRule>,
+    ) -> PfResult<(Vec<Hash>, PfState)> {
+        let walk = self.frontier_walk(p, cover)?;
+        let Some(refusal) = walk.refusal() else {
+            let st = self.state_at(p, &walk.frontier, cover, roots, rule)?;
+            return Ok((walk.frontier, st));
+        };
+        if !walk.unknown.is_empty() {
+            return Err(PfStop::Shallow(refusal));
+        }
+        let mut candidates = walk.open.clone();
+        let mut holds_all = true;
+        for m in cover {
+            for t in walk.open.iter().chain(&walk.frontier) {
+                match self.descends(*m, *t)? {
+                    Descent::Yes => {}
+                    Descent::No => holds_all = false,
+                    Descent::Unknown(at) => {
+                        holds_all = false;
+                        candidates.extend(at);
+                    }
+                }
+            }
+        }
+        if holds_all {
+            let mut binds = BTreeSet::new();
+            let mut recorded = false;
+            for r in roots {
+                binds.insert(self.at(Some(*r), p)?);
+                recorded |= self.record(Some(*r), p)?.is_some();
+            }
+            if let (false, [Some(h)]) = (recorded, binds.into_iter().collect::<Vec<_>>().as_slice())
+            {
+                let del = *h == canonical_deletion_marker_hash();
+                let st = PfState {
+                    bind: (!del).then_some(*h),
+                    del,
+                    ..PfState::default()
+                };
+                return Ok((cover.to_vec(), st));
+            }
+        }
+        Err(PfStop::Shallow(super::smallest(&candidates)))
     }
 
     /// ⛔ **The state at `p` where the cover's members differ** (DRAFT 8

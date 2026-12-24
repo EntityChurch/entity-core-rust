@@ -1,8 +1,9 @@
-//! `chat <rooms|group|shared|join|send>` — group conversations (`APP-CONVENTION-CHAT` §6 `closed`), on
-//! the shell's peer.
+//! `chat <rooms|group|shared|join|lobby|send>` — group conversations (`APP-CONVENTION-CHAT` §6 `closed`)
+//! and the lobby room (§6a, a named `open` one), on the shell's peer.
 //!
 //! **Each sub-op calls the SAME typed op the Chat window calls** (D2): `entity_sdk_chat::room` to hold,
-//! find and list a room, `records::send` to write a message. This file parses a line and prints the
+//! find and list a room, `entity_sdk_chat::lobby` to join, grant and follow the lobby room,
+//! `records::compose_signed` to write a message, signed. This file parses a line and prints the
 //! typed answer.
 //!
 //! ```text
@@ -10,9 +11,11 @@
 //! chat group <peer> [peer…] [-t title…]    start a room with these peers; every member may read its genesis
 //! chat shared <peer>                       the rooms that peer shared with this one
 //! chat join <peer>/<id>                    hold a room that peer shared: our side shared, theirs kept
+//! chat lobby [peer…]                       join the lobby room; with peers, grant them its read and follow them
 //! chat send <id> <text…>                   write a message into a conversation (a room or a 1:1)
 //! ```
 
+use entity_sdk_chat::lobby::{self, LOBBY_ROOM_TITLE};
 use entity_sdk_chat::records::{self, Conversation};
 use entity_sdk_chat::room::{self, Refusal};
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
@@ -23,10 +26,10 @@ use crate::result::{DispatchChunk, ShellError, VerbOutput};
 use crate::runtime::BoxFuture;
 use crate::shell::Shell;
 
-const USAGE: &str = "chat: usage: chat <rooms|group|shared|join|send> [args...]";
+const USAGE: &str = "chat: usage: chat <rooms|group|shared|join|lobby|send> [args...]";
 
 /// The sub-ops, for `help` and the router.
-pub const SUB_OPS: &[&str] = &["rooms", "group", "shared", "join", "send"];
+pub const SUB_OPS: &[&str] = &["rooms", "group", "shared", "join", "lobby", "send"];
 
 /// Verb-parser (§8.1): the sub-op router.
 pub fn chat<S>(
@@ -86,6 +89,20 @@ where
             Ok(streamed(
                 format!("chat join {peer}/{id}"),
                 Box::pin(join(handle, me, peer, id)),
+                spawn,
+            ))
+        }
+        "lobby" => {
+            let peers: Vec<String> = rest
+                .iter()
+                .map(|p| p.trim_matches('/').to_string())
+                .collect();
+            if peers.iter().any(|p| p.is_empty() || p.contains('/')) {
+                return Err(ShellError::usage("chat lobby: usage: chat lobby [peer...]"));
+            }
+            Ok(streamed(
+                "chat lobby".into(),
+                Box::pin(lobby_room(handle, me, peers)),
                 spawn,
             ))
         }
@@ -236,20 +253,75 @@ async fn join(
     ))
 }
 
+/// Join the lobby room; with `peers`, grant exactly them its read and follow exactly them (the window
+/// passes the peers this one admitted). Prints the id, the roster held, and who is granted and followed.
+///
+/// ⛔ The self-add is signed by the peer itself (CHAT §6a.3 step 3), so this runs where the peer is held,
+/// as `repo commit` does; no key passes here.
+async fn lobby_room(
+    handle: DispatchHandle,
+    me: String,
+    peers: Vec<String>,
+) -> Result<String, String> {
+    let DispatchHandle::Direct(ctx) = handle.clone() else {
+        return Err(NO_SIGNER.to_string());
+    };
+    let now = records::now_ms();
+    let id = if peers.is_empty() {
+        lobby::join(handle.clone(), &*ctx, LOBBY_ROOM_TITLE, now).await
+    } else {
+        lobby::join_granting_and_following(handle.clone(), &*ctx, &peers, now).await
+    }
+    .map_err(|r| format!("{r}; run it again"))?;
+    let list = |v: Vec<String>| {
+        if v.is_empty() {
+            "nobody".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    let members = list(lobby::roster_awaited(&handle, &me, &id).await);
+    let granted = list(lobby::granted_to(&handle, &me, &id).await);
+    let followed = list(lobby::followed(&handle, &me, &id).await);
+    Ok(format!(
+        "← lobby room {id}\n  members held here: {members}\n  readable by: {granted}\n  following: {followed}\n  write in it with `chat send {id} <text>`"
+    ))
+}
+
 async fn send(
     handle: DispatchHandle,
     me: String,
     id: String,
     body: String,
 ) -> Result<String, String> {
-    let (path, entity) = records::compose(&me, &id, &body, records::now_ms())
-        .ok_or_else(|| "nothing to send".to_string())?;
-    handle
-        .put(path.clone(), entity)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(format!("← sent {path}"))
+    // Signed by the peer itself where it is held (CHAT §3): a reader at a holder takes no message its
+    // author did not sign. A shell that holds no peer writes it unsigned, and says so.
+    let (writes, unsigned) = match &handle {
+        DispatchHandle::Direct(ctx) => (
+            records::compose_signed(&**ctx, &id, &body, records::now_ms())
+                .ok_or_else(|| "nothing to send".to_string())?,
+            false,
+        ),
+        _ => (
+            vec![records::compose(&me, &id, &body, records::now_ms())
+                .ok_or_else(|| "nothing to send".to_string())?],
+            true,
+        ),
+    };
+    let path = writes[0].0.clone();
+    for (at, entity) in writes {
+        handle.put(at, entity).await.map_err(|e| e.to_string())?;
+    }
+    Ok(if unsigned {
+        format!("← sent {path} (unsigned: {NO_SIGNER})")
+    } else {
+        format!("← sent {path}")
+    })
 }
+
+// i18n-ignore — a CLI line.
+const NO_SIGNER: &str =
+    "this shell does not hold the peer, so it cannot sign; a reader at another peer will not take it";
 
 fn streamed<S>(
     echo: String,

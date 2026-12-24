@@ -1614,13 +1614,16 @@ async fn put_content(peer: &PeerContext, entity: Entity) -> Result<Hash, String>
 /// Remove a run's scratch: a presented `in` is sealed `0555` (RUNNER 12.1), so each directory is
 /// made writable again first, or the removal stops at the first sealed one and leaks the rest.
 fn remove_scratch(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     fn unseal(p: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(p) else {
             return;
         };
+        if !meta.file_type().is_dir() && cfg!(not(unix)) {
+            // Windows: a presented file is read-only, which a removal there may stop at.
+            let _ = crate::host_fs::set_mode(p, 0o600);
+        }
         if meta.file_type().is_dir() {
-            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            let _ = crate::host_fs::set_mode(p, 0o700);
             if let Ok(rd) = std::fs::read_dir(p) {
                 for e in rd.flatten() {
                     unseal(&e.path());

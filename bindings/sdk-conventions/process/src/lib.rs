@@ -25,6 +25,10 @@
 //!   bridge minted (Am. 9). No path is both a record and a prefix (19.2).
 //! - ⛔ **Am. 8 19.1 the output log is its own subtree**, `host/process-output/{prefix}{id}/output`, so a
 //!   grant that lists records reads no terminal. The record has nothing beneath it.
+//! - ⛔ **Am. 11 a terminal has one screen, and the bridge keeps it**: a `resize` item where the size
+//!   changed (22.2), the program's questions answered once by the bridge's emulator (22.3), and the
+//!   screen at `host/process-output/{prefix}{id}/screen` before `oldest` passes it and at the end
+//!   (22.4). The emulator is `avt`, with what moves no cell read beside it ([`emulator`]'s docs).
 //!
 //! Not yet built: 13.2's terminal of a workload run (`within`), and so 19.3's place for it under
 //! `host/process/workload/{name}/` (`PROC-27`), `both` mode (§7, deferred by the text),
@@ -49,10 +53,16 @@ pub mod bridge;
 pub mod caller;
 pub mod client;
 #[cfg(not(target_arch = "wasm32"))]
+mod emulator;
+#[cfg(not(target_arch = "wasm32"))]
 mod exec;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod handler;
-#[cfg(not(target_arch = "wasm32"))]
+pub mod named_set;
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+mod pty;
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+#[path = "pty_none.rs"]
 mod pty;
 pub mod records;
 
@@ -61,9 +71,10 @@ pub use bridge::{Bridge, BridgeConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub use handler::{install_on, run_params};
 pub use records::{
-    resize_params, signal_params, InputRequest, ProcessRecord, RunRequest, SpawnRequest, Terminal,
-    CHANNEL_TERMINAL, TYPE_INPUT, TYPE_INPUT_RESULT, TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE,
-    TYPE_RECORD, TYPE_RESIZE, TYPE_RESULT, TYPE_RUN, TYPE_SIGNAL, TYPE_SPAWN,
+    resize_params, signal_params, InputRequest, Item, ProcessRecord, RunRequest, Screen,
+    SpawnRequest, Terminal, CHANNEL_RESIZE, CHANNEL_TERMINAL, TYPE_INPUT, TYPE_INPUT_RESULT,
+    TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE, TYPE_RECORD, TYPE_RESIZE, TYPE_RESULT, TYPE_RUN,
+    TYPE_SCREEN, TYPE_SIGNAL, TYPE_SPAWN,
 };
 
 /// The handler's pattern and the namespace its records are at (§3).

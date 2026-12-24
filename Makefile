@@ -63,7 +63,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image toolchain test test-stack harness clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser test-workload-podman-native reclaim
+.PHONY: help build image toolchain test test-stack harness clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser test-workload-podman-native reclaim windows windows-image
 
 .DEFAULT_GOAL := help
 
@@ -83,6 +83,7 @@ help:
 	@echo "  clean    remove the images, this checkout's target caches and target/"
 	@echo "  reclaim  what our caches hold against their bounds (dry run; YES=1 removes)"
 	@echo "  clippy   clippy only · wasm   wasm32 cross-compile check"
+	@echo "  windows  clippy for x86_64-pc-windows-gnu over every native crate (part of the gate)"
 	@echo "  clippy-wasm   clippy on wasm32 for the browser store backends (part of lint)"
 	@echo "  test-browser  the store's browser-only tests in headless Firefox (part of check)"
 	@echo "  godot    clippy + test bindings/godot + the sdk features only it enables"
@@ -301,7 +302,7 @@ features: toolchain
 # target keys and the in-tree `target/`. The shared registry `$(CARGO_CACHE)` stays (cargo locks it; other checkouts
 # use it).
 clean:
-	-podman rmi $(IMAGE) $(IMAGE)-toolchain $(IMAGE)-wasm-test $(IMAGE)-webkit-probe
+	-podman rmi $(IMAGE) $(IMAGE)-toolchain $(IMAGE)-wasm-test $(IMAGE)-windows $(IMAGE)-webkit-probe
 	rm -rf $(TARGET_CACHE) $(NATIVE_TARGET_CACHE) $(CURDIR)/target
 
 # Every bound `scripts/reclaim.sh` holds, across every checkout of this repo. Dry run; `YES=1` acts.
@@ -360,6 +361,30 @@ WASM_SESSION_CRATE := -p entity-session
 WASM_VOCAB_CRATES := -p entity-local-files
 wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES) $(WASM_SESSION_CRATE) $(WASM_VOCAB_CRATES))
+
+# ----------------------------------------------------------------------------
+# Windows — the native peer's second host OS (browser-rust ships a Windows desktop)
+# ----------------------------------------------------------------------------
+# ⛔ Nothing else here builds for Windows, so a unix-only call reaches it unseen: `process` (B-375)
+# and `workload` failed from 2026-12-13 to 12-20 with every lane green, and with them the repos,
+# duties and builds crates browser-rust's file hub runs on. This lane compiles every native crate's
+# lib and bins for the target under clippy. ⚠ It RUNS nothing and lints no test (our tests use
+# unix calls freely): what a Windows host does is unmeasured until a row runs there.
+WINDOWS_TARGET := x86_64-pc-windows-gnu
+WINDOWS_EXCLUDE := --exclude entity-wasm-worker-protocol --exclude entity-wasm-worker-host \
+                   --exclude entity-wasm-worker-proxy --exclude entity-wasm-worker-example
+windows-image:
+	podman build $(PODMAN_BUILD_CAPS) --target windows -t $(IMAGE)-windows .
+windows: windows-image
+	$(call PREP_TARGET,$(TARGET_CACHE))
+	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) \
+		-e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
+		-v $(CURDIR):/work \
+		-v $(CARGO_CACHE):/usr/local/cargo/registry \
+		-v $(TARGET_CACHE):/target \
+		-w /work \
+		$(IMAGE)-windows \
+		sh -c 'cargo clippy --target $(WINDOWS_TARGET) --workspace $(WINDOWS_EXCLUDE) -- -D warnings'
 
 # ----------------------------------------------------------------------------
 # Browser-only tests — a real IndexedDB, in a real Firefox, in the image

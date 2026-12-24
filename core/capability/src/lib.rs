@@ -1328,6 +1328,38 @@ pub fn non_canonical_peers_value(grants: &[GrantEntry]) -> Option<String> {
     None
 }
 
+/// Why a grant list proposed at a mint cannot be issued: the first of §3.6's
+/// readability rungs it fails ([`unissuable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unissuable {
+    /// Rung 2: the entry at this index is unreadable in shape
+    /// ([`GrantEntry::readable`]).
+    Unreadable(usize),
+    /// Rung 3a: a `peers` value that does not decode as a peer-id
+    /// ([`undecodable_peers_value`]).
+    NotAPeerId(String),
+    /// Rung 3b: a `peers` value that decodes as a peer-id in a form §1.5 does
+    /// not admit, the only defect ([`non_canonical_peers_value`]).
+    PeerIdForm(String),
+}
+
+/// ⛔ **§3.6 *A grant the verifier cannot read grants nothing*, at a mint: the
+/// first rung `grants` fails, in the order every mint judges them** — before
+/// the subset bound, so `403 scope_exceeds_authority` is kept for real excess.
+/// Rungs 2 and 3a answer `400 invalid_request`, rung 3b `400
+/// unsupported_key_type`; the mint writes the code. One statement of the order
+/// for every mint at a caller's request: `system/capability`'s `request`,
+/// `delegate` and `configure`, and ROLE's `define` (ROLE Am. 3 10.3).
+pub fn unissuable(grants: &[GrantEntry]) -> Option<Unissuable> {
+    if let Some(i) = grants.iter().position(|g| !g.readable) {
+        return Some(Unissuable::Unreadable(i));
+    }
+    if let Some(bad) = undecodable_peers_value(grants) {
+        return Some(Unissuable::NotAPeerId(bad));
+    }
+    non_canonical_peers_value(grants).map(Unissuable::PeerIdForm)
+}
+
 /// The first `peers` value in `grants` that is neither `*` nor DECODES as a
 /// peer-id at all, or `None` — the half of [`non_canonical_peers_value`] that
 /// is not a form defect.

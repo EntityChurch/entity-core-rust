@@ -29,6 +29,11 @@ tracing = "0.1"
 # 1.54: `AsyncFd::register` (pty.rs); `AsyncFd::new` is deprecated from it (tokio-rs/tokio#8587).
 tokio = { version = "1.54", features = ["sync", "time", "process", "io-util", "rt", "macros", "net"] }
 libc = "0.2"
+# Am. 11 22.3–22.5, a terminal's emulator (`src/emulator.rs`): asciinema's `avt` keeps every piece of
+# state that moves a cell and dumps it; `vte` reads beside it what moves none. Pinned exactly: the
+# dump's DECRSPS form is what `emulator::portable` rewrites.
+avt = "=0.21.0"
+vte = "0.15"
 
 [dev-dependencies]
 # The kernel's issuance record, so a capability the server signs is one it honours (-K).
@@ -38,3 +43,6 @@ entity-types = { path = "../../../core/types" }
 entity-wire = { path = "../../../core/wire" }
 entity-ecf = { path = "../../../core/ecf" }
 tokio = { version = "1", features = ["full"] }
+# A second terminal, never ours, that a screen's bytes must rebuild (22.4 "in a fresh terminal"): a
+# row reading `avt`'s bytes back with `avt` would pass on its own dialect.
+alacritty_terminal = "0.26"

@@ -68,6 +68,9 @@ pub(crate) fn disk_rel(
     let trailing = tree_rel.ends_with('/');
     let mut out: Vec<String> = Vec::with_capacity(parts.len());
     for (i, c) in parts.iter().enumerate() {
+        if cfg!(windows) && !windows_holds(c) {
+            return Err(NameRefusal::Collision(c.to_string()));
+        }
         let name = parts[..=i].join("/");
         if let Some(col) = disk.collision(&name) {
             out = col.bound.split('/').map(str::to_string).collect();
@@ -81,6 +84,36 @@ pub(crate) fn disk_rel(
         rel.push('/');
     }
     Ok(rel)
+}
+
+/// ⚠ Whether a Windows disk holds `c` as an entry of that name and only that name. Win32 strips a
+/// trailing dot or space (`a.` is `a`), reads `\` as a separator (`a\b` is `a/b`) and `:` as a stream
+/// (`a:s` is a stream of `a`), and answers a device for `CON`, `NUL`, `COM1`… whatever follows the
+/// first dot: each binds a second name for another entry, or for none. So on Windows a tree name
+/// holding one is §8.5a's *cannot hold apart* (`409 conflict`). A character the OS refuses itself
+/// (`<>"|?*`, a control) is the OS's refusal (§4.0).
+pub(crate) fn windows_holds(c: &str) -> bool {
+    if c == "." {
+        return true;
+    }
+    if c.contains(['\\', ':']) || c.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = c.split('.').next().unwrap_or(c).trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    let device = matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|p| {
+        up.strip_prefix(p).is_some_and(|n| {
+            let mut ch = n.chars();
+            matches!(
+                (ch.next(), ch.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    });
+    !device
 }
 
 /// One component: the exact bytes where the disk holds them, else the entry whose NFC form is
@@ -199,5 +232,38 @@ mod tests {
             disk_rel(d.path(), &format!("{NFD_E}/f"), &disk),
             Err(NameRefusal::NotNfc)
         );
+    }
+
+    /// ⚠ The Windows rule, read on every host (it is applied only on Windows): each name Win32 maps
+    /// to another entry or to a device is refused, and a name it holds as itself is not.
+    #[test]
+    fn a_name_windows_maps_to_another_entry_or_a_device_is_not_held_there() {
+        for refused in [
+            "a.",
+            "a ",
+            "a.txt.",
+            "a\\b",
+            "a:s",
+            "a.txt:x",
+            "CON",
+            "con",
+            "Nul.txt",
+            "aux.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "COM\u{b9}",
+            "CONIN$",
+            "PRN ",
+        ] {
+            assert!(
+                !windows_holds(refused),
+                "{refused:?} is not held as itself on Windows"
+            );
+        }
+        for held in [
+            ".", "a", "a.txt", ".hidden", "CONSOLE", "COM", "COM10", "LPT", "nul_", "x.CON", "a b",
+        ] {
+            assert!(windows_holds(held), "{held:?} is held as itself on Windows");
+        }
     }
 }

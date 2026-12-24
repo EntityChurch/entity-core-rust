@@ -2625,9 +2625,15 @@ red twenty minutes later at a scanner: `parent_reader_sites` (a new function rea
 A5 halves in one session) or `the_production_part_ends_at_the_first_cfg_test` (a `#[cfg(test)]` item placed above
 production code). Both are integration tests, so `--lib` never builds them, and `cargo test` stops at the first
 failing binary, so the run's count is partial too.
-**Do:** before the full gate, run `cargo test --release -p <crate> --tests` for every crate you changed, and put a
-test-only helper inside the file's `mod tests`, never beside production code. **Enforcement:** the scanners
-themselves (the gate is right); this note only saves the gate cycle.
+**Do:** before the full gate, run **`scripts/pre-gate.sh`** (every crate changed against `HEAD`, `--tests`; pass
+`--features perfile` for a per-file change), and put a test-only helper inside the file's `mod tests`, never beside
+production code. **Enforcement:** the scanners themselves (the gate is right); the script saves the gate cycle. ⚠ **This
+note alone did not:** it was here, unread, when the gate went red at `parent_reader_sites` twice more on 2026-12-20
+(a reader moved from `reaches` to `walk_down`, then from `frontier_of` to `frontier_walk`) — two lost gate runs. A note
+names the step; the script is the step. ⚠ **And a scanner can live in a crate the change did not touch**
+(`the_stringly_ops_only_shrink`, in dispatch, reads every `sdk-conventions` crate): 2026-12-20 its red came only at `make
+test`. The script now also runs every test that reads other crates' sources (found by joining `..` onto its manifest
+dir), whichever crates changed.
 
 ## A compile-time gate's mutation reads "DID NOT COMPILE", which `mutate.sh` calls *measuring the edit* (2026-12-19 (d))
 
@@ -2639,3 +2645,70 @@ then run it twice: a production-only build (`--doc no_such_doctest_filter`, whic
 `cfg(test)`) must **SURVIVE**, and the row's run must fail to compile, with errors only at the gate's own lines. Both
 together show the gate, and nothing else, sees the mutation. **And a red alone does not say which case fired** in a
 row that loops over cases: `mutate.sh` now prints the `panicked at` lines.
+
+## ⛔ Bytes one implementation writes for ANOTHER to read, checked by reading them back with the first, pass on its dialect (2026-12-20)
+
+**Symptom:** a row that writes a terminal's screen with an emulator and reads it back with the same emulator is green,
+and a different terminal given those bytes shows another screen. The same-side round trip of `AGENTS.md`'s
+wire invariants, in a new medium: process Am. 11 22.4's screen is *"VT bytes that rebuild the screen in a fresh
+terminal"*, and `avt`'s `dump` is written for a fresh `avt`. Read back by **alacritty** (a dev-dependency, never ours),
+the first draft of `entity-sdk-process`'s screen was wrong four ways that an `avt` round trip passes: the cursor placed by
+DECRSPS (a VT510 restore most terminals drop, sent as C1 bytes), the alternate buffer by mode 1047 (xterm's alone),
+tab stops by CTC (`CSI W`), and a UTF-8 character a read cut, which `avt` had not yet seen. A fifth, the normal
+buffer's saved cursor, needed the alternate switch reordered (1049 saves the cursor as it switches).
+**Do:** check bytes meant for any reader against a second, independent reader, fed every byte from the start beside
+one fed the screen, compared after it **and after the same bytes follow** (what the screen carries is measured by what
+the next bytes do with it: tab stops, a scroll region, charsets, insert mode, a wrap pending). Where the two readers
+read ONE byte two ways, that is a finding about the readers, not the bytes: pin it with a row that asserts the
+divergence on the emulator ITSELF, so the report stays checked (`an_erase_carries_the_whole_pen_in_avt_and_the_background_elsewhere`), and
+compare what is SEEN where the divergence is invisible (a foreground on a blank). Once the spec picks a reading (Am. 12
+23.2 did: the background alone), write it — where the emulator cannot tell you which cells it applies to, run a
+**second copy of the emulator** fed the same functions with the one difference that marks them (`fills`: a
+background-only pen and a sentinel for each printed blank), so the emulator's own rules decide, never a copy of them.
+⚠ **And a list of what your bytes contain is a belief until a reader tokenizes them**: the set we sent arch (R-20c-1)
+omitted CHA and ED, both in our bytes. **Enforcement:** `emulator.rs`'s `a_screen_rebuilds_in_another_terminal` rows,
+`in_the_named_set` on every screen `rebuilds` takes, and `PROC-31` (`host_process_rows_against_a_served_peer.rs`),
+each red under its mutation.
+
+## An ORDER a poll cannot catch is witnessed by making it data (2026-12-20)
+
+**Symptom:** 22.4 ① binds a terminal's screen between a page and the head that raises `oldest` past it. A wire row
+polling head-then-screen while the log dropped (an outside reader's view of the order) stayed green with the screen
+moved after the head: the window between two store puts is never hit. *An order is a pass structure* (`AGENTS.md`,
+ratified): the order is now `bridge::steps`, `[Page, Screen, Head]` per flush, which `bind_kept` runs as a loop, and
+`the_screen_falls_between_the_page_and_the_head_that_would_pass_it` asserts it; the swap is RED. **Do:** when a row
+cannot see an order from outside, do not keep the poll as the witness: move the order into a value the row can read,
+and keep the poll only for what it does see (a screen always held).
+
+## A final-state comparison sees only what survives the replay (2026-12-20)
+
+**Symptom:** a row compares a reader that started from a snapshot (a terminal's screen) plus the items after it with
+one fed every byte, at the END, and is green with the snapshot wrong. `PROC-31` passed with the screen's repaint
+dropped: the screen is bound at a drop, about `retain` bytes of items follow it, and they scrolled all 24 rows, so no
+cell from the screen's bytes was left to compare. **Do:** make the program, after the state you want compared, write
+more than the bound **without overwriting that state** (here: in-place writes at one cell), so drops and rebinds happen
+while the snapshot's cells are still shown. Then require a mutation of the snapshot to move the row. **Enforcement:**
+`PROC-31` red with `repaint` dropped and with `fills` keeping the whole pen.
+
+## An empty append log's head is `current: 0, oldest: 1`, and `oldest > 0` is not a drop (2026-12-20)
+
+**Symptom:** a wire row polling a log fails intermittently, fast, demanding something that only a drop promises (a
+screen). Append-log rule 10: before the first page the head is `current: 0, oldest: 1`, an empty held range. `PROC-31`'s
+poll read `oldest > 0` as *the log dropped*, and failed whenever its first poll beat page 0. That happened rarely at
+the parent, which passed 3 of 3, and almost always once the bridge was slower. It was bisected by adding one debug read
+to the parent's poll, which made the parent fail. **Do:** a drop is `oldest > 0 && oldest <= current`. And a row green 3
+of 3 is not a row free of a race: before blaming your change, slow the parent's side. **Enforcement:** the filter in
+`proc_31_a_screen_bound_before_a_drop_rebuilds_what_the_dropped_pages_set`.
+
+## A check that one instrument's rows run is absent from another's, and a record says both have it (2026-12-20)
+
+**Symptom:** a requirement says *every screen the row takes is read against the set*, a sibling's record says we have
+that check, and we do. But only the **in-process** rows' `rebuilds` called it. The wire `PROC-31` and `PROC-32` fetched
+their screens through `screen_of` and checked nothing, so §24.4's ED-after-1049 mutation was green on the wire. This is
+the ratified *a step wired into one road does not run on another*, in a row file's helpers rather than in production:
+one checker, two instruments, wired into one. And the checker was a private `fn` in one module's tests, so the second
+instrument could not have called it without copying it. **Do:** put the check in a public function of the crate the
+bytes come from (`entity_sdk_process::named_set::first_outside`), and call it at the **one function every row fetches
+through** (`screen_of`), not in each row. Then a new row cannot take a screen without it. Before answering *"we have
+that check"*, name the instrument it runs on. **Enforcement:** `screen_of`'s call; the wire `PROC-31` red under ED
+after 1049 *through the set check* (the panic names 24.4), not through the cells.

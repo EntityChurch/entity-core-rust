@@ -20,6 +20,9 @@ entity-sdk-port = { path = "../port" }
 # seeds keeps from it (`conversation_shares`).
 entity-sdk-files = { path = "../files" }
 entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+# `signer` (an entry signed by its author, CHAT §3) and `attribution` (checked at a holder, §6a.3).
+entity-sdk-records = { path = "../records", features = ["peer-context"] }
 # `records`: the records' ECF bodies.
 entity-ecf = { path = "../../../core/ecf" }
 ciborium = "0.2"
@@ -30,5 +33,10 @@ tracing = "0.1"
 web-time = { workspace = true }
 
 [dev-dependencies]
-# `room`'s gates hold a room on a real peer, awaited.
-tokio = { version = "1", features = ["rt", "macros"] }
+# `room`'s gates hold a room on a real peer, awaited; CR-19f-1's row runs three over memory transports,
+# with the kernel's subscription engine (the doorbell) from `entity-sdk`'s default features, and
+# `the_lobby_room_travels` runs whole enforcing peers on memory transports, as a host builds them.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+entity-crypto = { path = "../../../core/crypto" }
+entity-peer = { path = "../../../core/peer" }
+entity-sdk = { path = "../../../bindings/sdk" }

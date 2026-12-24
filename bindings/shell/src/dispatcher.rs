@@ -58,6 +58,7 @@ pub const VERBS: &[&str] = &[
     "process",
     "repo",
     "chat",
+    "network",
     "workload",
 ];
 
@@ -175,6 +176,9 @@ where
         // `chat` (APP-CONVENTION-CHAT §6): peer ids and conversation ids, never tree paths, so no
         // alias expansion; the rooms are the shell's peer's.
         "chat" => verbs::chat(shell, &args, binding, spawn),
+        // `network` (browser-rust's Peer Network): peer ids, never tree paths, so no alias expansion here; the
+        // verb resolves an `@alias` itself, as `chat` does.
+        "network" => verbs::network(shell, &args, binding, spawn),
         // `host/workload` (Tier E): as `process`, every sub-op's path is at position 1, after the
         // sub-op; the host is the path's peer.
         "workload" => dispatch_with_path_arg("workload", &args, &[1], binding, |a| {

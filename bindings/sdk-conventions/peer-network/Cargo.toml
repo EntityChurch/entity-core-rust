@@ -1,0 +1,26 @@
+[package]
+name = "entity-sdk-peer-network"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the peer network: what each connected peer serves, read from the peer itself, and what that makes it (native access or a browser peer)"
+publish = false
+
+# browser-rust's Peer Network window (operator 2026-12-20 (f)): every peer, classed by what it serves. The window,
+# the `network` shell verb and B read the same op.
+
+[dependencies]
+# Ungated: `HandlerInfo` is pure data, and a wasm32 page links this crate (no SQLite there).
+entity-sdk = { path = "../../sdk", default-features = false }
+entity-sdk-dispatch = { path = "../dispatch" }
+
+[dev-dependencies]
+# `a_peer_says_what_it_serves`: two enforcing peers on memory transports, as a host builds them.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+entity-crypto = { path = "../../../core/crypto" }
+entity-peer = { path = "../../../core/peer" }
+entity-handler = { path = "../../../core/handler" }
+entity-entity = { path = "../../../core/entity" }
+entity-ecf = { path = "../../../core/ecf" }
+# `PeerContextBuilder`, `register_handler` and the kernel engines, which the ungated dependency leaves out.
+entity-sdk = { path = "../../sdk" }

@@ -6,51 +6,14 @@
 //! Minting returns the writes, entity first and its signature second, and applies none of them: the
 //! peer that holds the tree applies them, as the feed's compose plan is applied.
 
-use entity_crypto::IdentityKeypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_sdk_records::attribution::{attribute, Attribution, Unattributed};
 
 use crate::records::{commit_key, listing_key, signature_key, Commit, Listing, RepoError};
 
-/// **Who signs a record**: a peer's id, its `system/peer` hash and its signature over a hash.
-///
-/// Implemented for an [`IdentityKeypair`] and for the [`entity_sdk::PeerContext`] that holds one, so the
-/// host that holds the peer signs as it, and a verb or a window handed only that peer never holds a
-/// raw key.
-pub trait Signer {
-    fn peer_id(&self) -> String;
-    fn peer_identity_hash(&self) -> Result<Hash, String>;
-    fn sign(&self, message: &[u8]) -> Vec<u8>;
-}
-
-impl Signer for IdentityKeypair {
-    fn peer_id(&self) -> String {
-        IdentityKeypair::peer_id(self).to_string()
-    }
-    fn peer_identity_hash(&self) -> Result<Hash, String> {
-        Ok(IdentityKeypair::peer_identity_hash(self))
-    }
-    fn sign(&self, message: &[u8]) -> Vec<u8> {
-        IdentityKeypair::sign(self, message)
-    }
-}
-
-impl Signer for entity_sdk::PeerContext {
-    fn peer_id(&self) -> String {
-        entity_sdk::PeerContext::peer_id(self).to_string()
-    }
-    fn peer_identity_hash(&self) -> Result<Hash, String> {
-        let key: [u8; 32] = self
-            .public_key_bytes()
-            .try_into()
-            .map_err(|_| "this peer's key is not an Ed25519 key".to_string())?;
-        entity_crypto::peer_identity_hash(&key).map_err(|e| e.to_string())
-    }
-    fn sign(&self, message: &[u8]) -> Vec<u8> {
-        entity_sdk::PeerContext::sign(self, message)
-    }
-}
+/// **Who signs a record** — moved to [`entity_sdk_records::signer`], re-exported at its old path.
+pub use entity_sdk_records::signer::Signer;
 
 /// A record, minted and signed: its hash and the two `(peer-relative key, entity)` writes that bind it.
 #[derive(Debug, Clone, PartialEq)]

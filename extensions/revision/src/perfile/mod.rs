@@ -148,12 +148,66 @@ pub enum PfStop {
     /// A trie node or an entity the walk reached and does not hold (§13.1):
     /// `502 incomplete_walk`, `declared_by` the node that names it (§14.2).
     Incomplete(Box<IncompleteWalk>),
-    /// A version not held, below where the walk had to go (§2.2, §10.3):
-    /// `409 shallow_history`, naming the version not held.
+    /// History not held, below where the walk had to go (§2.2, §10.3):
+    /// `409 shallow_history`. ⛔ It names **the boundary** (4.0 §3.5): the
+    /// version held whose parents are not all held, never the parent this
+    /// peer does not hold. A version itself not held is named only where the
+    /// walk was asked about it.
     Shallow(Hash),
 }
 
 pub type PfResult<T> = Result<T, PfStop>;
+
+/// ⛔ **The smallest of `set` as unsigned bytes**: the one boundary a refusal
+/// names among several (per-file Am. 14 §23.3, as §3.3 and §3.4 pin theirs).
+/// A function of the history, never of the order a walk met them.
+fn smallest(set: &BTreeSet<Hash>) -> Hash {
+    *set.iter()
+        .min_by_key(|h| h.to_bytes())
+        .expect("a refusal names at least one boundary")
+}
+
+/// What a descent test answers (per-file Am. 14 §23.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Descent {
+    Yes,
+    No,
+    /// No answer: the boundaries the unanswered lines ended at.
+    Unknown(BTreeSet<Hash>),
+}
+
+/// ⛔ **What a frontier walk found** (§2.2; per-file Am. 14 §23.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierWalk {
+    /// The writes found that no other found write descends from, sorted.
+    pub frontier: Vec<Hash>,
+    /// The boundaries a line with no write on it reached: not superseded by
+    /// any write found (§23.2's first case fails on each).
+    pub open: BTreeSet<Hash>,
+    /// The boundaries where a descent test between two found writes ended
+    /// unanswered: which of them supersedes the other is not known.
+    pub unknown: BTreeSet<Hash>,
+}
+
+impl FrontierWalk {
+    /// The boundary to name where the frontier is not found (§23.3), or
+    /// `None` where it is: every boundary superseded, every test answered.
+    pub fn refusal(&self) -> Option<Hash> {
+        let all: BTreeSet<Hash> = self.open.union(&self.unknown).copied().collect();
+        (!all.is_empty()).then(|| smallest(&all))
+    }
+}
+
+/// The per-path base, or the boundary that stands for it ([`PfWalk::base_or_boundary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Base {
+    /// `B`: the writes found, maximal.
+    Writes(Vec<Hash>),
+    /// §23.2's third case: one writing boundary binding the path; a rule
+    /// decides with its binding as a one-member base and keeps only an open
+    /// result.
+    Boundary(Hash),
+}
 
 // ---------------------------------------------------------------------------
 // What is kept across operations (§12.1, §13.1)
@@ -236,7 +290,7 @@ pub struct PfWalk<'r> {
     writes: HashMap<Hash, Arc<BTreeSet<String>>>,
     bases: HashMap<Hash, Option<Hash>>,
     bindings: HashMap<Hash, Arc<BTreeMap<String, Hash>>>,
-    direct: HashMap<(Hash, String), Arc<Vec<Hash>>>,
+    direct: HashMap<(Hash, String), Arc<FrontierWalk>>,
     /// Write sets computed on this walk, kept by [`Self::keep`].
     new_writes: Vec<Hash>,
     new_bases: Vec<Hash>,
@@ -494,8 +548,9 @@ impl<'r> PfWalk<'r> {
                     dropped.insert(v);
                 }
             }
-            // A version not held has no parents to walk: what lies under it
-            // cannot be a member held above it.
+            // A version not held has no parents to walk. Along held parents a
+            // child's generation is above its parent's, so the stop is sound
+            // there; through what is not held, the descent tests below judge.
             let Ok(e) = self.entry(v) else { continue };
             for p in e.parents.clone() {
                 if below.insert(p, true).is_none() {
@@ -507,6 +562,26 @@ impl<'r> PfWalk<'r> {
             .into_iter()
             .filter(|m| !dropped.contains(m))
             .collect();
+        // ⛔ Through what is not held, one member may lie beneath another,
+        // and a member whose generation met a boundary may have popped before
+        // the boundary that hides it (§3.4's `maximal`: *a shallow boundary
+        // answers SHALLOW*). Each pair is then a descent test (per-file
+        // Am. 14 §23.2), and an unanswered one refuses.
+        if out.iter().any(|m| !self.complete.contains(m)) {
+            let mut unknown = BTreeSet::new();
+            for x in &out {
+                for y in &out {
+                    if x != y {
+                        if let Descent::Unknown(at) = self.descends(*x, *y)? {
+                            unknown.extend(at);
+                        }
+                    }
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(PfStop::Shallow(smallest(&unknown)));
+            }
+        }
         trie::sorted_parents(&mut out);
         Ok(out)
     }
@@ -522,7 +597,8 @@ impl<'r> PfWalk<'r> {
             }
             let e = self.entry(x)?;
             if e.is_derived() {
-                stack.extend(e.parents.iter().copied());
+                // §3.4's `under`: a parent not held is SHALLOW, at `x`.
+                stack.extend(self.parents_below(x)?);
             } else {
                 out.insert(x);
             }
@@ -561,6 +637,9 @@ impl<'r> PfWalk<'r> {
         let b = match e.parents.as_slice() {
             [] => None,
             _ if e.is_derived() => Some(e.root),
+            // ⛔ A parent not held: `v` is a boundary, and only that parent
+            // says what `v` writes (§3.5).
+            _ if self.parents_below(v).is_err() => return Err(PfStop::Shallow(v)),
             [p] => Some(self.entry(*p)?.root),
             // ⛔ The sync merge of the parents is a tree computed here and
             // stored by nobody, unless a derived version names it. Kept by
@@ -732,12 +811,33 @@ impl<'r> PfWalk<'r> {
     // Frontier and per-path base (§2.2, §9.3, §12.1)
     // -----------------------------------------------------------------------
 
-    /// ⛔ **The frontier of `q` under `heads`** (§2.2): the writes to `q` in
-    /// their combined history that no other write to `q` there descends from.
-    /// Walked newest first by generation: a version is popped only after
-    /// every version above it, so whether a write lies above it is final when
-    /// it pops. Stops when every version still queued lies below a write.
+    /// ⛔ **The frontier of `q` under `heads`** (§2.2), or [`PfStop::Shallow`]
+    /// where a shallow boundary leaves it unknown (per-file Am. 14 §23.2):
+    /// [`Self::frontier_walk`], refused unless it is [`FrontierWalk::found`].
     pub fn frontier_of(&mut self, q: &str, heads: &[Hash]) -> PfResult<Vec<Hash>> {
+        let walk = self.frontier_walk(q, heads)?;
+        match walk.refusal() {
+            Some(b) => Err(PfStop::Shallow(b)),
+            None => Ok(walk.frontier.clone()),
+        }
+    }
+
+    /// ⛔ **The frontier walk at `q` under `heads`** (§2.2; per-file Am. 14
+    /// §23.2). Walked newest first by generation: a version is popped only
+    /// after every version above it along held parents, so whether a write
+    /// lies above it is final when it pops. Stops when every version still
+    /// queued lies below a write.
+    ///
+    /// ⛔ **A walk never asks whether a boundary writes `q`** (§23.2): a line
+    /// with no write on it that reaches a version whose parents are not all
+    /// held ends there, and the boundary is [`FrontierWalk::open`] (not
+    /// superseded). A line under a write that reaches one ends too: the write
+    /// supersedes everything below it (fact 1). Where a found write's
+    /// generation met a boundary, whether one found write descends from
+    /// another may go through what is not held, so each pair is tested
+    /// ([`Self::descends`]), and an unanswered test is
+    /// [`FrontierWalk::unknown`], never *no*.
+    pub fn frontier_walk(&mut self, q: &str, heads: &[Hash]) -> PfResult<FrontierWalk> {
         let mut covered: HashMap<Hash, bool> = HashMap::new();
         let mut heap: BinaryHeap<(u64, Hash)> = BinaryHeap::new();
         let mut uncovered = 0usize;
@@ -748,6 +848,7 @@ impl<'r> PfWalk<'r> {
             }
         }
         let mut out = BTreeSet::new();
+        let mut open = BTreeSet::new();
         let mut popped = HashSet::new();
         while uncovered > 0 {
             let Some((_, v)) = heap.pop() else { break };
@@ -758,15 +859,19 @@ impl<'r> PfWalk<'r> {
             if !is_covered {
                 uncovered -= 1;
             }
+            let parents = self.entry(v)?.parents.clone();
+            let boundary = !parents.iter().all(|p| self.holds(*p));
             if is_covered {
                 // Everything under v lies under a write, and so do its
                 // parents: a parent first reached uncovered by another road
                 // is covered now. (Skipping v here left that parent counted
                 // uncovered, and a superseded write in the frontier: the
-                // differential's first run.) A version not held below a
-                // write is never needed.
-                let Ok(e) = self.entry(v) else { continue };
-                for p in e.parents.clone() {
+                // differential's first run.) Below a boundary, the write
+                // supersedes everything (fact 1): the line ends.
+                if boundary {
+                    continue;
+                }
+                for p in parents {
                     match covered.get(&p).copied() {
                         None => {
                             covered.insert(p, true);
@@ -781,12 +886,15 @@ impl<'r> PfWalk<'r> {
                 }
                 continue;
             }
-            let e = self.entry(v)?;
+            if boundary {
+                open.insert(v);
+                continue;
+            }
             let writes = self.writes(v, q)?;
             if writes {
                 out.insert(v);
             }
-            for p in e.parents.clone() {
+            for p in parents {
                 match covered.get(&p).copied() {
                     None => {
                         covered.insert(p, writes);
@@ -803,33 +911,85 @@ impl<'r> PfWalk<'r> {
                 }
             }
         }
-        Ok(out.into_iter().collect())
+        let frontier: Vec<Hash> = out.into_iter().collect();
+        let mut unknown = BTreeSet::new();
+        if frontier.iter().any(|w| !self.complete.contains(w)) {
+            for x in &frontier {
+                for y in &frontier {
+                    if x != y {
+                        if let Descent::Unknown(at) = self.descends(*x, *y)? {
+                            unknown.extend(at);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(FrontierWalk {
+            frontier,
+            open,
+            unknown,
+        })
     }
 
-    /// The writes to `q` immediately below the write `x`: the frontier of
-    /// `q` under `x`'s parents.
-    fn direct_writes(&mut self, q: &str, x: Hash) -> PfResult<Arc<Vec<Hash>>> {
+    /// The writes to `q` immediately below the write `x`: the frontier walk
+    /// at `q` under `x`'s parents.
+    fn direct_writes(&mut self, q: &str, x: Hash) -> PfResult<Arc<FrontierWalk>> {
         let key = (x, q.to_string());
         if let Some(d) = self.direct.get(&key) {
             return Ok(d.clone());
         }
         let parents = self.entry(x)?.parents.clone();
-        let d = Arc::new(self.frontier_of(q, &parents)?);
+        let d = Arc::new(self.frontier_walk(q, &parents)?);
         self.direct.insert(key, d.clone());
         Ok(d)
+    }
+
+    /// The writes to `q` immediately below `x`, or [`PfStop::Shallow`] where
+    /// a boundary leaves them unknown.
+    fn direct_found(&mut self, q: &str, x: Hash) -> PfResult<Arc<FrontierWalk>> {
+        let d = self.direct_writes(q, x)?;
+        match d.refusal() {
+            Some(b) => Err(PfStop::Shallow(b)),
+            None => Ok(d),
+        }
     }
 
     /// ⛔ **§9.3's per-path base `B`**: the writes to `q` that every member of
     /// `F` descends from, and that no other such write descends from. Painted
     /// down the writes to `q` from each member, newest first, as a merge base
     /// is found (§12.1's means), stopping below the first writes every member
-    /// reaches.
+    /// reaches. **Where a shallow boundary stands in for it, it has no answer**
+    /// ([`PfStop::Shallow`]): only a rule that keeps an open result may decide
+    /// from one ([`Self::base_or_boundary`]).
     pub fn per_path_base(&mut self, q: &str, f: &[Hash]) -> PfResult<Vec<Hash>> {
+        match self.base_or_boundary(q, f)? {
+            Base::Writes(b) => Ok(b),
+            Base::Boundary(x) => Err(PfStop::Shallow(x)),
+        }
+    }
+
+    /// ⛔ **The per-path base, or the one writing boundary that stands for it**
+    /// (per-file Am. 14 §23.2's third case): every write in `f` descends from
+    /// one writing boundary that binds `q`, and the walk down from `f` finds
+    /// no write to `q` and reaches no other boundary before it. Then the
+    /// writes below are one binding what the boundary binds, or several
+    /// (fact 2), and a rule may decide with the boundary's binding as a base
+    /// of one member, **keeping the result only where it leaves `q` open**
+    /// (§5.2: a base of several leaves it open too). Anywhere else a boundary
+    /// leaves the base unknown: [`PfStop::Shallow`].
+    pub(crate) fn base_or_boundary(&mut self, q: &str, f: &[Hash]) -> PfResult<Base> {
         if f.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Base::Writes(Vec::new()));
+        }
+        let mut walks = Vec::with_capacity(f.len());
+        for m in f {
+            walks.push(self.direct_writes(q, *m)?);
+        }
+        if walks.iter().any(|d| d.refusal().is_some()) {
+            return self.boundary_base(q, &walks).map(Base::Boundary);
         }
         if f.len() > 127 {
-            return self.per_path_base_by_sets(q, f);
+            return self.per_path_base_by_sets(q, f).map(Base::Writes);
         }
         const STALE: u128 = 1 << 127;
         let all: u128 = (1u128 << f.len()) - 1;
@@ -837,11 +997,11 @@ impl<'r> PfWalk<'r> {
         let mut heap: BinaryHeap<(u64, Hash)> = BinaryHeap::new();
         let mut queued = HashSet::new();
         let mut found = Vec::new();
-        for (i, m) in f.iter().enumerate() {
-            for d in self.direct_writes(q, *m)?.iter() {
-                *flags.entry(*d).or_default() |= 1u128 << i;
-                if queued.insert(*d) {
-                    heap.push((self.generation(*d), *d));
+        for (i, d) in walks.iter().enumerate() {
+            for w in &d.frontier {
+                *flags.entry(*w).or_default() |= 1u128 << i;
+                if queued.insert(*w) {
+                    heap.push((self.generation(*w), *w));
                 }
             }
         }
@@ -855,19 +1015,50 @@ impl<'r> PfWalk<'r> {
                 found.push(x);
                 fx |= STALE;
                 flags.insert(x, fx);
+                // Nothing still queued can be found: what lies below `x` is
+                // not read (4.0 §3.5), where it could be a shallow boundary.
+                if queued.iter().all(|y| flags[y] & STALE != 0) {
+                    break;
+                }
             }
-            for d in self.direct_writes(q, x)?.iter() {
-                let old = flags.get(d).copied();
+            for d in self.direct_found(q, x)?.frontier.clone() {
+                let old = flags.get(&d).copied();
                 let new = old.unwrap_or(0) | fx;
                 if old != Some(new) {
-                    flags.insert(*d, new);
-                    if queued.insert(*d) {
-                        heap.push((self.generation(*d), *d));
+                    flags.insert(d, new);
+                    if queued.insert(d) {
+                        heap.push((self.generation(d), d));
                     }
                 }
             }
         }
-        self.maximal(&found)
+        self.maximal(&found).map(Base::Writes)
+    }
+
+    /// §23.2's third case over the walks down from each member of `f`: the
+    /// one writing boundary binding `q` every one of them met with no write
+    /// and no other boundary before it, or [`PfStop::Shallow`] naming the
+    /// smallest boundary a walk failed on (§23.3).
+    fn boundary_base(&mut self, q: &str, walks: &[Arc<FrontierWalk>]) -> PfResult<Hash> {
+        let mut candidates = BTreeSet::new();
+        for d in walks {
+            candidates.extend(d.open.iter().copied());
+            candidates.extend(d.unknown.iter().copied());
+        }
+        let one = match candidates.iter().collect::<Vec<_>>().as_slice() {
+            [x] => Some(**x),
+            _ => None,
+        };
+        if let Some(x) = one {
+            let alone = walks
+                .iter()
+                .all(|d| d.frontier.is_empty() && d.unknown.is_empty() && d.open.len() == 1);
+            let e = self.entry(x)?;
+            if alone && !e.is_derived() && self.at(Some(e.root), q)?.is_some() {
+                return Ok(x);
+            }
+        }
+        Err(PfStop::Shallow(smallest(&candidates)))
     }
 
     /// [`Self::per_path_base`] by whole sets, for a frontier too wide for the
@@ -876,10 +1067,10 @@ impl<'r> PfWalk<'r> {
         let mut common: Option<BTreeSet<Hash>> = None;
         for m in f {
             let mut below = BTreeSet::new();
-            let mut stack: Vec<Hash> = self.direct_writes(q, *m)?.to_vec();
+            let mut stack: Vec<Hash> = self.direct_found(q, *m)?.frontier.clone();
             while let Some(x) = stack.pop() {
                 if below.insert(x) {
-                    stack.extend(self.direct_writes(q, x)?.iter().copied());
+                    stack.extend(self.direct_found(q, x)?.frontier.iter().copied());
                 }
             }
             common = Some(match common {
@@ -891,22 +1082,90 @@ impl<'r> PfWalk<'r> {
         self.maximal(&set)
     }
 
-    /// Whether `v` is `head` or one of its ancestors by parent links (§2.2's
-    /// descent), walked down from `head` and never below `v`'s generation.
+    /// ⛔ **Whether `v` is `head` or one of its ancestors by parent links**
+    /// (§2.2's descent), **never a guess**: an unanswered descent
+    /// ([`Self::descends`]) is [`PfStop::Shallow`] naming the smallest
+    /// boundary its lines ended at (§23.3). A descent through a version not
+    /// held read as *does not descend* (pruned on a generation that met it)
+    /// made a member that holds a frontier write one that does not.
     pub fn reaches(&mut self, head: Hash, v: Hash) -> PfResult<bool> {
+        match self.descends(head, v)? {
+            Descent::Yes => Ok(true),
+            Descent::No => Ok(false),
+            Descent::Unknown(at) => Err(PfStop::Shallow(smallest(&at))),
+        }
+    }
+
+    /// ⛔ **The descent test, with three answers** (per-file Am. 14 §23.2,
+    /// §3.4's `descends`). Walking down from `u` for `t`, a line that reaches a
+    /// version whose parents are not all held ends there: with *no* where `t`
+    /// descends from that version through held versions (then `t` is no
+    /// ancestor of it, a DAG), and otherwise with no answer. *Yes* where a
+    /// line finds `t`; *no* where every line ends without it and none
+    /// unanswered; otherwise [`Descent::Unknown`], with the boundaries where
+    /// the unanswered lines ended. **An unanswered descent is never *no*.**
+    pub fn descends(&mut self, u: Hash, t: Hash) -> PfResult<Descent> {
+        let (found, cuts) = self.walk_down(u, t)?;
+        if found {
+            return Ok(Descent::Yes);
+        }
+        let mut unknown = BTreeSet::new();
+        for b in cuts {
+            if !self.walk_down(t, b)?.0 {
+                unknown.insert(b);
+            }
+        }
+        Ok(if unknown.is_empty() {
+            Descent::No
+        } else {
+            Descent::Unknown(unknown)
+        })
+    }
+
+    /// One walk down from `head` toward `v` over held parents: whether it
+    /// met `v`, and the boundaries it met (a version whose parents are not
+    /// all held). It prunes only on an **exact** generation, one computed
+    /// over a history held to its roots: such a version at or below `v`'s is
+    /// not above `v`. A generation that met a boundary may be raised by a
+    /// deeper history, so the walk goes on through it.
+    fn walk_down(&mut self, head: Hash, v: Hash) -> PfResult<(bool, BTreeSet<Hash>)> {
         let floor = self.generation(v);
         let mut seen = HashSet::new();
         let mut stack = vec![head];
+        let mut cuts = BTreeSet::new();
         while let Some(x) = stack.pop() {
             if x == v {
-                return Ok(true);
+                return Ok((true, cuts));
             }
-            if !seen.insert(x) || self.generation(x) <= floor {
+            if !seen.insert(x) {
                 continue;
             }
-            stack.extend(self.entry(x)?.parents.iter().copied());
+            let g = self.generation(x);
+            if self.complete.contains(&x) && g <= floor {
+                continue;
+            }
+            for p in self.entry(x)?.parents.clone() {
+                if self.holds(p) {
+                    stack.push(p);
+                } else {
+                    cuts.insert(x);
+                }
+            }
         }
-        Ok(false)
+        Ok((false, cuts))
+    }
+
+    /// `v`'s parents, each held, or [`PfStop::Shallow`] naming `v`: a version
+    /// whose parents are not all held is a boundary, and a walk that must go
+    /// below it names it (4.0 §3.5).
+    fn parents_below(&mut self, v: Hash) -> PfResult<Vec<Hash>> {
+        let parents = self.entry(v)?.parents.clone();
+        for p in &parents {
+            if !self.holds(*p) {
+                return Err(PfStop::Shallow(v));
+            }
+        }
+        Ok(parents)
     }
 
     /// The binding the write `v` makes at `q`: its entity, or `None` for a

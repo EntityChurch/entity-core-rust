@@ -44,4 +44,6 @@ pub const PATTERN: &str = "host/workload";
 #[cfg(not(target_arch = "wasm32"))]
 mod handler;
 #[cfg(not(target_arch = "wasm32"))]
+mod host_fs;
+#[cfg(not(target_arch = "wasm32"))]
 pub use handler::install_on;

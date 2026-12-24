@@ -158,7 +158,61 @@ impl DispatchHandle {
     /// (`system/content`); a remote one is `entity://{peer}/system/content`
     /// and resolves through the connection pool — over whatever transport
     /// reaches it.
+    ///
+    /// ⭐ **A remote refusal renews once and asks again** (browser-rust `B-421`). What this peer may do
+    /// on `remote` is `remote`'s policy as it stood at the handshake, and a grant given AFTER it is in
+    /// no token this peer holds: before this every SDK road (a lobby follow, a folder pull, a feed
+    /// read) was refused for as long as the link lived, on both arms, and the next pass asked again
+    /// under the same token. So a `403` answer here is followed by `connect:renew` (core §4.4: the
+    /// grant `remote` gives NOW) and the same request once more. A refusal the renewal did not cure is
+    /// `remote`'s word: that pair is quiet for [`REFUSAL_QUIET_MS`], and a `403` inside it passes
+    /// straight through, so a refusal by design (a listing excluded, a member's log not granted) costs
+    /// one renewal per window, not one per read. A `403` means nothing ran, so asking again is safe.
     pub fn execute(
+        &self,
+        handler_uri: String,
+        operation: String,
+        params: Entity,
+        opts: ExecuteOptions,
+    ) -> DispatchFuture<HandlerResult> {
+        let Some(remote) = remote_of(&handler_uri) else {
+            return self.execute_once(handler_uri, operation, params, opts);
+        };
+        let key = refusals::key(&self.local_peer_id(), &remote);
+        if refusals::quiet(&key) {
+            return self.execute_once(handler_uri, operation, params, opts);
+        }
+        let again = (
+            handler_uri.clone(),
+            operation.clone(),
+            params.clone(),
+            opts.clone(),
+        );
+        let first = self.execute_once(handler_uri, operation, params, opts);
+        let this = self.clone();
+        Box::pin(async move {
+            let answer = first.await;
+            if !refused(&answer) {
+                return answer;
+            }
+            if let Err(e) = this.renew(remote.clone()).await {
+                tracing::debug!(remote = %remote, error = %e, "dispatch: refused, and the renewal failed");
+                refusals::note(&key);
+                return answer;
+            }
+            let (handler_uri, operation, params, opts) = again;
+            let answer = this
+                .execute_once(handler_uri, operation, params, opts)
+                .await;
+            if refused(&answer) {
+                refusals::note(&key);
+            }
+            answer
+        })
+    }
+
+    /// One `execute`, as asked: no renewal ([`Self::execute`] is the one that heals).
+    fn execute_once(
         &self,
         handler_uri: String,
         operation: String,
@@ -191,7 +245,7 @@ impl DispatchHandle {
             DispatchHandle::OpenOnly(inner) => {
                 let mut opts = opts;
                 opts.open_connection_only = true;
-                inner.execute(handler_uri, operation, params, opts)
+                inner.execute_once(handler_uri, operation, params, opts)
             }
         }
     }
@@ -940,6 +994,64 @@ impl DispatchHandle {
             }
             DispatchHandle::OpenOnly(inner) => inner.renew(remote),
         }
+    }
+}
+
+/// How long a refusal that a renewal did not cure is taken as `remote`'s word ([`DispatchHandle::execute`]).
+/// The page's app road waits the same (`ops::execute`'s, in the app).
+pub const REFUSAL_QUIET_MS: f64 = 30_000.0;
+
+/// The peer a handler URI addresses: `entity://{peer}/…` ⇒ `peer`; a bare (local) URI ⇒ `None`.
+fn remote_of(handler_uri: &str) -> Option<String> {
+    let (peer, _) = handler_uri.strip_prefix("entity://")?.split_once('/')?;
+    (!peer.is_empty()).then(|| peer.to_string())
+}
+
+/// A `403`, answered or carried by the error.
+fn refused(answer: &Result<HandlerResult, DispatchError>) -> bool {
+    match answer {
+        Ok(r) => r.status == entity_handler::STATUS_FORBIDDEN,
+        Err(e) => e.status() == Some(entity_handler::STATUS_FORBIDDEN),
+    }
+}
+
+/// The `(local, remote)` pairs a renewal did not cure, and since when. One map for the process: the
+/// handle is cloned freely and holds no state of its own.
+mod refusals {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static SEEN: LazyLock<Mutex<HashMap<String, f64>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(super) fn key(local: &str, remote: &str) -> String {
+        format!("{local}\u{1f}{remote}")
+    }
+
+    pub(super) fn quiet(key: &str) -> bool {
+        let seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        seen.get(key)
+            .is_some_and(|at| now_ms() - at < super::REFUSAL_QUIET_MS)
+    }
+
+    pub(super) fn note(key: &str) {
+        let now = now_ms();
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        seen.retain(|_, at| now - *at < super::REFUSAL_QUIET_MS);
+        seen.insert(key.to_string(), now);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn now_ms() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64)
+            .unwrap_or(0.0)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn now_ms() -> f64 {
+        js_sys::Date::now()
     }
 }
 

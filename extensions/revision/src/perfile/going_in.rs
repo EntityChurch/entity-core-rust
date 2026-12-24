@@ -17,12 +17,10 @@ use super::sync::Mismatch;
 use super::{derived_entry, PfResult, PfStop, PfWalk};
 use crate::admit::Supplied;
 use crate::dag::{check_relationship, Relationship, RelationshipAnswer};
-use crate::merge::{
-    find_peer_deletion_resolution, find_peer_merge_strategy, MergeStrategy, PerCallRule,
-};
+use crate::merge::{find_peer_deletion_resolution, peer_merge_entries, MergeStrategy, PerCallRule};
 use crate::{
     error_entity_with, incomplete_walk_result, merge_status_result, shallow_history_result,
-    RevError, RevisionHandler, Transcribed, STALE_LOCAL_HEAD_RETRY,
+    MergeAnswer, RevError, RevisionHandler, Transcribed, STALE_LOCAL_HEAD_RETRY,
 };
 
 /// ⛔ **`409 derived_mismatch`** (§9.2, §10.4, §12.3): a version that does not
@@ -334,9 +332,10 @@ impl RevisionHandler {
         let store = self.content_store.as_ref();
         let mut decisions = Vec::new();
         for c in candidates {
-            let strategy =
-                find_peer_merge_strategy(&c.path, &c.types(), li, store, &self.local_peer_id)
-                    .await?;
+            // §5.1's *Which configuration*: each per-type entry in content
+            // order, then the most specific per-path one, until one decides.
+            let entries =
+                peer_merge_entries(&c.path, &c.types(), li, store, &self.local_peer_id).await?;
             // §11.5: a delete in the frontier is the peer's own
             // `deletion_resolution`'s, and never a handler's
             // ([`OwnCandidate::handler_request`]).
@@ -345,20 +344,51 @@ impl RevisionHandler {
             } else {
                 None
             };
-            let decision = match (strategy, deletion) {
-                (None, None) => continue,
-                (Some(MergeStrategy::Handler(h)), None) => {
-                    let Some(request) = c.handler_request() else {
-                        continue;
-                    };
-                    match self.dispatch_merge_handler(ctx, &h, &c.path, request).await {
-                        Some(e) => OwnDecision::Resolved(e),
-                        None => continue,
+            if entries.is_empty() && deletion.is_some() {
+                decisions.push((
+                    c,
+                    OwnDecision::Entry {
+                        strategy: None,
+                        deletion,
+                    },
+                ));
+                continue;
+            }
+            // ⛔ **The entry that exists first is not the one that decides**
+            // (`REV-OWN-RESOLUTION-WHICH-CONFIG`): a built-in is decided in the
+            // walk, in this order; a handler that answers none, or is handed
+            // nothing, decides nothing; and a handler is dispatched only when
+            // the entries before it left the path open. ⛔ **A handler that
+            // gives no answer ends the cascade** (§23.7): no later entry is
+            // tried, and the path stays open ([`MergeAnswer`]).
+            let mut tries: Vec<OwnDecision> = Vec::new();
+            for strategy in entries {
+                match strategy {
+                    MergeStrategy::Handler(h) if deletion.is_none() => {
+                        let Some(request) = c.handler_request() else {
+                            continue;
+                        };
+                        if !tries.is_empty()
+                            && self.own_settled(carried, derived, made, &c, &tries).await?
+                        {
+                            break;
+                        }
+                        match self.dispatch_merge_handler(ctx, &h, &c.path, request).await {
+                            MergeAnswer::Resolved(e) => {
+                                tries.push(OwnDecision::Resolved(e));
+                                break;
+                            }
+                            MergeAnswer::None => {}
+                            MergeAnswer::Unanswered => break,
+                        }
                     }
+                    strategy => tries.push(OwnDecision::Entry {
+                        strategy: Some(strategy),
+                        deletion,
+                    }),
                 }
-                (strategy, deletion) => OwnDecision::Entry { strategy, deletion },
-            };
-            decisions.push((c, decision));
+            }
+            decisions.extend(tries.into_iter().map(|d| (c.clone(), d)));
         }
         if decisions.is_empty() {
             return Ok(Ok(None));
@@ -370,6 +400,31 @@ impl RevisionHandler {
             })
             .await?;
         Ok(own.map(|o| o.map(|o| (o, more))))
+    }
+
+    /// Whether the `tries` at `c`, before a handler of §5.1's order, settle
+    /// it: one decides, or the walk stops at one (the walk that mints stops at
+    /// the same entry, so a handler after it would be dispatched for nothing).
+    async fn own_settled(
+        &self,
+        carried: &Supplied,
+        derived: Hash,
+        made: &HashMap<Hash, Entity>,
+        c: &OwnCandidate,
+        tries: &[OwnDecision],
+    ) -> Result<bool, RevError> {
+        let list: Vec<_> = tries.iter().map(|d| (c.clone(), d.clone())).collect();
+        let (own, _) = self
+            .pf_walk(carried, |w| {
+                w.made.extend(made.iter().map(|(h, e)| (*h, e.clone())));
+                w.own_resolution(derived, &list)
+            })
+            .await?;
+        Ok(match own {
+            Ok(Some(o)) => o.decided.contains(&c.path),
+            Ok(None) => false,
+            Err(_) => true,
+        })
     }
 
     /// ⛔ **A merge a person asks for, as an operation** (per-file §5):

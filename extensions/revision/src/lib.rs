@@ -4858,15 +4858,15 @@ impl RevisionHandler {
         let mut kept = Vec::with_capacity(result.conflicts.len());
         for conflict in std::mem::take(&mut result.conflicts) {
             let resolved = match (&conflict.handler, conflict.local, conflict.remote) {
-                (Some(handler), Some(local), Some(remote)) => {
-                    self.dispatch_merge_handler(
+                (Some(handler), Some(local), Some(remote)) => self
+                    .dispatch_merge_handler(
                         ctx,
                         handler,
                         &conflict.path,
                         (conflict.base, local, remote),
                     )
                     .await
-                }
+                    .resolved(),
                 _ => None,
             };
             match resolved {
@@ -4880,8 +4880,8 @@ impl RevisionHandler {
     }
 
     /// One §5.3 delegation: `EXECUTE <handler> merge` with a
-    /// `system/revision/merge-request`, read back a `merge-response`. `None` is
-    /// *did not resolve*, for every reason.
+    /// `system/revision/merge-request`, read back a `merge-response`
+    /// ([`MergeAnswer`]: a resolution, the handler's own none, or no answer).
     ///
     /// ⛔ **Authority `[MUST, v3.11]`: the merge handler runs under the CALLER's
     /// capability, never the revision handler's grant.** So the caller's own
@@ -4903,14 +4903,16 @@ impl RevisionHandler {
         handler: &str,
         path: &str,
         (base, local, remote): (Option<Hash>, Hash, Hash),
-    ) -> Option<Hash> {
-        let execute_fn = ctx.execute_fn.as_ref()?;
+    ) -> MergeAnswer {
+        let Some(execute_fn) = ctx.execute_fn.as_ref() else {
+            return MergeAnswer::Unanswered;
+        };
         let presented = if ctx.peer_root {
             None
         } else {
             let Some(principal) = ctx.principal_capability.as_ref() else {
                 tracing::info!(path = %path, handler, "§5.3: a merge serving no caller does not delegate — conflict entity");
-                return None;
+                return MergeAnswer::Unanswered;
             };
             if !entity_capability::check_permission(
                 "merge",
@@ -4921,9 +4923,12 @@ impl RevisionHandler {
                 &self.local_peer_id,
             ) {
                 tracing::info!(path = %path, handler, "§5.3: the caller's capability does not reach this merge handler — conflict entity");
-                return None;
+                return MergeAnswer::Unanswered;
             }
-            Some(principal.to_entity().ok()?)
+            let Ok(presented) = principal.to_entity() else {
+                return MergeAnswer::Unanswered;
+            };
+            Some(presented)
         };
         let mut fields = vec![
             (
@@ -4942,11 +4947,12 @@ impl RevisionHandler {
                 entity_ecf::Value::Bytes(base.to_bytes().to_vec()),
             ));
         }
-        let request = Entity::new(
+        let Ok(request) = Entity::new(
             entity_types::TYPE_REVISION_MERGE_REQUEST,
             entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
-        )
-        .ok()?;
+        ) else {
+            return MergeAnswer::Unanswered;
+        };
         let opts = entity_handler::ExecuteOptions {
             capability: presented,
             ..Default::default()
@@ -4957,24 +4963,60 @@ impl RevisionHandler {
             Ok(r) => r,
             Err(e) => {
                 tracing::info!(path = %path, handler, error = %e, "§5.3: the merge handler could not be reached — conflict entity");
-                return None;
+                return MergeAnswer::Unanswered;
             }
         };
         if response.status != STATUS_OK
             || response.result.entity_type != entity_types::TYPE_REVISION_MERGE_RESPONSE
         {
             tracing::info!(path = %path, handler, status = response.status, "§5.3: the merge handler did not answer a merge-response — conflict entity");
-            return None;
+            return MergeAnswer::Unanswered;
         }
-        let (resolved, entity) = decode_merge_response(&response.result.data)?;
-        let hash = entity.filter(|_| resolved)?;
+        let Some((resolved, entity)) = decode_merge_response(&response.result.data) else {
+            return MergeAnswer::Unanswered;
+        };
+        if !resolved {
+            return MergeAnswer::None;
+        }
+        let Some(hash) = entity else {
+            return MergeAnswer::Unanswered;
+        };
         // A hash the store cannot resolve never reaches the merged tree: a
         // handler claiming a merge it cannot produce must not bind one.
         if !self.content_store.has(&hash) {
             tracing::warn!(path = %path, handler, entity = %hash, "§5.3: the merge handler resolved to an entity this peer does not hold — conflict entity");
-            return None;
+            return MergeAnswer::Unanswered;
         }
-        Some(hash)
+        MergeAnswer::Resolved(hash)
+    }
+}
+
+/// What one §5.3 dispatch came back with.
+///
+/// ⛔ **A handler this peer does not serve is not a handler that returns none**
+/// (per-file §23.7, `EXTENSION-REVISION` §5.1 *A missing handler stops
+/// nothing*). Only [`MergeAnswer::None`] is the handler deciding, from its
+/// input alone, so only it hands §5.1's cascade on to the next entry; every
+/// other way back without a resolution depends on this peer (what it serves,
+/// what the caller reaches here, what it holds) and ends the cascade at its
+/// entry, the path open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeAnswer {
+    /// `resolved: true`, naming an entity this peer holds.
+    Resolved(Hash),
+    /// A well-formed `merge-response` with `resolved: false`.
+    None,
+    /// Not served, not reached, refused, not a `merge-response`, or a
+    /// resolution this peer cannot bind.
+    Unanswered,
+}
+
+impl MergeAnswer {
+    pub(crate) fn resolved(self) -> Option<Hash> {
+        match self {
+            MergeAnswer::Resolved(h) => Some(h),
+            MergeAnswer::None | MergeAnswer::Unanswered => None,
+        }
     }
 }
 
@@ -20395,6 +20437,27 @@ mod tests {
         struct Own {
             calls: Arc<std::sync::Mutex<Vec<OwnCall>>>,
             pick: Arc<dyn Fn(Option<Hash>, Hash, Hash) -> Hash + Send + Sync>,
+            /// More handlers served here, each always answering its entity.
+            table: Arc<std::collections::HashMap<&'static str, Hash>>,
+            /// More handlers served here, each answering anything but a resolution.
+            says: Arc<std::collections::HashMap<&'static str, Says>>,
+            /// The handler each request was dispatched to, in order.
+            served: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        /// How a handler served at an [`Own::saying`] path answers, when it resolves nothing.
+        #[derive(Clone, Copy, Debug)]
+        enum Says {
+            /// A well-formed `merge-response`, `resolved: false`: the handler's own none.
+            None,
+            /// A refusal, `status` and no `merge-response`.
+            Refuses(u32),
+            /// `status` 200 with an entity of another type.
+            NotAResponse,
+            /// `resolved: true` with no `entity`.
+            NoEntity,
+            /// `resolved: true` naming an entity this peer does not hold.
+            NotHeld,
         }
 
         impl Own {
@@ -20402,7 +20465,28 @@ mod tests {
                 Own {
                     calls: Arc::default(),
                     pick: Arc::new(pick),
+                    table: Arc::default(),
+                    says: Arc::default(),
+                    served: Arc::default(),
                 }
+            }
+            /// [`Own::table`], and handlers at each of `says`'s paths answering as named.
+            fn saying(table: &[(&'static str, Hash)], says: &[(&'static str, Says)]) -> Own {
+                Own {
+                    says: Arc::new(says.iter().copied().collect()),
+                    ..Own::table(table)
+                }
+            }
+            /// Handlers at each of `table`'s paths, each always answering its entity; any other path,
+            /// [`OWN`] included, is not served.
+            fn table(table: &[(&'static str, Hash)]) -> Own {
+                Own {
+                    table: Arc::new(table.iter().copied().collect()),
+                    ..Own::new(|_, _, _| unreachable!("OWN is not served by a table"))
+                }
+            }
+            fn served(&self) -> Vec<String> {
+                self.served.lock().unwrap().clone()
             }
             /// Always `e`.
             fn always(e: Hash) -> Own {
@@ -20414,8 +20498,12 @@ mod tests {
             /// The dispatcher: [`OWN`]'s `merge` here, everything else to `rest`.
             fn exec(&self, rest: Option<entity_handler::ExecuteFn>) -> entity_handler::ExecuteFn {
                 let (calls, pick) = (self.calls.clone(), self.pick.clone());
+                let (table, served) = (self.table.clone(), self.served.clone());
+                let says = self.says.clone();
                 Arc::new(move |h, op, params, opts| {
-                    if h != OWN {
+                    let at = table.get(h.as_str()).copied();
+                    let said = says.get(h.as_str()).copied();
+                    if at.is_none() && said.is_none() && (h != OWN || !table.is_empty()) {
                         return match &rest {
                             Some(rest) => rest(h, op, params, opts),
                             None => Box::pin(async move {
@@ -20436,20 +20524,36 @@ mod tests {
                         member("remote").unwrap(),
                     );
                     calls.lock().unwrap().push((b, l, r));
-                    let answer = pick(b, l, r);
-                    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                        (
+                    served.lock().unwrap().push(h.to_string());
+                    let answer = match (at, said) {
+                        (Some(e), _) => e,
+                        (None, Some(_)) => body("held nowhere"),
+                        (None, None) => pick(b, l, r),
+                    };
+                    let mut members = vec![(
+                        entity_ecf::text("resolved"),
+                        entity_ecf::bool_val(!matches!(said, Some(Says::None))),
+                    )];
+                    if !matches!(said, Some(Says::None | Says::NoEntity)) {
+                        members.push((
                             entity_ecf::text("entity"),
                             entity_ecf::Value::Bytes(answer.to_bytes().to_vec()),
-                        ),
-                        (entity_ecf::text("resolved"), entity_ecf::bool_val(true)),
-                    ]));
-                    let response =
-                        Entity::new(entity_types::TYPE_REVISION_MERGE_RESPONSE, data).unwrap();
+                        ));
+                    }
+                    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(members));
+                    let response = match said {
+                        Some(Says::NotAResponse) => Entity::new("test/type", data),
+                        _ => Entity::new(entity_types::TYPE_REVISION_MERGE_RESPONSE, data),
+                    }
+                    .unwrap();
+                    let response = match said {
+                        Some(Says::Refuses(status)) => HandlerResult::error(status, response),
+                        _ => HandlerResult::ok(response),
+                    };
                     let routed = op == "merge";
                     Box::pin(async move {
                         assert!(routed, "only `merge` is asked of a merge handler");
-                        Ok(HandlerResult::ok(response))
+                        Ok(response)
                     })
                 })
             }
@@ -20501,6 +20605,27 @@ mod tests {
                 self.l.set(
                     &format!(
                         "/{}/system/revision/config/merge/path/{name}",
+                        test_peer_id()
+                    ),
+                    h,
+                );
+            }
+            /// This peer's own per-type entry (§5.1 step 1) for `type_name`: keyed by the type, so it
+            /// carries no `pattern`.
+            fn configure_type(&self, type_name: &str, strategy: &str, handler: Option<&str>) {
+                let mut m = vec![(entity_ecf::text("strategy"), entity_ecf::text(strategy))];
+                if let Some(h) = handler {
+                    m.push((entity_ecf::text("handler"), entity_ecf::text(h)));
+                }
+                let cfg = Entity::new(
+                    entity_types::TYPE_REVISION_MERGE_CONFIG,
+                    entity_ecf::to_ecf(&ciborium::Value::Map(m)),
+                )
+                .unwrap();
+                let h = self.s.put(cfg).unwrap();
+                self.l.set(
+                    &format!(
+                        "/{}/system/revision/config/merge/type/{type_name}",
                         test_peer_id()
                     ),
                     h,
@@ -20752,6 +20877,240 @@ mod tests {
                 2,
                 "two resolutions, neither overridden"
             );
+        }
+
+        /// ⛔ **`REV-OWN-RESOLUTION-WHICH-CONFIG`** (`EXTENSION-REVISION` 4.1 §5.1 *Which
+        /// configuration*; per-file §23.4, 23.5): **the entry that exists first is not the one
+        /// that decides.** P is configured, Q is not; each changes `doc` from one base and P goes
+        /// in to Q's, by `pull`. Each arm's P write at `doc` is:
+        /// - **a per-type handler that resolves, with per-path `*` and `doc` handlers**: the
+        ///   per-type handler's, and neither per-path one is called;
+        /// - **the per-type handler returns none**: the `doc` entry's, not `*`'s (`pattern_specificity`);
+        /// - ⛔ **the per-type handler not served** (§23.7), **or answering anything but a
+        ///   resolution or a well-formed none** (refused, not a `merge-response`, no entity, an
+        ///   entity not held): **nothing**, P's head the derived version, `doc` open with the sync
+        ///   merge's record, and no per-path handler asked;
+        /// - **go's wire shape** (the per-type handler not served, `wc/*` `manual`, `wc/doc`
+        ///   `three-way`, records changing different keys): open, the field merge not written;
+        /// - **two types in the frontier, each with a per-type handler**: the one for the type of the
+        ///   entity first in content order;
+        /// - **a per-type `three-way` before a `doc` handler**: where the field merge decides, its
+        ///   result, and the handler is never dispatched; where both change one key, the handler's.
+        ///
+        /// - **a per-type `three-way` that decides, then a `doc` `keep-both`**: the field merge stands.
+        ///
+        /// **Mutations:** the first entry ends the cascade (go's `mut_owntypestops`) → RED at the
+        /// second arm; an unserved handler read as one returning none (go's `mut_ownunservednone`)
+        /// → RED at the third and fourth; the per-path entry first (`mut_ownpathfirst`) → RED at the first; a handler
+        /// dispatched without asking whether the entries before it decided → RED at the last; a later
+        /// entry's decision over an earlier one's (`own_resolution`'s first-decides) → RED at the
+        /// two built-ins.
+        #[tokio::test]
+        async fn perfile_rev_own_resolution_which_config() {
+            /// P and Q from one base binding `rel` to `base`; then P writes `p`, Q writes `q`.
+            async fn rig(
+                rel: &str,
+                base: &[(&str, i64)],
+                p_writes: impl FnOnce(&Side) -> Hash,
+                q_writes: impl FnOnce(&Side) -> Hash,
+            ) -> (Side, Side, Hash, Hash) {
+                let (p, q) = (side(), side());
+                // A sync merge decides nothing: open until P's configuration decides.
+                p.put_rule("manual", None);
+                p.put_fields(rel, base);
+                p.commit().await;
+                q.pull_ok(&p).await;
+                let (a, b) = (p_writes(&p), q_writes(&q));
+                p.commit().await;
+                q.commit().await;
+                (p, q, a, b)
+            }
+            let ab = |x: &[(&str, i64)]| fields_of(x).content_hash;
+
+            // ── a per-type handler that resolves, and two per-path handlers ──
+            let (p, q, _, _) = rig(
+                "doc",
+                &[("k", 0)],
+                |p| p.put_fields("doc", &[("k", 1)]),
+                |q| q.put_fields("doc", &[("k", 2)]),
+            )
+            .await;
+            let (e_type, e_p, e_star) = (p.hold("by type"), p.hold("by doc"), p.hold("by *"));
+            p.configure_type("test/rec", "handler", Some("h-type"));
+            p.configure("star", "*", "handler", Some("h-star"), None);
+            p.configure("exact", "doc", "handler", Some("h-p"), None);
+            let own = Own::table(&[("h-type", e_type), ("h-p", e_p), ("h-star", e_star)]);
+            p.pull_resolving(&q, &own).await;
+            assert_eq!(p.live("doc"), Some(e_type), "the per-type handler's write");
+            assert_eq!(
+                own.served(),
+                vec!["h-type"],
+                "neither per-path entry is asked"
+            );
+
+            // ── the per-type handler returns none: the most specific per-path entry ──
+            let (p, q, _, _) = rig(
+                "doc",
+                &[("k", 0)],
+                |p| p.put_fields("doc", &[("k", 1)]),
+                |q| q.put_fields("doc", &[("k", 2)]),
+            )
+            .await;
+            let (e_p, e_star) = (p.hold("by doc"), p.hold("by *"));
+            p.configure_type("test/rec", "handler", Some("h-none"));
+            p.configure("star", "*", "handler", Some("h-star"), None);
+            p.configure("exact", "doc", "handler", Some("h-p"), None);
+            let own = Own::saying(
+                &[("h-p", e_p), ("h-star", e_star)],
+                &[("h-none", Says::None)],
+            );
+            p.pull_resolving(&q, &own).await;
+            assert_eq!(
+                p.live("doc"),
+                Some(e_p),
+                "a per-type entry that returns none decides nothing; `doc`'s, not `*`'s"
+            );
+            assert!(!p.open("doc"));
+            assert_eq!(own.served(), vec!["h-none", "h-p"]);
+
+            // ── §23.7: a per-type handler that gives no answer ends the cascade ──
+            let not_served = ("app/merge/not-served", None);
+            for (handler, says) in [
+                not_served,
+                ("h-refuses", Some(Says::Refuses(500))),
+                ("h-forbidden", Some(Says::Refuses(403))),
+                ("h-other-type", Some(Says::NotAResponse)),
+                ("h-no-entity", Some(Says::NoEntity)),
+                ("h-not-held", Some(Says::NotHeld)),
+            ] {
+                let (p, q, _, _) = rig(
+                    "doc",
+                    &[("k", 0)],
+                    |p| p.put_fields("doc", &[("k", 1)]),
+                    |q| q.put_fields("doc", &[("k", 2)]),
+                )
+                .await;
+                let (vp, vq) = (p.head().unwrap(), q.head().unwrap());
+                let (e_p, e_star) = (p.hold("by doc"), p.hold("by *"));
+                p.configure_type("test/rec", "handler", Some(handler));
+                p.configure("star", "*", "handler", Some("h-star"), None);
+                p.configure("exact", "doc", "handler", Some("h-p"), None);
+                let said: Vec<_> = says.map(|s| (handler, s)).into_iter().collect();
+                let own = Own::saying(&[("h-p", e_p), ("h-star", e_star)], &said);
+                p.pull_resolving(&q, &own).await;
+                let head = p.entry(p.head().unwrap());
+                assert!(
+                    head.is_derived(),
+                    "{handler}: P's head is the derived version, no write on top of it"
+                );
+                let mut both = vec![vp, vq];
+                both.sort_by_key(|h| h.to_bytes());
+                assert_eq!(
+                    p.record_names("doc"),
+                    Some(both),
+                    "{handler}: `doc` open, the sync merge's record naming both writes"
+                );
+                assert_ne!(p.live("doc"), Some(e_p), "{handler}: not `doc`'s entry");
+                let asked: Vec<_> = own.served().into_iter().filter(|h| h != handler).collect();
+                assert!(
+                    asked.is_empty(),
+                    "{handler}: no later entry is asked: {asked:?}"
+                );
+            }
+
+            // ── go's wire shape: built-ins after an unserved per-type handler ──
+            let (p, q, _, _) = rig(
+                "wc/doc",
+                &[("x", 0), ("y", 0)],
+                |p| p.put_fields("wc/doc", &[("x", 1), ("y", 0)]),
+                |q| q.put_fields("wc/doc", &[("x", 0), ("y", 1)]),
+            )
+            .await;
+            p.configure_type("test/rec", "handler", Some("app/merge/not-served"));
+            p.configure("sub", "wc/*", "manual", None, None);
+            p.configure("exact", "wc/doc", "three-way", None, None);
+            p.pull_resolving(&q, &Own::table(&[])).await;
+            assert!(
+                p.entry(p.head().unwrap()).is_derived(),
+                "no write on top of the derived version"
+            );
+            assert!(
+                p.open("wc/doc"),
+                "`wc/doc` open with the sync merge's record"
+            );
+            assert_ne!(
+                p.live("wc/doc"),
+                Some(ab(&[("x", 1), ("y", 1)])),
+                "the field merge, `wc/doc`'s (three-way), is not written"
+            );
+
+            // ── two types: the entry for the type first in content order ──
+            let (p, q) = two_sides_from_one_base("doc").await;
+            p.put_rule("manual", None);
+            p.commit().await;
+            q.pull_ok(&p).await;
+            let x = p.put("doc", "x"); // `test/type`
+            p.commit().await;
+            let r = q.put_fields("doc", &[("k", 1)]); // `test/rec`
+            q.commit().await;
+            let (e_text, e_rec) = (p.hold("by text"), p.hold("by rec"));
+            p.configure_type("test/type", "handler", Some("h-text"));
+            p.configure_type("test/rec", "handler", Some("h-rec"));
+            p.pull_resolving(&q, &Own::table(&[("h-text", e_text), ("h-rec", e_rec)]))
+                .await;
+            let first_is_text = x.to_bytes() < r.to_bytes();
+            assert_eq!(
+                p.live("doc"),
+                Some(if first_is_text { e_text } else { e_rec }),
+                "the type of the entity first in content order (text first: {first_is_text})"
+            );
+
+            // ── two built-ins: the first that decides stands ──
+            let (p, q, _, _) = rig(
+                "doc",
+                &[("k1", 0), ("k2", 0)],
+                |p| p.put_fields("doc", &[("k1", 1), ("k2", 0)]),
+                |q| q.put_fields("doc", &[("k1", 0), ("k2", 2)]),
+            )
+            .await;
+            p.configure_type("test/rec", "three-way", None);
+            p.configure("exact", "doc", "keep-both", None, None);
+            p.pull_resolving(&q, &Own::table(&[])).await;
+            assert_eq!(
+                p.live("doc"),
+                Some(ab(&[("k1", 1), ("k2", 2)])),
+                "the per-type field merge decided; the per-path entry after it is not read"
+            );
+
+            // ── a per-type built-in before a per-path handler ──
+            for (label, q_k1, want_handler) in [("disjoint keys", 0, false), ("one key", 2, true)] {
+                let (p, q, _, _) = rig(
+                    "doc",
+                    &[("k1", 0), ("k2", 0)],
+                    |p| p.put_fields("doc", &[("k1", 1), ("k2", 0)]),
+                    |q| q.put_fields("doc", &[("k1", q_k1), ("k2", 2)]),
+                )
+                .await;
+                let e_p = p.hold("by doc");
+                p.configure_type("test/rec", "three-way", None);
+                p.configure("exact", "doc", "handler", Some("h-p"), None);
+                let own = Own::table(&[("h-p", e_p)]);
+                p.pull_resolving(&q, &own).await;
+                if want_handler {
+                    assert_eq!(p.live("doc"), Some(e_p), "{label}: the handler's");
+                    assert_eq!(own.served(), vec!["h-p"], "{label}");
+                } else {
+                    assert_eq!(
+                        p.live("doc"),
+                        Some(ab(&[("k1", 1), ("k2", 2)])),
+                        "{label}: the per-type field merge"
+                    );
+                    assert!(
+                        own.served().is_empty(),
+                        "{label}: the handler after an entry that decided is never dispatched"
+                    );
+                }
+            }
         }
 
         /// ⛔ **A peer's own built-in entry decides as the rule would with it

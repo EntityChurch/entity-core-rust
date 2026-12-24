@@ -8,7 +8,7 @@
 //! | | whose |
 //! |---|---|
 //! | **when** a pass runs (start-up, a changed declaration, a kept peer's link opening, the self-spaced timer) | this duty |
-//! | that two passes never overlap | this duty |
+//! | that two passes over one subject never overlap | this duty |
 //! | what each subject's last pass came to ([`Status`], with `looked`) | this duty |
 //! | **which records declare** a kind, and **how** one subject of it is kept (sources, model, held copy) | **the kind's** [`KeptKind`] |
 //! | the clock, the spawner, and the port a kind reads through | the host's |
@@ -47,10 +47,19 @@
 //! queued for a pass with a trigger of the raiser's, by a consumer ([`KeptCurrent::raise`]) or by a kind's
 //! own doorbell ([`KeptKind::take_raised`], drained at every look). It runs in the next pass the duty
 //! starts, which covers only the subjects raised and the peers whose link opened, and leaves the timer's
-//! spacing alone; a full pass takes it, with the raised trigger where that reaches further. **At most one
-//! pass at a time**: a subject raised while a pass runs waits for it, whatever it is raised for, and runs
-//! once however often it was raised. A raised subject that is no longer kept is dropped. Two triggers for
-//! one subject merge to the one that may reach further (`stronger`).
+//! spacing alone; a full pass takes it, with the raised trigger where that reaches further. A raised
+//! subject that is no longer kept is dropped. Two triggers for one subject merge to the one that may reach
+//! further (`stronger`).
+//!
+//! ⭐⭐ **At most one pass at a time OVER A SUBJECT, never over the duty** (`SDK-DATA-EXCHANGE` DRAFT 1 §4,
+//! SDX-4; `entity-browser-rust` CR-19f-1). A subject is in flight from the pass that starts it until ITS
+//! job ends, not the pass's: a trigger for it meanwhile, whatever it is for, is kept and runs once after
+//! it. A trigger for any other subject starts now, beside whatever is running, so a kept peer that is away
+//! (its pass walks `remote_read`'s ~9 s establish ladder) holds up nobody else's ring (§4's SHOULD).
+//! One duty-wide pass at a time, which this was until 12-20, made every doorbell wait ~9 s behind one
+//! absent member, where 65 ms without. **The timer's pass alone waits for a running full pass**, whose end
+//! sets the timer anyway; full passes that overlap (a declaration changed during start-up) report their end
+//! once, when the last ends.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,7 +179,9 @@ const MIN_INTERVAL_MS: f64 = 30_000.0;
 const START_INTERVAL_MS: f64 = 120_000.0;
 /// The loosest: a reader whose kept set has been quiet for a while.
 const MAX_INTERVAL_MS: f64 = 30.0 * 60_000.0;
-/// ⭐ **How many kept subjects one pass works on at once** (`entity-browser-rust` B-324 4f). The subjects are independent,
+/// ⭐ **How many kept subjects one pass works on at once** (`entity-browser-rust` B-324 4f). Per pass: passes
+/// over other subjects may run beside it, each holding subjects no other pass holds, so what is fetched at
+/// once is bounded by the kept set as well. The subjects are independent,
 /// and run one after another a pass waited on every unreachable author in turn: a followed peer with
 /// no known address costs the dispatch ladder's ~9 s (`remote_read`'s establish retries, which exist
 /// for a peer met by name), so fifty follows made a start-up pass take minutes before the reachable
@@ -281,8 +292,14 @@ pub struct KeptCurrent<F: PortFamily> {
     /// When the timer's next pass is due; `None` until a pass has ended.
     next_timer_at: Option<f64>,
     interval_ms: f64,
-    running: Rc<Cell<bool>>,
-    /// Set by a full pass when it ends; the next [`Self::plan`] reads it with its clock.
+    /// ⭐ **The subjects a pass is working on now** (SDX-4): each leaves when its own job ends. A trigger
+    /// for one of them waits in `raised`; any other subject's starts at once.
+    in_flight: Rc<RefCell<BTreeSet<KeptSubject>>>,
+    /// Full passes running now. The timer's pass waits until there are none.
+    full_running: Rc<Cell<usize>>,
+    /// Whether a full pass running since `full_running` was last zero changed something or left work.
+    full_busy: Rc<Cell<bool>>,
+    /// Set when the last running full pass ends; the next [`Self::plan`] reads it with its clock.
     ended: Rc<Cell<Option<bool>>>,
     /// Set by a partial pass that left work or changed something; the next [`Self::plan`] brings the
     /// timer to the floor.
@@ -318,7 +335,9 @@ impl<F: PortFamily> KeptCurrent<F> {
             due: Some(Trigger::Startup),
             next_timer_at: None,
             interval_ms: START_INTERVAL_MS,
-            running: Rc::new(Cell::new(false)),
+            in_flight: Rc::default(),
+            full_running: Rc::new(Cell::new(0)),
+            full_busy: Rc::new(Cell::new(false)),
             ended: Rc::new(Cell::new(None)),
             partial_busy: Rc::new(Cell::new(false)),
             status: Rc::default(),
@@ -332,8 +351,9 @@ impl<F: PortFamily> KeptCurrent<F> {
 
     /// ⭐ **Queue one subject for a pass with `trigger`** (DX §6.6's *a consumer's need*): a consumer
     /// that needs it now ([`Trigger::Need`], [`Trigger::Person`]) asks here instead of running a pass
-    /// beside the duty. It runs in the next pass [`Self::plan`] starts, after any pass already running;
-    /// raised again before then, it still runs once, with the stronger of the two triggers (`stronger`).
+    /// beside the duty. It runs in the next pass [`Self::plan`] starts, after its own job if a pass is
+    /// running over it (SDX-4), and beside any pass over other subjects; raised again before then, it still
+    /// runs once, with the stronger of the two triggers (`stronger`).
     pub fn raise(&mut self, subject: KeptSubject, trigger: Trigger) {
         self.raised
             .entry(subject)
@@ -393,18 +413,22 @@ impl<F: PortFamily> KeptCurrent<F> {
         for (subject, trigger) in rung {
             self.raise(subject, trigger);
         }
-        if self.running.get() {
-            return None;
-        }
         // `Some`: a full pass, with its trigger. `None`: a pass over only what was raised and the
-        // peers whose link opened.
+        // peers whose link opened. ⭐ What is in flight blocks only itself (SDX-4): a raise for a subject
+        // in flight is no reason to start a pass, and the timer's waits for a running full pass.
+        let startable = {
+            let in_flight = self.in_flight.borrow();
+            !self.opened.is_empty() || self.raised.keys().any(|s| !in_flight.contains(s))
+        };
         let full = match self.due.take() {
             Some(t) => Some(t),
-            None if self.next_timer_at.is_some_and(|at| now >= at) => {
+            None if self.full_running.get() == 0
+                && self.next_timer_at.is_some_and(|at| now >= at) =>
+            {
                 self.next_timer_at = None;
                 Some(Trigger::Timer)
             }
-            None if !self.opened.is_empty() || !self.raised.is_empty() => None,
+            None if startable => None,
             None => return None,
         };
         // A full pass covers every subject, so it takes any connection event and raised subject still
@@ -417,48 +441,70 @@ impl<F: PortFamily> KeptCurrent<F> {
             .borrow_mut()
             .retain(|s, _| kept.iter().any(|k| &k.subject == s));
         // A raised subject no longer kept is dropped here: only the kept set is walked.
-        let jobs: Vec<(KeptSubject, LocalBoxFuture<'static, Status>)> = kept
-            .iter()
-            .filter_map(|k| {
-                let rung = raised.get(&k.subject).copied();
-                let trigger = match full {
-                    Some(t) => rung.map_or(t, |r| stronger(t, r)),
-                    None => {
-                        let link = opened
-                            .contains(k.peer())
-                            .then_some(Trigger::ConnectionEvent);
-                        match (rung, link) {
-                            (Some(r), Some(l)) => stronger(r, l),
-                            (r, l) => r.or(l)?,
-                        }
+        let mut jobs: Vec<(KeptSubject, LocalBoxFuture<'static, Status>)> = Vec::new();
+        // ⭐ SDX-4: a subject in flight keeps this trigger and runs after its own job.
+        let mut waits: Vec<(KeptSubject, Trigger)> = Vec::new();
+        for k in &kept {
+            let rung = raised.get(&k.subject).copied();
+            let trigger = match full {
+                Some(t) => rung.map_or(t, |r| stronger(t, r)),
+                None => {
+                    let link = opened
+                        .contains(k.peer())
+                        .then_some(Trigger::ConnectionEvent);
+                    match (rung, link) {
+                        (Some(r), Some(l)) => stronger(r, l),
+                        (r, l) => match r.or(l) {
+                            Some(t) => t,
+                            None => continue,
+                        },
                     }
-                };
-                let kind = self
-                    .kinds
-                    .iter()
-                    .find(|kind| kind.kind() == k.subject.kind)?;
-                kind.pass(port, k, trigger, now)
-                    .map(|f| (k.subject.clone(), f))
-            })
-            .collect();
+                }
+            };
+            if self.in_flight.borrow().contains(&k.subject) {
+                waits.push((k.subject.clone(), trigger));
+                continue;
+            }
+            let Some(kind) = self.kinds.iter().find(|kind| kind.kind() == k.subject.kind) else {
+                continue;
+            };
+            if let Some(f) = kind.pass(port, k, trigger, now) {
+                jobs.push((k.subject.clone(), f));
+            }
+        }
+        for (subject, trigger) in waits {
+            self.raise(subject, trigger);
+        }
+        if full.is_none() && jobs.is_empty() {
+            return None;
+        }
         tracing::debug!(
             trigger = ?full,
             raised = raised.len(),
             kept = kept.len(),
             passes = jobs.len(),
+            waiting = self.raised.len(),
             "kept-current: a pass"
         );
-        let (running, ended, partial_busy, status) = (
-            self.running.clone(),
+        self.in_flight
+            .borrow_mut()
+            .extend(jobs.iter().map(|(subject, _)| subject.clone()));
+        if full.is_some() {
+            self.full_running.set(self.full_running.get() + 1);
+        }
+        let (in_flight, full_running, full_busy, ended, partial_busy, status) = (
+            self.in_flight.clone(),
+            self.full_running.clone(),
+            self.full_busy.clone(),
             self.ended.clone(),
             self.partial_busy.clone(),
             self.status.clone(),
         );
-        running.set(true);
         Some(Box::pin(async move {
             use futures_util::stream::{self, StreamExt};
             let busy = Rc::new(Cell::new(false));
-            // Each subject's status lands as it finishes, so a surface sees a fast one at once.
+            // Each subject's status lands as it finishes, so a surface sees a fast one at once, and the
+            // subject is free for its next trigger then, not when the pass's slowest job ends.
             stream::iter(
                 jobs.into_iter()
                     .map(|(subject, job)| async move { (subject, job.await) }),
@@ -466,15 +512,20 @@ impl<F: PortFamily> KeptCurrent<F> {
             .buffer_unordered(PARALLEL)
             .for_each(|(subject, s)| {
                 busy.set(busy.get() || s.changed || s.work_left);
+                in_flight.borrow_mut().remove(&subject);
                 status.borrow_mut().insert(subject, s);
                 std::future::ready(())
             })
             .await;
-            running.set(false);
             // A pass over raised subjects and opened links covers some subjects only: it never backs the
-            // timer off, but work it found brings the next timer pass to the floor.
+            // timer off, but work it found brings the next timer pass to the floor. Full passes that ran
+            // together report once, when the last ends.
             if full.is_some() {
-                ended.set(Some(busy.get()));
+                full_busy.set(full_busy.get() || busy.get());
+                full_running.set(full_running.get() - 1);
+                if full_running.get() == 0 {
+                    ended.set(Some(full_busy.take()));
+                }
             } else if busy.get() {
                 partial_busy.set(true);
             }
@@ -615,6 +666,13 @@ mod tests {
         bell: RefCell<Vec<(KeptSubject, Trigger)>>,
         /// What every pass says it left.
         work_left: Cell<bool>,
+        /// Peers that are away: a pass planned over one does not end until [`Self::comes_back`] (its
+        /// establish ladder, `remote_read`'s ~9 s, with no clock).
+        away: RefCell<BTreeSet<&'static str>>,
+        back: Rc<Cell<bool>>,
+        /// The wakers of the passes waiting for [`Self::comes_back`]: a job in `buffer_unordered` is
+        /// polled again only when woken.
+        waiting: Rc<RefCell<Vec<std::task::Waker>>>,
     }
 
     impl LoggingKind {
@@ -624,6 +682,17 @@ mod tests {
                 log,
                 bell: RefCell::default(),
                 work_left: Cell::new(false),
+                away: RefCell::default(),
+                back: Rc::new(Cell::new(false)),
+                waiting: Rc::default(),
+            }
+        }
+        /// Every pass already planned over a peer that is away ends, and new ones end at once.
+        fn comes_back(&self) {
+            self.away.borrow_mut().clear();
+            self.back.set(true);
+            for waker in self.waiting.borrow_mut().drain(..) {
+                waker.wake();
             }
         }
     }
@@ -655,14 +724,33 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push((kept.peer().to_string(), trigger));
-            Some(Box::pin(std::future::ready(Status {
-                trigger,
-                looked: true,
-                changed: false,
-                work_left: self.work_left.get(),
-                outcome: "current".into(),
-                at: now,
-            })))
+            let away = self
+                .away
+                .borrow()
+                .contains(kept.peer())
+                .then(|| (self.back.clone(), self.waiting.clone()));
+            let work_left = self.work_left.get();
+            Some(Box::pin(async move {
+                if let Some((back, waiting)) = away {
+                    std::future::poll_fn(|cx| {
+                        if back.get() {
+                            std::task::Poll::Ready(())
+                        } else {
+                            waiting.borrow_mut().push(cx.waker().clone());
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                Status {
+                    trigger,
+                    looked: true,
+                    changed: false,
+                    work_left,
+                    outcome: "current".into(),
+                    at: now,
+                }
+            }))
         }
         fn take_raised(&self) -> Vec<(KeptSubject, Trigger)> {
             std::mem::take(&mut *self.bell.borrow_mut())
@@ -869,9 +957,10 @@ mod tests {
         assert!(duty.plan(&port, 2.0).is_none(), "nothing else is due");
     }
 
-    /// ⭐⭐ **`B-294` S1 (b), the design's G4: a subject raised while a pass runs waits for it, and runs
-    /// once** (DX §6.6, at most one pass at a time), with the stronger of what it was raised for.
-    /// Falsifier: a raise that bypasses `running` (`plan` starts a raised pass beside the running one).
+    /// ⭐⭐ **`B-294` S1 (b), the design's G4: a subject raised while a pass runs over IT waits for it,
+    /// and runs once** (SDX-4: at most one pass over a subject at a time), with the stronger of what it
+    /// was raised for. Falsifier: a raise that bypasses `in_flight` (`plan` starts a pass over B beside
+    /// B's running one).
     #[tokio::test]
     async fn a_raise_during_a_running_pass_runs_after_it_once() {
         let port = FakePort::new();
@@ -885,7 +974,7 @@ mod tests {
         duty.raise(subject("B"), Trigger::Need);
         assert!(
             duty.plan(&port, 1.0).is_none(),
-            "never a raised pass beside a running one"
+            "never a pass over B beside B's own running one"
         );
         assert!(log.borrow().is_empty(), "{:?}", log.borrow());
 
@@ -981,6 +1070,177 @@ mod tests {
         assert!(
             duty.plan(&port, timer + 1.0).is_none(),
             "the full pass took it"
+        );
+    }
+
+    /// What a [`LoggingKind`] ran: `(peer, trigger)`, in order.
+    type Log = Rc<RefCell<Vec<(String, Trigger)>>>;
+
+    /// Poll `pass` once with no waker: whether it ended. What is ready in it runs.
+    fn poll_once(pass: &mut LocalBoxFuture<'static, ()>) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        pass.as_mut().poll(&mut cx).is_ready()
+    }
+
+    /// The duty over one [`LoggingKind`] kept from `peers`, `away` among them, its start-up pass planned
+    /// and polled once: every other peer's job has ended and `away`'s is walking its ladder. The log is
+    /// cleared.
+    fn stuck_at_startup(
+        port: &FakePort,
+        peers: Vec<&'static str>,
+        away: &'static str,
+    ) -> (
+        KeptCurrent<Fake>,
+        Rc<LoggingKind>,
+        Log,
+        LocalBoxFuture<'static, ()>,
+    ) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let kind = Rc::new(LoggingKind::new(peers.clone(), log.clone()));
+        kind.away.borrow_mut().insert(away);
+        let mut duty = KeptCurrent::<Fake>::new(port, vec![kind.clone() as Rc<dyn KeptKind<Fake>>]);
+        let mut stuck = duty.plan(port, 0.0).expect("the start-up pass is due");
+        assert!(
+            !poll_once(&mut stuck),
+            "fixture: {away}'s pass is walking its ladder"
+        );
+        assert_eq!(
+            duty.status().len(),
+            peers.len() - 1,
+            "fixture: every other start-up job ended"
+        );
+        log.borrow_mut().clear();
+        (duty, kind, log, stuck)
+    }
+
+    /// ⭐⭐ **CR-19f-1 (`entity-browser-rust` `-19-f`): a ring for one subject runs beside a pass that is
+    /// stuck on another**, and a ring for the stuck one still waits for it (SDX-4's MUST and its SHOULD,
+    /// *one unreachable writer must not hold up the rest*). The start-up pass is walking AWAY's ladder;
+    /// B's doorbell rings: B's pass starts now and ends, with AWAY's still running. AWAY raised meanwhile
+    /// is no pass; when AWAY's job ends it runs once, with what it was raised for. Falsifier: one duty-wide
+    /// `running` (red: B's ring is `None` until AWAY's ladder ends, the 9 s browser-rust measured).
+    #[tokio::test]
+    async fn a_ring_for_one_subject_runs_beside_a_pass_stuck_on_another() {
+        let port = FakePort::new();
+        let (mut duty, kind, log, stuck) = stuck_at_startup(&port, vec!["AWAY", "B"], "AWAY");
+
+        kind.bell.borrow_mut().push((subject("B"), Trigger::Need));
+        duty.plan(&port, 1.0)
+            .expect("B's ring starts beside AWAY's pass")
+            .await;
+        assert_eq!(*log.borrow(), vec![("B".to_string(), Trigger::Need)]);
+        assert_eq!(duty.status()[&subject("B")].trigger, Trigger::Need);
+        assert!(
+            !duty.status().contains_key(&subject("AWAY")),
+            "AWAY's pass is still running"
+        );
+
+        duty.raise(subject("AWAY"), Trigger::Person);
+        assert!(
+            duty.plan(&port, 2.0).is_none(),
+            "never a pass over AWAY beside AWAY's own"
+        );
+        kind.comes_back();
+        stuck.await;
+        log.borrow_mut().clear();
+        duty.plan(&port, 3.0)
+            .expect("AWAY's trigger was kept")
+            .await;
+        assert_eq!(*log.borrow(), vec![("AWAY".to_string(), Trigger::Person)]);
+        assert!(duty.plan(&port, 4.0).is_none(), "raised once, run once");
+    }
+
+    /// ⭐ **CR-19f-1, the link road: a kept peer's link opening is a pass over it beside a pass stuck on
+    /// another peer.** Falsifier: as above (red: `None` while AWAY's ladder runs).
+    #[tokio::test]
+    async fn a_link_opening_runs_beside_a_pass_stuck_on_another() {
+        let port = FakePort::new();
+        let (mut duty, _kind, log, _stuck) = stuck_at_startup(&port, vec!["AWAY", "B"], "AWAY");
+
+        port.link_opens("B");
+        duty.plan(&port, 1.0).expect("B's link opened").await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("B".to_string(), Trigger::ConnectionEvent)]
+        );
+    }
+
+    /// ⭐ **CR-19f-1, the declaration road, and what full passes that overlap do to the timer.** A
+    /// conversation joined while the start-up pass is stuck on AWAY gets its first pass now; AWAY, in
+    /// flight, keeps the new pass's trigger and runs after its own job. The two full passes report their
+    /// end once, when the LAST ends: the timer is unset until AWAY's ends. Falsifiers: a duty-wide
+    /// `running` (red: no pass for C); `ended` set by each full pass (red: the timer armed while AWAY's
+    /// start-up pass still runs).
+    #[tokio::test]
+    async fn a_declaration_changed_runs_beside_a_pass_stuck_on_another_and_the_last_end_sets_the_timer(
+    ) {
+        let port = FakePort::new();
+        let (mut duty, kind, log, stuck) = stuck_at_startup(&port, vec!["AWAY", "B"], "AWAY");
+
+        kind.peers.borrow_mut().push("C");
+        port.ring("/ME/test-keeps/");
+        duty.plan(&port, 1.0).expect("a declaration changed").await;
+        let mut ran = log.borrow().clone();
+        ran.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            ran,
+            vec![
+                ("B".to_string(), Trigger::DeclarationChanged),
+                ("C".to_string(), Trigger::DeclarationChanged)
+            ],
+            "every subject not in flight"
+        );
+        assert!(duty.plan(&port, 2.0).is_none(), "AWAY is still in flight");
+        assert_eq!(
+            duty.next_timer_at(),
+            None,
+            "a full pass is still running: the end is reported once, by the last"
+        );
+
+        kind.comes_back();
+        stuck.await;
+        log.borrow_mut().clear();
+        duty.plan(&port, 3.0).expect("AWAY's kept trigger").await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("AWAY".to_string(), Trigger::DeclarationChanged)]
+        );
+        assert!(
+            duty.next_timer_at().is_some(),
+            "the last full pass ended: the timer is armed"
+        );
+    }
+
+    /// ⭐ **The timer's pass waits for a running full pass** (its end re-arms the timer anyway), as it
+    /// did when one pass ran at a time: a timer coming due while a pass is stuck on AWAY starts nothing,
+    /// and the stuck pass's end moves it. Falsifier: drop `full_running == 0` from the timer's arm (red:
+    /// a timer pass over B beside the stuck one).
+    #[tokio::test]
+    async fn the_timers_pass_waits_for_a_running_full_pass() {
+        let port = FakePort::new();
+        let (mut duty, kind, log) = started(&port, vec!["AWAY", "B"]).await;
+        let timer = duty.next_timer_at().expect("set by the start-up pass");
+
+        kind.away.borrow_mut().insert("AWAY");
+        port.ring("/ME/test-keeps/");
+        let mut stuck = duty.plan(&port, 1.0).expect("a declaration changed");
+        assert!(
+            !poll_once(&mut stuck),
+            "fixture: AWAY's pass is walking its ladder"
+        );
+        log.borrow_mut().clear();
+
+        assert!(
+            duty.plan(&port, timer).is_none(),
+            "the timer's pass waits for the running full pass"
+        );
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        kind.comes_back();
+        stuck.await;
+        assert!(duty.plan(&port, timer + 1.0).is_none());
+        assert!(
+            duty.next_timer_at().is_some_and(|at| at > timer + 1.0),
+            "the full pass's end set the timer from now"
         );
     }
 }

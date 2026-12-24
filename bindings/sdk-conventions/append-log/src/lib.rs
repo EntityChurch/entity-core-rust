@@ -333,22 +333,80 @@ pub async fn bind(
     flush: &Flush,
 ) -> Result<(), String> {
     if let Some(page) = &flush.page {
-        let e = entity_of(&tags.page, &page.to_value())?;
-        peer.store()
-            .put_async(&format!("{prefix}/{}", page.page), e)
+        bind_page(peer, prefix, tags, page)
             .await
-            .map_err(|e| format!("append log page {}: {e}", page.page))?;
+            .map_err(|e| e.to_string())?;
     }
-    let head = entity_of(&tags.head, &flush.head)?;
+    bind_head(peer, prefix, tags, flush)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Why [`bind_page`] or [`bind_head`] bound nothing, or stopped part way.
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    /// An entity could not be made of its value (`what`: the page, the head).
+    #[error("append log {what}: {message}")]
+    Encode { what: String, message: String },
+    /// The store refused a write or an unbind.
+    #[error("append log {what}: {source}")]
+    Store {
+        what: String,
+        #[source]
+        source: entity_sdk::SdkError,
+    },
+}
+
+/// [`bind`]'s first step alone: the page, written once (rule 2). For an instance that binds something
+/// of its own between a page and the head that may raise `oldest` past what it names (process Am. 11
+/// 22.4 ①: a terminal's screen); [`bind_head`] is the rest.
+pub async fn bind_page(
+    peer: &PeerContext,
+    prefix: &str,
+    tags: &Tags,
+    page: &Page,
+) -> Result<(), BindError> {
+    let what = || format!("page {}", page.page);
+    let e = entity_of(&tags.page, &page.to_value()).map_err(|message| BindError::Encode {
+        what: what(),
+        message,
+    })?;
+    peer.store()
+        .put_async(&format!("{prefix}/{}", page.page), e)
+        .await
+        .map(|_| ())
+        .map_err(|source| BindError::Store {
+            what: what(),
+            source,
+        })
+}
+
+/// [`bind`] after its page: the head, then each page that fell below `oldest` is unbound.
+pub async fn bind_head(
+    peer: &PeerContext,
+    prefix: &str,
+    tags: &Tags,
+    flush: &Flush,
+) -> Result<(), BindError> {
+    let head = entity_of(&tags.head, &flush.head).map_err(|message| BindError::Encode {
+        what: "head".into(),
+        message,
+    })?;
     peer.store()
         .put_async(prefix, head)
         .await
-        .map_err(|e| format!("append log head: {e}"))?;
+        .map_err(|source| BindError::Store {
+            what: "head".into(),
+            source,
+        })?;
     for n in &flush.dropped {
         peer.store()
             .remove_async(&format!("{prefix}/{n}"))
             .await
-            .map_err(|e| format!("append log page {n} (dropped): {e}"))?;
+            .map_err(|source| BindError::Store {
+                what: format!("page {n} (dropped)"),
+                source,
+            })?;
     }
     Ok(())
 }

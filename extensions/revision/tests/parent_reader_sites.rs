@@ -142,8 +142,8 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
     ),
     (
         "perfile/mod.rs",
-        "writing_under",
-        "§3 step 1 itself: descends through derived versions to the writing versions under them, which is the placement (§14.3's definition, widened to every version whose parents are its cover)",
+        "parents_below",
+        "§3 step 1 itself, for `writing_under`: the parents a derived version's descent goes through to the writing versions under it, which is the placement (§14.3's definition, widened to every version whose parents are its cover); and `base_root`'s check that they are held. A parent not held is `Shallow` naming the version (4.0 §3.4's `under`, §3.5)",
     ),
     (
         "perfile/mod.rs",
@@ -157,13 +157,13 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
     ),
     (
         "perfile/mod.rs",
-        "frontier_of",
-        "§2.2's frontier: *descends from* is the ancestry walk by the draft's definition, over every version; a derived version writes nothing and is passed through",
+        "frontier_walk",
+        "§2.2's frontier (`frontier_of` wraps it): *descends from* is the ancestry walk by the draft's definition, over every version; a derived version writes nothing and is passed through. A line ends at a version whose parents are not all held, and the walk never asks it what it writes (per-file Am. 14 §23.2)",
     ),
     (
         "perfile/mod.rs",
-        "reaches",
-        "§5's sides and §15.1's deciding members: whether a WRITE (a frontier write to a path) is a head or under it, which is §5's *reachable* and §2.2's *descends from* by definition, over every version; a write is never a set node, so nothing is placed by its parents alone",
+        "walk_down",
+        "`reaches` (§5's sides and §15.1's deciding members) and `judge_cuts`: whether a WRITE (a frontier write to a path) or a boundary is a head or under it, which is §5's *reachable* and §2.2's *descends from* by definition, over every version; a write is never a set node, so nothing is placed by its parents alone. It prunes only on an exact generation, and reports the boundaries it met, which `reaches` judges (4.0 §3.5)",
     ),
     (
         "perfile/mod.rs",

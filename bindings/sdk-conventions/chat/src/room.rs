@@ -192,7 +192,7 @@ pub async fn join(
 }
 
 /// A create: what is there is left. `false` = refused or not completed, logged by the write.
-async fn created(writer: &DispatchHandle, path: String, entity: Entity) -> bool {
+pub(crate) async fn created(writer: &DispatchHandle, path: String, entity: Entity) -> bool {
     !matches!(
         rewrite_awaited(writer.clone(), path, move |now| now
             .is_none()

@@ -38,9 +38,10 @@ use entity_core::entity::Entity;
 use entity_core::hash::Hash;
 use entity_core::peer::remote::{self, RemoteEndpoint as _};
 use entity_core::peer::transport::{Connector, TcpConnector};
+use entity_sdk_process::records::decode_output_page_items;
 use entity_sdk_process::{
-    resize_params, signal_params, InputRequest, ProcessRecord, RunRequest, SpawnRequest, Terminal,
-    CHANNEL_TERMINAL,
+    resize_params, signal_params, InputRequest, Item, ProcessRecord, RunRequest, Screen,
+    SpawnRequest, Terminal, CHANNEL_TERMINAL,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -262,6 +263,55 @@ impl Target {
     /// Its output log (Am. 8 19.1): `/{peer}/host/process-output/{rel}/output`.
     fn output(&self, rel: &str) -> String {
         format!("/{}/host/process-output/{rel}/output", self.pid)
+    }
+
+    /// Its screen (Am. 11 22.4), beside the log.
+    fn screen(&self, rel: &str) -> String {
+        format!("/{}/host/process-output/{rel}/screen", self.pid)
+    }
+
+    /// Every item the log holds, of both kinds, each with its page, pages `oldest..=current`.
+    async fn items(&self, c: &Caller, log: &str) -> Vec<(u64, Item)> {
+        let Some((_, current, oldest)) = self.head(c, log).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for n in oldest..=current {
+            let Some(page) = self.get(c, &format!("{log}/{n}")).await else {
+                continue; // dropped since the head was read
+            };
+            let (_, items) = decode_output_page_items(&page).expect("a page");
+            out.extend(items.into_iter().map(|i| (n, i)));
+        }
+        out
+    }
+
+    /// The `resize` items the log holds, in order.
+    async fn resizes(&self, c: &Caller, log: &str) -> Vec<(u16, u16)> {
+        self.items(c, log)
+            .await
+            .into_iter()
+            .filter_map(|(_, i)| match i {
+                Item::Resize { cols, rows } => Some((cols, rows)),
+                Item::Bytes { .. } => None,
+            })
+            .collect()
+    }
+
+    /// `spawn` `/bin/sh -c script` at `cols` × `rows` as `c`: `(id, log)`.
+    async fn sh_in_a_terminal(
+        &self,
+        c: &Caller,
+        script: &str,
+        req: SpawnRequest,
+    ) -> (String, String) {
+        let mut req = req;
+        req.args = vec!["-c".into(), script.into()];
+        let r = self
+            .call(c, "spawn", Some(&self.start()), &req.to_entity().unwrap())
+            .await;
+        r.ok("a terminal");
+        (r.record().id, r.log())
     }
 
     /// `/{peer}/host/process/`: what `run` and `spawn` name (Am. 5 16.2).
@@ -528,6 +578,17 @@ fn run_req(program: &str, args: &[&str], key: &str) -> Entity {
     }
     .to_entity()
     .unwrap()
+}
+
+/// A `spawn` of `/bin/sh` at `cols` × `rows` under a fresh key.
+fn terminal_req(cols: u16, rows: u16, name: &str) -> SpawnRequest {
+    let mut req = spawn_req("/bin/sh", &format!("{name}-{}", stamp()));
+    req.terminal = Some(Terminal {
+        cols,
+        rows,
+        term: "xterm".into(),
+    });
+    req
 }
 
 fn spawn_req(program: &str, key: &str) -> SpawnRequest {
@@ -928,4 +989,427 @@ async fn a_terminal_grant_reads_its_own_terminals_and_no_one_elses() {
         .await
         .ok("kill");
     }
+}
+
+// ── Am. 11: a terminal has one screen, kept by the bridge (22.10) ───────────────────────────────────
+
+/// ⛔ **`PROC-29`** (22.1, 22.2): a terminal spawned at 80×24 and resized to 100×30 has one `resize` item
+/// `{100, 30}`, after the bytes written at the old size and before those the program writes once it
+/// reads its new one; a second `resize` to 100×30 appends nothing; the record's `terminal` is 80×24
+/// throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn proc_29_a_resize_is_an_item_in_the_log_and_the_record_keeps_its_starting_size() {
+    let t = target("proc-29").await;
+    let a = t.caller(A).await;
+    let req = terminal_req(80, 24, "proc-29");
+    let r = t
+        .call(&a, "spawn", Some(&t.start()), &req.to_entity().unwrap())
+        .await;
+    r.ok("a terminal");
+    let (id, log) = (r.record().id, r.log());
+    let at = t.path(&id);
+    let starting = (80, 24);
+    let size = |r: &ProcessRecord| r.terminal.as_ref().map(|t| (t.cols, t.rows));
+    t.call(
+        &a,
+        "input",
+        Some(&at),
+        &input(0, Some(b"stty size\n"), false),
+    )
+    .await
+    .ok("seq 0");
+    t.until_logged(&a, &log, "24 80").await;
+    assert!(
+        t.resizes(&a, &log).await.is_empty(),
+        "22.2: no resize, no item"
+    );
+    let r = t
+        .call(&a, "resize", Some(&at), &resize_params(100, 30).unwrap())
+        .await;
+    r.ok("resize");
+    assert_eq!(
+        size(&r.record()),
+        Some(starting),
+        "22.1: resize answers the record as spawned"
+    );
+    t.call(
+        &a,
+        "input",
+        Some(&at),
+        &input(1, Some(b"stty size\n"), false),
+    )
+    .await
+    .ok("seq 1");
+    t.until_logged(&a, &log, "30 100").await;
+    // The same size again: answered as any resize, and nothing in the log.
+    let again = t
+        .call(&a, "resize", Some(&at), &resize_params(100, 30).unwrap())
+        .await;
+    again.ok("the same size");
+    assert_eq!(size(&again.record()), Some(starting), "22.1");
+    t.call(
+        &a,
+        "input",
+        Some(&at),
+        &input(2, Some(b"echo DONE-29\n"), false),
+    )
+    .await
+    .ok("seq 2");
+    t.until_logged(&a, &log, "DONE-29").await;
+    let items = t.items(&a, &log).await;
+    let resizes: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, i))| matches!(i, Item::Resize { .. }))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        resizes.len(),
+        1,
+        "22.2: one resize item, the second appended nothing: {items:?}"
+    );
+    assert_eq!(
+        items[resizes[0]].1,
+        Item::Resize {
+            cols: 100,
+            rows: 30
+        }
+    );
+    let shows = |needle: &str| {
+        items.iter().position(|(_, i)| {
+            matches!(i, Item::Bytes { bytes, .. } if String::from_utf8_lossy(bytes).contains(needle))
+        })
+    };
+    let (before, after) = (
+        shows("24 80").expect("24 80"),
+        shows("30 100").expect("30 100"),
+    );
+    assert!(
+        before < resizes[0] && resizes[0] < after,
+        "22.2: the old size's bytes, the item, then the new size's ({before}, {}, {after})",
+        resizes[0]
+    );
+    assert_eq!(
+        size(&t.record(&a, &id).await),
+        Some(starting),
+        "22.1: the record as spawned"
+    );
+    t.call(&a, "input", Some(&at), &input(3, Some(b"exit\n"), false))
+        .await
+        .ok("seq 3");
+    t.ended(&a, &id).await;
+}
+
+/// ⛔ **`PROC-30`** (22.3): a program writes `CSI 6 n` and prints what it reads back. With nothing
+/// subscribed to its output, one reply arrives, naming the cursor position. (The row's second half,
+/// two subscribers and still one reply, is the clients' to keep — 22.3's last bullets, 22.11: this
+/// bridge answers from its own emulator whoever watches, and no subscription reaches that path.)
+#[tokio::test(flavor = "multi_thread")]
+async fn proc_30_the_bridge_answers_the_programs_question_once_with_nobody_watching() {
+    let t = target("proc-30").await;
+    let a = t.caller(A).await;
+    // Raw, so the reply is read byte for byte and nothing is echoed; then a one-second wait for any
+    // second reply. The question is asked at 3;5, after two lines and four columns.
+    let script = "stty raw -echo; printf 'one\\r\\ntwo\\r\\nabcd\\033[6n'; \
+                  r=$(dd bs=1 count=6 2>/dev/null); printf '\\r\\nGOT'; printf '%s' \"$r\" | od -An -tx1; \
+                  stty min 0 time 10; x=$(dd bs=1 count=1 2>/dev/null); \
+                  if [ -z \"$x\" ]; then printf 'ONCE\\r\\n'; else printf 'EXTRA\\r\\n'; fi";
+    let (id, log) = t
+        .sh_in_a_terminal(&a, script, terminal_req(80, 24, "proc-30"))
+        .await;
+    let ended = t.ended(&a, &id).await;
+    assert_eq!(ended.exit_code, Some(0), "{ended:?}");
+    let shown = String::from_utf8_lossy(&t.logged(&a, &log, CHANNEL_TERMINAL).await).into_owned();
+    // ESC [ 3 ; 5 R
+    assert!(
+        shown.contains("GOT 1b 5b 33 3b 35 52"),
+        "one reply, naming 3;5: {shown:?}"
+    );
+    assert!(
+        shown.contains("ONCE") && !shown.contains("EXTRA"),
+        "answered once: {shown:?}"
+    );
+}
+
+/// The screen bound at `rel`, decoded.
+async fn screen_of(t: &Target, c: &Caller, rel: &str) -> Option<Screen> {
+    let e = t.get(c, &t.screen(rel)).await?;
+    assert_eq!(e.entity_type, entity_sdk_process::TYPE_SCREEN, "22.4's tag");
+    let screen = Screen::decode(&e).expect("a screen");
+    // ⛔ Every screen `PROC-31` and `PROC-32` take is read back against 23.1's set, by a checker that
+    // knows only the set (Am. 13 24.4).
+    if let Some(what) = entity_sdk_process::named_set::first_outside(&screen.bytes) {
+        panic!(
+            "24.4: {what} is not in 23.1's set, in {:?}",
+            String::from_utf8_lossy(&screen.bytes)
+        );
+    }
+    Some(screen)
+}
+
+/// A second terminal, never the bridge's (22.4 "in a fresh terminal"): alacritty's.
+struct Other {
+    term: alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>,
+    parser: alacritty_terminal::vte::ansi::Processor,
+}
+
+impl Other {
+    fn new(cols: u16, rows: u16) -> Self {
+        Other {
+            term: alacritty_terminal::term::Term::new(
+                alacritty_terminal::term::Config::default(),
+                &alacritty_terminal::term::test::TermSize::new(cols.into(), rows.into()),
+                alacritty_terminal::event::VoidListener,
+            ),
+            parser: alacritty_terminal::vte::ansi::Processor::new(),
+        }
+    }
+
+    fn feed(&mut self, item: &Item) {
+        match item {
+            Item::Bytes { bytes, .. } => self.parser.advance(&mut self.term, bytes),
+            Item::Resize { cols, rows } => {
+                self.term
+                    .resize(alacritty_terminal::term::test::TermSize::new(
+                        (*cols).into(),
+                        (*rows).into(),
+                    ))
+            }
+        }
+    }
+
+    /// The cells shown (characters, colours, attributes), the cursor, and the modes. ⚠ **A blank shows
+    /// its background and what is drawn across it, never a foreground or a weight** (Am. 12 23.4).
+    fn view(
+        &self,
+    ) -> (
+        Vec<String>,
+        (i32, usize),
+        alacritty_terminal::term::TermMode,
+    ) {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        let across = Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
+        let g = self.term.grid();
+        let lines = (0..g.screen_lines() as i32)
+            .map(|l| {
+                (0..g.columns())
+                    .map(|c| {
+                        let cell = &g[Line(l)][Column(c)];
+                        if cell.c == ' ' {
+                            format!(" {:?}{:?}", cell.bg, cell.flags & across)
+                        } else {
+                            format!("{}{:?}{:?}{:?}", cell.c, cell.fg, cell.bg, cell.flags)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        (
+            lines,
+            (g.cursor.point.line.0, g.cursor.point.column.0),
+            *self.term.mode(),
+        )
+    }
+}
+
+/// ⛔ **`PROC-31`** (22.4 ①, 22.5, 22.6): a terminal with a small `retain` switches to the alternate
+/// screen, turns on bracketed paste and new-line mode (Am. 13 24.2), then writes past the bound. Once
+/// the log has dropped a page (`oldest` above 0 and at or below `current`, 24.4) a screen is bound, its
+/// page at or above `oldest`, and a fresh terminal given its bytes and then the items after its position
+/// shows the same cells, cursor and modes as one given every byte from the start, its lines scrolled in
+/// under an underline and a background (Am. 12 23.2, 23.4). ⚠ The fresh terminal implements LNM
+/// (alacritty does; tmux 3.5a does not, go `-20-f` G-20f-1), so the mode is compared, not ignored.
+#[tokio::test(flavor = "multi_thread")]
+async fn proc_31_a_screen_bound_before_a_drop_rebuilds_what_the_dropped_pages_set() {
+    let t = target("proc-31").await;
+    let a = t.caller(A).await;
+    // Raw output, so every byte the program writes is the log's, as written: the row knows them all.
+    let (lines, overwrites) = (600, 400);
+    let script = format!(
+        "stty raw -echo; printf '\\033[?1049h\\033[?2004h\\033[20h\\033[1;4;32;44m'; i=0; \
+         while [ $i -lt {lines} ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); \
+         if [ $((i % 25)) = 0 ]; then sleep 0.02; fi; done; \
+         printf '\\033[12;5H\\033[K\\033[0m'; i=0; \
+         while [ $i -lt {overwrites} ]; do printf '\\033[1;1Hx'; i=$((i+1)); \
+         if [ $((i % 50)) = 0 ]; then sleep 0.02; fi; done; \
+         printf 'TAIL-31'; sleep 30"
+    );
+    // ⛔ An underline and a background: every line scrolled in, and the line erased, shows the
+    // background alone (Am. 12 23.2), where the bridge's emulator fills it with the whole pen. Then
+    // more than `retain` of writes that scroll nothing, so the log drops and rebinds the screen while
+    // those cells stay shown: the cells compared at the end are the screen's, not the items' after it.
+    let mut every = b"\x1b[?1049h\x1b[?2004h\x1b[20h\x1b[1;4;32;44m".to_vec();
+    for i in 0..lines {
+        every.extend(format!("line {i}\r\n").into_bytes());
+    }
+    every.extend(b"\x1b[12;5H\x1b[K\x1b[0m");
+    for _ in 0..overwrites {
+        every.extend(b"\x1b[1;1Hx");
+    }
+    every.extend(b"TAIL-31");
+    let mut req = terminal_req(80, 24, "proc-31");
+    req.retain = Some((2_048, "drop-oldest".into()));
+    req.cut = Some((256, 50));
+    let (id, log) = t.sh_in_a_terminal(&a, &script, req).await;
+    // This log drops pages as it is read (rule 9), so it is read by `items`, which passes a page
+    // dropped since its head.
+    let bytes_of = |items: &[(u64, Item)]| -> Vec<u8> {
+        items
+            .iter()
+            .flat_map(|(_, i)| match i {
+                Item::Bytes { bytes, .. } => bytes.clone(),
+                Item::Resize { .. } => Vec::new(),
+            })
+            .collect()
+    };
+    // ① read from outside while the log drops: a reader that reads the head, then the screen, never
+    // finds the screen's page below the `oldest` it read — the screen is bound before the head that
+    // raises `oldest` past it. (An order seen only where the two writes race a reader: its witness is
+    // this poll, not a single read after the fact.)
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut polled = 0;
+    while !String::from_utf8_lossy(&bytes_of(&t.items(&a, &log).await)).contains("TAIL-31") {
+        assert!(tokio::time::Instant::now() < until, "TAIL-31 logged");
+        // ⚠ A drop is `oldest` above 0 over a held range: an empty log's head is `current: 0,
+        // oldest: 1` (append-log rule 10), which no drop made.
+        if let Some((_, _, oldest)) = t.head(&a, &log).await.filter(|h| h.2 > 0 && h.2 <= h.1) {
+            let s = screen_of(&t, &a, &id)
+                .await
+                .expect("22.4 ①: a screen once oldest > 0");
+            assert!(
+                s.page >= oldest,
+                "22.4 ①: a screen below oldest ({} < {oldest})",
+                s.page
+            );
+            polled += 1;
+        }
+    }
+    assert!(polled > 0, "the head was read while the log dropped");
+    let (_, current, oldest) = t.head(&a, &log).await.expect("a head");
+    assert!(oldest > 0, "the log dropped pages (oldest {oldest})");
+    let screen = screen_of(&t, &a, &id)
+        .await
+        .expect("22.4 ①: a screen once oldest > 0");
+    assert!(
+        screen.page >= oldest,
+        "22.4 ①: the screen's page is held ({} < {oldest})",
+        screen.page
+    );
+    assert!(screen.page <= current);
+    assert!(screen.whole, "this bridge's emulator read every byte");
+    assert!(
+        screen.omitted.is_empty(),
+        "nothing of 22.5's list omitted: {:?}",
+        screen.omitted
+    );
+    assert_eq!((screen.cols, screen.rows), (80, 24));
+    // What the log still holds is the stream's end, so the row's stream is the program's.
+    let after: Vec<Item> = t
+        .items(&a, &log)
+        .await
+        .into_iter()
+        .filter(|(n, _)| *n >= screen.page)
+        .skip_while({
+            let mut k = 0;
+            let first = screen.page;
+            move |(n, _)| {
+                let skip = *n == first && k <= screen.item;
+                if *n == first {
+                    k += 1;
+                }
+                skip
+            }
+        })
+        .map(|(_, i)| i)
+        .collect();
+    let held = bytes_of(&t.items(&a, &log).await);
+    assert!(
+        every.ends_with(&held),
+        "the log holds the end of what the program wrote"
+    );
+    let mut whole = Other::new(80, 24);
+    whole.feed(&Item::Bytes {
+        channel: CHANNEL_TERMINAL.into(),
+        bytes: every,
+    });
+    let mut rebuilt = Other::new(screen.cols, screen.rows);
+    rebuilt.feed(&Item::Bytes {
+        channel: CHANNEL_TERMINAL.into(),
+        bytes: screen.bytes.clone(),
+    });
+    for i in &after {
+        rebuilt.feed(i);
+    }
+    assert_eq!(
+        rebuilt.view(),
+        whole.view(),
+        "22.6: the screen then the items after it is every byte from the start (screen at {}, {})",
+        screen.page,
+        screen.item
+    );
+    use alacritty_terminal::term::TermMode;
+    let modes = rebuilt.view().2;
+    assert!(
+        modes.contains(
+            TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE | TermMode::LINE_FEED_NEW_LINE
+        ),
+        "{modes:?}"
+    );
+    t.call(
+        &a,
+        "signal",
+        Some(&t.path(&id)),
+        &signal_params("terminate").unwrap(),
+    )
+    .await
+    .ok("terminate");
+    t.ended(&a, &id).await;
+}
+
+/// ⛔ **`PROC-32`** (22.4 ②): an ended terminal's screen names the log's last item — bound before the
+/// head's end write, so a head that reads `ended` has it beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn proc_32_an_ended_terminals_screen_names_the_logs_last_item() {
+    let t = target("proc-32").await;
+    let a = t.caller(A).await;
+    let (id, log) = t
+        .sh_in_a_terminal(
+            &a,
+            "printf 'left like this\\033[?25l'; exit 0",
+            terminal_req(40, 10, "proc-32"),
+        )
+        .await;
+    t.ended(&a, &id).await;
+    let (state, current, _) = t.head(&a, &log).await.expect("a head");
+    assert_eq!(state, "ended");
+    let page = t
+        .get(&a, &format!("{log}/{current}"))
+        .await
+        .expect("the last page");
+    let (_, items) = decode_output_page_items(&page).unwrap();
+    let screen = screen_of(&t, &a, &id)
+        .await
+        .expect("22.4 ②: an ended terminal has a screen");
+    assert_eq!(
+        (screen.page, screen.item),
+        (current, items.len() as u64 - 1),
+        "22.4 ②: the log's last item"
+    );
+    let mut shown = Other::new(screen.cols, screen.rows);
+    shown.feed(&Item::Bytes {
+        channel: CHANNEL_TERMINAL.into(),
+        bytes: screen.bytes,
+    });
+    let (lines, _, modes) = shown.view();
+    assert!(
+        lines[0].starts_with('l'),
+        "how it was left: {:?}",
+        &lines[0][..40]
+    );
+    assert!(
+        !modes.contains(alacritty_terminal::term::TermMode::SHOW_CURSOR),
+        "the cursor left hidden"
+    );
 }

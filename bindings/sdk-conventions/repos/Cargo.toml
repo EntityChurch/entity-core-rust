@@ -9,7 +9,7 @@ publish = false
 # The records and the decisions over them need no peer; `create` composes REVISION's operations through
 # a dispatch handle, for whoever holds the peer (B, the page's Direct arm, a CLI). No app, no window.
 [dependencies]
-entity-sdk-records = { path = "../records" }
+entity-sdk-records = { path = "../records", features = ["peer-context"] }
 # `create`: the verbs run through the arm-agnostic handle, B's and the page's Direct arm alike.
 entity-sdk-dispatch = { path = "../dispatch" }
 # `revision`'s param builders and result decoders (`commit`, `branch`, `checkout`).

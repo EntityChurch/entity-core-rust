@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::{grant, Client, Reply, Server, SH};
 use entity_sdk_process::{
     resize_params, signal_params, BridgeConfig, InputRequest, ProcessRecord, SpawnRequest,
-    Terminal, CHANNEL_TERMINAL,
+    Terminal, CHANNEL_RESIZE, CHANNEL_TERMINAL,
 };
 
 const OPS: [&str; 4] = ["spawn", "input", "resize", "signal"];
@@ -325,8 +325,9 @@ async fn a_grant_covering_the_path_reaches_the_process_and_each_caller_numbers_i
     );
 }
 
-/// §5.1, §5.2: a terminal is one channel, sized by its caller, `TERM` given, and `resize` reaches the
-/// program; `exit` ends it with its own exit code.
+/// §5.1, §5.2 (as Am. 11 22.2 restates it): a terminal's bytes are one channel, sized by its caller,
+/// `TERM` given, and `resize` reaches the program and is placed in the log; `exit` ends it with its own
+/// exit code.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminal_is_one_channel_sized_by_its_caller_and_resized() {
     let s = common::server(0x7d, config()).await;
@@ -363,9 +364,16 @@ async fn a_terminal_is_one_channel_sized_by_its_caller_and_resized() {
         ("exited", Some(3), Some("process"))
     );
     let (_, items) = s.log(&s.output(&id));
+    let resizes = items.iter().filter(|(ch, _)| ch == CHANNEL_RESIZE).count();
     assert!(
-        items.iter().all(|(ch, _)| ch == CHANNEL_TERMINAL),
-        "§5.2: a terminal has one channel"
+        items
+            .iter()
+            .all(|(ch, _)| ch == CHANNEL_TERMINAL || ch == CHANNEL_RESIZE),
+        "§5.2, 22.2: a terminal's bytes are one channel, and its other item is a resize"
+    );
+    assert_eq!(
+        resizes, 1,
+        "22.2: the one resize that changed the size, in the log"
     );
 }
 

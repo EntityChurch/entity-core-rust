@@ -7,6 +7,9 @@
 #              base for dev/CI services that bind-mount the repo at /work.
 #   wasm-test  toolchain + wasm-bindgen-test-runner + headless Firefox
 #              (the browser-only tests; `make test-browser`).
+#   windows    toolchain + the x86_64-pc-windows-gnu target and MinGW, for the
+#              Windows compile lane (`make windows`). Its own stage so `make
+#              test` / `make lint` never pay for it.
 #   builder    toolchain + repo source, produces the release `entity` binary.
 #   runtime    Debian slim carrying just the binary. Default target.
 #
@@ -41,6 +44,14 @@ RUN apt-get update \
  && rm /tmp/gd.tgz
 RUN cargo install wasm-bindgen-cli --version 0.2.129 --locked \
  && rm -rf /usr/local/cargo/registry
+
+# A dependency's build script compiles C for the target (`ring`, SQLite), so a
+# cross `cargo check` needs the target's C compiler as well as its std.
+FROM toolchain AS windows
+RUN rustup target add x86_64-pc-windows-gnu \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
+ && rm -rf /var/lib/apt/lists/*
 
 FROM toolchain AS builder
 COPY . .

@@ -12,6 +12,9 @@ use tokio::io::unix::AsyncFd;
 /// The bridge's end of a terminal.
 pub(crate) struct Master {
     fd: AsyncFd<OwnedFd>,
+    /// One write at a time: a caller's input and the bridge's answer to a question (Am. 11 22.3) are
+    /// each written whole, ordered by arrival (15.4), never interleaved part by part.
+    writing: tokio::sync::Mutex<()>,
 }
 
 /// Open a terminal pair sized `cols` × `rows`. Returns the master and the slave, which the child takes.
@@ -50,6 +53,7 @@ pub(crate) fn open(cols: u16, rows: u16) -> io::Result<(Master, OwnedFd)> {
                 // open and names the same file description, and `as_raw_fd` returns it, until the
                 // `AsyncFd` drops it (`register`'s contract; tokio-rs/tokio#8587).
                 fd: AsyncFd::register(master)?,
+                writing: tokio::sync::Mutex::new(()),
             },
             slave,
         ))
@@ -116,6 +120,7 @@ impl Master {
 
     /// Write all of `bytes` to the terminal, as typed (§5.3: end-of-file at a terminal is a byte).
     pub(crate) async fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+        let _one = self.writing.lock().await;
         while !bytes.is_empty() {
             let mut guard = self.fd.writable().await?;
             // SAFETY: `write(2)` from a slice we hold, at most its length.

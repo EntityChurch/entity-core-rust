@@ -13,6 +13,9 @@ pub mod current;
 pub mod keep;
 /// ⭐ A kept conversation as a kind of kept subject.
 pub mod kept;
+/// ⭐⭐ The lobby room: a named `open` conversation, joined by a self-add, kept by following each
+/// connected holder (`B-415`, CHAT DRAFT 3 §6a).
+pub mod lobby;
 /// ⭐ The records (message, conversation genesis, membership op, the roster fold) and the one write a
 /// client makes: [`records::send`].
 pub mod records;

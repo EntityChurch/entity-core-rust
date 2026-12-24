@@ -14,9 +14,6 @@
 //! the held bytes where a party *holds* the bundle ([`hold`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +71,7 @@ fn presented_file_mode(executable: bool) -> u32 {
 }
 
 /// RUNNER 12.1's mode for every directory, bound empty or inferred.
+#[cfg(unix)]
 const PRESENTED_DIR_MODE: u32 = 0o555;
 
 /// Lift the directory a run wrote into a bundle: stores each file's canonical blob, names it.
@@ -140,7 +138,7 @@ pub async fn lift_dir(ctx: &PeerContext, dir: &Path) -> Result<Bundle, String> {
             } else {
                 report.push(format!(
                     "{child_rel}: refused: {} (§3.2)",
-                    special_kind(&kind)
+                    crate::host_fs::special_kind(&kind)
                 ));
             }
         }
@@ -196,7 +194,7 @@ pub async fn lift_file(ctx: &PeerContext, file: &Path) -> Result<Bundle, String>
         return Err(format!(
             "bundle: {}: refused: {} (§3.2)",
             file.display(),
-            special_kind(&kind)
+            crate::host_fs::special_kind(&kind)
         ));
     };
     let entries = BTreeMap::from([(String::new(), entry)]);
@@ -512,7 +510,8 @@ async fn link_entry(path: &Path) -> Result<BundleEntry, String> {
         .await
         .map_err(|e| format!("bundle: {}: {e}", path.display()))?;
     Ok(BundleEntry::Link {
-        target: target.into_os_string().into_vec(),
+        target: crate::host_fs::link_target_bytes(target)
+            .map_err(|e| format!("bundle: {}: {e}", path.display()))?,
     })
 }
 
@@ -535,13 +534,13 @@ async fn file_entry(
         .metadata()
         .await
         .map_err(|e| format!("bundle: {}: {e}", path.display()))?;
-    if fresh.dev() != listed.dev() || fresh.ino() != listed.ino() || !fresh.file_type().is_file() {
+    if !crate::host_fs::same_file(&fresh, listed) || !fresh.file_type().is_file() {
         return Err(format!(
             "bundle: {}: changed between listing and reading (a link is never followed)",
             path.display()
         ));
     }
-    let mode = fresh.mode();
+    let mode = crate::host_fs::mode_of(&fresh);
     let owner_exec = mode & 0o100 != 0;
     let executable = match modes {
         Modes::Kept | Modes::Unprobed => owner_exec,
@@ -663,10 +662,10 @@ fn probe_modes(dir: &Path, report: &mut Vec<String>) -> Modes {
             .create_new(true)
             .open(&probe)?;
         let kept = (|| -> std::io::Result<bool> {
-            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o744))?;
-            let set = std::fs::symlink_metadata(&probe)?.mode() & 0o100 != 0;
-            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644))?;
-            let cleared = std::fs::symlink_metadata(&probe)?.mode() & 0o100 == 0;
+            crate::host_fs::set_mode(&probe, 0o744)?;
+            let set = crate::host_fs::mode_of(&std::fs::symlink_metadata(&probe)?) & 0o100 != 0;
+            crate::host_fs::set_mode(&probe, 0o644)?;
+            let cleared = crate::host_fs::mode_of(&std::fs::symlink_metadata(&probe)?) & 0o100 == 0;
             Ok(set && cleared)
         })();
         let removed = std::fs::remove_file(&probe);
@@ -684,20 +683,6 @@ fn probe_modes(dir: &Path, report: &mut Vec<String>) -> Modes {
             ));
             Modes::Unprobed
         }
-    }
-}
-
-fn special_kind(kind: &std::fs::FileType) -> &'static str {
-    if kind.is_fifo() {
-        "a FIFO"
-    } else if kind.is_socket() {
-        "a socket"
-    } else if kind.is_block_device() {
-        "a block device"
-    } else if kind.is_char_device() {
-        "a character device"
-    } else {
-        "not a file, a link or a directory"
     }
 }
 
@@ -869,8 +854,15 @@ async fn present_entry(
                 ));
                 return Ok(());
             }
-            match tokio::fs::symlink(OsStr::from_bytes(bytes), target).await {
-                Ok(()) => {
+            match crate::host_fs::make_link(bytes, target).await {
+                Ok(false) => {
+                    not_presented.push(format!(
+                        "{}: not presented: this host makes no links",
+                        shown(rel)
+                    ));
+                    Ok(())
+                }
+                Ok(true) => {
                     not_presented.push(format!(
                         "{}: link times not set (no lutimes here; RUNNER 12.1)",
                         shown(rel)
@@ -932,7 +924,7 @@ async fn present_entry(
             let mode = presented_file_mode(*executable);
             let at = target.to_path_buf();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                crate::host_fs::set_file_mode(&file, mode)?;
                 file.set_times(
                     std::fs::FileTimes::new()
                         .set_accessed(presented_time())
@@ -954,13 +946,22 @@ async fn seal_dir(dir: &Path) -> Result<(), String> {
         if !std::fs::symlink_metadata(&at)?.file_type().is_dir() {
             return Err(std::io::Error::other("not a directory"));
         }
-        let handle = std::fs::File::open(&at)?;
-        handle.set_permissions(std::fs::Permissions::from_mode(PRESENTED_DIR_MODE))?;
-        handle.set_times(
-            std::fs::FileTimes::new()
-                .set_accessed(presented_time())
-                .set_modified(presented_time()),
-        )
+        // ⚠ Windows opens a directory only with backup semantics, and a directory there holds no
+        // mode a run reads: its times and mode are left as made.
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            let handle = std::fs::File::open(&at)?;
+            crate::host_fs::set_file_mode(&handle, PRESENTED_DIR_MODE)?;
+            handle.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(presented_time())
+                    .set_modified(presented_time()),
+            )
+        }
     })
     .await
     .map_err(|e| format!("bundle: {}: {e}", dir.display()))?

@@ -702,11 +702,30 @@ impl Share {
         // stranger read as by nobody (`e2e-webrtc-feed`,
         // `feed_peer::…::a_strangers_live_read_of_a_public_feed_is_attributed`).
         //
-        // ⛔ **`get` and no `list`.** A reader fetches the signature over a hash
-        // it already holds — the entity's own — and cannot enumerate what the
-        // owner has signed. The same entry for every share: `policy_entries`
-        // keeps one per key.
-        out.push(self.grant_entry_ops("system/tree", vec![signature_pointers(owner)], &["get"]));
+        // ⛔ **`get` by exact path, and no listing.** A reader fetches the
+        // signature over a hash it already holds — the entity's own — and cannot
+        // enumerate what the owner has signed. ⚠ The operation alone did not
+        // say so: a listing IS a `get` at `p/`, and `p/*` admits it (measured
+        // 12-20 at 5 and 25 keys, arch `-20-g`), so the listing address is
+        // EXCLUDED ([`signature_listing`], CHAT DRAFT 5 §6a.4). The same entry
+        // for every share: `policy_entries` keeps one per key.
+        //
+        // ⭐ **A prefix over every author's entries held here (`/*/…`) reaches every
+        // author's signatures** (CHAT DRAFT 4 §6a.4): a holder serves an entry and
+        // its author's signature at the author's own pointer (§6a.3 step 3,
+        // `SYSTEM-DATA-EXCHANGE` §2.2), so the owner's pointers alone would serve
+        // the lobby room's messages and refuse every signature but the holder's own.
+        // Read off the prefix's own peer segment: which namespace it names, not a
+        // path matched against a pattern (that is `matches_pattern`'s alone).
+        let any_author =
+            matches!(&self.target, ShareTarget::Prefix(p) if p.split('/').nth(1) == Some("*"));
+        let whose = if any_author { "*" } else { owner };
+        let mut signatures = self.grant_entry_ops("system/tree", Vec::new(), &["get"]);
+        signatures.resources = PathScope::with_exclude(
+            vec![signature_pointers(whose)],
+            vec![signature_listing(whose)],
+        );
+        out.push(signatures);
         out.push(self.grant_entry_ops(
             "system/subscription",
             subscription,

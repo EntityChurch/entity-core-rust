@@ -17,7 +17,9 @@ use entity_capability::{
 use entity_crypto::Keypair;
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::Entity;
-use entity_handler::{Handler, HandlerContext, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK};
+use entity_handler::{
+    Handler, HandlerContext, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK,
+};
 use entity_hash::{invariant_signature_path, Hash};
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
@@ -997,7 +999,9 @@ async fn define_refuses_a_peers_template_from_every_definer() {
             identity_hash,
         )
     };
-    let refused = (STATUS_FORBIDDEN, "scope_exceeds_authority");
+    // ROLE Am. 3 10.3: readability before RL2, so `400 invalid_request` from every definer, a
+    // definer whose capability covers everything included (it was RL2's `403` here).
+    let refused = (STATUS_BAD_REQUEST, "invalid_request");
     for (peers, value, want, role) in [
         (None, "{peer_id}", refused, "absent"),
         (Some(IdScope::all()), "{peer_id}", refused, "wildcard"),
@@ -1031,6 +1035,131 @@ async fn define_refuses_a_peers_template_from_every_definer() {
         assert_eq!((got.0, got.1.as_str()), want, "definer {role}");
         assert_eq!(li.get(&role_path).is_some(), want.0 == STATUS_OK, "{role}");
     }
+}
+
+/// ⛔ **`ROLE-DEFINE-READABLE-1`** (ROLE Am. 3 10.3, 10.4; arch A-20c-2): `define` of one grant whose
+/// `peers` is `["{peer_id}"]`, by a caller whose capability covers `*` on every dimension, is `400
+/// invalid_request`: no definition written, and the assignee's token unchanged. A `peers` value that
+/// decodes as a peer-id in a form §1.5 does not admit is `400 unsupported_key_type`. **Control:** a
+/// literal `peers: ["{P}"]` is `200`, and the assignee's re-derived token carries it as written.
+/// **Mutation:** RL2 before readability → RED (`403 scope_exceeds_authority` is RL2's answer here only
+/// under a definer RL2 refuses; under `*` the template passes RL2 and is written).
+#[tokio::test]
+async fn role_define_readable_1_a_peers_template_is_unreadable_before_rl2() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "admin", "op", vec![shared_template_grant()]);
+    let (_, seg) = make_assignee(&cs, 0xC1);
+    let assigned = format!("/{}/{}", pid, path_role_assignment("admin", &seg, "op"));
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &assigned,
+            assign_params("op"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK, "rig: assign");
+    let role_path = format!("/{}/{}", pid, path_role_definition("admin", "op"));
+    let token_prefix = format!("/{}/{}", pid, prefix_role_derived_peer("admin", &seg));
+    let token = || async {
+        let entries = li.list(&token_prefix);
+        let e = entries
+            .iter()
+            .find(|e| {
+                cs.header(&e.hash)
+                    .is_some_and(|ent| ent.entity_type == "system/capability/token")
+            })
+            .expect("the assignee's token");
+        let ent = cs.load(&e.hash).await.unwrap().unwrap();
+        CapabilityToken::from_entity(&ent).unwrap()
+    };
+    let define = |peers: &str| {
+        let mut grant = shared_template_grant();
+        grant.peers = Some(IdScope::new(vec![peers.into()]));
+        build_ctx(
+            "define",
+            &role_path,
+            define_params(std::slice::from_ref(&grant)),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        )
+    };
+    let (before_def, before_tok) = (li.get(&role_path), token().await);
+    // A legacy SHA-256-form peer-id: decodes, in a form §1.5 does not admit (core §3.6 rule 1).
+    const LEGACY_FORM: &str = "2KS7wDt4QQhFph3BrGbrwrgtx28DkphxsbbWSVCea5JnPt";
+    for (peers, want) in [
+        ("{peer_id}", "invalid_request"),
+        (LEGACY_FORM, "unsupported_key_type"),
+    ] {
+        let r = handler.handle(&define(peers)).await.unwrap();
+        assert_eq!(
+            (r.status, code_of(&r).as_str()),
+            (STATUS_BAD_REQUEST, want),
+            "peers {peers:?}"
+        );
+        assert_eq!(
+            li.get(&role_path),
+            before_def,
+            "{peers}: no definition written"
+        );
+        assert_eq!(
+            token().await,
+            before_tok,
+            "{peers}: the assignee's token unchanged"
+        );
+    }
+    // Control: a literal peer-id is admitted, and carried as written.
+    let r = handler.handle(&define(pid.as_str())).await.unwrap();
+    assert_eq!(r.status, STATUS_OK, "a literal peer-id: {}", code_of(&r));
+    let derived = token().await;
+    assert_eq!(
+        derived.grants[0].peers,
+        Some(IdScope::new(vec![pid.clone()])),
+        "the re-derived token carries `peers` as written"
+    );
+}
+
+/// Order (ROLE Am. 3 10.3, as the core's mint orders it: readability before `-N` rule 4 and RL2): a
+/// `peers` template, under a chain that denies a child, by a capability that does not cover the grants,
+/// fails all three steps and answers readability's `400 invalid_request`. Control: the same chain and
+/// capability with a literal peer-id is rule 4's `403 capability_denied`.
+#[tokio::test]
+async fn role_define_judges_readability_before_rule_4_and_rl2() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "member"));
+    let define = |peers: &str| {
+        let mut cap = caveated_cap(identity_hash, Some(caveats(Some(true), None, None)));
+        for g in &mut cap.grants {
+            g.operations = IdScope::new(vec!["get".into()]);
+        }
+        let mut grant = shared_template_grant();
+        grant.peers = Some(IdScope::new(vec![peers.into()]));
+        build_ctx(
+            "define",
+            &role_path,
+            define_params(std::slice::from_ref(&grant)),
+            Some(cap),
+            &pid,
+            identity_hash,
+        )
+    };
+    let r = handler.handle(&define("{peer_id}")).await.unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_BAD_REQUEST, Some("invalid_request".into())),
+        "readability before rule 4 and RL2"
+    );
+    let r = handler.handle(&define(pid.as_str())).await.unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("capability_denied".into())),
+        "control: a readable grant under the same chain is rule 4's refusal"
+    );
 }
 
 #[tokio::test]

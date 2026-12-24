@@ -611,3 +611,17 @@ the floor still lets you build in. Narrow the extra build instead (`-p` the pack
 the disk picture (`make reclaim` and `du -sh ~/.cache/*`, with what is ours named). *Candidate, bit twice in two
 shapes, so it is ratifiable once it has a check:* reclaim refusing a key it **saw live** at its last run reads the
 same as the guard working, so the check would have to say so in its message.
+
+## ⛔ Windows is a host we ship to, and only `make windows` builds for it (2026-12-20)
+
+browser-rust ships a Windows desktop on `process`, `workload`, `repos`, `duties` and `builds-handler`. From 12-13
+(`process`, B-375) to 12-20 `process` and `workload` called unix APIs with no other arm, so none of those crates,
+and so neither browser-rust's backend nor our `entity` binary, compiled for Windows, with every lane green. Found
+only when the operator asked what Windows would do. **`make windows`** (Dockerfile stage `windows`: the
+`x86_64-pc-windows-gnu` target and MinGW, because `ring` and SQLite compile C) runs clippy `-D warnings` over every
+native crate's lib and bins; red under a removed `#[cfg(unix)]` on `exec.rs`'s `ExitStatusExt` import, green
+restored. ⚠ **It compiles and runs nothing, and lints no test**: our tests call `std::os::unix` freely. Every
+Windows behaviour (the `taskkill` tree end, `windows_holds`, `host_fs`'s modes) is unmeasured until a row runs
+on Windows. Where a unix call goes, write its Windows arm in the same edit. The pattern is a small platform module
+with both arms (`workload/src/host_fs.rs`, `process/src/pty_none.rs`), never a gated module that leaves a
+consumer's call dangling: browser-rust calls these crates unconditionally.

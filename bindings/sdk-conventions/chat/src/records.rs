@@ -12,6 +12,7 @@
 
 use entity_entity::Entity;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+use entity_sdk_records::signer::{detached, Signer};
 
 pub use entity_sdk_convention::app_paths::conversation_messages_prefix;
 
@@ -581,6 +582,21 @@ pub fn compose(
     let entity = ChatMessage::new(author, conversation_id, body, sent_at).to_entity();
     let path = message_path(author, conversation_id, &entity.content_hash.to_string());
     Some((path, entity))
+}
+
+/// ⭐ **A message, composed and signed by its author** (CHAT §3): [`compose`] as `signer`, then its
+/// detached signature at the author's own pointer, `/{author}/system/signature/{hex}`. The writes, the
+/// message first (a signature bound to bytes not there yet is a dangling record). `None` for an empty
+/// body or a signer that cannot sign.
+pub fn compose_signed(
+    signer: &(impl Signer + ?Sized),
+    conversation_id: &str,
+    body: &str,
+    sent_at: u64,
+) -> Option<Vec<(String, Entity)>> {
+    let (path, entity) = compose(&signer.peer_id(), conversation_id, body, sent_at)?;
+    let signature = detached(signer, &entity).ok()?;
+    Some(vec![(path, entity), signature])
 }
 
 /// ⭐ **Send a message**: [`compose`] it now and write it into the author's namespace through the

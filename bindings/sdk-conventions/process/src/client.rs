@@ -111,6 +111,13 @@ pub fn output_log(at: &str) -> Option<String> {
         .then(|| format!("/{host}/{OUTPUT_PATTERN}/{rel}/output"))
 }
 
+/// The screen beside the output log at `log` (Am. 11 22.4): `{…}/output` → `{…}/screen`. `None`: `log`
+/// names no output log.
+pub fn screen_of(log: &str) -> Option<String> {
+    log.strip_suffix("/output")
+        .map(|rel| format!("{rel}/screen"))
+}
+
 /// A fresh idempotency key for a start (13.1), `{tag}-{16 hex}`. A caller that retries a start sends
 /// the key it made the first time, never a fresh one.
 pub fn fresh_key(tag: &str) -> String {
@@ -267,6 +274,24 @@ pub async fn read_record(
 ) -> Result<ProcessRecord, OpError> {
     let e = tree_get(dispatch, host, at).await?;
     ProcessRecord::from_entity(&e).map_err(OpError::malformed)
+}
+
+/// ⭐ **A terminal's screen** beside the output log at `log` (Am. 11 22.6 step 1): the state after
+/// `(page, item)`, as VT bytes for a fresh terminal of its size. `None`: none is bound — the log has
+/// dropped no page yet, so it rebuilds the screen from page 0 (22.4 ①). A reader that finds the
+/// screen's page below the head's `oldest` reads it again: a newer one was bound (step 4).
+pub async fn read_screen(
+    dispatch: &DispatchHandle,
+    host: &str,
+    log: &str,
+) -> Result<Option<records::Screen>, OpError> {
+    let path = screen_of(log).ok_or_else(|| OpError::malformed(format!("{log}: no output log")))?;
+    match absent(tree_get(dispatch, host, &path).await)? {
+        None => Ok(None),
+        Some(e) => records::Screen::decode(&e)
+            .map(Some)
+            .map_err(OpError::malformed),
+    }
 }
 
 /// What one read of an output log found.

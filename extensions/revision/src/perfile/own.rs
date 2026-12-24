@@ -36,7 +36,7 @@ use entity_hash::Hash;
 use entity_tree::trie::{self, IncompleteWalk};
 
 use super::sync::PfMerge;
-use super::{PfResult, PfStop, PfWalk, CONFLICTS_DIR};
+use super::{Base, PfResult, PfStop, PfWalk, CONFLICTS_DIR};
 use crate::dag::{build_revision_entry, RevisionEntryData};
 use crate::merge::{BaseRule, DeletionResolution, MergeStrategy, PerCallRule};
 
@@ -154,7 +154,13 @@ impl PfWalk<'_> {
                 }
             }
             keyed.sort();
-            let b = self.per_path_base(p, &f)?;
+            // §23.2's third case: a handler's `base` (§5.1) may be a boundary's
+            // binding, and then only a result that leaves `p` open is kept
+            // ([`Self::own_resolution`]).
+            let b = match self.base_or_boundary(p, &f)? {
+                Base::Writes(b) => b,
+                Base::Boundary(x) => vec![x],
+            };
             let base = match b.as_slice() {
                 [one] => self.ent_at(*one, p)?,
                 _ => None,
@@ -176,6 +182,12 @@ impl PfWalk<'_> {
     /// decides), the marker at its record, and unbinds its kept copies; the
     /// records are the derived state's less the units it writes (§12.3,
     /// §15.2). `None` where nothing resolved: no version.
+    ///
+    /// ⛔ **A path may come with several decisions, in §5.1's order** (*Which
+    /// configuration*: each per-type entry, then the most specific per-path
+    /// one, until one decides; [`crate::merge::peer_merge_entries`]): **the
+    /// first that decides is the path's**, and a decision that leaves it open
+    /// hands it to the next.
     pub fn own_resolution(
         &mut self,
         derived: Hash,
@@ -186,11 +198,22 @@ impl PfWalk<'_> {
         let rule = self.rule_in(Some(root))?;
         let state = self.bindings(Some(root))?;
         let mut map = (*state).clone();
-        let mut decided = Vec::new();
+        let mut decided: Vec<String> = Vec::new();
         for (c, d) in decisions {
             let p = &c.path;
+            if decided.contains(p) {
+                continue; // an earlier entry decided it (§5.1)
+            }
             let pick = match d {
-                OwnDecision::Resolved(h) => Some(*h),
+                OwnDecision::Resolved(h) => {
+                    // ⛔ A handler handed a boundary's binding as its base
+                    // that resolves `p` gives no answer (per-file Am. 14
+                    // §23.2): a base of several would have left it open.
+                    if let Base::Boundary(x) = self.base_or_boundary(p, &c.frontier)? {
+                        return Err(PfStop::Shallow(x));
+                    }
+                    Some(*h)
+                }
                 OwnDecision::Entry { strategy, deletion } => {
                     let call = PerCallRule {
                         strategy: strategy.clone(),

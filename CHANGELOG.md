@@ -17,9 +17,11 @@ The round below implements core `-F`, `-G`, `-H`, `-J` and `-K` and the `EXTENSI
 reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
 content-store allowance is `true`, and `install` admits what it allows*, which have since folded as
 `ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41, and core
-`-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14. This tree is
-pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.15, which removed core `-I` (*a dispatch marked `open_connection_only`*) from the
-protocol and from `EXTENSION-NETWORK` (1.26); the mode itself is kept, as the `SDK-OPERATIONS` draft *an open-only
+`-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14, and core `-P`
+(*a grant grants what each of its entries grants*, below), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.16.
+This tree is pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.17, whose changes since 0.8.4.16 are wording (how a key pair names
+its key type, and whose view the peer-namespacing example shows); 0.8.4.15 removed core `-I` (*a dispatch marked
+`open_connection_only`*) from the protocol and from `EXTENSION-NETWORK` (1.26); the mode itself is kept, as the `SDK-OPERATIONS` draft *an open-only
 `execute` begins no session for anything it causes* (§4.1.4, §12.6), below. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
 Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-M` DRAFT 1 and Amendment 1 (*what a reader verifies with travels to
 it, and two results are named*), core `-N` DRAFT 1 (*a mint at a caller's request passes on no more than the capability
@@ -59,14 +61,27 @@ path. `host/process`'s record and `host/workload`'s instance name their requeste
 resource is not `host/process/` or a prefix beneath it with `400 invalid_request`, where an absent resource was served.
 A `host/process` output log moved from beneath its record to `host/process-output/{prefix}{id}/output`, and
 `entity_sdk_process::client::output_log` now returns `Option<String>`. `Bridge::run`, `spawn`, `input`, `resize`,
-`signal` and `record_of` take the process's place beneath `host/process/` (`{prefix}{id}`) where they took its id.
+`signal` and `record_of` take the process's place beneath `host/process/` (`{prefix}{id}`) where they took its id. A
+terminal's output log now carries a `resize` item (`{channel: "resize", cols, rows}`) where its size changed, and
+`entity_sdk_process::BridgeConfig` gained `screen_scrollback_lines`; `records::decode_output_page` passes over a `resize`
+item, and `decode_output_item` refuses one, so a reader taking the terminal's size reads `decode_output_page_items`. `system/role:define` refuses a definition with an
+unreadable grant (a `peers` template such as `["{peer_id}"]` included) with `400 invalid_request`, or `400
+unsupported_key_type` where the only defect is a `peers` peer-id in a form §1.5 does not admit, before RL2, where it
+answered `403 scope_exceeds_authority` (ROLE Amendment 3).
 The host filesystem moved from `local/files` to `host/filesystem` (below), so its handler, its types, its
 configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed. A `system/connection` record is
 now stored per session, at `system/connection/{peer}/{session}`, as `ENTITY-CORE-PROTOCOL` §3.13 keys it, where it was
 one record per remote peer; `entity_peer::connection_state::ConnectionData::relative_path` is replaced by
 `peer_prefix` and `session_path`, and `new_session` names a session. `entity_sdk_workload::client::kept_run_path`,
 `inputs_prefix` and `runs_from` take an instance's group, and `host/workload` refuses an instance named `runs`, `ports`
-or `offered`, which it served.
+or `offered`, which it served. `entity_sdk_chat::lobby::join` and `join_granting_and_following` take the joiner as a
+`Signer` where they took its peer id, and `lobby::catch_up` no longer holds a lobby room entry its author did not sign.
+A share's signature grant (`entity_sdk_files::share`) excludes its listing address, `/{owner}/system/signature/`
+(`/*/system/signature/` for an any-author prefix; `share::signature_listing`), so a reader holding a share still fetches
+a signature by its exact path and is refused `403` when it lists them (`APP-CONVENTION-CHAT` DRAFT 5 §6a.4).
+`entity_sdk_dispatch::dispatch_handle::DispatchHandle::execute` renews once on a remote `403` (`connect:renew`) and
+asks again, so a grant a peer gave after the link was opened is read over that link, on both arms; a refusal the renewal
+did not cure passes straight through for `REFUSAL_QUIET_MS` (30 s) per pair of peers.
 
 **The host filesystem is `EXTENSION-HOST-FILESYSTEM` 0.4 at `host/filesystem`, which supersedes `local/files`.** Its
 handler, its types (`host/filesystem/file`, `…/directory`, `…/root-config` and the rest) and its paths move with it.
@@ -1004,6 +1019,63 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **The peer network** (`entity-sdk-peer-network`, and the shell's `network` verb). Any connected peer says what it
+  serves: its handler roster, read over the link under the default connection grant, with nothing else shared.
+  `classify` turns a roster into *native access* (it serves a `host/` handler) or *a browser peer*, and what it
+  offers: its disk, a terminal, builds, a meeting point, keeping a shared folder. `network` lists every connected
+  peer that way, native ones first; `network <peer>` lists everything one serves.
+- **Windows builds.** Every native crate now compiles for Windows, checked by a new `make windows` lane
+  (clippy for `x86_64-pc-windows-gnu`; it compiles, and runs nothing). `host/process` starts programs with pipes
+  there, and ending one ends its process tree; a `spawn` asking for a terminal is refused `403 os_refused`, since
+  the host has no pseudo-terminal. `host/workload`'s bundles read no mode bit on Windows and make no links, each
+  reported *not presented*. `host/filesystem` refuses, `409 conflict`, a tree name a Windows disk would hold as
+  another entry or as a device (a trailing dot or space, `\`, `:`, `CON`, `NUL`, `COM1`…). Nothing changes on unix.
+  No test has yet run on a Windows host.
+- **`entity_capability::unissuable`: core §3.6's readability rungs at a mint, in their order** (`Unissuable`: an
+  unreadable entry, a `peers` value that is not a peer-id, one in a form §1.5 does not admit). `system/capability`'s
+  mints and ROLE's `define` both call it, so `define` judges a proposed grant readable before RL2 measures it, as the
+  core's mint does (ROLE Amendment 3 §10.3).
+
+- **The lobby room: a named `open` conversation every host joins, kept current along admissions** (`entity-sdk-chat`,
+  `lobby`; `APP-CONVENTION-CHAT` DRAFT 3 §6a). Its id is computed from its name (`named_genesis`, `lobby_room_id`: a
+  genesis of exactly `{policy: "open", title}`), so every peer agrees on it with nobody to ask. `join` is a self-add
+  in the joiner's own namespace, bound into its roster too; `grant` shares `/*/app/chat/{id}/*` with the peers given;
+  `catch_up` reads a holder's roster, then each member's messages at that holder, and stores each checked entry at
+  its author's path, create-only, so a peer in the middle forwards because it reads. `FollowKind`
+  (`named-room-follow`) is one of `entity_sdk_duties::standard_kinds`, so a host keeps the room current from each
+  holder it follows, and a holder that is away delays nobody. `join_granting_and_following` is the three as one op,
+  which a host's default and the `chat lobby [peer…]` shell verb both call. Every entry is
+  signed by its author (DRAFT 4 §6a.3 step 3): `join` signs the self-add, `records::compose_signed` a message, each at
+  the author's own pointer. `catch_up` fetches that signature from the holder, holds no entry it does not attribute to
+  its author, and keeps the signature beside its copy, so a peer in the middle can omit an entry and never write one
+  in another member's name. A share over a `/*/` prefix grants `get` over `/*/system/signature/*` to match
+  (`entity-sdk-files`), and `chat send` signs where the shell holds the peer. `Signer` moved from `entity-sdk-repos`
+  to `entity_sdk_records::signer` (re-exported), beside `detached`, the signature it binds: it takes the entity,
+  re-hashes its bytes and refuses a `system/` type (S-11), and is a row of `signing_oracle`'s inventory.
+
+- **`entity-sdk-process`: a terminal has one screen, and the bridge keeps it** (the `host/process` draft, Amendment 11).
+  When a `resize` changes a terminal's size, the bridge's reader applies it between two reads and appends
+  `{channel: "resize", cols, rows}` to the output log, so the bytes before it were written at the old size and those
+  after at the new one; a `resize` to the size in effect appends nothing, and the record keeps the size the process
+  started at. An emulator with no display, fed each page of the log as it is bound, answers the program's questions to
+  its terminal (`CSI c`, `CSI > c`, `CSI 5 n`, `CSI 6 n`) once, as the program's input, whoever is attached. A
+  `host/process/screen` entity at `host/process-output/{prefix}{id}/screen` holds the screen as VT bytes that rebuild it
+  in a fresh terminal (the alternate screen and the normal one beneath it, the cursor, the pen, the scroll region,
+  modes, mouse modes, bracketed paste, charsets, tab stops, the title and up to `screen_scrollback_lines` lines above),
+  with the position in the log it is the state after; it is bound before the log drops the page it names and when the
+  log ends. The bytes are 7-bit control functions from one named set (Amendments 12 and 13: CR, LF, SI, SO; SCS, HTS,
+  DECSC, DECKPAM; CUP, DECSTBM, SGR, SM/RM 4 and 20, TBC, REP and DECSET/DECRST of modes 1, 6, 7, 25, 1049, 2004 and the
+  mouse modes; OSC 2) and nothing else, so tab stops are set without CHA, the alternate screen is entered without ED,
+  and new-line mode is written as `SM 20`; a character or sequence a read cut ends them, and the log's next bytes
+  complete it. A cell an erase, a scroll or a buffer switch filled shows its
+  background alone, as the terminals that read a screen fill it, where the emulator keeps the whole pen: a second
+  emulator fed the same functions with a background-only pen tells a filled cell from a printed blank. Both are checked
+  by rebuilding the screen in a second terminal and by reading every control function back against the set, with
+  `named_set::first_outside`, which knows only the set and which a reader of another bridge's screen may use too. A reader attaches with `client::read_screen` and
+  `records::decode_output_page_items` (`Item`, `Screen`); the append log binds a page and its head separately
+  (`bind_page`, `bind_head`, each answering a typed `BindError`) for a writer that binds something between them. The emulator is asciinema's `avt`, with the
+  state it does not keep read beside it by `vte`.
+
 - **A closed group conversation can be held, found, joined and used from the shell** (`entity-sdk-chat`, `room`;
   `APP-CONVENTION-CHAT` §2, §6 `closed`). `room::hold` holds a room on a member's peer: the genesis at
   `/{member}/app/chat/{conversation_id}/genesis/{conversation_id}`, a share of it naming every other member, and the
@@ -1538,6 +1610,40 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+- **`entity-revision` (per-file): a peer's own resolution tries its configuration in §5.1's order until an entry
+  decides** (`EXTENSION-REVISION` 4.1 §5.1, *Which configuration*). A per-type entry whose handler answered none, or was
+  handed nothing, left the path open, where the next entry, a per-type entry for another type in content order or the
+  most specific per-path entry, should have decided it. Each entry is now tried in turn, and a handler is dispatched
+  only when the entries before it have left the path open. A handler that gives no answer, because this peer does not
+  serve it, it refuses, or it answers anything but a `merge-response` with `resolved: false` or a resolution this peer
+  holds, ends the order at its entry: no later entry is tried and the path stays open, so a peer without the handler
+  never writes a resolution that a peer with it would not (per-file Amendment 14, §23.7). Added:
+  `entity_revision::merge::peer_merge_entries`, the ordered list, of which `find_peer_merge_strategy` is the first.
+
+**Under per-file revision, a merge over shallow history completes wherever what this peer holds
+decides it, and otherwise refuses naming the boundary.** A *boundary* is a version this peer holds
+whose parents it does not all hold. The per-file walk now follows per-file Amendment 14 (§23.2–§23.3, a
+draft for `EXTENSION-REVISION` 4.2). A descent test that passes through a version not held has no
+answer, and is never read as *does not descend*. A walk never asks a boundary what it writes. It finds
+the state at a path only where every boundary it reaches is superseded by a write it found; where every
+version being merged descends from the boundary and binds one entity there; or where one writing
+boundary stands for the per-path base and the rule's result leaves the path open. A field merge that
+would resolve over such a base refuses: a deeper history could make the base several writes, which
+leaves the path open. Elsewhere the merge answers `409 shallow_history` naming the smallest boundary
+that decided it, where it could name the missing parent before. Two merges that refused before now
+complete: two edits to one field over a boundary, and edits whose base lies above every boundary. Only
+the per-file build (`entity-revision/perfile`) is affected.
+
+**A kept peer that is away no longer delays every other kept subject's pass.** The SDK's keep duty
+(`entity_sdk::keep::KeptCurrent`) ran one pass at a time over everything it keeps, and a pass ended with its slowest
+subject. A subject kept from a peer that is unreachable spends about nine seconds trying to connect, so every doorbell
+ring, link opening and newly declared subject raised meanwhile waited for it. Over memory transports, a message in a
+three-member room with one member away took 9.07 s to arrive; with nobody away it takes 65 ms. The duty now runs at
+most one pass at a time **per subject** (`SDK-DATA-EXCHANGE` DRAFT 1 §4, SDX-4). A trigger for a subject already in a
+pass runs once, after that subject's own job ends. A trigger for any other subject starts at once. The timer's pass
+still waits for a running full pass, and full passes that overlap re-arm the timer once, when the last one ends. No
+public signature changed.
 
 **A pull one version behind no longer reads the puller's whole history.** Before any page, `pull` and client-mode
 `fetch` built the set of every version the prefix's references reach, which on a long history read every version this

@@ -6,7 +6,8 @@
 //! `…/signal`; one answer `host/process/result` for `run` and `spawn`; `host/process/input-result`
 //! (go's); `host/process/record` at `host/process/{prefix}{id}`, and the output log's
 //! `host/process/output-head` / `host/process/output-page` at `host/process-output/{prefix}{id}/output`
-//! (Am. 7, Am. 8). `resize` and `signal` answer the record.
+//! (Am. 7, Am. 8). `resize` and `signal` answer the record. A terminal's screen (Am. 11 22.4) is
+//! `host/process/screen` at `host/process-output/{prefix}{id}/screen`.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +25,8 @@ pub const TYPE_RESULT: &str = "host/process/result";
 pub const TYPE_RECORD: &str = "host/process/record";
 pub const TYPE_OUTPUT_HEAD: &str = "host/process/output-head";
 pub const TYPE_OUTPUT_PAGE: &str = "host/process/output-page";
+/// Am. 11 22.4: a terminal's one screen, beside its log.
+pub const TYPE_SCREEN: &str = "host/process/screen";
 
 /// §5.1's `state`.
 pub const STATE_STARTING: &str = "starting";
@@ -42,6 +45,26 @@ pub const ENDED_BY_HANGUP: &str = "hangup";
 
 /// The output channel of a process attached to a terminal (§5.2: *"a terminal has one channel"*).
 pub const CHANNEL_TERMINAL: &str = "terminal";
+
+/// Am. 11 22.2: the item a terminal's log carries where a size was applied, `{channel, cols, rows}`.
+/// It carries no bytes.
+pub const CHANNEL_RESIZE: &str = "resize";
+
+/// Am. 11 22.5's list, and no other: what a screen's bytes rebuild, each named in `omitted` when they
+/// do not.
+pub const SCREEN_ITEMS: [&str; 11] = [
+    "alternate-screen",
+    "cursor",
+    "pen",
+    "scroll-region",
+    "modes",
+    "mouse",
+    "bracketed-paste",
+    "charsets",
+    "tab-stops",
+    "title",
+    "scrollback",
+];
 
 /// A pseudo-terminal's size and type (§5.1 `terminal`). All three members are required: there is no
 /// default for two builds to disagree on (`-13-i` §2).
@@ -390,11 +413,24 @@ pub const SIGNAL_KILL: &str = "kill";
 /// §5.1's signals, named by meaning, and the host signal each is.
 #[cfg(not(target_arch = "wasm32"))]
 pub const SIGNALS: [(&str, i32); 4] = [
-    (SIGNAL_INTERRUPT, libc::SIGINT),
-    (SIGNAL_TERMINATE, libc::SIGTERM),
-    (SIGNAL_HANGUP, libc::SIGHUP),
-    (SIGNAL_KILL, libc::SIGKILL),
+    (SIGNAL_INTERRUPT, SIGINT),
+    (SIGNAL_TERMINATE, SIGTERM),
+    (SIGNAL_HANGUP, SIGHUP),
+    (SIGNAL_KILL, SIGKILL),
 ];
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+pub(crate) use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
+// Windows has none of these to send: the POSIX numbers, as names the bridge reads
+// (`exec::signal_group`).
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+pub(crate) const SIGHUP: i32 = 1;
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+pub(crate) const SIGINT: i32 = 2;
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+pub(crate) const SIGKILL: i32 = 9;
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+pub(crate) const SIGTERM: i32 = 15;
 
 /// `signal`'s params (§5.1): one of [`SIGNALS`] by name.
 #[cfg(not(target_arch = "wasm32"))]
@@ -597,6 +633,15 @@ pub fn output_item(channel: &str, bytes: &[u8]) -> Value {
     ])
 }
 
+/// Am. 11 22.2's `resize-item`: the size the bridge applied to the terminal at this point in its log.
+pub fn resize_item(cols: u16, rows: u16) -> Value {
+    map(vec![
+        ("channel", text(CHANNEL_RESIZE)),
+        ("cols", Value::from(cols)),
+        ("rows", Value::from(rows)),
+    ])
+}
+
 /// `run`'s answer: the process record, ended, with its output inline when the total is within
 /// `max_output_bytes`, and always the output log's prefix (§5.2's last bullet).
 pub fn result_entity(
@@ -669,31 +714,146 @@ impl InputAnswer {
 /// One output item read back (§5.2): its channel and its bytes.
 pub type OutputItem = (String, Vec<u8>);
 
-/// One output item read back (§5.2).
-pub fn decode_output_item(item: &Value) -> Result<OutputItem, String> {
+/// One output item read back, of either kind (Am. 11 22.2): a byte segment, or the size the terminal
+/// took at this point. Bytes after a `Resize` were read at its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Bytes { channel: String, bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+}
+
+/// One output item read back, of either kind.
+pub fn decode_item(item: &Value) -> Result<Item, String> {
     let Value::Map(m) = item else {
         return Err("an output item is not a map".into());
     };
+    let channel = req_text(m, "channel")?;
+    if channel == CHANNEL_RESIZE {
+        return Ok(Item::Resize {
+            cols: size(m, "cols")?,
+            rows: size(m, "rows")?,
+        });
+    }
     let bytes = match get(m, "bytes") {
         Some(Value::Bytes(b)) => b.clone(),
         _ => return Err("an output item carries no inline `bytes`".into()),
     };
-    Ok((req_text(m, "channel")?, bytes))
+    Ok(Item::Bytes { channel, bytes })
 }
 
-/// An output page (`host/process/output-page`) read back: its number and its items, in order.
-pub fn decode_output_page(page: &Entity) -> Result<(u64, Vec<OutputItem>), String> {
+/// One byte item read back (§5.2). A `resize` item is not one: [`decode_item`] reads both.
+pub fn decode_output_item(item: &Value) -> Result<OutputItem, String> {
+    match decode_item(item)? {
+        Item::Bytes { channel, bytes } => Ok((channel, bytes)),
+        Item::Resize { .. } => Err("a `resize` item carries no bytes (Am. 11 22.2)".into()),
+    }
+}
+
+/// An output page (`host/process/output-page`) read back: its number and every item, in order.
+pub fn decode_output_page_items(page: &Entity) -> Result<(u64, Vec<Item>), String> {
     let m = decode(page, TYPE_OUTPUT_PAGE)?;
     let n = get_uint(&m, "page")?.ok_or("`page` is required")?;
     let items = match get(&m, "items") {
         Some(Value::Array(items)) => items
             .iter()
-            .map(decode_output_item)
+            .map(decode_item)
             .collect::<Result<Vec<_>, _>>()?,
         None => Vec::new(),
         Some(_) => return Err("`items` is not an array".into()),
     };
     Ok((n, items))
+}
+
+/// An output page read back as its bytes: its number and its byte items, in order. **A `resize` item
+/// is passed over** (Am. 11 22.2): a reader drawing at its own window's size reads a resized
+/// terminal's page as it read one before resize items existed. A reader taking the terminal's size
+/// reads [`decode_output_page_items`].
+pub fn decode_output_page(page: &Entity) -> Result<(u64, Vec<OutputItem>), String> {
+    let (n, items) = decode_output_page_items(page)?;
+    let bytes = items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Bytes { channel, bytes } => Some((channel, bytes)),
+            Item::Resize { .. } => None,
+        })
+        .collect();
+    Ok((n, bytes))
+}
+
+/// A terminal's screen (Am. 11 22.4, `host/process/screen`): the state after item `item` of page
+/// `page`, as VT bytes that rebuild it in a fresh terminal of `cols` × `rows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    pub page: u64,
+    pub item: u64,
+    /// The size in effect after that item.
+    pub cols: u16,
+    pub rows: u16,
+    /// Inline. (A screen over a page's bound would be a blob by hash; this bridge writes it inline.)
+    pub bytes: Vec<u8>,
+    /// Lines above the screen the bytes carry.
+    pub scrollback: u64,
+    /// From [`SCREEN_ITEMS`], what the bytes do not carry. Empty is absent on the wire.
+    pub omitted: Vec<String>,
+    /// The emulator read every byte from the process's start.
+    pub whole: bool,
+    pub written_at: u64,
+}
+
+impl Screen {
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut m = vec![
+            ("bytes", Value::Bytes(self.bytes.clone())),
+            ("cols", Value::from(self.cols)),
+            ("item", Value::from(self.item)),
+            ("page", Value::from(self.page)),
+            ("rows", Value::from(self.rows)),
+            ("scrollback", Value::from(self.scrollback)),
+            ("whole", Value::Bool(self.whole)),
+            ("written_at", Value::from(self.written_at)),
+        ];
+        if !self.omitted.is_empty() {
+            let omitted = self.omitted.iter().map(|o| text(o)).collect();
+            m.push(("omitted", Value::Array(omitted)));
+        }
+        entity_of(TYPE_SCREEN, &map(m))
+    }
+
+    pub fn decode(screen: &Entity) -> Result<Self, String> {
+        let m = decode(screen, TYPE_SCREEN)?;
+        let uint = |k: &str| get_uint(&m, k)?.ok_or_else(|| format!("`{k}` is required"));
+        let bytes = match get(&m, "bytes") {
+            Some(Value::Bytes(b)) => b.clone(),
+            _ => return Err("a screen carries no inline `bytes`".into()),
+        };
+        let omitted = match get(&m, "omitted") {
+            None => Vec::new(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| {
+                    v.as_text()
+                        .map(str::to_string)
+                        .ok_or_else(|| "`omitted` holds a non-text member".to_string())
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("`omitted` is not an array".into()),
+        };
+        let whole = match get(&m, "whole") {
+            Some(Value::Bool(b)) => *b,
+            _ => return Err("`whole` is required and true or false".into()),
+        };
+        Ok(Screen {
+            page: uint("page")?,
+            item: uint("item")?,
+            cols: size(&m, "cols")?,
+            rows: size(&m, "rows")?,
+            bytes,
+            scrollback: uint("scrollback")?,
+            omitted,
+            whole,
+            written_at: uint("written_at")?,
+        })
+    }
 }
 
 // ── encoding helpers ──────────────────────────────────────────────────────────────────────────────
@@ -811,6 +971,70 @@ mod caller_half {
             InputAnswer::decode(&e).unwrap().state.as_deref(),
             Some(STATE_EXITED)
         );
+    }
+
+    /// Am. 11 22.2: a `resize` item reads back as one, among the bytes, in place; the byte reader
+    /// passes over it, and reading it as a byte item is refused rather than read as empty bytes.
+    #[test]
+    fn a_resize_item_reads_back_in_place_and_the_byte_reader_passes_over_it() {
+        let items = vec![
+            output_item(CHANNEL_TERMINAL, b"at 80"),
+            resize_item(100, 30),
+            output_item(CHANNEL_TERMINAL, b"at 100"),
+        ];
+        let page = entity_of(
+            TYPE_OUTPUT_PAGE,
+            &map(vec![
+                ("items", Value::Array(items.clone())),
+                ("page", Value::from(4u64)),
+            ]),
+        )
+        .unwrap();
+        let (n, all) = decode_output_page_items(&page).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(
+            all[1],
+            Item::Resize {
+                cols: 100,
+                rows: 30
+            }
+        );
+        let (_, bytes) = decode_output_page(&page).unwrap();
+        assert_eq!(
+            bytes,
+            vec![
+                (CHANNEL_TERMINAL.to_string(), b"at 80".to_vec()),
+                (CHANNEL_TERMINAL.to_string(), b"at 100".to_vec()),
+            ]
+        );
+        assert!(decode_output_item(&items[1]).is_err());
+        // A size of 0 is no size.
+        assert!(decode_item(&resize_item(0, 30)).is_err());
+    }
+
+    /// Am. 11 22.4: a screen reads back as written; an empty `omitted` is absent, never `[]`.
+    #[test]
+    fn a_screen_reads_back_and_omits_an_empty_omitted() {
+        let mut s = Screen {
+            page: 7,
+            item: 3,
+            cols: 80,
+            rows: 24,
+            bytes: b"\x1b[?1049hx".to_vec(),
+            scrollback: 12,
+            omitted: Vec::new(),
+            whole: true,
+            written_at: 5,
+        };
+        let e = s.to_entity().unwrap();
+        assert_eq!(e.entity_type, TYPE_SCREEN);
+        assert!(decode(&e, TYPE_SCREEN)
+            .unwrap()
+            .iter()
+            .all(|(k, _)| k.as_text() != Some("omitted")));
+        assert_eq!(Screen::decode(&e).unwrap(), s);
+        s.omitted = vec!["title".into()];
+        assert_eq!(Screen::decode(&s.to_entity().unwrap()).unwrap(), s);
     }
 
     #[test]
