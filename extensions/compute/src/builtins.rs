@@ -85,7 +85,25 @@ pub fn builtin_input_type(path: &str, operation: &str) -> Option<&'static str> {
 /// This is the path the cross-impl validator exercises via `v314_builtin_*`
 /// vectors. Returns `None` for unknown builtin paths (caller falls through to
 /// external dispatch).
+///
+/// Answers the materialized form ([`ComputeValue::settle`]), as
+/// [`eval::evaluate`] does.
 pub fn dispatch_builtin_alias(
+    path: &str,
+    operation: &str,
+    args: &[(String, entity_hash::Hash)],
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> Option<ComputeValue> {
+    dispatch_builtin_alias_placed(path, operation, args, scope, budget, ctx)
+        .map(ComputeValue::settle)
+}
+
+/// [`dispatch_builtin_alias`], answering a value the builtin placed AS PLACED:
+/// the value of the `compute/apply` that names it (COMPUTE road draft Am. 1
+/// §9.1).
+pub(crate) fn dispatch_builtin_alias_placed(
     path: &str,
     operation: &str,
     args: &[(String, entity_hash::Hash)],
@@ -126,7 +144,8 @@ pub fn dispatch_builtin_alias(
                 Ok(e) => e,
                 Err(err) => return Some(err.to_value()),
             };
-            return dispatch_builtin(path, operation, &params, scope, budget, ctx);
+            // The result AS PLACED: this apply's value is the builtin's.
+            return dispatch_builtin_placed(path, &params, scope, budget, ctx);
         }
         _ => return None,
     };
@@ -353,7 +372,8 @@ fn alias_field(
         Ok(e) => e,
         Err(_) => return ComputeError::InvalidExpression("field alias build".into()).to_value(),
     };
-    eval::evaluate(&fld, scope, budget, ctx)
+    // As placed: the member `field` takes out is this apply's value.
+    eval::evaluate_placed(&fld, scope, budget, ctx)
 }
 
 fn alias_store(
@@ -453,13 +473,29 @@ fn alias_construct(
             return ComputeError::InvalidExpression("construct alias build".into()).to_value()
         }
     };
-    eval::evaluate(&ctor, scope, budget, ctx)
+    // As placed: the record keeps its members, as the inline form's does.
+    eval::evaluate_placed(&ctor, scope, budget, ctx)
 }
 
 /// Dispatch to a builtin handler. Returns None if the path is not a builtin.
+///
+/// Answers the materialized form ([`ComputeValue::settle`]), as
+/// [`eval::evaluate`] does.
 pub fn dispatch_builtin(
     path: &str,
     _operation: &str,
+    params: &Entity,
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> Option<ComputeValue> {
+    dispatch_builtin_placed(path, params, scope, budget, ctx).map(ComputeValue::settle)
+}
+
+/// [`dispatch_builtin`], answering a value the builtin placed AS PLACED (a
+/// `map` that placed a closure keeps its road, COMPUTE road draft Am. 1 §9.1).
+fn dispatch_builtin_placed(
+    path: &str,
     params: &Entity,
     scope: &Scope,
     budget: &mut Budget,
@@ -679,7 +715,7 @@ fn dispatch_construct(
             .to_value()
         }
     };
-    eval::evaluate(&construct_entity, scope, budget, ctx)
+    eval::evaluate_placed(&construct_entity, scope, budget, ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -692,18 +728,18 @@ fn dispatch_map(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let collection = eval_ref(data, "collection", "map collection", scope, budget, ctx);
+    let collection = eval_ref_placed(data, "collection", "map collection", scope, budget, ctx);
     if collection.is_error() {
         return collection;
     }
-    let fn_val = eval_ref(data, "fn", "map fn", scope, budget, ctx);
+    let fn_val = eval_ref_placed(data, "fn", "map fn", scope, budget, ctx);
     if fn_val.is_error() {
         return fn_val;
     }
 
-    let items = match &collection {
-        ComputeValue::Primitive(Value::Array(arr)) => arr.clone(),
-        _ => {
+    let items = match elements_as_placed(&collection) {
+        Some(items) => items,
+        None => {
             return ComputeError::TypeMismatch("map: collection must be an array".into()).to_value()
         }
     };
@@ -732,7 +768,7 @@ fn dispatch_map(
     // answer rather than the §2.4 provenance asymmetry the ruling names — our
     // `is_error` is kind-based, so both forms aborted alike — but it was the
     // wrong disposition either way.
-    let mut results = Vec::new();
+    let mut results = PlacedList::default();
     for item in &items {
         let val = apply_closure_to_value(&closure, item, scope, budget, ctx);
         // The one carve-out, and it is about a *shared* resource rather than
@@ -740,10 +776,11 @@ fn dispatch_map(
         if val.is_shared_resource_error() {
             return val;
         }
-        results.push(crate::builtins_v324::contained_element(&val, ctx));
+        let element = crate::builtins_v324::contained_element(&val, ctx);
+        results.push(element, val);
     }
 
-    ComputeValue::Primitive(Value::Array(results))
+    results.into_value()
 }
 
 fn dispatch_filter(
@@ -752,18 +789,18 @@ fn dispatch_filter(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let collection = eval_ref(data, "collection", "filter collection", scope, budget, ctx);
+    let collection = eval_ref_placed(data, "collection", "filter collection", scope, budget, ctx);
     if collection.is_error() {
         return collection;
     }
-    let fn_val = eval_ref(data, "fn", "filter fn", scope, budget, ctx);
+    let fn_val = eval_ref_placed(data, "fn", "filter fn", scope, budget, ctx);
     if fn_val.is_error() {
         return fn_val;
     }
 
-    let items = match &collection {
-        ComputeValue::Primitive(Value::Array(arr)) => arr.clone(),
-        _ => {
+    let items = match elements_as_placed(&collection) {
+        Some(items) => items,
+        None => {
             return ComputeError::TypeMismatch("filter: collection must be an array".into())
                 .to_value()
         }
@@ -790,18 +827,19 @@ fn dispatch_filter(
     //
     // `is_error` is kind-based, so the minted and SA-1 value forms short-circuit
     // alike (§2.4). Teeth: `filter_predicate_error_short_circuits_in_both_forms`.
-    let mut results = Vec::new();
+    let mut results = PlacedList::default();
     for item in &items {
         let val = apply_closure_to_value(&closure, item, scope, budget, ctx);
         if val.is_error() {
             return val;
         }
         if val.is_truthy() {
-            results.push(item.clone());
+            // The element is copied through as it was placed.
+            results.push(compute_value_element(item), item.clone());
         }
     }
 
-    ComputeValue::Primitive(Value::Array(results))
+    results.into_value()
 }
 
 fn dispatch_fold(
@@ -810,11 +848,11 @@ fn dispatch_fold(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let collection = eval_ref(data, "collection", "fold collection", scope, budget, ctx);
+    let collection = eval_ref_placed(data, "collection", "fold collection", scope, budget, ctx);
     if collection.is_error() {
         return collection;
     }
-    let fn_val = eval_ref(data, "fn", "fold fn", scope, budget, ctx);
+    let fn_val = eval_ref_placed(data, "fn", "fold fn", scope, budget, ctx);
     if fn_val.is_error() {
         return fn_val;
     }
@@ -825,14 +863,15 @@ fn dispatch_fold(
     // three with the widest blast radius, because it is the only one where the
     // alternative reading produces a different *value* rather than a different
     // cost; CV-8d is built to be exactly that shape.
-    let initial = eval_ref(data, "initial", "fold initial", scope, budget, ctx);
+    // Bound as the accumulator AS PLACED.
+    let initial = eval_ref_placed(data, "initial", "fold initial", scope, budget, ctx);
     if initial.is_shared_resource_error() {
         return initial;
     }
 
-    let items = match &collection {
-        ComputeValue::Primitive(Value::Array(arr)) => arr.clone(),
-        _ => {
+    let items = match elements_as_placed(&collection) {
+        Some(items) => items,
+        None => {
             return ComputeError::TypeMismatch("fold: collection must be an array".into())
                 .to_value()
         }
@@ -860,9 +899,8 @@ fn dispatch_fold(
     // iterate past an exhausted budget charges for work that cannot run and
     // reports success for an aborted evaluation.
     let mut acc = initial;
-    for item in &items {
-        let item_val = ComputeValue::Primitive(item.clone());
-        acc = apply_closure_to_two_values(&closure, &acc, &item_val, scope, budget, ctx);
+    for item_val in &items {
+        acc = apply_closure_to_two_values(&closure, &acc, item_val, scope, budget, ctx);
         if acc.is_shared_resource_error() {
             return acc;
         }
@@ -962,7 +1000,8 @@ fn dispatch_store(
     // both in-language forms funnel through the same materialization: minted
     // (`ComputeValue::Error`) and the SA-1 value form (a `compute/error` entity
     // that evaluated successfully). One value, one behaviour.
-    let to_store = match evaluated {
+    let to_store = match evaluated.settle() {
+        ComputeValue::Placed(_) => unreachable!("a settled value is never placed"),
         ComputeValue::Error(err) => err.to_entity(),
         ComputeValue::Entity(e) if e.entity_type == TYPE_ERROR => materialize_error_value(&e),
         ComputeValue::Entity(e) => e,
@@ -1053,6 +1092,99 @@ pub(crate) fn eval_ref(
     eval::evaluate(&target, scope, budget, ctx)
 }
 
+/// [`eval_ref`], answering a placed value AS PLACED: for a collection an
+/// element is taken out of, an accumulator, a data position's value.
+pub(crate) fn eval_ref_placed(
+    data: &Value,
+    key: &str,
+    label: &str,
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> ComputeValue {
+    let hash = match data_hash(data, key) {
+        Some(h) => h,
+        None => {
+            return ComputeError::InvalidExpression(format!("Missing hash field '{}'", key))
+                .to_value()
+        }
+    };
+
+    let target = match ctx.resolve_or_error(&hash, label) {
+        Ok(e) => e,
+        Err(err) => return err,
+    };
+
+    eval::evaluate_placed(&target, scope, budget, ctx)
+}
+
+/// ⛔ **An array's elements as they were placed** (COMPUTE road draft Am. 1
+/// §9.1: *"taking it out again … gives back exactly the road it had"*): a
+/// placed array's members, any other array's elements as their bare values
+/// (N3). `None` when `collection` is no array.
+pub(crate) fn elements_as_placed(collection: &ComputeValue) -> Option<Vec<ComputeValue>> {
+    if let ComputeValue::Placed(placed) = collection {
+        if let Some(items) = placed.items() {
+            return Some(items.to_vec());
+        }
+    }
+    match collection.settled() {
+        ComputeValue::Primitive(Value::Array(arr)) => {
+            Some(arr.iter().cloned().map(ComputeValue::Primitive).collect())
+        }
+        _ => None,
+    }
+}
+
+/// The element an array already holds for `item`, an element taken out of it
+/// by [`elements_as_placed`]: a placed member is materialized as it was when
+/// placed; a bare one is itself.
+pub(crate) fn compute_value_element(item: &ComputeValue) -> Value {
+    crate::eval::compute_value_to_cbor(item.settled())
+}
+
+/// ⛔ **An array being filled, each element materialized AND as placed**
+/// (§3.5's data positions; COMPUTE road draft Am. 1 §9.1). Settles to the
+/// bare array it always was; it stays placed only when an element carries
+/// something its bare form cannot — a closure (its road and environment) or
+/// a placed value (its members) — and that element stands in it as its bare
+/// form carrying them ([`PlacedValue::in_array`]), so every operation but
+/// taking a member out reads exactly what it read before.
+#[derive(Default)]
+pub(crate) struct PlacedList {
+    items: Vec<Value>,
+    placed: Vec<ComputeValue>,
+    carries_flight: bool,
+}
+
+impl PlacedList {
+    /// Place `value`, whose materialized element is `element`.
+    pub(crate) fn push(&mut self, element: Value, value: ComputeValue) {
+        let placed = match PlacedValue::in_array(&value, &element) {
+            Some(p) => {
+                self.carries_flight = true;
+                ComputeValue::Placed(p)
+            }
+            None => ComputeValue::Primitive(element.clone()),
+        };
+        self.placed.push(placed);
+        self.items.push(element);
+    }
+
+    /// The materialized elements so far.
+    pub(crate) fn materialized(&self) -> &[Value] {
+        &self.items
+    }
+
+    pub(crate) fn into_value(self) -> ComputeValue {
+        if self.carries_flight {
+            ComputeValue::Placed(PlacedValue::list(self.items, self.placed))
+        } else {
+            ComputeValue::Primitive(Value::Array(self.items))
+        }
+    }
+}
+
 fn canonical_sorted_pairs(pairs: &[(String, Hash)]) -> Vec<(String, Hash)> {
     let mut sorted = pairs.to_vec();
     sorted.sort_by(|(a, _), (b, _)| {
@@ -1066,7 +1198,14 @@ fn canonical_sorted_pairs(pairs: &[(String, Hash)]) -> Vec<(String, Hash)> {
 }
 
 pub(crate) fn extract_closure(val: &ComputeValue) -> Option<ClosureValue> {
-    match val {
+    // A closure an array held, taken out with its road (Am. 1 §9.1).
+    if let Some(c) = match val {
+        ComputeValue::Placed(p) => p.closure(),
+        _ => None,
+    } {
+        return Some(c.clone());
+    }
+    match val.settled() {
         ComputeValue::Closure(c) => Some(c.clone()),
         ComputeValue::Entity(e) if e.entity_type == TYPE_CLOSURE => {
             // A closure that arrived as an entity is data: no road (§4.8).
@@ -1078,7 +1217,7 @@ pub(crate) fn extract_closure(val: &ComputeValue) -> Option<ClosureValue> {
 
 pub(crate) fn apply_closure_to_value(
     closure: &ClosureValue,
-    item: &Value,
+    item: &ComputeValue,
     _scope: &Scope,
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
@@ -1100,17 +1239,16 @@ pub(crate) fn apply_closure_to_value(
             Ok(s) => s,
             Err(err) => return err.to_value(),
         };
-        scope.set(
-            closure.params[0].clone(),
-            ComputeValue::Primitive(item.clone()),
-        );
+        // The element bound AS PLACED (a parameter's binding, Am. 1 §9.1).
+        scope.set(closure.params[0].clone(), item.clone());
 
         let body = match ctx.resolve(&closure.body) {
             Some(e) => e,
             None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
         };
 
-        eval::evaluate(&body, &scope, budget, ctx)
+        // The body's value AS PLACED: `map` places it, `fold` binds it.
+        eval::evaluate_placed(&body, &scope, budget, ctx)
     })
 }
 
@@ -1142,7 +1280,7 @@ fn apply_closure_to_two_values(
             None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
         };
 
-        eval::evaluate(&body, &scope, budget, ctx)
+        eval::evaluate_placed(&body, &scope, budget, ctx)
     })
 }
 

@@ -58,12 +58,16 @@ use super::EvalContext;
 /// the path provided today.
 ///
 /// ⛔ **Also returns the environment IN FLIGHT** (§4.8, road-and-memo DRAFT 1
-/// R1 *the road is kept*): what `load_scope` restores for a closure over it
-/// within this evaluation. An entity-kind binding is the value that was bound
-/// — a closure with its road and its own environment, data as data; a
-/// value-kind binding is its stored encoding decoded, which carries no road
-/// and is what it always restored as. Two captures with one hash are one
-/// stored entity and two environments in flight.
+/// R1 *the road is kept*; Amendment 1 §9.1, R-C2): what `load_scope` restores
+/// for a closure over it within this evaluation — **every binding as it was
+/// bound, values included**: a closure with its road and its own environment,
+/// a placed record or array with its members, data as data. A placed array is
+/// a value-kind binding, and restoring it as its stored encoding decoded would
+/// strip the road from every closure it holds (R-C2). A plain value is still
+/// restored as its stored encoding decoded: the draft's *"for a plain value
+/// the two readings are one value"*, kept byte-for-byte as before. Two
+/// captures with one hash are one stored entity and two environments in
+/// flight.
 pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<(Hash, Scope)> {
     if scope.bindings.is_empty() {
         return None;
@@ -98,9 +102,14 @@ pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<
     {
         for (k, binding) in stored {
             let Value::Text(name) = k else { continue };
+            let bound = scope.bindings.get(name);
             let value = match binding.get("kind").and_then(|v| v.as_text()) {
-                Some("value") => binding.get("value").cloned().map(ComputeValue::Primitive),
-                _ => scope.bindings.get(name).cloned(),
+                // A plain value reads the same either way; it is restored
+                // as its stored encoding decoded, as it always was.
+                Some("value") if !matches!(bound, Some(ComputeValue::Placed(_))) => {
+                    binding.get("value").cloned().map(ComputeValue::Primitive)
+                }
+                _ => bound.cloned(),
             };
             if let Some(value) = value {
                 in_flight.set(name.clone(), value);
@@ -122,6 +131,8 @@ pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<
 /// produce the same wire shape so cross-impl hash determinism holds at both.
 pub(crate) fn encode_scope_binding(value: &ComputeValue, ctx: &mut EvalContext<'_>) -> Value {
     match value {
+        // Stored as its materialized form; the members ride in flight.
+        ComputeValue::Placed(p) => encode_scope_binding(p.settled(), ctx),
         ComputeValue::Entity(e) => {
             // N1 capture-side residency: the referenced entity MUST be in the
             // content store before its hash goes on the wire. `put` is

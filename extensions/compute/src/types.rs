@@ -133,6 +133,129 @@ pub enum ComputeValue {
     /// pinned: "cast at the point of unsigned use, not at the point of value
     /// definition") — `eval_let` strips it before binding.
     Uint(u64),
+    /// ⛔ **In flight only, never materialized (§2.4; COMPUTE road draft
+    /// Amendment 1 §9.1)**: a record `compute/construct` built, or an array a
+    /// data position of §3.5 filled, carrying every member AS PLACED — a
+    /// closure with its road and environment, a placed record with its own
+    /// members. [`crate::eval::evaluate`] never returns one: it answers the
+    /// materialized form ([`ComputeValue::settle`]), which is what this value
+    /// is everywhere but where a member is taken out again. See
+    /// [`PlacedValue`].
+    #[doc(hidden)]
+    Placed(PlacedValue),
+}
+
+/// ⛔ **What a placed value carries in flight, beside its materialized form**
+/// (§4.8 as the COMPUTE road draft Amendment 1 §9.1 states it: *"The road …
+/// belongs to the value in flight, wherever the evaluation places it: a scope
+/// binding, a `compute/construct` field, an `apply` argument, or a data
+/// position of §3.5. Placing a closure authorizes nothing, and taking it out
+/// again (`compute/field`, `compute/index`, a parameter's binding,
+/// `load_scope`) gives back exactly the road it had. A record that arrived as
+/// data yields values that came as data."*).
+///
+/// **The members ride THIS value, never a table keyed by its content hash.**
+/// Such a table (`EvalContext::constructed_in_flight`, withdrawn) handed a
+/// byte-identical record read from the tree, and a bare hash equal to one,
+/// the in-flight record's members — its closures' roads and environments
+/// with them: *the road is kept, never recomputed from a hash `[MUST]`*. Two
+/// records with one hash are one stored entity and two values in flight.
+///
+/// **In an array the members ride the array's bare element.** §3.5's data
+/// positions materialize each element as it is placed (a record or a closure
+/// by its bare `system/hash`), and that element is what every operation reads,
+/// exactly as before; the members it carries are taken out only by the steps
+/// that take a member out — `field` (a record's fields), `apply` and the
+/// collection primitives' `fn` (a closure, with its road and environment),
+/// `index` and iteration (an array's elements).
+///
+/// Private fields: only the evaluator places a value.
+#[derive(Debug, Clone)]
+pub struct PlacedValue {
+    /// The materialized form: a record's [`ComputeValue::Entity`], an array's
+    /// [`ComputeValue::Primitive`], or — standing in an array — the bare
+    /// element the array holds. Never itself `Placed`.
+    settled: Box<ComputeValue>,
+    members: std::sync::Arc<Members>,
+}
+
+#[derive(Debug)]
+enum Members {
+    /// A record's fields, by name, each as it was placed.
+    Fields(std::collections::HashMap<String, ComputeValue>),
+    /// An array's elements, in order, each as it was placed.
+    Items(Vec<ComputeValue>),
+    /// A closure an array holds, with its road and environment.
+    Closure(ClosureValue),
+}
+
+impl PlacedValue {
+    /// A record `compute/construct` materialized as `entity`, its fields as
+    /// placed.
+    pub(crate) fn record(
+        entity: Entity,
+        fields: std::collections::HashMap<String, ComputeValue>,
+    ) -> Self {
+        Self {
+            settled: Box::new(ComputeValue::Entity(entity)),
+            members: std::sync::Arc::new(Members::Fields(fields)),
+        }
+    }
+
+    /// An array materialized as `items`, its elements as placed (`placed` is
+    /// as long as `items`, element for element).
+    pub(crate) fn list(items: Vec<Value>, placed: Vec<ComputeValue>) -> Self {
+        debug_assert_eq!(items.len(), placed.len());
+        Self {
+            settled: Box::new(ComputeValue::Primitive(Value::Array(items))),
+            members: std::sync::Arc::new(Members::Items(placed)),
+        }
+    }
+
+    /// `value` standing in an array as `element`, the bare form the array
+    /// holds, carrying what `value` carries in flight; `None` for a value that
+    /// carries nothing its element does not (it stands as `element` itself).
+    pub(crate) fn in_array(value: &ComputeValue, element: &Value) -> Option<Self> {
+        let members = match value {
+            ComputeValue::Closure(c) => std::sync::Arc::new(Members::Closure(c.clone())),
+            ComputeValue::Placed(p) => p.members.clone(),
+            _ => return None,
+        };
+        Some(Self {
+            settled: Box::new(ComputeValue::Primitive(element.clone())),
+            members,
+        })
+    }
+
+    /// The materialized form (never `Placed`).
+    pub fn settled(&self) -> &ComputeValue {
+        &self.settled
+    }
+
+    /// A record's field `name` as it was placed; `None` for anything else or
+    /// an absent field.
+    pub(crate) fn field(&self, name: &str) -> Option<ComputeValue> {
+        match &*self.members {
+            Members::Fields(fields) => fields.get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    /// An array's elements as they were placed; `None` for anything else.
+    pub(crate) fn items(&self) -> Option<&[ComputeValue]> {
+        match &*self.members {
+            Members::Items(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The closure an array holds, with its road; `None` for anything else.
+    pub(crate) fn closure(&self) -> Option<&ClosureValue> {
+        match &*self.members {
+            Members::Closure(c) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 /// Check if a value carries an active uint cast tag.
@@ -171,6 +294,25 @@ pub fn strip_cast_tag(v: ComputeValue) -> ComputeValue {
 }
 
 impl ComputeValue {
+    /// ⛔ **The materialized form** (§2.4): a placed value's
+    /// ([`PlacedValue::settled`]), any other value itself. What leaves the
+    /// evaluator, and what every operation reads but `field`, `index` and the
+    /// collection primitives' iteration, which take a member out as placed.
+    pub fn settle(self) -> ComputeValue {
+        match self {
+            ComputeValue::Placed(p) => *p.settled,
+            other => other,
+        }
+    }
+
+    /// [`Self::settle`] by reference.
+    pub fn settled(&self) -> &ComputeValue {
+        match self {
+            ComputeValue::Placed(p) => p.settled(),
+            other => other,
+        }
+    }
+
     /// True for `ComputeValue::Error(_)` and for any `Entity` whose type is
     /// `compute/error` (v3.19b N6 / §3.2 — the NaN-propagation invariant from
     /// §1.5: a `compute/error` *value* is an error regardless of which variant
@@ -179,6 +321,7 @@ impl ComputeValue {
     /// as opaque data.
     pub fn is_error(&self) -> bool {
         match self {
+            ComputeValue::Placed(p) => p.settled().is_error(),
             ComputeValue::Error(_) => true,
             ComputeValue::Entity(e) => e.entity_type == TYPE_ERROR,
             _ => false,
@@ -192,6 +335,7 @@ impl ComputeValue {
     /// this can become provenance-dependent (§2.4).
     pub fn error_code(&self) -> Option<String> {
         match self {
+            ComputeValue::Placed(p) => p.settled().error_code(),
             ComputeValue::Error(e) => Some(e.code().to_string()),
             ComputeValue::Entity(e) if e.entity_type == TYPE_ERROR => {
                 decode_data(e).as_ref().and_then(|d| data_str(d, "code"))
@@ -237,6 +381,7 @@ impl ComputeValue {
     /// Truthiness per §4.5.
     pub fn is_truthy(&self) -> bool {
         match self {
+            ComputeValue::Placed(p) => p.settled().is_truthy(),
             ComputeValue::Primitive(v) => value_is_truthy(v),
             ComputeValue::Entity(_) => true,
             ComputeValue::Closure(_) => true,
@@ -247,6 +392,7 @@ impl ComputeValue {
 
     pub fn as_primitive(&self) -> Option<&Value> {
         match self {
+            ComputeValue::Placed(p) => p.settled().as_primitive(),
             ComputeValue::Primitive(v) => Some(v),
             _ => None,
         }
@@ -254,6 +400,7 @@ impl ComputeValue {
 
     pub fn as_entity(&self) -> Option<&Entity> {
         match self {
+            ComputeValue::Placed(p) => p.settled().as_entity(),
             ComputeValue::Entity(e) => Some(e),
             _ => None,
         }
@@ -262,6 +409,7 @@ impl ComputeValue {
     /// Convert to an i128 if this is a primitive integer (signed or unsigned).
     pub fn as_i128(&self) -> Option<i128> {
         match self {
+            ComputeValue::Placed(p) => p.settled().as_i128(),
             ComputeValue::Primitive(Value::Integer(i)) => Some((*i).into()),
             ComputeValue::Uint(u) => Some(*u as i128),
             _ => None,
@@ -271,6 +419,7 @@ impl ComputeValue {
     /// Convert to f64 if this is a primitive float.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            ComputeValue::Placed(p) => p.settled().as_f64(),
             ComputeValue::Primitive(Value::Float(f)) => Some(*f),
             _ => None,
         }
@@ -279,7 +428,7 @@ impl ComputeValue {
     /// Check if this is a numeric value (integer or float).
     pub fn is_numeric(&self) -> bool {
         matches!(
-            self,
+            self.settled(),
             ComputeValue::Primitive(Value::Integer(_))
                 | ComputeValue::Primitive(Value::Float(_))
                 | ComputeValue::Uint(_)
@@ -288,17 +437,18 @@ impl ComputeValue {
 
     /// Check if this is a float value.
     pub fn is_float(&self) -> bool {
-        matches!(self, ComputeValue::Primitive(Value::Float(_)))
+        matches!(self.settled(), ComputeValue::Primitive(Value::Float(_)))
     }
 
     /// Check if this is a string value.
     pub fn is_string(&self) -> bool {
-        matches!(self, ComputeValue::Primitive(Value::Text(_)))
+        matches!(self.settled(), ComputeValue::Primitive(Value::Text(_)))
     }
 
     /// Convert a numeric value to f64 for float promotion.
     pub fn to_f64(&self) -> Option<f64> {
         match self {
+            ComputeValue::Placed(p) => p.settled().to_f64(),
             ComputeValue::Primitive(Value::Float(f)) => Some(*f),
             ComputeValue::Primitive(Value::Integer(i)) => {
                 let n: i128 = (*i).into();
@@ -311,6 +461,7 @@ impl ComputeValue {
 
     pub fn as_str_val(&self) -> Option<&str> {
         match self {
+            ComputeValue::Placed(p) => p.settled().as_str_val(),
             ComputeValue::Primitive(Value::Text(s)) => Some(s.as_str()),
             _ => None,
         }
@@ -319,6 +470,7 @@ impl ComputeValue {
     /// Build a compute/result entity from this value (§2.4).
     pub fn to_result_entity(&self, expression_hash: &Hash) -> Entity {
         match self {
+            ComputeValue::Placed(p) => p.settled().to_result_entity(expression_hash),
             ComputeValue::Entity(e) => e.clone(),
             ComputeValue::Error(err) => err.to_entity(),
             ComputeValue::Primitive(v) => {

@@ -211,7 +211,8 @@ impl TypeHandler {
             }
             // Each member is checked at the level the entity's own type's
             // `extends` links reach (`-M` Amendment 2 §10.3: the count runs
-            // along one path from the entity's own type).
+            // along one path from the entity's own type; Amendment 4 §12 rules
+            // it one count, never one per walk — VIOLATION-FIELD-9).
             Ok(Some((fields, level))) => {
                 for (field_name, spec) in &fields {
                     let value = entity_fields

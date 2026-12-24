@@ -8346,20 +8346,26 @@ SHOULD that a handler answers a sub-dispatch's `no_open_connection` as itself.
 ## `A-CN-2` — how a chain carries the author the depth brake must record
 
 **Spec:** CONTINUATION resume draft Amendment 1 §9.3 (SA-PY-166, RESUME-AUTHOR-1): the depth brake writes
-`original_author`. **Status:** interim, 2026-12-10.
+`original_author`; Amendment 2 §10.1 (SA-PY-177). **Status:** confirmed (arch -10-d SA-PY-177), 2026-12-10.
 
 **Ambiguity.** `system/bounds` has no author member, so nothing on a chain says who began it; a hop knows only its own
 author.
 
 **Interim choice.** A peer-local record keyed by `chain_id` (at most 4096 chains, oldest dropped), filled at the first
 advance this peer sees on a chain and restored by `resume` from the entry it consumes; else the hop's author, else this
-peer. A chain crossing peers is *begun* at each peer by the author of the hop that arrived. We recommend the draft say
-where the originator travels (a `bounds` member, or the entry), since a local record cannot follow a chain across peers.
+peer. A chain crossing peers is *begun* at each peer by the author of the hop that arrived.
+
+**Ruling.** Am. 2 §10.1: *the verified author of the first request of the chain at this peer*; nothing is carried, and
+how long a peer remembers is its choice, a `resume` seeding it from the entry. That is this record: every author it
+notes is a verified one (a wire request's verified author, propagated unchanged to its sub-dispatches; the peer's own
+act names this peer), and it is py's shape, which the ruling names as built. Our recommendation (carry the originator)
+is declined, for the reason given: a carried author is a claim no receiver can verify.
 
 ## `A-M2-1` — where `-M` Amendment 2 §10.3's level count starts, and the narrowing walk's bound
 
-**Spec:** core `-M` Amendment 2 §10.3 (VIOLATION-FIELD-6), §10.2, `ENTITY-NATIVE-TYPE-SYSTEM` §4.2. **Status:**
-interim, 2026-12-10.
+**Spec:** core `-M` Amendment 2 §10.3 (VIOLATION-FIELD-6), §10.2, Amendment 4 §12 (SA-PY-176,
+VIOLATION-FIELD-9), `ENTITY-NATIVE-TYPE-SYSTEM` §4.2. **Status:** (1) ruled (arch -10-d SA-PY-176); (2), (3) interim,
+2026-12-10.
 
 **Ambiguity.** (1) Whether the entity's own type's `extends` links count, and whether the link to a primitive counts.
 (2) §10.3 names `validate`'s descent, not the narrowing walk. (3) A `key_type` naming a record.
@@ -8368,6 +8374,11 @@ interim, 2026-12-10.
 the entity's own type, else the top-level member). (2) The narrowing walk counts the subject's own link as level 1 and
 fails past 64, naming `extends`, as go. (3) No key satisfies it (§4.2's MUST: a primitive or one that extends one); an
 unresolved `key_type` is `valid: false`.
+
+**Ruling on (1).** Am. 4 §12: *one count along one path, from the entity's own type: its own `extends` links, then each
+`type_ref` descended and each `extends` link of the type it reaches*. Built so already (the count is passed from the
+own type's links into each member's walk); VIOLATION-FIELD-9 (40 + 40 links → `valid: false`, `field` `m`) is rowed
+and goes red under either per-walk mutation. (2) is not what §12 rules (it names `validate`'s count), so it stays.
 
 ## `A-ATT-2` — whose read admits `supersede`'s `previous_hash`
 
@@ -8384,9 +8395,31 @@ message, as go.
 
 ## `A-RL-2` — ROLE under rule 4: `define`'s cascade and where `re-derive` places the token
 
-**Spec:** core `-N` Amendment 1 §10.5 (R-A6); go `-10-b` §3 item 2 (b)–(d). **Status:** interim, 2026-12-10, go's
-readings, which arch has not ruled on (c) or (d).
+**Spec:** core `-N` Amendment 1 §10.5 (R-A6), Amendment 2 §11; go `-10-b` §3 item 2 (b)–(d). **Status:** ruled
+(arch -10-c ②), 2026-12-10, but for one interim choice below.
 
-**Interim choice.** (b) `re-derive` under a denying chain is refused `403 capability_denied` up front. (c) `define`'s
-cascade under such a chain writes the definition and skips the assignees, who keep their token. (d) `re-derive` places
-the token under the re-deriver's leaf. A role with no grants is never refused, and its token carries depth 0.
+**As built.** (b) `re-derive` under a denying chain is refused `403 capability_denied` up front (confirmed). (c)
+**Ruled the other way** (arch -10-c ②(c), `-N` Am. 2 §11.1, CAVEAT-MINT-9): `define` under such a chain is refused
+`403 capability_denied` before its first write, and before RL2; the definition and every assignee's token are
+unchanged. We had built go's reading (definition written, assignees skipped, keeping `T_old`), which `EXTENSION-ROLE`
+§8.2 forbids. (d) `re-derive` places the token under the re-deriver's leaf (confirmed). A role with no grants is never
+refused, and its token carries depth 0.
+
+**Interim choice.** §11.1 refuses *"an operation any of whose mints it would deny"*; a `define` of a role with no
+assignee mints nothing. We refuse it all the same, as `re-derive` is refused with no assignee: the denial is the
+request's (*"does not depend on what is minted to whom"*), and reading the assignments first would put a store read
+ahead of the request's own refusal. We recommend §11.1 say so.
+
+## `A-CN-3` — how `install` resolves the chain INSTALL-CAVEAT-1 judges
+
+**Spec:** CONTINUATION resume draft Amendment 2 §10.2 (SA-PY-178, INSTALL-CAVEAT-1); core `-N` rule 4, Am. 2 (e).
+**Status:** interim, 2026-12-10.
+
+**Ambiguity.** §10.2 says *"`-N` rule 4's caveat check for the `dispatch_capability`'s chain"*, after step 4, whose
+chain is read from the request's `included` only. It does not say whether the check follows a root's `minted_under` or
+reads the store, nor whether the peer's own install is judged.
+
+**Interim choice.** The chain is resolved as the advance's mint resolves it (`mint_caveats_for`: `included`, then the
+store; a root's `minted_under` followed), so `install` refuses exactly what the mint would deny. Every install with a
+`deliver_to` is judged, the peer's own included: the chain is the `dispatch_capability`'s, not the act's. It runs before
+*Bounded by the installer* (§3.6a), so a pattern `deliver_to` under a denying chain answers `capability_denied`.

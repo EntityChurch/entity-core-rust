@@ -95,14 +95,19 @@ toolchain:
 # redirected to a dedicated cache volume so cargo never writes into the repo's
 # host-owned `target/` (the container runs as root; a host-uid-owned target/ from
 # an earlier build would otherwise fail every write with Permission denied).
-TARGET_CACHE := $(HOME)/.cache/cargo-target-entity-core-rust
+# ⛔ **No `:Z` and one target per checkout.** `:Z` gives a mount a label private to ONE container, so two builds at
+# once (another seat's clone of this tree, an agent's worktree, this checkout) relabel the same directory in turn and
+# the loser fails `Permission denied (os error 13)`. Mounts are unlabelled (`label=disable`), the registry is shared
+# (cargo locks it), and the target dir is keyed by the checkout's path, so two trees never fight over one.
+CHECKOUT_KEY := $(shell printf %s "$(CURDIR)" | sha256sum | cut -c1-12)
+TARGET_CACHE ?= $(HOME)/.cache/cargo-target-entity-core-rust-$(CHECKOUT_KEY)
 define RUN_TOOLCHAIN
 	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
-	podman run --rm $(PODMAN_RUN_CAPS) \
+	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) \
 		-e CARGO_TARGET_DIR=/target \
-		-v $(CURDIR):/work:Z \
-		-v $(CARGO_CACHE):/usr/local/cargo/registry:Z \
-		-v $(TARGET_CACHE):/target:Z \
+		-v $(CURDIR):/work \
+		-v $(CARGO_CACHE):/usr/local/cargo/registry \
+		-v $(TARGET_CACHE):/target \
 		-w /work \
 		$(IMAGE)-toolchain \
 		sh -c '$(1)'
@@ -112,12 +117,12 @@ endef
 # set by a dependency rather than by our own code (see GODOT_CAP_MEM).
 define RUN_TOOLCHAIN_MEM
 	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
-	podman run --rm --memory=$(1) --memory-swap=$(1) \
+	podman run --rm --security-opt label=disable --memory=$(1) --memory-swap=$(1) \
 		--pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp) \
 		-e CARGO_TARGET_DIR=/target \
-		-v $(CURDIR):/work:Z \
-		-v $(CARGO_CACHE):/usr/local/cargo/registry:Z \
-		-v $(TARGET_CACHE):/target:Z \
+		-v $(CURDIR):/work \
+		-v $(CARGO_CACHE):/usr/local/cargo/registry \
+		-v $(TARGET_CACHE):/target \
 		-w /work \
 		$(IMAGE)-toolchain \
 		sh -c '$(2)'
@@ -324,12 +329,12 @@ wasm-test-image:
 
 test-browser: wasm-test-image
 	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
-	podman run --rm $(PODMAN_RUN_CAPS) --shm-size=1g \
+	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) --shm-size=1g \
 		-e CARGO_TARGET_DIR=/target \
 		-e CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-		-v $(CURDIR):/work:Z \
-		-v $(CARGO_CACHE):/usr/local/cargo/registry:Z \
-		-v $(TARGET_CACHE):/target:Z \
+		-v $(CURDIR):/work \
+		-v $(CARGO_CACHE):/usr/local/cargo/registry \
+		-v $(TARGET_CACHE):/target \
 		-w /work \
 		$(IMAGE)-wasm-test \
 		sh -c 'cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_CRATES) && cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_SDK)'
@@ -351,6 +356,6 @@ PROBE ?= rtc-loopback-datachannel.html
 
 probe-webkit:
 	podman build $(PODMAN_BUILD_CAPS) -t $(IMAGE)-webkit-probe -f tools/browser-probes/Dockerfile.webkit tools/browser-probes
-	podman run --rm $(PODMAN_RUN_CAPS) \
+	podman run --rm --security-opt label=disable $(PODMAN_RUN_CAPS) \
 		-v $(CURDIR)/tools/browser-probes:/probes:ro,Z \
 		$(IMAGE)-webkit-probe $(PROBE)

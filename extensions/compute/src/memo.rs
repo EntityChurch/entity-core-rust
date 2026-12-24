@@ -107,7 +107,8 @@ pub fn scope_hash(scope: &Scope) -> Hash {
 
     let mut entries: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
     for (name, value) in &scope.bindings {
-        let cbor_val = match value {
+        let cbor_val = match value.settled() {
+            ComputeValue::Placed(_) => unreachable!("a settled value is never placed"),
             ComputeValue::Primitive(v) => v.clone(),
             ComputeValue::Entity(e) => ciborium::Value::Bytes(e.content_hash.to_bytes().to_vec()),
             ComputeValue::Closure(c) => {

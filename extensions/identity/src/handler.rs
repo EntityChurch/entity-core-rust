@@ -102,6 +102,31 @@ impl IdentityHandler {
         self
     }
 
+    /// ⛔ **The instance IDENTITY's own code runs as** (core `-C` Amendment 8
+    /// §14, row 64 arm (d)): the arrival pass, the sync keeper and the
+    /// `peer_config` link cascade run with no caller, so their writes are §6.8
+    /// *Autonomous writes* under this handler's own grant, never the peer's.
+    /// `pipeline` is the peer's pipeline bound to that grant. Every substrate
+    /// handle is shared with `self`, so the two instances judge one store; only
+    /// the road a write takes differs. The request instance keeps the peer's
+    /// pipeline: a write serving a caller is that caller's row 1.
+    pub fn for_its_own_code(&self, pipeline: Arc<dyn entity_store::WritePipeline>) -> Self {
+        Self {
+            content_store: self.content_store.clone(),
+            location_index: self.location_index.clone(),
+            pipeline,
+            attestation_index: self.attestation_index.clone(),
+            resolver_registry: self.resolver_registry.clone(),
+            signer_set_cache: self.signer_set_cache.clone(),
+            local_peer_id: self.local_peer_id.clone(),
+            qualified_pattern: self.qualified_pattern.clone(),
+            identity_hash: self.identity_hash,
+            keypair: self.keypair.clone_identity(),
+            // Already registered by the request instance: shared, not again.
+            retentions: self.retentions.clone(),
+        }
+    }
+
     /// Share the peer's retentions, so the commit observer ends a
     /// `peer_config`'s retention at a write this handler did not make.
     pub fn with_retentions(mut self, retentions: Arc<entity_store::Retentions>) -> Self {
@@ -489,6 +514,45 @@ impl Handler for IdentityHandler {
             &["create"],
         ));
         Some(scope)
+    }
+
+    /// ⛔ **IDENTITY's own grant: exactly what its own code writes** (core
+    /// `-C` Amendment 8 §14.4: *"Each extension whose hooks write must state
+    /// the grant they need. `EXTENSION-ROLE` and `EXTENSION-IDENTITY` do not
+    /// today (arch B-515). Until they do, an implementation installs the grant
+    /// its hooks need, and the grant is what bounds them."*). The arrival pass,
+    /// the sync keeper and the `peer_config` link cascade run with no caller
+    /// and write under this grant (`for_its_own_code`):
+    ///
+    /// - `system/identity/*` — the contacts cache and its handle follow, a
+    ///   refused cert's unbind, the granted-controller-caps index, the
+    ///   controller events;
+    /// - `system/capability/revocations/*` — the markers a sweep or cascade
+    ///   writes (S-7: a revocation is a marker);
+    /// - `system/capability/issued/*` — the issuance record of a controller
+    ///   cap the arrival pass mints (-K);
+    /// - `system/capability/grants/identity/*` — the peer→controller slots;
+    /// - `/*/system/signature/*` — signatures kept (`keep`), this peer's own
+    ///   over a controller cap and a synced cert's entitled signers'.
+    ///
+    /// `put` only, in the tree's frame: a bind and an unbind. Before this, the
+    /// grant was empty and every one of these writes bypassed it.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec![
+                "system/identity/*".into(),
+                "system/capability/revocations/*".into(),
+                "system/capability/issued/*".into(),
+                "system/capability/grants/identity/*".into(),
+                "/*/system/signature/*".into(),
+            ]),
+            operations: entity_capability::IdScope::new(vec!["put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
     }
 }
 

@@ -222,6 +222,12 @@ impl Handler for RoleHandler {
             OP_DELEGATE,
         ]
     }
+
+    /// ROLE's own grant: what its exclusion sweep writes (core `-C`
+    /// Amendment 8 §14.4; [`crate::hook::own_code_scope`]).
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(crate::hook::own_code_scope())
+    }
 }
 
 impl RoleHandler {
@@ -1249,6 +1255,31 @@ impl RoleHandler {
                 "RL2: caller_capability required for define",
             ));
         };
+        // ⛔ **Core `-N` rule 4 for the cascade's mints, judged BEFORE ITS
+        // FIRST WRITE and before RL2 (rule 1)** (`-N` Amendment 2 §11 (c),
+        // §11.1: *"An operation any of whose mints it would deny is refused
+        // before its first write, a cascade's mints included"*; arch `-10-c`
+        // ②(c), CAVEAT-MINT-9). Each T_new is a root minted at the DEFINER's
+        // request, a child of its presented leaf (§10.5), and every child of
+        // that leaf stands at one depth: a denial is the request's, never one
+        // assignee's, so it is `403 capability_denied` with nothing written —
+        // never a definition no token carries while every assignee keeps T_old
+        // (`EXTENSION-ROLE` §8.2). This tree wrote the definition and skipped
+        // every assignee (go's reading, overruled). Refused whether or not the
+        // role has an assignee yet, as `re-derive` is (A-RL-2). A definition
+        // with no grants mints nothing that passes anything on (`-N` N-e).
+        let mint = match self.cascade_mint(ctx, false).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:define: the presented capability's chain",
+                ))
+            }
+        };
+        if mint.carry.is_err() && !grants.is_empty() {
+            return Ok(entity_handler::mint_caveat_refusal("role:define"));
+        }
         // v1.7 §5.3: define-time RL2 only has the caller bound to lean
         // on (no parent cap, no role TTL — the role definition is being
         // written *now*, and TTL would come from this metadata). Compute
@@ -1306,23 +1337,8 @@ impl RoleHandler {
 
         // Re-derive cascade per §5.5 / IA9 (issue-first ordering). The
         // caller's cap is passed for the per-assignee RL2 re-check
-        // (SI-15 skip-and-continue).
-        //
-        // ⛔ Core `-N` rule 4: the cascade re-issues at the DEFINER's request,
-        // so each T_new stands under the definer's leaf. Where that chain
-        // forbids a child the definition is still written — it is not a mint
-        // — and every assignee keeps T_old, skipped as an RL2 failure is
-        // (§5.5). go `-10-b` §3 item 2 (c); arch has not ruled it, and it is
-        // the reading that refuses only what rule 4 refuses (the mints).
-        let mint = match self.cascade_mint(ctx, false).await {
-            Ok(m) => m,
-            Err(e) => {
-                return Ok(entity_handler::store_refusal_result(
-                    &e,
-                    "role:define: the presented capability's chain",
-                ))
-            }
-        };
+        // (SI-15 skip-and-continue). Rule 4 was judged above, before the
+        // write, on the mint's one clock read (`mint`).
         let re_derived = match self
             .re_derive_role_assignees(
                 &context,
@@ -1977,10 +1993,12 @@ impl RoleHandler {
                 .map(|g| resolve_grant_templates(g, context, &assignee_hex))
                 .collect();
 
-            // Core `-N` rule 4: a mint the caller's chain forbids is skipped,
-            // and the assignee keeps T_old, as for an RL2 failure (§5.5).
-            // Reached at `define` (`re-derive` refused up front). A mint with
-            // no grants is not refused (N-e) and carries depth 0.
+            // Core `-N` rule 4: a mint with no grants is not refused (N-e) and
+            // carries depth 0. A denied mint with grants is refused up front
+            // at both operations (`-N` Am. 2 (b), (c)); this skip is reached
+            // only at `define`, where a concurrent `define` bound grants the
+            // up-front check did not see — the definition is already written,
+            // so the assignee is skipped as an RL2 failure is (§5.5).
             let carry = match mint.carry {
                 Ok(c) => c,
                 Err(c) if derived_grants.is_empty() => c.fail_closed(),
@@ -2249,8 +2267,9 @@ fn effective_expires_at(
 struct CascadeMint {
     created_at: u64,
     carry: Result<entity_capability::MintCarry, entity_capability::MintCarry>,
-    /// `re-derive` refuses the operation up front where the chain denies;
-    /// `define`'s cascade skips each assignee instead.
+    /// `re-derive` refuses the operation in the cascade, before any
+    /// assignment is read, where the chain denies; `define` refused before its
+    /// write, so its cascade only skips (a concurrent definition's grants).
     refuse_denied: bool,
 }
 

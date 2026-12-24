@@ -79,7 +79,10 @@ use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_hash::Hash;
 
-use crate::builtins::{apply_closure_to_value, eval_ref, extract_closure};
+use crate::builtins::{
+    apply_closure_to_value, compute_value_element, elements_as_placed, eval_ref, eval_ref_placed,
+    extract_closure, PlacedList,
+};
 use crate::eval::EvalContext;
 use crate::types::*;
 
@@ -106,6 +109,8 @@ use crate::types::*;
 /// unpinned prose string into the containing array's identity.
 pub(crate) fn contained_element(value: &ComputeValue, ctx: &mut EvalContext<'_>) -> Value {
     match value {
+        // Its materialized form; the members ride the array as placed.
+        ComputeValue::Placed(p) => contained_element(p.settled(), ctx),
         // v3.26 contained form — minted error, already code-only by construction.
         ComputeValue::Error(err) => store_ref(err.to_entity(), ctx),
         // v3.26 contained form — SA-1 value form, re-canonicalized to code-only.
@@ -144,8 +149,8 @@ fn store_ref(entity: Entity, ctx: &mut EvalContext<'_>) -> Value {
 /// pre-authorized. It never consults the content store, so an arbitrary byte
 /// payload cannot be re-read as an entity by looking like a hash, and nothing
 /// is auto-resolved *into* the value — the element is copied through
-/// byte-for-byte either way. (Same boundary `constructed_in_flight` draws for
-/// `compute/field` over a `map`-produced constructed entity.)
+/// byte-for-byte either way. ⚠ It answers a TYPE by hash, never a value or a
+/// road: a placed element's members ride the array itself (`PlacedList`).
 fn referent_type(v: &Value, ctx: &EvalContext<'_>) -> Option<String> {
     let Value::Bytes(bytes) = v else {
         return None;
@@ -206,8 +211,10 @@ fn consumed_arg(
     Ok(value)
 }
 
-/// Evaluate a consumed `collection` arg and require an array.
-fn consumed_collection(
+/// Evaluate a consumed `collection` arg and require an array: its elements AS
+/// PLACED ([`elements_as_placed`]), for a collection an element is taken out
+/// of and handed on.
+fn consumed_collection_placed(
     data: &Value,
     key: &str,
     label: &str,
@@ -215,22 +222,25 @@ fn consumed_collection(
     scope: &Scope,
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
-) -> Result<Vec<Value>, ComputeValue> {
-    let value = consumed_arg(data, key, label, scope, budget, ctx)?;
-    match value {
-        ComputeValue::Primitive(Value::Array(items)) => Ok(items),
-        other => Err(ComputeError::TypeMismatch(format!(
+) -> Result<Vec<ComputeValue>, ComputeValue> {
+    let value = eval_ref_placed(data, key, label, scope, budget, ctx);
+    if value.is_error() {
+        return Err(value);
+    }
+    elements_as_placed(&value).ok_or_else(|| {
+        ComputeError::TypeMismatch(format!(
             "{}: {} must be an array, got {}",
             op,
             key,
-            value_kind(&other)
+            value_kind(&value)
         ))
-        .to_value()),
-    }
+        .to_value()
+    })
 }
 
 fn value_kind(v: &ComputeValue) -> &'static str {
     match v {
+        ComputeValue::Placed(p) => value_kind(p.settled()),
         ComputeValue::Primitive(Value::Null) => "null",
         ComputeValue::Primitive(Value::Bool(_)) => "bool",
         ComputeValue::Primitive(Value::Integer(_)) => "integer",
@@ -331,7 +341,7 @@ pub(crate) fn dispatch_group_by(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let items = match consumed_collection(
+    let items = match consumed_collection_placed(
         data,
         "collection",
         "group-by collection",
@@ -343,10 +353,11 @@ pub(crate) fn dispatch_group_by(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let fn_val = match consumed_arg(data, "fn", "group-by fn", scope, budget, ctx) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
+    // As placed: a closure an array held is taken out with its road.
+    let fn_val = eval_ref_placed(data, "fn", "group-by fn", scope, budget, ctx);
+    if fn_val.is_error() {
+        return fn_val;
+    }
     let closure = match extract_closure(&fn_val) {
         Some(c) => c,
         None => {
@@ -355,8 +366,8 @@ pub(crate) fn dispatch_group_by(
     };
 
     let mut order: Vec<Vec<u8>> = Vec::new();
-    let mut members: HashMap<Vec<u8>, Vec<Value>> = HashMap::new();
-    let mut keys: HashMap<Vec<u8>, Value> = HashMap::new();
+    let mut members: HashMap<Vec<u8>, PlacedList> = HashMap::new();
+    let mut keys: HashMap<Vec<u8>, (Value, ComputeValue)> = HashMap::new();
 
     for item in &items {
         let key_val = apply_closure_to_value(&closure, item, scope, budget, ctx);
@@ -369,16 +380,25 @@ pub(crate) fn dispatch_group_by(
         let key_bytes = entity_ecf::to_ecf(&key_cbor);
         if !members.contains_key(&key_bytes) {
             order.push(key_bytes.clone());
-            keys.insert(key_bytes.clone(), key_cbor);
+            keys.insert(key_bytes.clone(), (key_cbor, key_val));
         }
-        members.entry(key_bytes).or_default().push(item.clone());
+        // `members` is a data position: each element as it was placed.
+        members
+            .entry(key_bytes)
+            .or_default()
+            .push(compute_value_element(item), item.clone());
     }
 
-    let mut out: Vec<Value> = Vec::with_capacity(order.len());
+    let mut out = PlacedList::default();
     for key_bytes in &order {
+        let (Some(list), Some((key_cbor, key_val))) =
+            (members.remove(key_bytes), keys.remove(key_bytes))
+        else {
+            continue;
+        };
         let group_data = entity_ecf::cbor_map! {
-            "key" => keys[key_bytes].clone(),
-            "members" => Value::Array(members[key_bytes].clone())
+            "key" => key_cbor,
+            "members" => Value::Array(list.materialized().to_vec())
         };
         let group = match Entity::new(TYPE_GROUP, entity_ecf::to_ecf(&group_data)) {
             Ok(e) => e,
@@ -387,9 +407,21 @@ pub(crate) fn dispatch_group_by(
                     .to_value()
             }
         };
-        out.push(store_ref(group, ctx));
+        let element = store_ref(group.clone(), ctx);
+        // ⛔ In flight the group is a record with its members AS PLACED (go's
+        // `constructedValue`; COMPUTE road draft Am. 1 §9.1, `members` being
+        // one of §3.5's data positions): `field(group, "members")` gives the
+        // array back as placed, a closure in it with its road. It stands in
+        // the result as its bare hash, as it always did.
+        let mut fields = HashMap::new();
+        fields.insert("key".to_string(), key_val);
+        fields.insert("members".to_string(), list.into_value());
+        out.push(
+            element,
+            ComputeValue::Placed(PlacedValue::record(group, fields)),
+        );
     }
-    ComputeValue::Primitive(Value::Array(out))
+    out.into_value()
 }
 
 // ---------------------------------------------------------------------------
@@ -419,12 +451,15 @@ pub(crate) fn dispatch_concat(
         Err(e) => return e,
     };
 
-    let mut out: Vec<Value> = Vec::new();
+    let mut out = PlacedList::default();
     let mut tag: Option<String> = None;
-    for sub in &collections {
-        for element in sub {
+    for sub in collections {
+        for placed in sub {
+            // Each element copied through as it was placed.
+            let element = compute_value_element(&placed);
+            let element = &element;
             if element_is_error(element, ctx) {
-                out.push(element.clone());
+                out.push(element.clone(), placed);
                 continue;
             }
             let et = element_type_tag(element, ctx);
@@ -439,10 +474,10 @@ pub(crate) fn dispatch_concat(
                 }
                 Some(_) => {}
             }
-            out.push(element.clone());
+            out.push(element.clone(), placed);
         }
     }
-    ComputeValue::Primitive(Value::Array(out))
+    out.into_value()
 }
 
 /// Resolve `concat`'s `collections` arg into the sub-collections it names.
@@ -482,36 +517,44 @@ fn resolve_concat_collections(
     scope: &Scope,
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
-) -> Result<Vec<Vec<Value>>, ComputeValue> {
+) -> Result<Vec<Vec<ComputeValue>>, ComputeValue> {
     if data.get("collections").is_none() {
         return Err(
             ComputeError::MissingArgument("concat: missing 'collections'".into()).to_value(),
         );
     }
 
-    // One hash naming an expression that yields an array of arrays.
-    let value = consumed_arg(
+    // One hash naming an expression that yields an array of arrays, its
+    // sub-collections and their elements AS PLACED.
+    let value = eval_ref_placed(
         data,
         "collections",
         "concat collections",
         scope,
         budget,
         ctx,
-    )?;
-    let outer = match value {
-        ComputeValue::Primitive(Value::Array(items)) => items,
-        other => {
+    );
+    if value.is_error() {
+        return Err(value);
+    }
+    let outer = match elements_as_placed(&value) {
+        Some(items) => items,
+        None => {
             return Err(ComputeError::TypeMismatch(format!(
                 "concat: collections must be an array of arrays, got {}",
-                value_kind(&other)
+                value_kind(&value)
             ))
             .to_value())
         }
     };
     let mut out = Vec::with_capacity(outer.len());
-    for entry in outer {
+    for placed in outer {
+        if let Some(items) = elements_as_placed(&placed) {
+            out.push(items);
+            continue;
+        }
+        let entry = compute_value_element(&placed);
         match entry {
-            Value::Array(items) => out.push(items),
             // **Each sub-collection is a CONSUMED position** (§7.2 — its length
             // is read in order to copy it), so an error *sub-collection*
             // short-circuits to that error. It must not be reported as
@@ -595,7 +638,7 @@ pub(crate) fn dispatch_assoc(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let items = match consumed_collection(
+    let items = match consumed_collection_placed(
         data,
         "collection",
         "assoc collection",
@@ -630,13 +673,20 @@ pub(crate) fn dispatch_assoc(
         .to_value();
     }
 
-    // DATA position — deliberately NOT short-circuited (§3.5 flow-through).
-    let value = eval_ref(data, "value", "assoc value", scope, budget, ctx);
+    // DATA position — deliberately NOT short-circuited (§3.5 flow-through),
+    // and placed AS PLACED (COMPUTE road draft Am. 1 §9.1).
+    let value = eval_ref_placed(data, "value", "assoc value", scope, budget, ctx);
     let element = contained_element(&value, ctx);
 
-    let mut out = items;
-    out[idx as usize] = element;
-    ComputeValue::Primitive(Value::Array(out))
+    let mut out = PlacedList::default();
+    for (i, item) in items.into_iter().enumerate() {
+        if i == idx as usize {
+            out.push(element.clone(), value.clone());
+        } else {
+            out.push(compute_value_element(&item), item);
+        }
+    }
+    out.into_value()
 }
 
 #[cfg(test)]

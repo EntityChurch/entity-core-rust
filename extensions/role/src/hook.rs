@@ -74,8 +74,34 @@ impl RoleExclusionSweepHook {
     }
 }
 
+/// ⛔ **What the exclusion sweep writes, and so ROLE's own grant** (core `-C`
+/// Amendment 8 §14.4: *"Each extension whose hooks write must state the grant
+/// they need. `EXTENSION-ROLE` and `EXTENSION-IDENTITY` do not today (arch
+/// B-515). Until they do, an implementation installs the grant its hooks need,
+/// and the grant is what bounds them."*). The sweep runs with no caller, so its
+/// writes are §6.8 *Autonomous writes* under this grant: a marker per swept
+/// token (`system/capability/revocations/*`, S-7) and the unbind of the token's
+/// slot (`system/capability/grants/role-derived/*`). `put` only, in the tree's
+/// frame. Before this ROLE's grant was empty and the sweep bypassed it.
+pub fn own_code_scope() -> Vec<entity_capability::GrantEntry> {
+    vec![entity_capability::GrantEntry {
+        readable: true,
+        handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+        resources: entity_capability::PathScope::new(vec![
+            "system/capability/revocations/*".into(),
+            "system/capability/grants/role-derived/*".into(),
+        ]),
+        operations: entity_capability::IdScope::new(vec!["put".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }]
+}
+
 impl RoleExclusionSweepHook {
-    /// ⭐ **The peer's write pipeline** (the same object as the index): the
+    /// ⭐ **The pipeline the sweep writes through**: on a peer, the peer's
+    /// pipeline bound to ROLE's own grant (core `-C` Amendment 8 §14), so a
+    /// marker or unbind outside [`own_code_scope`] is refused. The
     /// awaited sweep's markers and unbinds then wait, run each consumer's
     /// awaited form, and report a write that did not commit.
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {

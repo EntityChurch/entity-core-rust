@@ -471,3 +471,12 @@ Inside `make test`, the release compile is 2m27s and running 4486 tests is under
 `WASM_SDK_CLIPPY` names every `bindings/sdk-conventions/*` crate with a `cfg(target_arch = "wasm32")` arm. The native
 clippy never compiles those arms; before the lane, the Worker dispatch arm failed `unnecessary_fallible_conversions`
 twice with every gate green (entity-browser-rust B-348). A new convention crate with a wasm32 arm joins the list.
+
+## ⛔ `:Z` mounts made concurrent builds kill each other; the Makefile mounts unlabelled now (2026-12-10)
+
+**Symptom:** `Permission denied (os error 13)` on the registry or `/target`, in our build or a sibling's clone of ours,
+whenever two containers ran at once (browser-rust's scratch clone, agent worktrees, this checkout). **Mechanism:** `:Z`
+relabels a mount private to ONE container; the second container's relabel took it from the first. **Fixed:** every
+`podman run` in the Makefile uses `--security-opt label=disable` with no `:Z`, and `TARGET_CACHE` is keyed by the
+checkout's path (`CHECKOUT_KEY`), so two trees never share a target. A hand-written `podman run` (agents, probes) must
+do the same: `--security-opt label=disable`, its own target dir.

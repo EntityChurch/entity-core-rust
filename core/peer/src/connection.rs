@@ -6732,22 +6732,41 @@ fn make_error_response_entity(code: &str, message: &str) -> entity_entity::Entit
 /// sub-dispatch road refused the same handler `403 permission_denied` (arch
 /// `-06-k` row 11; found by
 /// `the_absent_grant_exception_is_a_compiled_handler_declaring_no_scope.rs`).
+///
+/// ⛔ **"Compiled" is §6.8's own definition — *one with no `expression_path`*
+/// — read off the STORED `system/handler`, never off whether this peer bound a
+/// body to it.** It asked `resolved.handler.is_some()`, so a `system/handler`
+/// with no `expression_path` and no scope written straight into the tree
+/// (no body, no grant) was refused `403 permission_denied` on both roads,
+/// where core §6.1 *No runnable body* and §6.8 item 1 answer `501
+/// unsupported_operation`: *"a compiled handler with an empty grant scope
+/// written into the tree directly has no body bound to it and answers `501`,
+/// so its missing grant opens nothing"* (entity-core-go `-09-j` §3.1 item 1;
+/// row `no_body_handler_written_into_tree_501`). Dispatched with none, it
+/// reaches the handler step, which finds no body. An entity-native handler
+/// (one WITH an `expression_path`) is never in it: its grant is the only
+/// evidence its code came through `register`.
 fn dispatched_with_no_authority(
     resolved: &entity_handler::ResolvedHandler,
     refusal: GrantRefusal,
 ) -> bool {
-    matches!(refusal, GrantRefusal::Missing)
-        && resolved.handler.is_some()
-        // The stored `system/handler`'s own declaration, read from the
-        // manifest entity's bytes. ⚠ **A compiled built-in has no manifest at
-        // all** (`manifest: None`) — the S-13 gap, which reddened four of go's
-        // `query.deleg_*` rows — so "no manifest" is "declares nothing here",
-        // not "cannot tell".
-        && resolved
+    // The stored `system/handler`'s own declaration, read from the manifest
+    // entity's bytes: absent, or the empty array (`0x80`, ECF's one encoding
+    // of it). Any other value declares something. ⚠ **A compiled built-in has
+    // no manifest at all** (`manifest: None`) — the S-13 gap, which reddened
+    // four of go's `query.deleg_*` rows — so "no manifest" is "declares
+    // nothing here", not "cannot tell".
+    let stored = |field: &str| {
+        resolved
             .manifest
             .as_ref()
-            .and_then(|m| entity_wire::cbor_map_field_raw(&m.data, "requested_scope"))
-            .is_none()
+            .and_then(|m| entity_wire::cbor_map_field_raw(&m.data, field))
+    };
+    let stored_declares_nothing = |field: &str| stored(field).is_none_or(|raw| raw == [0x80]);
+    matches!(refusal, GrantRefusal::Missing)
+        && stored("expression_path").is_none()
+        && stored_declares_nothing("requested_scope")
+        && stored_declares_nothing("internal_scope")
         && resolved
             .handler
             .as_ref()
@@ -6966,7 +6985,7 @@ fn grant_minted_under(cap_entity: Option<&entity_entity::Entity>) -> Option<enti
 /// dispatcher answers `500 storage_error` at the grant step: read as absent, a
 /// bound grant was `403 permission_denied` and its `minted_under` was
 /// `capability_revoked`.
-async fn load_local_handler_grant(
+pub(crate) async fn load_local_handler_grant(
     bare_pattern: &str,
     location_index: &dyn entity_store::LocationIndex,
     content_store: &dyn entity_store::ContentStore,

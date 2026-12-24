@@ -1064,8 +1064,8 @@ fn test_v319c_construct_entity_field_is_bare_hash_ref() {
 ///
 /// This is the regression detector arch flagged: today's
 /// `v319c_construct_navigation_chain` exercises the *in-flight* chain (the
-/// constructing eval still has the typed value in `ctx.constructed_in_flight`),
-/// not the read-back path. This vector covers the read-back path explicitly
+/// constructing eval still holds the typed value, placed on the record it
+/// built), not the read-back path. This vector covers the read-back path explicitly
 /// so the auto-resolve heuristic can't sneak back in.
 #[test]
 fn test_v319c_readback_navigation_returns_hash() {
@@ -1093,8 +1093,8 @@ fn test_v319c_readback_navigation_returns_hash() {
     let outer_h = cs.put(outer_hand_built.clone()).unwrap();
     li.set(&format!("/{}/app/data/wrapped", TEST_PID), outer_h);
 
-    // Fresh eval — `ctx.constructed_in_flight` is empty; the outer is read
-    // back from the tree (case 2 in extract_field). N3: bare bytes return.
+    // Fresh eval — nothing is placed; the outer is read back from the tree
+    // (case 2 in extract_field). N3: bare bytes return.
     let tree_lookup_h = cs.put(make_tree_lookup("app/data/wrapped")).unwrap();
     let inner_field = make_field("inner", tree_lookup_h);
 
@@ -3519,14 +3519,15 @@ fn test_field_on_constructed_entity_through_map() {
     // v3.19c M3 cross-impl parity regression (found by the browser host's
     // Go-oracle replay of workbench's Asteroids — the actor-projection
     // pattern `map(slots, λi. construct(…))` → `map(acts, λa. field(a, f))`).
-    // A constructed entity packed into a map result rides as its bare
-    // 33-byte in-flight hash ref (`compute_value_to_cbor`); a subsequent
-    // `compute/field` over those elements must resolve through the
-    // `constructed_in_flight` registry. Go keeps typed *constructedValue
-    // pointers inside collection arrays, so this evaluates there; without
-    // the registry hit the Rust arm faulted `type_mismatch` on the same
-    // program. (Registry-identity resolution only — NOT the N3-forbidden
-    // 33-byte shape sniff.)
+    // A constructed entity packed into a map result is materialized as its
+    // bare hash ref, and the array keeps it AS PLACED beside that
+    // (`PlacedList`): a subsequent `compute/field` over those elements takes
+    // the record's members from the value itself. Go keeps typed
+    // *constructedValue pointers inside collection arrays, so this evaluates
+    // there; without it the Rust arm faulted `type_mismatch` on the same
+    // program. (It was a registry keyed by the record's content hash, which a
+    // bare hash equal to one also matched — withdrawn, COMPUTE road draft
+    // Am. 1 §9.1: the road is never recomputed from a hash.)
     let cs = MemoryContentStore::new();
     let li = MemoryLocationIndex::new();
 

@@ -50,7 +50,9 @@ so entities it called valid can now be invalid.
 **Content v3.9 changes every blob hash once.** `system/content/blob` gains a required `sizes`, and every producer
 writes FastCDC at 1 MiB, so every blob hash, and every hash built over a blob (a file tree, a site root), changes; a
 blob without `sizes` is refused for reassembly and chunk selection. `entity_content::VerifyError` gained two variants
-(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
+(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_compute::ComputeValue` gained a variant (`Placed`, hidden from the docs and never returned by `eval::evaluate`,
+`dispatch_builtin` or `dispatch_builtin_alias`), which breaks an exhaustive `match`, and
+`EvalContext::constructed_in_flight` is removed. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
 and no longer with a struct literal. `HandlerContext::caller_capability` changed its documented meaning at a
 sub-dispatch: it is the sub-dispatch's own authority, no longer the chain initiator's. Several refusals changed their
 code: a chain link, leaf token or granter identity that does not decode is `403 capability_denied` (it was
@@ -371,6 +373,13 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 - **`local/files:get-request`** (`DOMAIN-LOCAL-FILES` v1.6): serves the content the handler's own record holds at the
   request's path, and only that; a blob hash the path does not hold is `409 hash_mismatch`. `GetRequestData`,
   `TYPE_GET_REQUEST` and the `local/files/get-request` type.
+- **`system/validate/record`** (core `-D` Amendment 5 §10.3), a conformance test handler, off by default as the
+  others are: `record` answers `{bounds}` exactly as the request carried it, before this peer's ingress decrement, and
+  `{}` when the request carried none. `entity_conformance::RecordHandler`.
+- **`entity-sdk-dispatch`: `DispatchHandle` gains `put_waiting`, `put_if_absent`, `query`, `count`,
+  `discover_handlers`, `discover_handler_bindings`, `children` (with `Child`), `connect_to`, `disconnect` and `renew`**,
+  on both arms and `OpenOnly`; `put` is `put_waiting` with a 5 s mirror wait, as before. `connect_to` through an
+  open-only handle answers `503 no_open_connection` having sent nothing.
 - **API for core `-N`:** `entity_capability::{mint_caveats, MintCarry}` and
   `entity_handler::{mint_chain_of, mint_caveats_for, mint_caveat_refusal}`; `entity_peer::preauth::peer_source_key`;
   `entity_protocol::member_types::judge_deliver_to` is public.
@@ -379,13 +388,27 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **Security: a record read from the tree, or a bare hash, no longer takes a closure's road from an in-flight record with
+  the same bytes.** COMPUTE kept the roads of records it had built in a table keyed by content hash, so a guessed record
+  confirmed a closure environment the code had no authority to read. A road is now kept with the value that carries it,
+  never recomputed from a hash; a closure placed by `map`, `assoc`, `concat`, `filter` or `group-by`'s `members` keeps its
+  road when taken out (COMPUTE road draft Amendment 1).
+- **A handler with no runnable body answers `501 unsupported_operation`** on both the wire and a sub-dispatch: a
+  `system/handler` with no `expression_path` and no scope written straight into the tree (it was `403
+  permission_denied`), and an `expression_path` holding something that is not an expression (it was `400
+  invalid_expression`). An entity-native handler that returns a closure answers `200` with the `compute/closure` (it
+  was `400 invalid_expression`; CX-18).
 - **Security: ATTESTATION `supersede` no longer reveals which attestations the peer holds.** `previous_hash` is admitted
   only when the request carries it in `included`, or when it is bound at the request's resource where the caller may
   read it. Any other hash is answered exactly as a hash the peer does not hold, `404 previous_not_found`, with one body.
 - **Security: ROLE `assign` and `re-derive` are judged as a delegation from the caller's presented capability** (core
   `-N` rule 4). A chain whose caveats forbid a child is refused `403 capability_denied`; otherwise the role's token
-  carries the remaining `max_delegation_depth` and expires within the chain's least `max_delegation_ttl`. Under such a
-  chain, `define` writes the definition and leaves existing tokens in place.
+  carries the remaining `max_delegation_depth` and expires within the chain's least `max_delegation_ttl`. `define` under
+  such a chain is refused `403 capability_denied` before its first write, rather than writing a definition that every
+  assignee's existing token outlives (core `-N` Amendment 2).
+- **Security: CONTINUATION `install` with a `deliver_to` judges the `dispatch_capability`'s chain** (core `-N` rule 4):
+  where its caveats forbid a child, `403 capability_denied` and nothing is stored. It installed, and every advance would
+  have been refused where the caller could not see it.
 - **A `resume` whose `deliver_to` is under a capability that forbids a child is refused `403 capability_denied`** before
   the entry is consumed, and the result's deliver token expires within the chain's least `max_delegation_ttl` (core `-N`
   rule 4).

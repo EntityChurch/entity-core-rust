@@ -24,7 +24,8 @@ use crate::types::*;
 
 use super::scope::{load_scope, parse_closure_entity};
 use super::{
-    canonical_sorted_pairs, compute_value_to_cbor, evaluate, qualify_path, EvalContext, EvalResult,
+    canonical_sorted_pairs, compute_value_to_cbor, evaluate, evaluate_placed, qualify_path,
+    EvalContext, EvalResult,
 };
 
 pub(super) fn eval_apply(
@@ -76,22 +77,30 @@ fn eval_apply_closure(
         Err(err) => return EvalResult::Value(err),
     };
 
-    let fn_value = evaluate(&fn_target, scope, budget, ctx);
+    // As placed: a closure an array held is taken out with its road.
+    let fn_value = evaluate_placed(&fn_target, scope, budget, ctx);
     if fn_value.is_error() {
         return EvalResult::Value(fn_value);
     }
 
-    let closure = match &fn_value {
-        ComputeValue::Closure(c) => c.clone(),
-        ComputeValue::Entity(e) if e.entity_type == TYPE_CLOSURE => match parse_closure_entity(e) {
-            Some(c) => c,
-            None => {
-                return EvalResult::Value(
-                    ComputeError::InvalidExpression("Failed to parse closure entity".into())
-                        .to_value(),
-                )
+    let placed_closure = match &fn_value {
+        ComputeValue::Placed(p) => p.closure().cloned(),
+        _ => None,
+    };
+    let closure = match (fn_value.settled(), placed_closure) {
+        (ComputeValue::Closure(c), _) => c.clone(),
+        (_, Some(c)) => c,
+        (ComputeValue::Entity(e), None) if e.entity_type == TYPE_CLOSURE => {
+            match parse_closure_entity(e) {
+                Some(c) => c,
+                None => {
+                    return EvalResult::Value(
+                        ComputeError::InvalidExpression("Failed to parse closure entity".into())
+                            .to_value(),
+                    )
+                }
             }
-        },
+        }
         _ => {
             return EvalResult::Value(
                 ComputeError::TypeMismatch("Apply target is not a closure".into()).to_value(),
@@ -133,7 +142,9 @@ fn eval_apply_closure(
             Err(err) => return EvalResult::Value(err),
         };
 
-        let arg = evaluate(&arg_target, scope, budget, ctx);
+        // ⛔ Bound AS PLACED, as a `let` binding is (COMPUTE road draft Am. 1
+        // §9.1: an `apply` argument is one of N1's three boundaries).
+        let arg = evaluate_placed(&arg_target, scope, budget, ctx);
         if arg.is_error() {
             return EvalResult::Value(arg);
         }
@@ -249,9 +260,9 @@ fn eval_apply_handler(
                 .to_value(),
             );
         }
-        if let Some(result) =
-            crate::builtins::dispatch_builtin_alias(&path, &operation, &args, scope, budget, ctx)
-        {
+        if let Some(result) = crate::builtins::dispatch_builtin_alias_placed(
+            &path, &operation, &args, scope, budget, ctx,
+        ) {
             return EvalResult::Value(result);
         }
         // Unrecognized bare builtin name → fall through to external dispatch.
@@ -455,7 +466,8 @@ fn resolve_apply_resource(
 ) -> Result<entity_capability::ResourceTarget, ComputeValue> {
     let resource_ref = ctx.resolve_or_error(resource_hash, "apply resource")?;
     let value = evaluate(&resource_ref, scope, budget, ctx);
-    match value {
+    match value.settle() {
+        ComputeValue::Placed(_) => unreachable!("a settled value is never placed"),
         ComputeValue::Primitive(v) => crate::walker::decode_resource_target(&v).ok_or_else(|| {
             ComputeError::TypeMismatch(
                 "compute/apply 'resource' must evaluate to a {targets, exclude} map".into(),

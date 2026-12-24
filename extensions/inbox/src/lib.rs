@@ -36,6 +36,12 @@ pub struct InboxHandler {
     /// `location_index` — on a peer the dispatcher, whose synchronous write
     /// runs the consumers (the awaited write polled once).
     pipeline: Arc<dyn WritePipeline>,
+    /// ⛔ **What the spawned advance's cleanup writes through** (core `-C`
+    /// Amendment 8 §14): it runs after `receive` has answered, with no caller,
+    /// so the unbind is an *Autonomous write* under this handler's own grant.
+    /// On a peer, the peer's pipeline bound to that grant
+    /// ([`Self::with_own_code_pipeline`]); with none, the handler's pipeline.
+    own_code_pipeline: Option<Arc<dyn WritePipeline>>,
     qualified_pattern: String,
     /// Needed by the §3.3/§5.2 subject derivation.
     local_peer_id: String,
@@ -54,6 +60,7 @@ impl InboxHandler {
         Self {
             content_store,
             pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
+            own_code_pipeline: None,
             location_index,
             qualified_pattern,
             local_peer_id,
@@ -76,6 +83,14 @@ impl InboxHandler {
     pub fn with_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
         self.location_index = pipeline.clone();
         self.pipeline = pipeline;
+        self
+    }
+
+    /// ⛔ **The pipeline the spawned advance's cleanup writes through**: the
+    /// peer's pipeline bound to this handler's own grant (core `-C` Amendment
+    /// 8 §14).
+    pub fn with_own_code_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.own_code_pipeline = Some(pipeline);
         self
     }
 
@@ -272,7 +287,12 @@ impl InboxHandler {
                         let path = path.clone();
                         let params_entity = params_entity.clone();
                         let storage_path = storage_path.clone();
-                        let pipeline = self.pipeline.clone();
+                        // The cleanup runs after the answer, with no caller:
+                        // the handler's own code (core -C Am. 8 §14).
+                        let pipeline = self
+                            .own_code_pipeline
+                            .clone()
+                            .unwrap_or_else(|| self.pipeline.clone());
 
                         tracing::debug!(path = %path, "inbox: continuation found, spawning async advance");
                         // ⛔ **A spawned task is its own root, so it opens its

@@ -2486,3 +2486,79 @@ misses `-N`'s bound by one tick; a multi-link test fixture fails 10 times in 15.
 `core/peer/src/remote.rs`; our expiry is absolute, so it could not outlive the entry, but the bound was inexact. The
 same shape made VF-2's control flaky: two links minted a millisecond apart, the child outliving its parent. **Read
 `now` once per mint, and once per fixture, and pass it through.**
+
+## ⛔ A hook that writes without dispatching wrote as the peer — every one of them (`-C` Am. 8 §14, row 64 (d), 2026-12-10)
+
+**Symptom.** An extension's hook, sweep, engine, watcher or timer writes a path its handler's grant does not
+cover, and the write lands — usually on data another party sent (an attestation's arrival, an exclusion, a
+revocation marker). Nothing on the wire shows it, and every request row is green, because no request is involved.
+
+**Mechanism.** A hook writes through the `WritePipeline` it was handed at registration, and the peer's pipeline
+checks a path and a cascade depth, never an authority. `PeerBuilder::build` handed every hook that pipeline. The
+store dispatcher also CLEARS `ctx.handler_grant` before each consumer (`Attribution::to_consumer`), despite
+`SyncTreeHook`'s doc saying it sets it, so no hook could even name its grant. `-C` Am. 8 §14 (arch `-10-c` ①):
+*"Code a handler runs — a hook, a sweep, a timer, a recovery, at startup or later — is that handler's, whether or
+not it dispatches, and its writes are Autonomous writes under its grant."* go asked (`-10-b` §3 item 1) about five
+sites, py named nine; ours were more, because the class is every writing hook, not the ones a seat noticed.
+
+**Fix.** `core/peer/src/autonomous_writes.rs`: `HandlerGrantPipeline`, the peer's pipeline bound to ONE handler's
+grant. Each write is judged NOW by the dispatcher's own ladder (`load_local_handler_grant`) and the row-2 path
+check (`check_path_permission("put", path, grant, "system/tree", ..)`): uncovered is `403 permission_denied`, nothing
+written; covered is forwarded with `handler_grant` (and `capability`, where unset) = the grant's hash. A handler
+that is also a hook is registered TWICE: the request instance on the peer's pipeline (a write serving a caller is
+that caller's row 1, and a second authority there is over-enforcement), the hook instance
+(`for_its_own_code(..)`, IDENTITY and QUORUM) on its own-grant pipeline.
+
+**Census** (2026-12-10, `7eb18a61`; *before* → *after*):
+
+| site | path | writes | before | after |
+|---|---|---|---|---|
+| IDENTITY arrival pass (`PostMergeHook`, `arrive_on`): contacts seed/follow, refused-cert unbind, cap effects (controller-cap mint, issuance record, kept sig, slots, index), events, the revocation sweep (`end_caps_on_revoked_roads_on`) | `extensions/identity/src/arrival.rs`, `ops/process_attestation.rs`, `handler.rs` | `system/identity/*`, `capability/{revocations,issued,grants/identity}/*`, `/*/system/signature/*` | L0, no check | IDENTITY's grant |
+| IDENTITY sync keeper (`PreBindHook`) | `extensions/identity/src/sync_keeper.rs` | `/*/system/signature/*` | L0 | IDENTITY's grant |
+| IDENTITY `peer_config` link cascade (`PeerConfigLinkCascade`) | `extensions/identity/src/link_cascade.rs` | markers, index unbinds | L0 | IDENTITY's grant |
+| ROLE exclusion sweep (`RoleExclusionSweepHook`) | `extensions/role/src/hook.rs`, `helpers.rs` | markers, `grants/role-derived/*` unbinds | L0 | ROLE's grant |
+| QUORUM sync keeper (`PreBindHook`) | `extensions/quorum/src/handler.rs` | `/*/system/signature/*` | L0 | QUORUM's grant |
+| REVISION auto-version (`RevisionEngine`) | `extensions/revision/src/engine.rs` | head, active branch | L0 | REVISION's grant |
+| REVISION config coordination hook | `extensions/revision/src/engine.rs` | `system/tree/tracking-config/*` | L0 | REVISION's grant |
+| SUBSCRIPTION notifier + delivery workers (`Engine`): §4.7 lost markers, termination unbinds | `extensions/subscription/src/engine.rs`, `chain_error.rs` | `system/runtime/chain-errors/lost/*`, `system/subscription/*` | L0 (marker named the grant hash, unchecked) | SUBSCRIPTION's grant |
+| COMPUTE reactive re-evaluation (`ComputeEngine`): results, freeze | `extensions/compute/src/engine.rs` | result paths, subgraph metadata | L0 | COMPUTE's grant (`store` effects still also gated by the installation grant) |
+| CLOCK engine | `extensions/clock/src/engine.rs` | `system/clock/*` | L0 | CLOCK's grant |
+| HISTORY recorder | `extensions/history/src/engine.rs` | `system/history/head/*` | L0 | HISTORY's grant |
+| tree root tracker (`RootTrackerEngine`), boot pass included | `core/tree/src/root_tracker.rs` | `system/tree/root/*` | L0 | the tree's grant |
+| LOCAL-FILES watcher (boot, SDK `start_local_watcher`, the `watch` op) | `extensions/local-files/src/watcher.rs`, `handler.rs`, `operations.rs` | file records under the root's prefix | L0 | LOCAL-FILES' grant |
+| INBOX post-answer cleanup (spawned after `receive`) | `extensions/inbox/src/lib.rs` | the delivered message's unbind | L0 | INBOX's grant |
+| NETWORK backoff timer's paced `advance` | `extensions/network/src/lib.rs` → `PeerLink::own_code_execute`, `core/peer/src/network_link.rs` | dispatch | `DispatchCeiling::PeerRoot` | `Handler(network grant)` + hash |
+
+**Peer-level, left as they are, each a decision:** the published-root publisher (`core/peer/src/published_root.rs`,
+registered only when the HOST configures one, signing this peer's manifest root: application integration); the
+keepalive loop, the connection-lifecycle status writes and the issuance-record sweep (core transport and -K
+bookkeeping, no handler's code); `boot_bind` and the seed policy at build; the SDK and `Peer::execute_with_options`
+(the host's act). **Write nothing to the tree:** QUERY's indexer (side store), ATTESTATION's index and
+`RetentionEndHook` (memory), the host's `BindingObserver`. **Inside a request, so out of this class:** continuation's
+marker GC and join sweep, relay's forwarder, the content handler's substitute consult. ⚠ ROLE has **no definition
+watcher** (go/py do; ours re-derives only in `define`/`re-derive`) and `startup_role_definition` is dead.
+
+**Grant findings** (§14.2: *a finding about the grant*; declared narrow, `put` in the tree's frame, on exactly
+what the hooks write): IDENTITY, ROLE, QUORUM and HISTORY held EMPTY grants; REVISION's lacked §9.5's
+`system/revision/*` and §6.1's `system/tree/tracking-config/*` (§9.5's table omits the latter: routed). §14.4 is the
+warrant (*"an implementation installs the grant its hooks need"*, arch B-515). ⚠ **COMPUTE's own grant is
+`unrestricted_handler_scope()`, and SUBSCRIPTION's and INBOX's carry tree `put` on `/*/*`**: their hooks now run
+under those grants, so nothing they write can be refused until the grants are narrowed. ⚠ **Migration:**
+`create_handler_grant` is install-once (Class I), so a store minted since S-15 keeps the EMPTY grants above and its
+IDENTITY/ROLE/QUORUM/HISTORY hooks — and REVISION's auto-version — are now refused there (fail-closed, a halt naming
+`permission_denied`) until the grant is re-issued.
+
+**Not built here:** REVISION's `applying` record and its completion (§3j, H11-AUTH-1/-2): H-11 itself is unbuilt
+(no record, head advances BEFORE the bindings, §6A), so there is no completion road to mis-authorize; §3j goes with
+H-11. The SUBSCRIPTION remote delivery dispatch is still `PeerRoot` (`core/peer/src/lib.rs`, its own comment and
+the blocker in *A ruling that says "X is IN scope"* above), and `self_execute`'s in-request callers too.
+
+**Enforcement.** `core/peer/tests/row64_d_a_hooks_write_is_its_handlers.rs` — 22 rows, a refusal arm under a valid
+narrower grant and an attributed control per site (ROLE, IDENTITY cascade + arrival, CLOCK, HISTORY, REVISION ×2,
+tree, SUBSCRIPTION, LOCAL-FILES, NETWORK); each red with its site reverted to the peer's pipeline, all refusal arms red
+with the path check forced true. `core/peer/tests/every_hook_writes_under_its_handlers_grant.rs` — every hook
+registration classified, every `own_grant_pipeline` use counted, both two-sided. network's
+`the_backoff_timer_dispatches_as_the_handlers_own_code` pins the timer's road. ⚠ **A new hook writes through what
+it is HANDED: build it over `own_grant_pipeline("{pattern}")`, never `pipeline`.** No row for COMPUTE, QUORUM's or
+IDENTITY's keepers, or INBOX's cleanup: the first and last cannot refuse under today's grants, the keepers share an
+instance the IDENTITY rows cover but have no fixture of their own.

@@ -128,17 +128,12 @@ pub struct EvalContext<'a> {
     /// Absent for explicit eval (caller cap == ctx.capability) and reactive (autonomous).
     pub caller_capability: Option<&'a entity_capability::CapabilityToken>,
     pub encountered: HashMap<Hash, Entity>,
-    /// v3.19c α + N3 ruling (arch 6e73d3d): per-eval in-flight tracking for
-    /// `compute/construct` results. Keyed by the materialized entity's
-    /// `content_hash`; value is the original `name → ComputeValue` map of
-    /// field values *before* materialization to bare V7 §1.4 form. This is
-    /// what lets `field(field(construct(…),"inner"),"name")` compose during
-    /// the constructing eval: when extract_field hits a `ComputeValue::Entity`
-    /// whose hash is in this map, it returns the in-flight original value
-    /// (typed). When the hash is NOT in this map (e.g. a re-read materialized
-    /// entity from a prior eval), it returns the bare data per N3 — no
-    /// shape-sniffing, caller follows refs explicitly via `compute/lookup/hash`.
-    pub constructed_in_flight: HashMap<Hash, HashMap<String, ComputeValue>>,
+    // ⛔ `constructed_in_flight` (a construct's typed fields keyed by the
+    // record's CONTENT hash) is withdrawn: a byte-identical record read from
+    // the tree, or a bare hash equal to one, took the in-flight record's
+    // members — its closures' roads with them (COMPUTE road draft Am. 1 §9.1,
+    // *the road is kept, never recomputed from a hash*). A placed value
+    // carries its members itself ([`PlacedValue`]).
     pub dependency_paths: Option<Vec<String>>,
     /// Sealed set of authorized non-compute data hashes (D5, v3.7).
     /// Populated from subgraph metadata during reactive re-evaluation.
@@ -268,7 +263,6 @@ impl<'a> EvalContext<'a> {
             capability: None,
             caller_capability: None,
             encountered: HashMap::new(),
-            constructed_in_flight: HashMap::new(),
             dependency_paths: None,
             authorized_data_hashes: HashSet::new(),
             subgraph_root: None,
@@ -632,7 +626,27 @@ pub(crate) enum EvalResult {
 /// overflow the thread stack — each recursive `evaluate()` call from sub-expression
 /// evaluation (arithmetic operands, apply args, condition checks) checks remaining
 /// stack and grows if needed.
+///
+/// ⛔ **Answers the materialized form** ([`ComputeValue::settle`]): a value
+/// the evaluation placed leaves without its members. The few steps that take a
+/// member out again, or bind a value as it is, read [`evaluate_placed`].
 pub fn evaluate(
+    entity: &Entity,
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> ComputeValue {
+    evaluate_placed(entity, scope, budget, ctx).settle()
+}
+
+/// ⛔ **[`evaluate`], answering a placed value AS PLACED** (COMPUTE road
+/// draft Am. 1 §9.1: *the road belongs to the value in flight, wherever the
+/// evaluation places it*). For a step that binds a value (`let`, an `apply`
+/// argument, a `construct` field, a closure's parameter), takes a member out
+/// (`field`, `index`, the collection primitives' iteration), or passes its
+/// operand's value on as its own (a builtin alias, a closure body under
+/// `map`/`fold`). Every other step reads the materialized form.
+pub(crate) fn evaluate_placed(
     entity: &Entity,
     scope: &Scope,
     budget: &mut Budget,
@@ -812,9 +826,39 @@ pub(crate) fn eval_hash_ref(
     evaluate(&target, scope, budget, ctx)
 }
 
+/// [`eval_hash_ref`], answering a placed value as placed
+/// ([`evaluate_placed`]): for the operand a member is taken out of.
+pub(crate) fn eval_hash_ref_placed(
+    data: &Value,
+    key: &str,
+    label: &str,
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> ComputeValue {
+    let hash = match data_hash(data, key) {
+        Some(h) => h,
+        None => {
+            return ComputeError::InvalidExpression(format!(
+                "Missing or invalid hash field '{}'",
+                key
+            ))
+            .to_value()
+        }
+    };
+
+    let target = match ctx.resolve_or_error(&hash, label) {
+        Ok(e) => e,
+        Err(err) => return err,
+    };
+
+    evaluate_placed(&target, scope, budget, ctx)
+}
+
 /// Convert a ComputeValue to a CBOR value for embedding in entity data.
 pub(crate) fn compute_value_to_cbor(value: &ComputeValue) -> Value {
     match value {
+        ComputeValue::Placed(p) => compute_value_to_cbor(p.settled()),
         ComputeValue::Primitive(v) => v.clone(),
         ComputeValue::Entity(e) => Value::Bytes(e.content_hash.to_bytes().to_vec()),
         ComputeValue::Closure(c) => Value::Bytes(c.to_entity().content_hash.to_bytes().to_vec()),

@@ -3,6 +3,9 @@
 //! A Peer is the top-level runtime: it holds the identity, stores, handlers,
 //! and manages connections. PeerBuilder enforces initialization order.
 
+/// Core `-C` Amendment 8 §14: a write a handler's own code makes — a hook,
+/// a sweep, a timer — is judged against that handler's own grant.
+mod autonomous_writes;
 /// `EXTENSION-INBOX` §3.2a step 5 — carried admission's dispatch, the hook
 /// the inbox reaches the dispatcher by. Crate-internal: it is set on every
 /// handler context the dispatcher builds and called by nothing else.
@@ -2130,6 +2133,27 @@ impl PeerBuilder {
         )
         .await?;
 
+        // ⛔ **What a handler's own code writes is judged against that
+        // handler's own grant** (core `-C` Amendment 8 §14, row 64 arm (d)). A
+        // hook, a keeper, an arrival pass, a sweep or an engine is its
+        // handler's code, so every one registered below that WRITES is built
+        // over this pipeline for its handler's pattern — never over `pipeline`,
+        // which checks no authority. A grant that does not cover what a hook
+        // writes is a finding about the grant (§14.2), declared in that
+        // handler's `internal_scope`; it is never a reason to hand the hook
+        // the peer's pipeline.
+        let own_grant_pipeline = |bare_pattern: &str| -> Arc<dyn entity_store::WritePipeline> {
+            autonomous_writes::HandlerGrantPipeline::new(
+                pipeline.clone(),
+                content_store.clone(),
+                bare_pattern,
+                &pid,
+                identity_hash,
+                keypair.key_type(),
+                keypair.public_key_bytes(),
+            )
+        };
+
         // RE-2: announce the local peer's runtime status to the tree.
         // `starting` is written early so any observer reading the tree
         // during the rest of build() sees the correct phase. The
@@ -2195,7 +2219,9 @@ impl PeerBuilder {
                     notifying_li.clone(),
                     pid.clone(),
                 )
-                .with_pipeline(pipeline.clone()),
+                .with_pipeline(pipeline.clone())
+                // The spawned advance's cleanup is INBOX's own code (-C Am. 8).
+                .with_own_code_pipeline(own_grant_pipeline("system/inbox")),
             );
             handler_registry.register(inbox);
             bootstrap_handler(
@@ -2235,10 +2261,13 @@ impl PeerBuilder {
 
         #[cfg(feature = "subscription")]
         let sub_engine = {
+            // The engine is SUBSCRIPTION's own code (its notifier hook, its
+            // delivery workers, its lost markers): it writes under
+            // SUBSCRIPTION's grant (-C Am. 8 §14).
             let sub_engine = Arc::new(
                 entity_subscription::engine::Engine::new(
                     content_store.clone(),
-                    pipeline.clone(),
+                    own_grant_pipeline("system/subscription"),
                     pid.clone(),
                 )
                 .with_retentions(retentions.clone())
@@ -2354,9 +2383,11 @@ impl PeerBuilder {
         }
 
         #[cfg(feature = "compute")]
+        // Reactive re-evaluation is COMPUTE's own code: its result and freeze
+        // writes are under COMPUTE's grant (-C Am. 8 §14).
         let compute_engine = Arc::new(entity_compute::engine::ComputeEngine::new(
             content_store.clone(),
-            pipeline.clone(),
+            own_grant_pipeline("system/compute"),
             pid.clone(),
             identity_hash,
         ));
@@ -2535,6 +2566,17 @@ impl PeerBuilder {
                 &["dispatch"],
             )
             .await?;
+            // core `-D` Am. 5 §10.3: the `bounds` a request arrived with.
+            handler_registry.register(Arc::new(entity_conformance::RecordHandler::new(&pid)));
+            bootstrap_handler(
+                &content_store,
+                &pipeline,
+                &pid,
+                "record",
+                "system/validate/record",
+                &["record"],
+            )
+            .await?;
             // ⛔ **`system/validate/clock` and `discovery-dial` are DELETED,
             // handler and bootstrap both** — revision 12 removed them with the
             // seam rule, and revision 12's §0.4 removed the machinery they
@@ -2693,8 +2735,11 @@ impl PeerBuilder {
                 .with_pipeline(pipeline.clone()),
             );
             // Item 34: QUORUM keeps a synced event's entitled signatures
-            // BEFORE it binds (retain, keep, bind, release).
-            emit_dispatcher.register_pre_bind_hook(quorum_handler.clone());
+            // BEFORE it binds (retain, keep, bind, release). The keeper is
+            // QUORUM's own code: it keeps under QUORUM's grant (-C Am. 8).
+            emit_dispatcher.register_pre_bind_hook(Arc::new(
+                quorum_handler.for_its_own_code(own_grant_pipeline("system/quorum")),
+            ));
             handler_registry.register(quorum_handler);
             bootstrap_handler(
                 &content_store,
@@ -2736,16 +2781,23 @@ impl PeerBuilder {
                 .with_pipeline(pipeline.clone())
                 .with_retentions(retentions.clone()),
             );
+            // ⛔ The three hooks below are IDENTITY's own code, run with no
+            // caller: their writes are §6.8 Autonomous writes under
+            // IDENTITY's grant (-C Am. 8 §14; go's `runArrivalCapEffects`,
+            // `runRevocationSweep`, `cascadePeerConfigLink`). One instance
+            // over IDENTITY's own-grant pipeline serves all three.
+            let identity_own_code =
+                Arc::new(identity_handler.for_its_own_code(own_grant_pipeline("system/identity")));
             // Item 34: IDENTITY keeps a synced cert's entitled signatures
             // BEFORE it binds (IDENTITY §8, companion item 22).
-            emit_dispatcher.register_pre_bind_hook(identity_handler.clone());
+            emit_dispatcher.register_pre_bind_hook(identity_own_code.clone());
             // IDENTITY §6.3 on the sync road: one arrival pass after each
             // committed merge (companion DRAFT 15 item 54, DRAFT 17 item 59).
-            emit_dispatcher.register_post_merge_hook(identity_handler.clone());
+            emit_dispatcher.register_post_merge_hook(identity_own_code.clone());
             // Repair set §7.6 item 4: revoking `peer_config`'s link revokes
             // the controller caps minted from it (cut D D-4).
             emit_dispatcher.register_hook(Arc::new(
-                entity_identity::link_cascade::PeerConfigLinkCascade::new(identity_handler.clone()),
+                entity_identity::link_cascade::PeerConfigLinkCascade::new(identity_own_code),
             ));
             identity_for_role = identity_handler.clone();
             handler_registry.register(identity_handler);
@@ -2811,6 +2863,8 @@ impl PeerBuilder {
             // actually fleet-wide; without this, sibling peers in a
             // multi-device fleet would keep role-derived tokens for an
             // excluded peer until the next manual re-derive.
+            // ⛔ The sweep is ROLE's own code: it marks and unbinds under
+            // ROLE's grant, never the peer's (-C Am. 8 §14).
             let exclusion_sweep_hook = Arc::new(
                 entity_role::RoleExclusionSweepHook::new(
                     content_store.clone(),
@@ -2818,7 +2872,7 @@ impl PeerBuilder {
                     pid.clone(),
                     identity_hash,
                 )
-                .with_pipeline(pipeline.clone()),
+                .with_pipeline(own_grant_pipeline("system/role")),
             );
             emit_dispatcher.register_hook(exclusion_sweep_hook);
         }
@@ -3271,7 +3325,10 @@ impl PeerBuilder {
                     content_store.clone(),
                     notifying_li.clone(),
                 )
-                .with_pipeline(pipeline.clone()),
+                .with_pipeline(pipeline.clone())
+                // The watcher is LOCAL-FILES' own code: it flushes under
+                // LOCAL-FILES' grant (-C Am. 8 §14).
+                .with_own_code_pipeline(own_grant_pipeline("local/files")),
             );
             handler_registry.register(h.clone());
             bootstrap_handler(
@@ -3379,9 +3436,11 @@ impl PeerBuilder {
         }
 
         #[cfg(feature = "clock")]
+        // ⛔ Each engine below is its extension's own code, run as a hook:
+        // its writes are under that handler's grant (-C Am. 8 §14).
         let clock_engine = Arc::new(entity_clock::engine::ClockEngine::new(
             content_store.clone(),
-            pipeline.clone(),
+            own_grant_pipeline("system/clock"),
             identity_hash,
             pid.clone(),
         ));
@@ -3390,7 +3449,7 @@ impl PeerBuilder {
         let revision_engine = Arc::new(
             entity_revision::engine::RevisionEngine::new(
                 content_store.clone(),
-                pipeline.clone(),
+                own_grant_pipeline("system/revision"),
                 pid.clone(),
             )
             .with_own_roots(own_roots.clone()),
@@ -3399,7 +3458,7 @@ impl PeerBuilder {
         #[cfg(feature = "history")]
         let history_engine = Arc::new(entity_history::engine::HistoryEngine::new(
             content_store.clone(),
-            pipeline.clone(),
+            own_grant_pipeline("system/history"),
             pid.clone(),
             identity_hash,
         ));
@@ -3428,9 +3487,12 @@ impl PeerBuilder {
         // Position 6 (structural summaries): incremental trie root tracker
         // (EXTENSION-TREE §3.4, SYSTEM-COMPOSITION §2.2).
         let root_tracker = Arc::new(
+            // The tracker is the tree handler's structural-summary consumer
+            // (EXTENSION-TREE §3.4.1a): `system/tree`'s own code, under its
+            // grant (-C Am. 8 §14), its boot pass included.
             entity_tree::root_tracker::RootTrackerEngine::new(
                 content_store.clone(),
-                pipeline.clone(),
+                own_grant_pipeline("system/tree"),
                 pid.clone(),
             )
             .with_own_roots(own_roots.clone()),
@@ -3472,7 +3534,7 @@ impl PeerBuilder {
         {
             let config_coord = Arc::new(entity_revision::engine::ConfigCoordinationHook::new(
                 content_store.clone(),
-                pipeline.clone(),
+                own_grant_pipeline("system/revision"),
                 pid.clone(),
             ));
             emit_dispatcher.register_hook(config_coord);

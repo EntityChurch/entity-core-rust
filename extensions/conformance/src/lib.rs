@@ -46,6 +46,8 @@ use entity_handler::{
 pub const PATTERN_ECHO: &str = "system/validate/echo";
 /// `system/validate/dispatch-outbound` bare pattern.
 pub const PATTERN_DISPATCH_OUTBOUND: &str = "system/validate/dispatch-outbound";
+/// `system/validate/record` bare pattern (core `-D` Amendment 5 §10.3).
+pub const PATTERN_RECORD: &str = "system/validate/record";
 
 fn qualify(local_peer_id: &str, bare: &str) -> String {
     format!("/{}/{}", local_peer_id, bare)
@@ -102,6 +104,85 @@ impl Handler for EchoHandler {
 
     fn operations(&self) -> &[&str] {
         &["echo"]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecordHandler — the `bounds` a request arrived with (core -D Am. 5 §10.3).
+// ---------------------------------------------------------------------------
+
+/// `system/validate/record` — operation `record` answers `200` with
+/// `{bounds: <the received EXECUTE's bounds member>}`, **exactly as received**
+/// (core `PROPOSAL-POST-0.8.4-D` Amendment 5 §10.3): each member present only
+/// if it was on arrival, nothing filled, defaulted or decremented. It reads
+/// [`HandlerContext::execute`], the EXECUTE root as it arrived, never
+/// [`HandlerContext::bounds`], which is the value after this peer's ingress
+/// decrement (§5.9). A request with no `bounds` answers `{}`: absent, never
+/// `null`.
+pub struct RecordHandler {
+    qualified_pattern: String,
+}
+
+impl RecordHandler {
+    pub fn new(local_peer_id: &str) -> Self {
+        Self {
+            qualified_pattern: qualify(local_peer_id, PATTERN_RECORD),
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl Handler for RecordHandler {
+    async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        if ctx.operation != "record" {
+            return Ok(HandlerResult::error(
+                STATUS_NOT_SUPPORTED,
+                error_entity(
+                    "unsupported_operation",
+                    &format!(
+                        "system/validate/record: operation {:?} not supported",
+                        ctx.operation
+                    ),
+                ),
+            ));
+        }
+        let received: Option<ciborium::value::Value> =
+            ciborium::from_reader::<ciborium::value::Value, _>(ctx.execute.data.as_slice())
+                .ok()
+                .and_then(|v| {
+                    v.as_map().and_then(|m| {
+                        m.iter()
+                            .find(|(k, _)| k.as_text() == Some("bounds"))
+                            .map(|(_, v)| v.clone())
+                    })
+                });
+        let mut out = Vec::new();
+        if let Some(bounds) = received {
+            out.push((entity_ecf::text("bounds"), bounds));
+        }
+        match Entity::new(
+            "primitive/any",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(out)),
+        ) {
+            Ok(e) => Ok(HandlerResult::ok(e)),
+            Err(e) => Ok(HandlerResult::error(
+                STATUS_INTERNAL_ERROR,
+                error_entity("internal_error", &format!("record result: {e}")),
+            )),
+        }
+    }
+
+    fn pattern(&self) -> &str {
+        &self.qualified_pattern
+    }
+
+    fn name(&self) -> &str {
+        "validate/record"
+    }
+
+    fn operations(&self) -> &[&str] {
+        &["record"]
     }
 }
 
@@ -600,6 +681,49 @@ mod tests {
             "operation" => entity_ecf::text("echo")
         });
         Entity::new("primitive/any", data).unwrap()
+    }
+
+    async fn record_answer(h: &RecordHandler, execute: Entity) -> Vec<u8> {
+        // The context's own bounds differ from what arrived (ingress decrement,
+        // a filled member), so reading them would show.
+        let ctx = HandlerContext::builder(execute, null_entity())
+            .operation("record")
+            .bounds(entity_handler::Bounds {
+                ttl: Some(2),
+                budget: Some(99),
+                ..Default::default()
+            })
+            .build();
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, 200);
+        r.result.data
+    }
+
+    /// ⛔ **`record` answers the `bounds` the EXECUTE arrived with, never the
+    /// context's** (core `-D` Am. 5 §10.3): `ctx.bounds` is the value after
+    /// this peer's ingress decrement and fills, so a `record` that read it
+    /// would report `ttl` one lower and members the sender never sent. Red with
+    /// the handler reading `ctx.bounds`.
+    #[tokio::test]
+    async fn record_answers_the_bounds_as_received_and_nothing_for_none() {
+        let h = RecordHandler::new(PID);
+        let sent = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+            "bounds" => entity_ecf::cbor_map! { "ttl" => entity_ecf::integer(3) }
+        });
+        let got = record_answer(&h, Entity::new("system/protocol/execute", sent).unwrap()).await;
+        assert_eq!(
+            got,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "bounds" => entity_ecf::cbor_map! { "ttl" => entity_ecf::integer(3) }
+            }),
+            "⛔ record reported bounds other than the ones received: ttl as sent, no budget"
+        );
+        let got = record_answer(&h, execute_stub()).await;
+        assert_eq!(
+            got,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+            "no bounds received answers {{}}: absent, never null"
+        );
     }
 
     #[tokio::test]

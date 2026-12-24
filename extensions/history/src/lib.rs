@@ -113,6 +113,26 @@ impl Handler for HistoryHandler {
             &["get", "put"],
         ))
     }
+
+    /// ⛔ **HISTORY's own grant: what its engine records** (core `-C`
+    /// Amendment 8 §14). The transition recorder is a Phase-1 consumer that
+    /// runs on every write with no caller of its own, so its head-pointer
+    /// writes are *Autonomous writes* under this grant (EXTENSION-HISTORY §6:
+    /// *"For autonomous writes … the execution context carries the handler
+    /// grant as the authorizing capability"*): `system/history/*`, `put`, in
+    /// the tree's frame. Before this the grant was empty and the recorder
+    /// bypassed it.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["system/history/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
+    }
 }
 
 impl HistoryHandler {

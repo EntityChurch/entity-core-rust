@@ -35,6 +35,13 @@ pub struct LocalFilesHandler {
     /// `location_index` — on a peer the dispatcher, whose synchronous write
     /// runs the consumers (the awaited write polled once).
     pub(crate) pipeline: Arc<dyn WritePipeline>,
+    /// ⛔ **What the WATCHER writes through** (core `-C` Amendment 8 §14): a
+    /// watcher is this handler's own code, run with no caller, so its flushes
+    /// are §6.8 *Autonomous writes* under this handler's own grant. On a peer,
+    /// the peer's pipeline bound to that grant
+    /// ([`Self::with_own_code_pipeline`]); with none supplied (a deployment
+    /// with no peer and so no grants), the handler's pipeline.
+    pub(crate) own_code_pipeline: Option<Arc<dyn WritePipeline>>,
     pub(crate) roots: Arc<RwLock<HashMap<String, RootMapping>>>,
     pub(crate) watchers: Arc<RwLock<HashMap<String, crate::watcher::Watcher>>>,
     /// v1.3 §10.2 L7 stat-cache — shared between reverse-write
@@ -57,6 +64,7 @@ impl LocalFilesHandler {
             local_peer_id: pid,
             content_store,
             pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
+            own_code_pipeline: None,
             location_index,
             roots: Arc::new(RwLock::new(HashMap::new())),
             watchers: Arc::new(RwLock::new(HashMap::new())),
@@ -75,10 +83,28 @@ impl LocalFilesHandler {
         self
     }
 
+    /// ⛔ **The pipeline the watcher writes through**: the peer's pipeline
+    /// bound to this handler's own grant (core `-C` Amendment 8 §14). A flush
+    /// to a path the grant does not cover is refused and nothing is bound.
+    pub fn with_own_code_pipeline(mut self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        self.own_code_pipeline = Some(pipeline);
+        self
+    }
+
     /// Where this handler's tree writes go.
     pub(crate) fn writes(&self) -> crate::writes::TreeWrites {
         crate::writes::TreeWrites {
             pipeline: self.pipeline.clone(),
+        }
+    }
+
+    /// Where the watcher's writes go: its own code's road, never a caller's.
+    pub(crate) fn watcher_writes(&self) -> crate::writes::TreeWrites {
+        crate::writes::TreeWrites {
+            pipeline: self
+                .own_code_pipeline
+                .clone()
+                .unwrap_or_else(|| self.pipeline.clone()),
         }
     }
 
@@ -160,7 +186,7 @@ impl LocalFilesHandler {
             root,
             debounce_ms,
             self.content_store.clone(),
-            self.writes(),
+            self.watcher_writes(),
             self.local_peer_id.clone(),
             self.stat_cache.clone(),
         )

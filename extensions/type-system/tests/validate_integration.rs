@@ -1363,3 +1363,43 @@ fn violation_field_7_a_map_of_key_of_the_wrong_type_is_a_violation() {
         );
     }
 }
+
+/// ⛔ **VIOLATION-FIELD-9 (`-M` Amendment 4 §12, SA-PY-176; arch `-10-d`
+/// G-10d-R2): the levels are ONE count along ONE path, from the entity's own
+/// type.** The entity's own type is 40 `extends` links above a record declaring
+/// member `m`, and `m`'s type is 40 `extends` links above `primitive/uint`; `m`
+/// holds `7` → `valid: false`, `field` `m` (80 levels on the path). A validator
+/// counting per walk answers `valid: true` (40 and 40, each within 64).
+/// Control: 20 and 20 links → `valid: true`.
+#[test]
+fn violation_field_9_the_own_types_extends_links_and_the_members_share_one_count() {
+    let mut defs = Vec::new();
+    for n in [40usize, 20] {
+        // `app/vf9-m{n}-{i}` is i + 1 links above primitive/uint.
+        defs.extend(extends_chain(
+            &format!("app/vf9-m{n}-"),
+            n - 1,
+            Some("primitive/uint"),
+        ));
+        let base = format!("app/vf9-base{n}");
+        defs.push(outer_with_m(&base, &format!("app/vf9-m{n}-{}", n - 1)));
+        // `app/vf9-o{n}-{i}` is i + 1 links above the base record.
+        defs.extend(extends_chain(&format!("app/vf9-o{n}-"), n - 1, Some(&base)));
+    }
+    let (h, exec) = owned_handler(defs);
+    assert_eq!(
+        verdict(&h, &exec, "app/vf9-o40-39", cbor_map! { "m" => integer(7) }),
+        (Some(false), structural_on("m")),
+        "40 + 40 links: one count along one path from the entity's own type (-M Am. 4)"
+    );
+    assert_eq!(
+        verdict(&h, &exec, "app/vf9-o20-19", cbor_map! { "m" => integer(7) }),
+        (Some(true), vec![]),
+        "control: 20 + 20 links"
+    );
+    assert_eq!(
+        verdict(&h, &exec, "app/vf9-m40-39", integer(7)),
+        (Some(true), vec![]),
+        "control: m's type alone, 40 links, holds 7"
+    );
+}

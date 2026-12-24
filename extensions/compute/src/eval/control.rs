@@ -11,7 +11,7 @@ use entity_hash::Hash;
 use crate::types::*;
 
 use super::scope::capture_scope;
-use super::{evaluate, EvalContext, EvalResult};
+use super::{evaluate, evaluate_placed, EvalContext, EvalResult};
 
 pub(super) fn eval_if(
     data: &Value,
@@ -137,7 +137,10 @@ pub(super) fn eval_let(
             Err(err) => return EvalResult::Value(err),
         };
 
-        let value = evaluate(&value_target, &new_scope, budget, ctx);
+        // ⛔ Bound AS PLACED (§4.8, COMPUTE road draft Am. 1 §9.1): a record
+        // or an array the evaluation placed keeps its members through the
+        // binding, so `field`/`index` give back each member's road.
+        let value = evaluate_placed(&value_target, &new_scope, budget, ctx);
         if value.is_error() {
             return EvalResult::Value(value);
         }

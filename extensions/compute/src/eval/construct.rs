@@ -12,7 +12,9 @@ use entity_entity::Entity;
 
 use crate::types::*;
 
-use super::{canonical_sorted_pairs, eval_hash_ref, evaluate, EvalContext};
+use super::{
+    canonical_sorted_pairs, eval_hash_ref, eval_hash_ref_placed, evaluate_placed, EvalContext,
+};
 
 pub(super) fn eval_field(
     data: &Value,
@@ -28,68 +30,44 @@ pub(super) fn eval_field(
         }
     };
 
-    let target = eval_hash_ref(data, "entity", "field target", scope, budget, ctx);
+    // The target AS PLACED: a member is taken out of it.
+    let target = eval_hash_ref_placed(data, "entity", "field target", scope, budget, ctx);
     if target.is_error() {
         return target;
     }
 
-    extract_field(&name, &target, ctx)
+    extract_field(&name, &target)
 }
 
 /// Extract a single field from a target value.
 ///
-/// **v3.19c α + N3 ruling (arch `6e73d3d`).** Two cases:
+/// **v3.19c α + N3 ruling (arch `6e73d3d`), and the road (COMPUTE road draft
+/// Amendment 1 §9.1).** Two cases:
 ///
-///   1. **In-flight** — the target `Entity` was just produced by `compute/construct`
-///      in *this* eval. Its hash is in `ctx.constructed_in_flight`, and the
-///      original typed `ComputeValue` per field is recorded there. We return
-///      the typed value (e.g. `ComputeValue::Entity` for an entity-valued field),
-///      so chains like `field(field(construct(…),"inner"),"name")` compose.
+///   1. **Placed** — a record `compute/construct` built in *this* evaluation,
+///      reached by a road that kept it as placed ([`PlacedValue`]): the field
+///      as it was placed — a `ComputeValue::Entity` for an entity-valued
+///      field, so `field(field(construct(…),"inner"),"name")` composes, and a
+///      closure **with exactly the road it had** (*"taking it out again
+///      (`compute/field`, …) gives back exactly the road it had"*).
 ///
-///   2. **Read-back / hand-built** — any other entity (read from the tree,
-///      received over the wire, hand-built outside compute). Per N3 we
-///      **return the bare data** — `Primitive(Bytes(<hash>))` for an entity-
-///      valued field; the caller follows the ref via an explicit
-///      `compute/lookup/hash`. **No shape-sniffing, no auto-resolve heuristic**
-///      (the prior "33-byte ⇒ resolve" heuristic was the shape-sniff class N3
-///      forbids — misfires on a real 33-byte bytes value).
-fn extract_field(name: &str, target: &ComputeValue, ctx: &mut EvalContext<'_>) -> ComputeValue {
-    if let ComputeValue::Entity(e) = target {
-        // Case 1 — in-flight: this entity was constructed in *this* eval; the
-        // typed field values are still around. Use them directly.
-        if let Some(typed_value) = ctx
-            .constructed_in_flight
-            .get(&e.content_hash)
-            .and_then(|m| m.get(name).cloned())
-        {
-            return typed_value;
+///   2. **Anything else** — read from the tree, received over the wire,
+///      hand-built outside compute, **or byte-identical to a placed record**:
+///      per N3 the bare data — `Primitive(Bytes(<hash>))` for an entity-valued
+///      field; the caller follows the ref via an explicit
+///      `compute/lookup/hash`. **No shape-sniffing, no auto-resolve
+///      heuristic**, and ⛔ **no table keyed by content hash**: one handed a
+///      record from the tree, and a bare hash equal to a placed record's, that
+///      record's members — its closures' roads and environments with them
+///      (*"A record that arrived as data yields values that came as data"*;
+///      *the road is kept, never recomputed from a hash `[MUST]`*).
+fn extract_field(name: &str, target: &ComputeValue) -> ComputeValue {
+    if let ComputeValue::Placed(placed) = target {
+        if let Some(member) = placed.field(name) {
+            return member;
         }
     }
-
-    // Case 1b — in-flight THROUGH a collection: a constructed entity that
-    // rode through map/filter/fold or a construct field got packed to its
-    // bare 33-byte hash ref (`compute_value_to_cbor`). If those bytes are a
-    // hash in THIS eval's `constructed_in_flight` registry, it is the same
-    // in-flight value and field access must keep working — Go holds typed
-    // `*constructedValue` pointers inside collection arrays, so
-    // `map(slots, actorFn)` → `map(acts, λa. field(a, …))` (the Asteroids
-    // actor-projection pattern) evaluates there; without this case the Rust
-    // arm faults `type_mismatch` on the same program — a cross-impl
-    // boundary divergence caught by the browser host's Go-oracle replay.
-    // This is NOT the N3-forbidden 33-byte shape sniff: it resolves only
-    // hash identities this eval itself constructed (registry hit), never
-    // arbitrary bytes.
-    if let ComputeValue::Primitive(Value::Bytes(bytes)) = target {
-        if let Ok(h) = entity_hash::Hash::from_bytes(bytes) {
-            if let Some(typed_value) = ctx
-                .constructed_in_flight
-                .get(&h)
-                .and_then(|m| m.get(name).cloned())
-            {
-                return typed_value;
-            }
-        }
-    }
+    let target = target.settled();
 
     // Case 2 — read-back / hand-built: return the bare data per N3.
     let raw = match target {
@@ -138,7 +116,8 @@ pub(super) fn eval_index(
     budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> ComputeValue {
-    let array_val = eval_hash_ref(data, "array", "index array", scope, budget, ctx);
+    // The array AS PLACED: an element is taken out of it.
+    let array_val = eval_hash_ref_placed(data, "array", "index array", scope, budget, ctx);
     if array_val.is_error() {
         return array_val;
     }
@@ -147,7 +126,7 @@ pub(super) fn eval_index(
         return index_val;
     }
 
-    let items = match array_value_as_slice(&array_val) {
+    let items = match array_value_as_slice(array_val.settled()) {
         Some(items) => items,
         None => {
             return ComputeError::TypeMismatch("compute/index requires array operand".into())
@@ -176,6 +155,15 @@ pub(super) fn eval_index(
             .to_value();
     }
 
+    // ⛔ An element a data position of §3.5 placed comes out as placed — a
+    // closure with the road it had (COMPUTE road draft Am. 1 §9.1, *taking it
+    // out again (`compute/index`, …)*); any other array's element is its bare
+    // value (N3).
+    if let ComputeValue::Placed(placed) = &array_val {
+        if let Some(member) = placed.items().and_then(|m| m.get(idx_i128 as usize)) {
+            return member.clone();
+        }
+    }
     ComputeValue::Primitive(items[idx_i128 as usize].clone())
 }
 
@@ -247,19 +235,18 @@ pub(super) fn eval_construct(
     // inline; a `Uint` (numeric-cast → uint result) materializes as its
     // non-negative magnitude, CBOR major type 0 (§2.2 rule 10's exception,
     // F-1). The materialized entity is byte-identical to a hand-built
-    // (`Entity::new`) equivalent. (The per-eval `constructed_in_flight`
-    // side-table below still strips the ephemeral cast *tag* per rule 11 — the
-    // tag governs downstream unsigned ops, not the materialized encoding.)
+    // (`Entity::new`) equivalent. (The in-flight fields below still strip the
+    // ephemeral cast *tag* per rule 11 — the tag governs downstream unsigned
+    // ops, not the materialized encoding.)
     //
-    // Alongside the materialized form, this loop **also records the original
-    // typed `ComputeValue` per field** in a per-eval `constructed_in_flight`
-    // side-table (populated below). That's what `extract_field` consults when
-    // an in-flight chain like `field(field(construct(…),"inner"),"name")`
-    // composes — it finds the original `ComputeValue::Entity` for "inner"
-    // typed, not the bare hash bytes. Once eval ends and a constructed entity
-    // is re-read in a later eval, the side-table no longer has it → extract
-    // returns the bare hash and the caller follows it via `compute/lookup/hash`
-    // (per N3: no shape-sniff, no auto-resolve heuristic).
+    // Alongside the materialized form, this loop **also keeps the original
+    // typed `ComputeValue` per field**, on the value it returns
+    // ([`PlacedValue`]). That's what `extract_field` reads when an in-flight
+    // chain like `field(field(construct(…),"inner"),"name")` composes — it
+    // finds the original `ComputeValue::Entity` for "inner" typed, not the
+    // bare hash bytes. Any other record — re-read later, read from the tree,
+    // or byte-identical — navigates by its bare data, and the caller follows a
+    // hash via `compute/lookup/hash` (N3: no shape-sniff, no auto-resolve).
     let mut result_fields: Vec<(Value, Value)> = Vec::new();
     let mut in_flight_fields: std::collections::HashMap<String, ComputeValue> =
         std::collections::HashMap::new();
@@ -268,7 +255,8 @@ pub(super) fn eval_construct(
             Ok(e) => e,
             Err(err) => return err,
         };
-        let value = evaluate(&target, scope, budget, ctx);
+        // The field's value AS PLACED: it is kept so (N1's construct boundary).
+        let value = evaluate_placed(&target, scope, budget, ctx);
         if value.is_error() {
             return value;
         }
@@ -295,16 +283,16 @@ pub(super) fn eval_construct(
     let _ = ctx.content_store.put(materialized.clone());
     ctx.encountered
         .insert(materialized.content_hash, materialized.clone());
-    // Record the original typed field values for in-flight chain composition
-    // (v3.19c α + N3 ruling). After this eval ends, the side-table is gone;
-    // a re-read of `materialized` from a later eval will navigate via bare
-    // V7 §1.4 (return-the-hash, explicit lookup/hash to follow).
-    ctx.constructed_in_flight
-        .insert(materialized.content_hash, in_flight_fields);
     // §4.2: a construct this evaluation materialized is one it created, with
     // the kind of the frame that materialized it.
     ctx.record_created(materialized.content_hash);
-    ComputeValue::Entity(materialized)
+    // ⛔ The original typed field values RIDE THE VALUE (v3.19c α + N3; the
+    // road, COMPUTE road draft Am. 1 §9.1): `field` on this value gives each
+    // back as placed, a closure with its road. Never a table keyed by the
+    // record's hash, which a byte-identical record from the tree would match.
+    // Where the evaluation settles it — a result, a store, a dispatch — it is
+    // `materialized`, and a re-read navigates via bare V7 §1.4.
+    ComputeValue::Placed(PlacedValue::record(materialized, in_flight_fields))
 }
 
 /// Encode a single construct field's evaluated value into its bare V7 §1.4
@@ -320,6 +308,8 @@ pub(super) fn eval_construct(
 /// (`Entity::new` + the same encoded data) byte-for-byte.
 fn encode_construct_field_bare(value: &ComputeValue, ctx: &mut EvalContext<'_>) -> Value {
     match value {
+        // Materialized as its settled form (a record by hash, an array inline).
+        ComputeValue::Placed(p) => encode_construct_field_bare(p.settled(), ctx),
         ComputeValue::Entity(e) => {
             // V7 §1.4: entity references are `system/hash` byte strings. Make
             // the entity resident so navigation can resolve it.

@@ -666,7 +666,9 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         root,
         debounce_ms,
         h.content_store.clone(),
-        h.writes(),
+        // The watcher outlives this request: its flushes are the handler's
+        // own code, under its own grant (core -C Am. 8 §14).
+        h.watcher_writes(),
         h.local_peer_id.clone(),
         h.stat_cache.clone(),
     )

@@ -312,9 +312,26 @@ pub trait PeerLink: Send + Sync {
     /// Dispatch a self-authored local EXECUTE as the local peer identity
     /// (Go `selfExecute` analog). Used where the propagated caller context
     /// is wrong or absent: the lifecycle subscriptions are the PEER's own
-    /// (so release-peer can unsubscribe them), and the backoff-timer
-    /// advance fires outside any request context.
+    /// (so release-peer can unsubscribe them). ⚠ Not the backoff timer any
+    /// more: what a timer dispatches is this handler's own code
+    /// ([`Self::own_code_execute`]).
     async fn self_execute(
+        &self,
+        uri: &str,
+        operation: &str,
+        params: Entity,
+        opts: ExecuteOptions,
+    ) -> Result<HandlerResult, HandlerError>;
+
+    /// ⛔ **Dispatch as this handler's OWN CODE, under its own grant** (core
+    /// `-C` Amendment 8 §14; §13.1): what a timer of this handler dispatches
+    /// runs with no caller, so it is the network handler's sub-dispatch, §5.2
+    /// state (b), the network handler's grant its ceiling — never the peer's
+    /// own act. The backoff timer's paced `advance` takes this road. `core/peer`
+    /// implements it with `DispatchCeiling::Handler` over the grant at
+    /// `system/capability/grants/system/network`; there is no default, so a
+    /// link that cannot name the grant cannot quietly run it as the peer.
+    async fn own_code_execute(
         &self,
         uri: &str,
         operation: &str,
@@ -2050,8 +2067,11 @@ impl NetworkHandler {
                     }),
                     ..Default::default()
                 };
+                // ⛔ The timer is this handler's own code: the advance runs
+                // under the network handler's grant, never as the peer
+                // (core -C Am. 8 §14; it was `self_execute`, PeerRoot).
                 match link_for_task
-                    .self_execute("system/continuation", "advance", advance_params, opts)
+                    .own_code_execute("system/continuation", "advance", advance_params, opts)
                     .await
                 {
                     Ok(r) if r.status != STATUS_OK => {
@@ -2819,6 +2839,15 @@ mod tests {
             None
         }
         async fn self_execute(
+            &self,
+            _uri: &str,
+            _operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            unreachable!("dial-back dispatches nothing")
+        }
+        async fn own_code_execute(
             &self,
             _uri: &str,
             _operation: &str,
@@ -4003,6 +4032,16 @@ mod tests {
             *self.executes.lock().unwrap() += 1;
             Err(HandlerError::Internal("not served by this double".into()))
         }
+        async fn own_code_execute(
+            &self,
+            _uri: &str,
+            _operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            *self.executes.lock().unwrap() += 1;
+            Err(HandlerError::Internal("not served by this double".into()))
+        }
         async fn mint_deliver_token(
             &self,
             _deliver_uri: &str,
@@ -4017,6 +4056,153 @@ mod tests {
 
     fn real_peer() -> String {
         entity_crypto::Keypair::generate().peer_id().to_string()
+    }
+
+    /// A link that never connects, runs each scheduled task at once, and
+    /// records which road each dispatch took: `self` (`self_execute`, the
+    /// peer's own act) or `own` (`own_code_execute`, this handler's grant).
+    struct TimerLink {
+        connects: std::sync::atomic::AtomicBool,
+        roads: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    impl PeerLink for TimerLink {
+        async fn probe_address(&self, _address: &str) -> bool {
+            false
+        }
+        async fn ensure_connected(
+            &self,
+            peer_id: &str,
+            _address: Option<&str>,
+        ) -> Result<ConnectedPeer, String> {
+            if self.connects.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(ConnectedPeer {
+                    peer_id: peer_id.to_string(),
+                    identity_hash: Hash::compute("t", peer_id.as_bytes()),
+                })
+            } else {
+                Err("unreachable".into())
+            }
+        }
+        fn evict(&self, _peer_id: &str) {}
+        fn is_connected(&self, _peer_id: &str) -> bool {
+            self.connects.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn identity_hash_of(&self, _peer_id: &str) -> Option<Hash> {
+            None
+        }
+        async fn self_execute(
+            &self,
+            _uri: &str,
+            operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            self.roads
+                .lock()
+                .unwrap()
+                .push(("self", operation.to_string()));
+            // The lifecycle subscribes answer, so the first maintain-peer
+            // installs the relationship the backoff needs.
+            let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("subscription_id"),
+                entity_ecf::text(format!("sub-{operation}")),
+            )]));
+            Ok(HandlerResult::ok(
+                Entity::new("system/subscription/subscribe-result", data).unwrap(),
+            ))
+        }
+        async fn own_code_execute(
+            &self,
+            _uri: &str,
+            operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            self.roads
+                .lock()
+                .unwrap()
+                .push(("own", operation.to_string()));
+            Err(HandlerError::Internal("not served by this double".into()))
+        }
+        async fn mint_deliver_token(
+            &self,
+            _deliver_uri: &str,
+        ) -> Result<(Entity, Entity, Entity), String> {
+            let e = || Entity::new("primitive/any", vec![0xa0]).unwrap();
+            Ok((e(), e(), e()))
+        }
+        async fn write_released(&self, _peer_id: &str, _identity_hash: &Hash) {}
+        async fn write_retry_exhausted(&self, _p: &str, _i: &Hash, _f: u64) {}
+        async fn mark_connection_closed(&self, _identity_hash: &Hash) {}
+        fn schedule(&self, _delay_ms: u64, task: ScheduledTask) {
+            tokio::spawn(task);
+        }
+    }
+
+    /// ⛔ **The backoff timer's paced `advance` is this handler's own code**
+    /// (core `-C` Amendment 8 §14, §13.1): it fires with no caller, so it
+    /// dispatches through `own_code_execute` — the network handler's grant
+    /// its ceiling — and never through `self_execute`, the peer's own act.
+    /// The ceiling itself is the peer's row
+    /// (`d_network_the_timers_advance_outside_the_networks_grant_is_refused`).
+    ///
+    /// **Mutation:** the timer's `.own_code_execute(` back to
+    /// `.self_execute(`; the advance takes the `self` road and this goes red.
+    #[tokio::test]
+    async fn the_backoff_timer_dispatches_as_the_handlers_own_code() {
+        let local = real_peer();
+        let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
+            Arc::new(entity_store::MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        ));
+        let h = Arc::new(NetworkHandler::new(
+            Arc::new(entity_store::MemoryContentStore::new()),
+            pipeline,
+            local.clone(),
+        ));
+        let link = Arc::new(TimerLink {
+            connects: std::sync::atomic::AtomicBool::new(true),
+            roads: Mutex::new(Vec::new()),
+        });
+        h.bind(link.clone());
+        let remote = real_peer();
+        let maintain = || {
+            op_ctx(
+                "maintain-peer",
+                maintain_params(&remote),
+                Some(Hash::compute("t", b"grant")),
+            )
+        };
+        // Connected: the relationship and its graph are installed.
+        let first = h.handle(&maintain()).await.unwrap();
+        assert_eq!(first.status, STATUS_OK, "the relationship is established");
+        // Unreachable: the failed connect arms the backoff, whose timer fires.
+        link.connects
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        h.handle(&maintain()).await.unwrap();
+        let advances = || -> Vec<(&'static str, String)> {
+            link.roads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, op)| op == "advance")
+                .cloned()
+                .collect()
+        };
+        for _ in 0..200 {
+            if !advances().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            advances(),
+            vec![("own", "advance".to_string())],
+            "the timer's advance ran as the network handler's own code"
+        );
     }
 
     /// A handler over a real dispatcher whose inner index is `inner`.
@@ -4258,6 +4444,15 @@ mod tests {
             Ok(HandlerResult::ok(
                 Entity::new("system/subscription/subscribe-result", data).unwrap(),
             ))
+        }
+        async fn own_code_execute(
+            &self,
+            _uri: &str,
+            _operation: &str,
+            _params: Entity,
+            _opts: ExecuteOptions,
+        ) -> Result<HandlerResult, HandlerError> {
+            unreachable!("the barrier double schedules no timer that fires")
         }
         async fn mint_deliver_token(
             &self,

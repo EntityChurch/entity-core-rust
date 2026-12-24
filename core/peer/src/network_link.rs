@@ -225,6 +225,44 @@ impl PeerLink for PeerNetworkLink {
         execute_fn(uri.to_string(), operation.to_string(), params, opts).await
     }
 
+    /// ⛔ **The network handler's own code dispatches under its own grant**
+    /// (core `-C` Amendment 8 §14, §13.1): the backoff timer's paced `advance`
+    /// runs with no caller, so its ceiling is `DispatchCeiling::Handler` over
+    /// the grant the dispatcher itself loads for `system/network`, handed to
+    /// the callee as its dispatching grant — never `PeerRoot`. A grant this
+    /// peer cannot read refuses the dispatch; one it cannot validate is
+    /// `Handler(None)`, which admits nothing resource-carrying.
+    async fn own_code_execute(
+        &self,
+        uri: &str,
+        operation: &str,
+        params: Entity,
+        opts: ExecuteOptions,
+    ) -> Result<HandlerResult, HandlerError> {
+        let shared = &self.shared;
+        let (grant, grant_hash, _) = connection::load_local_handler_grant(
+            entity_network::HANDLER_PATTERN,
+            shared.location_index.as_ref(),
+            shared.content_store.as_ref(),
+            self.local_pid(),
+            shared.identity_hash,
+            shared.keypair.key_type(),
+            &shared.keypair.public_key_bytes(),
+        )
+        .await
+        .map_err(|e| HandlerError::Internal(format!("the network handler's grant: {e}")))?;
+        let execute_fn = connection::make_execute_fn_under(
+            shared.clone(),
+            Some(shared.identity_hash),
+            HashMap::new(),
+            None,
+            None,
+            connection::DispatchCeiling::Handler(grant.map(Box::new)),
+            grant_hash,
+        );
+        execute_fn(uri.to_string(), operation.to_string(), params, opts).await
+    }
+
     async fn mint_deliver_token(
         &self,
         deliver_uri: &str,

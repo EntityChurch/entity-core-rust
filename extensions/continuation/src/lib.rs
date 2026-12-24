@@ -2761,6 +2761,29 @@ impl ContinuationHandler {
             ));
         }
 
+        // ⛔ **INSTALL-CAVEAT-1: with a `deliver_to`, core `-N` rule 4 for the
+        // `dispatch_capability`'s chain, the result `deliver_token` in the
+        // child's place `[MUST]`** (the resume draft's Am. 2 §10.2, SA-PY-178,
+        // placed after step 4's R1 check as it says). Every advance mints that
+        // token under the `dispatch_capability` (`-N` Am. 2 (e): a hop), so a
+        // chain that forbids a child — `no_delegation` on the leaf, an
+        // exhausted depth, a caveat not understood, a link that does not
+        // resolve — is `403 capability_denied` here, where the caller sees it,
+        // and NOTHING is stored. The token always grants one path and one
+        // operation, so `-N` N-e's empty-grants exemption never applies.
+        if deliver_to.is_some() {
+            if let Some(refused) = self
+                .refused_for_the_dispatch_capability(
+                    &dispatch_cap,
+                    &ctx.included,
+                    "system/continuation:install",
+                )
+                .await
+            {
+                return Ok(refused);
+            }
+        }
+
         // ⛔ **The result deliver_token is bounded by the installer `[MUST]`**
         // (§3.6a v1.27; `POST-0.8.3.31-A` §5.5a surface 4, X-12; go 11-06-b §3
         // row 4). It is minted because a caller asked, so what this peer will
@@ -2980,6 +3003,42 @@ impl ContinuationHandler {
              from its own authority over an inbox it owns, so no token that peer accepts can \
              be minted for it (EXTENSION-CONTINUATION §3.6a; EXTENSION-INBOX §2.3)",
         ))
+    }
+
+    /// ⛔ **Core `-N` rule 4 for the result `deliver_token` an advance will
+    /// mint under `dispatch_cap`** (the resume draft's Am. 2 §10.2; `-N` Am. 2
+    /// (e)): the token is a child of the `dispatch_capability`, so its chain is
+    /// read through [`entity_handler::mint_caveats_for`] — the one statement of
+    /// the rule — over the request's `included` (where step 4 found it whole).
+    /// A denial, or a capability that does not decode, is `403
+    /// capability_denied`; a link this peer could not READ is the store's pair.
+    async fn refused_for_the_dispatch_capability(
+        &self,
+        dispatch_cap: &Hash,
+        included: &HashMap<Hash, Entity>,
+        what: &str,
+    ) -> Option<HandlerResult> {
+        let Some(token) = included
+            .get(dispatch_cap)
+            .and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok())
+        else {
+            return Some(entity_handler::mint_caveat_refusal(what));
+        };
+        match entity_handler::mint_caveats_for(
+            &token,
+            included,
+            self.content_store.as_ref(),
+            capture_failure_timestamp_ms(),
+        )
+        .await
+        {
+            Err(e) => Some(entity_handler::store_refusal_result(
+                &e,
+                &format!("{what}: the dispatch_capability's chain"),
+            )),
+            Ok(Err(_)) => Some(entity_handler::mint_caveat_refusal(what)),
+            Ok(Ok(_)) => None,
+        }
     }
 
     /// ⛔ **Core `-N` rule 4's refusal for a result `deliver_token` minted at
@@ -7605,6 +7664,131 @@ mod tests {
             (status, installed),
             (200, true),
             "control: the host's own inbox installs"
+        );
+    }
+
+    /// One install under the peer's own act (no `bound_deliver_to` narrows it)
+    /// whose `dispatch_capability` carries `caveats`, with a `deliver_to` on the
+    /// host's own inbox at `deliver` (an inbox-relative name) when one is
+    /// given: `(status, code, the continuation is bound, anything of the
+    /// request was stored)`.
+    async fn install_caveat_1(
+        caveats: Option<entity_capability::DelegationCaveats>,
+        deliver: Option<&str>,
+    ) -> (u32, String, bool, bool) {
+        let pid = test_peer_id();
+        let h = make_handler();
+        let author = Hash::compute("test", b"author-self");
+        let cap = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: Vec::new(),
+            granter: entity_capability::Granter::Single(author),
+            grantee: author,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: caveats,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let cap_hash = cap.content_hash;
+        let included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
+        let base = make_install_params("app/handler", "process", cap_hash, None, None);
+        let ciborium::Value::Map(mut fields) =
+            ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()).unwrap()
+        else {
+            panic!("params decode")
+        };
+        if let Some(name) = deliver {
+            fields.push((
+                entity_ecf::text("deliver_to"),
+                entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                    (
+                        entity_ecf::text("uri"),
+                        entity_ecf::text(format!("entity://{pid}/system/inbox/{name}")),
+                    ),
+                ]),
+            ));
+        }
+        let params = Entity::new(
+            entity_types::TYPE_CONTINUATION,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap();
+        let params_hash = params.content_hash;
+        let path = format!("/{pid}/system/continuation/suspended/ic1");
+        let mut ctx = make_install_ctx(author, &path, params, included);
+        ctx.peer_root = true;
+        let r = h.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        let stored = h.content_store.load(&params_hash).await.unwrap().is_some()
+            || h.content_store.load(&cap_hash).await.unwrap().is_some();
+        (
+            r.status,
+            code,
+            h.location_index.get(&path).is_some(),
+            stored,
+        )
+    }
+
+    /// ⛔ **INSTALL-CAVEAT-1: `install` with a `deliver_to` runs core `-N` rule
+    /// 4 for the `dispatch_capability`'s chain, the result `deliver_token` in
+    /// the child's place; where it denies, `403 capability_denied` and NOTHING
+    /// is stored** (the resume draft's Am. 2 §10.2, SA-PY-178; arch `-10-d`
+    /// G-10d-R1). Every advance would mint that token under the
+    /// `dispatch_capability` (`-N` Am. 2 (e)), so the refusal moves to where the
+    /// caller sees it. Before this row's commit the install answered `(200,
+    /// "", true, true)`. Controls: the same capability without the caveat, and
+    /// the caveated one with no `deliver_to` (nothing is minted), install.
+    #[tokio::test]
+    async fn install_caveat_1_a_deliver_to_under_a_denying_dispatch_capability_is_refused() {
+        let no_delegation = entity_capability::DelegationCaveats {
+            no_delegation: Some(true),
+            max_delegation_depth: None,
+            max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
+        };
+        assert_eq!(
+            install_caveat_1(Some(no_delegation.clone()), Some("x")).await,
+            (403, "capability_denied".to_string(), false, false),
+            "{{no_delegation: true}}: refused, nothing bound, nothing stored"
+        );
+        let exhausted = entity_capability::DelegationCaveats {
+            no_delegation: None,
+            max_delegation_depth: Some(0),
+            max_delegation_ttl: None,
+            unknown_keys: Vec::new(),
+        };
+        assert_eq!(
+            install_caveat_1(Some(exhausted), Some("x")).await,
+            (403, "capability_denied".to_string(), false, false),
+            "an exhausted max_delegation_depth denies a child too"
+        );
+        // Order: rule 4 follows step 4 and precedes *Bounded by the
+        // installer* (§3.6a), whose pattern refusal is `403
+        // scope_exceeds_authority` — an input failing both answers rule 4's.
+        assert_eq!(
+            install_caveat_1(Some(no_delegation.clone()), Some("*")).await,
+            (403, "capability_denied".to_string(), false, false),
+            "a pattern deliver_to under a denying chain: rule 4 answers first"
+        );
+        assert_eq!(
+            install_caveat_1(None, Some("*")).await.1,
+            "scope_exceeds_authority",
+            "control: the pattern alone is §3.6a's refusal"
+        );
+        let (status, _, bound, _) = install_caveat_1(None, Some("x")).await;
+        assert_eq!((status, bound), (200, true), "control: no caveat installs");
+        let (status, _, bound, _) = install_caveat_1(Some(no_delegation), None).await;
+        assert_eq!(
+            (status, bound),
+            (200, true),
+            "control: no deliver_to, no token is ever minted, so rule 4 does not run"
         );
     }
 

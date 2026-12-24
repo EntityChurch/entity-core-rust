@@ -83,6 +83,25 @@ impl QuorumHandler {
         self
     }
 
+    /// ⛔ **The instance QUORUM's own code runs as** (core `-C` Amendment 8
+    /// §14, row 64 arm (d)): the sync keeper runs with no caller, so what it
+    /// keeps is an *Autonomous write* under this handler's own grant, never
+    /// the peer's. `pipeline` is the peer's pipeline bound to that grant. The
+    /// substrate handles are shared with `self`, and the attesting verifier is
+    /// not registered again; the request instance keeps the peer's pipeline.
+    pub fn for_its_own_code(&self, pipeline: Arc<dyn WritePipeline>) -> Self {
+        Self {
+            content_store: self.content_store.clone(),
+            location_index: self.location_index.clone(),
+            pipeline,
+            attestation_index: self.attestation_index.clone(),
+            resolver_registry: self.resolver_registry.clone(),
+            signer_set_cache: self.signer_set_cache.clone(),
+            qualified_pattern: self.qualified_pattern.clone(),
+            local_peer_id: self.local_peer_id.clone(),
+        }
+    }
+
     /// Bind an event or a quorum through the awaited write. ⛔ **A bind that
     /// did not commit is the store's answer**, never `200` (step 4).
     async fn bind(&self, path: &str, hash: Hash, what: &str) -> Option<HandlerResult> {
@@ -292,6 +311,25 @@ impl Handler for QuorumHandler {
             &["system/quorum"],
             &["create", "update", "publish", "verify"],
         ))
+    }
+
+    /// ⛔ **QUORUM's own grant: what its sync keeper keeps** (core `-C`
+    /// Amendment 8 §14). The keeper runs with no caller, so a signature it
+    /// keeps is an *Autonomous write* under this grant (`for_its_own_code`):
+    /// the §3.5 pointer of a synced event's entitled signer,
+    /// `/{signer}/system/signature/{target}`. `put` only, in the tree's frame.
+    /// Before this the grant was empty and the keeper bypassed it; §14.4's
+    /// *"an implementation installs the grant its hooks need"* is the warrant.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["/*/system/signature/*".into()]),
+            operations: entity_capability::IdScope::new(vec!["put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
     }
 }
 

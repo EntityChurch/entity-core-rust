@@ -1435,15 +1435,23 @@ fn dispatch_entity_native_over(
     ),
     memo: &DispatchMemo,
 ) -> Result<HandlerResult, HandlerError> {
+    // ⛔ **Core §6.1 *No runnable body* `[MUST]`: an expression of a kind
+    // this peer cannot evaluate is `501 unsupported_operation`**, as an
+    // unbound `expression_path` is — never `400 invalid_expression`: the
+    // caller sent no expression, so a `400` blames it for the operator's
+    // handler (entity-core-go `-09-j` §3.1 item 2, row
+    // `expression_of_a_kind_not_evaluated_501`). `eval` and `install` keep
+    // `400`: there the caller named the expression.
     if !is_compute_expression(expression) {
         let err = make_error_entity(
-            "invalid_expression",
+            "unsupported_operation",
             &format!(
-                "Entity at expression_path is not a compute expression (type: {})",
-                expression.entity_type
+                "No runnable body: the entity at expression path {} is not an \
+                 expression this peer evaluates (type: {})",
+                expression_path, expression.entity_type
             ),
         );
-        return Ok(HandlerResult::error(STATUS_BAD_REQUEST, err));
+        return Ok(HandlerResult::error(STATUS_NOT_SUPPORTED, err));
     }
 
     // E1: pre-populate scope with the four request-context bindings.
@@ -1526,9 +1534,11 @@ fn resource_target_to_entity(rt: &entity_capability::ResourceTarget) -> Entity {
 ///   compute/result → 200, unwrap to inner value (entity or wrapped primitive)
 ///   any other entity → 200, pass-through
 ///   primitive → 200, wrapped as `{type: output_type, data: <cbor of primitive>}`
-///   closure → 400 (closures have no wire representation; expression author error)
+///   closure → 200, the materialized `compute/closure` entity, as-is
 fn unwrap_native_dispatch_result(value: ComputeValue, output_type: Option<&str>) -> HandlerResult {
     match value {
+        // `evaluate` answers the materialized form; this is it, if not.
+        ComputeValue::Placed(p) => unwrap_native_dispatch_result(p.settled().clone(), output_type),
         ComputeValue::Error(err) => HandlerResult::ok(err.to_entity()),
         ComputeValue::Entity(e) => {
             if e.entity_type == TYPE_ERROR {
@@ -1547,13 +1557,14 @@ fn unwrap_native_dispatch_result(value: ComputeValue, output_type: Option<&str>)
             Value::Integer(ciborium::value::Integer::from(u)),
             output_type,
         )),
-        ComputeValue::Closure(_) => {
-            let err = make_error_entity(
-                "invalid_expression",
-                "Entity-native handler returned a closure — closures have no wire representation",
-            );
-            HandlerResult::error(STATUS_BAD_REQUEST, err)
-        }
+        // ⛔ **A closure result is returned as-is** (COMPUTE road draft
+        // Amendment 1 §9.1, row CX-18: *"as any entity result is (§3.2, E1:
+        // entity result → return as-is). It is materialized, so it carries no
+        // road, and whoever applies it later applies data."*). Its `body`
+        // and `env` are held: the evaluator put the scope it captured
+        // (§4.4), and the body is the handler's own program. It was `400
+        // invalid_expression`, which no text says.
+        ComputeValue::Closure(c) => HandlerResult::ok(c.to_entity()),
     }
 }
 
@@ -2180,8 +2191,11 @@ mod entity_native_tests {
         );
     }
 
+    /// Core §6.1 *No runnable body*: an expression of a kind this peer cannot
+    /// evaluate is `501 unsupported_operation` (it was `400
+    /// invalid_expression`, entity-core-go `-09-j` §3.1 item 2).
     #[test]
-    fn test_dispatch_entity_native_non_compute_expression_returns_400() {
+    fn test_dispatch_entity_native_non_compute_expression_is_no_runnable_body_501() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
 
@@ -2207,12 +2221,14 @@ mod entity_native_tests {
             None,
         ))
         .expect("dispatch ok");
-        assert_eq!(result.status, STATUS_BAD_REQUEST);
         // Transport failure → substrate `system/protocol/error` (not the
         // `compute/error` value type), so callers extract `code` uniformly.
         let (code, _) = entity_handler::decode_error_entity(&result.result)
             .expect("transport error decodes as system/protocol/error");
-        assert_eq!(code.as_deref(), Some("invalid_expression"));
+        assert_eq!(
+            (result.status, code.as_deref()),
+            (STATUS_NOT_SUPPORTED, Some("unsupported_operation"))
+        );
     }
 
     #[test]
@@ -2246,6 +2262,56 @@ mod entity_native_tests {
         let v: ciborium::Value =
             ciborium::from_reader(result.result.data.as_slice()).expect("decode primitive");
         assert_eq!(v.as_integer().map(|i| i128::from(i) as i64), Some(42));
+    }
+
+    /// **CX-18** (COMPUTE road draft Am. 1 §9.1): an expression that evaluates
+    /// to a closure answers `200` with the materialized `compute/closure`, as
+    /// any entity result — it was `400 invalid_expression`. The wire row is
+    /// `entity-peer`'s `cx18_a_closure_as_an_entity_native_result_is_returned_as_is`.
+    #[test]
+    fn a_closure_result_of_entity_native_dispatch_is_returned_as_is() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let one = Entity::new(
+            TYPE_LITERAL,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(1) }),
+        )
+        .unwrap();
+        let one_h = cs.put(one).unwrap();
+        let lambda = Entity::new(
+            TYPE_LAMBDA,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "body" => Value::Bytes(one_h.to_bytes().to_vec()),
+                "params" => Value::Array(vec![])
+            }),
+        )
+        .unwrap();
+        let h = cs.put(lambda).unwrap();
+        li.set(&format!("/{}/app/echo/expr", TEST_PID), h);
+
+        let result = block_on(dispatch_entity_native_async(
+            "app/echo/expr",
+            Some(h),
+            &wildcard_grant(),
+            cs,
+            entity_store::Unhooked::over(li),
+            TEST_PID,
+            &make_handler_context("run"),
+            None,
+        ))
+        .expect("dispatch ok");
+        assert_eq!(
+            (result.status, result.result.entity_type.as_str()),
+            (200, TYPE_CLOSURE),
+            "{:?}",
+            entity_handler::decode_error_entity(&result.result)
+        );
+        let closure = crate::eval::parse_closure_entity(&result.result).expect("a closure");
+        assert_eq!(
+            (closure.params, closure.body),
+            (Vec::<String>::new(), one_h),
+            "the closure over literal(1), no params"
+        );
     }
 
     #[test]

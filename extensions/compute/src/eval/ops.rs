@@ -351,6 +351,7 @@ fn cast_to_float(value: &ComputeValue) -> ComputeValue {
 
 fn describe_kind(v: &ComputeValue) -> &'static str {
     match v {
+        ComputeValue::Placed(p) => describe_kind(p.settled()),
         ComputeValue::Primitive(Value::Integer(_)) => "int",
         ComputeValue::Primitive(Value::Float(_)) => "float",
         ComputeValue::Primitive(Value::Text(_)) => "string",
@@ -447,6 +448,8 @@ pub fn apply_compare(op: &str, left: &ComputeValue, right: &ComputeValue) -> Com
 /// Numeric cross-type: eq(1, 1.0) → true (both promote to float for comparison).
 /// Incompatible types → false.
 fn compute_values_equal(a: &ComputeValue, b: &ComputeValue) -> bool {
+    // A placed value compares as its materialized form.
+    let (a, b) = (a.settled(), b.settled());
     if a.is_numeric() && b.is_numeric() {
         if a.is_float() || b.is_float() {
             return a.to_f64() == b.to_f64();

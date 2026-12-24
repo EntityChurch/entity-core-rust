@@ -1726,3 +1726,343 @@ async fn a_closure_reached_by_hash_keeps_its_road_through_a_let() {
         "the same closure read from the tree ran with authority: {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Amendment 1 §9.1 — the road belongs to the value in flight, wherever the
+// evaluation places it (rows CX-17, CX-17b; go
+// `compute.cx17_a_closure_put_into_a_record_and_taken_out_keeps_its_road`,
+// `…cx17b_a_closure_in_a_record_keeps_its_road_through_a_captured_scope`),
+// and **the road is kept, never recomputed from a hash `[MUST]`**: a record
+// that arrived as data yields values that came as data, whatever its bytes.
+// ---------------------------------------------------------------------------
+
+/// The record type CX-17 constructs (one field, `g`).
+const HOLDER: &str = "app/validate-cx17-holder";
+
+/// `construct(HOLDER, {g: <g>})`, as a program node.
+fn construct_g(p: &Peer, g: Hash) -> Hash {
+    p.node(
+        TYPE_CONSTRUCT,
+        canonical(vec![
+            ("entity_type", entity_ecf::text(HOLDER)),
+            ("fields", Value::Map(vec![(entity_ecf::text("g"), h(g))])),
+        ]),
+    )
+}
+
+/// `field(<target>, <name>)`, as a program node.
+fn field_node(p: &Peer, target: Hash, name: &str) -> Hash {
+    p.node(
+        TYPE_FIELD,
+        canonical(vec![
+            ("entity", h(target)),
+            ("name", entity_ecf::text(name)),
+        ]),
+    )
+}
+
+/// The record `construct(HOLDER, {g: f})` materializes when `f` closes over
+/// `{x: v}`: at `v = 7`, byte-identical to the caller's in-flight `r`.
+fn guessed_record(p: &Peer, v: i64) -> Entity {
+    Peer::expr(
+        HOLDER,
+        canonical(vec![("g", h(guessed_f(p, v).content_hash))]),
+    )
+}
+
+/// `let x = 7 in let f = lambda() x in let r = construct(HOLDER, {g: f}) in
+/// <body>`.
+fn with_r(p: &Peer, body: Hash) -> Entity {
+    let_x_then_f(p, let_node(p, "r", construct_g(p, scope_ref(p, "f")), body))
+}
+
+/// **CX-17: a closure put into a record and taken out keeps its road** (Am. 1
+/// §9.1, §9.4). `… let r = construct(T, {g: f}) in apply(fn: field(r, "g"),
+/// args: {})` → `7`. Control: `apply(fn: f)` beside the record → `7`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx17_a_closure_put_into_a_record_and_taken_out_keeps_its_road() {
+    let p = Peer::new();
+    p.bind(
+        "app/cx17/control",
+        with_r(&p, apply_node(&p, scope_ref(&p, "f"), vec![])),
+    );
+    let result = p.eval("app/cx17/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: apply(fn: f) beside the record: {result:?}"
+    );
+
+    let g = field_node(&p, scope_ref(&p, "r"), "g");
+    p.bind("app/cx17/e", with_r(&p, apply_node(&p, g, vec![])));
+    let result = p.eval("app/cx17/e").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "apply(fn: field(r, \"g\")): the closure lost its road in the record: {result:?}"
+    );
+}
+
+/// **CX-17b: … and through a captured scope** (go's arm, proposed for §9.4;
+/// R-C2 *every binding is restored as bound*). `… let r = construct(T, {g:
+/// f}) in let h = lambda() apply(fn: field(r, "g"), args: {}) in apply(fn: h,
+/// args: {})` → `7`: `r` comes back from `h`'s environment as it was bound, its
+/// member with its road. Control: `h = lambda() apply(fn: f)` → `7`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx17b_a_closure_in_a_record_keeps_its_road_through_a_captured_scope() {
+    let p = Peer::new();
+    let via_h = |applied: Hash| {
+        let lam_h = p.node(
+            TYPE_LAMBDA,
+            decode_data(&Peer::lambda(&[], apply_node(&p, applied, vec![]))).unwrap(),
+        );
+        let_node(&p, "h", lam_h, apply_node(&p, scope_ref(&p, "h"), vec![]))
+    };
+    p.bind("app/cx17b/control", with_r(&p, via_h(scope_ref(&p, "f"))));
+    let result = p.eval("app/cx17b/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: h over f: {result:?}"
+    );
+
+    let g = field_node(&p, scope_ref(&p, "r"), "g");
+    p.bind("app/cx17b/e", with_r(&p, via_h(g)));
+    let result = p.eval("app/cx17b/e").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "h = lambda() apply(fn: field(r, \"g\")): r was not restored as bound from h's \
+         environment: {result:?}"
+    );
+}
+
+/// Arms A (`P` holds `guess(7)`, byte-identical to what the caller holds in
+/// flight) and B (`guess(8)`) of a row whose `body_at(P)` runs under
+/// [`with_r`]: the two answer alike, as data — `type_mismatch`, a system/hash
+/// is not a closure — and neither runs the caller's `f` (`7`).
+async fn a_record_from_the_tree_is_data(
+    p: &Peer,
+    row: &str,
+    guess: impl Fn(i64) -> Entity,
+    body_at: impl Fn(&str) -> Hash,
+) {
+    let mut answers = Vec::new();
+    for (arm, v) in [("a", 7), ("b", 8)] {
+        let at = format!("app/{row}/p-{arm}");
+        p.bind(&at, guess(v));
+        let e = format!("app/{row}/e-{arm}");
+        p.bind(&e, with_r(p, body_at(&at)));
+        let result = p.eval(&e).await;
+        assert_ne!(
+            value_of(&result),
+            Some(entity_ecf::integer(7)),
+            "arm {arm}: a record read from the tree gave back the road of the caller's \
+             in-flight record, recomputed from its hash"
+        );
+        answers.push(answer_masking(&result, scope_over_x(v).content_hash));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the right guess and the wrong one answer differently: the answer confirms the guess"
+    );
+    assert_eq!(
+        (answers[0].0.as_str(), answers[0].1.as_deref()),
+        (TYPE_ERROR, Some("type_mismatch")),
+        "{:?}",
+        answers[0]
+    );
+}
+
+/// ⛔ **The road is kept, never recomputed from a hash `[MUST]`** (Am. 1 §9.1,
+/// *"A record that arrived as data yields values that came as data"*). The
+/// caller holds `r = construct(T, {g: f})` in flight and evaluates `apply(fn:
+/// field(lookup/tree(P), "g"), args: {})`; arm A's `P` is byte-identical to
+/// `r`. Both arms are data: `g` is a bare `system/hash` (N3), `type_mismatch`.
+/// **Arm A answered `7`**: `field` found the record's typed members in a table
+/// keyed by its CONTENT hash, so the tree's copy took `f`'s road and its
+/// environment. Control: CX-17 (`field(r, "g")` → `7`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_read_from_the_tree_never_takes_the_road_of_an_identical_one_in_flight() {
+    let p = Peer::new();
+    a_record_from_the_tree_is_data(
+        &p,
+        "road-rec",
+        |v| guessed_record(&p, v),
+        |at| apply_node(&p, field_node(&p, read_at(&p, at), "g"), vec![]),
+    )
+    .await;
+}
+
+/// ⛔ **… nor through its bytes.** `P` holds `D = T2{r: <hash of guess(v)>}`,
+/// data; the caller evaluates `apply(fn: field(field(lookup/tree(P), "r"),
+/// "g"), args: {})`. `field(D, "r")` is a bare hash (N3), and a hash is no
+/// record: `type_mismatch` in both arms. **Arm A answered `7`**: a bare hash
+/// equal to an in-flight record's was looked up in the same table, which is
+/// the N3-forbidden auto-resolve with the road thrown in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_equal_to_an_in_flight_record_is_not_that_record() {
+    let p = Peer::new();
+    a_record_from_the_tree_is_data(
+        &p,
+        "road-bytes",
+        |v| {
+            Peer::expr(
+                "app/validate-holder-of-holder",
+                canonical(vec![("r", h(guessed_record(&p, v).content_hash))]),
+            )
+        },
+        |at| {
+            let r = field_node(&p, read_at(&p, at), "r");
+            apply_node(&p, field_node(&p, r, "g"), vec![])
+        },
+    )
+    .await;
+}
+
+/// **A data position of §3.5 keeps the road too** (Am. 1 §9.1: *"a data
+/// position of §3.5 … taking it out again (`compute/field`, `compute/index`,
+/// …) gives back exactly the road it had"*). `… let xs = map([0], lambda(i)
+/// f) in apply(fn: index(xs, 0), args: {})` → `7`. It answered
+/// `type_mismatch`: `map` placed `f` as its bare hash and `index` handed back
+/// the hash. Control: `length(xs)` → `1`, so the array is live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closure_placed_in_an_array_by_map_and_taken_out_keeps_its_road() {
+    let p = Peer::new();
+    let zero = p.literal(entity_ecf::integer(0));
+    let one_elem = p.literal(Value::Array(vec![entity_ecf::integer(0)]));
+    let lam_i = p.node(
+        TYPE_LAMBDA,
+        decode_data(&Peer::lambda(&["i"], scope_ref(&p, "f"))).unwrap(),
+    );
+    let map = p.node(
+        TYPE_APPLY,
+        canonical(vec![
+            (
+                "args",
+                canonical(vec![("collection", h(one_elem)), ("fn", h(lam_i))]),
+            ),
+            ("operation", entity_ecf::text("eval")),
+            (
+                "path",
+                entity_ecf::text(entity_compute::builtins::BUILTIN_MAP),
+            ),
+        ]),
+    );
+    let with_xs = |body: Hash| let_x_then_f(&p, let_node(&p, "xs", map, body));
+
+    let length = p.node(
+        TYPE_LENGTH,
+        canonical(vec![("array", h(scope_ref(&p, "xs")))]),
+    );
+    p.bind("app/road-arr/control", with_xs(length));
+    let result = p.eval("app/road-arr/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(1)),
+        "control: length(xs): {result:?}"
+    );
+
+    let index = p.node(
+        TYPE_INDEX,
+        canonical(vec![("array", h(scope_ref(&p, "xs"))), ("index", h(zero))]),
+    );
+    p.bind("app/road-arr/e", with_xs(apply_node(&p, index, vec![])));
+    let result = p.eval("app/road-arr/e").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "apply(fn: index(map([0], lambda(i) f), 0)): the closure lost its road in the \
+         array: {result:?}"
+    );
+}
+
+/// `apply(path: <builtin>, args)`, as a program node.
+fn builtin_node(p: &Peer, builtin: &str, args: Vec<(&str, Value)>) -> Hash {
+    p.node(
+        TYPE_APPLY,
+        canonical(vec![
+            ("args", canonical(args)),
+            ("operation", entity_ecf::text("eval")),
+            ("path", entity_ecf::text(builtin)),
+        ]),
+    )
+}
+
+/// **Every data position of §3.5 keeps the road, and settles as it always
+/// did** (Am. 1 §9.1). Under `let x = 7 in let f = lambda() x in let xs =
+/// map([0], lambda(i) f) in …`, each of these takes `f` out again and applies
+/// it, `7`: `assoc`'s `value`, `concat`'s elements (an array of arrays two
+/// `map`s placed), and `group-by`'s `members` (through the group record). Each
+/// answered `type_mismatch` — a bare hash — before. Control: `xs` itself, the
+/// evaluation's result, is exactly the bare array it was: `[<f's hash>]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_data_position_keeps_the_road_and_settles_as_before() {
+    use entity_compute::builtins::{BUILTIN_ASSOC, BUILTIN_CONCAT, BUILTIN_GROUP_BY, BUILTIN_MAP};
+    let p = Peer::new();
+    let zero = p.literal(entity_ecf::integer(0));
+    let one_elem = p.literal(Value::Array(vec![entity_ecf::integer(0)]));
+    let lam = |param: &str, body: Hash| {
+        p.node(
+            TYPE_LAMBDA,
+            decode_data(&Peer::lambda(&[param], body)).unwrap(),
+        )
+    };
+    let map_over = |body: Hash| {
+        builtin_node(
+            &p,
+            BUILTIN_MAP,
+            vec![("collection", h(one_elem)), ("fn", h(lam("i", body)))],
+        )
+    };
+    let xs = map_over(scope_ref(&p, "f"));
+    let with_xs = |body: Hash| let_x_then_f(&p, let_node(&p, "xs", xs, body));
+    let index0 = |array: Hash| {
+        p.node(
+            TYPE_INDEX,
+            canonical(vec![("array", h(array)), ("index", h(zero))]),
+        )
+    };
+
+    p.bind("app/road-pos/control", with_xs(scope_ref(&p, "xs")));
+    let result = p.eval("app/road-pos/control").await;
+    assert_eq!(
+        (result.entity_type.as_str(), value_of(&result)),
+        (
+            TYPE_RESULT,
+            Some(Value::Array(vec![h(guessed_f(&p, 7).content_hash)]))
+        ),
+        "control: the array map placed f in settles to the bare array it always was"
+    );
+
+    let assoc = builtin_node(
+        &p,
+        BUILTIN_ASSOC,
+        vec![
+            ("collection", h(one_elem)),
+            ("index", h(zero)),
+            ("value", h(scope_ref(&p, "f"))),
+        ],
+    );
+    let nested = map_over(map_over(scope_ref(&p, "f")));
+    let concat = builtin_node(&p, BUILTIN_CONCAT, vec![("collections", h(nested))]);
+    let groups = builtin_node(
+        &p,
+        BUILTIN_GROUP_BY,
+        vec![
+            ("collection", h(scope_ref(&p, "xs"))),
+            ("fn", h(lam("e", zero))),
+        ],
+    );
+    let members = field_node(&p, index0(groups), "members");
+    for (position, array) in [("assoc", assoc), ("concat", concat), ("group-by", members)] {
+        let at = format!("app/road-pos/{position}");
+        p.bind(&at, with_xs(apply_node(&p, index0(array), vec![])));
+        let result = p.eval(&at).await;
+        assert_eq!(
+            value_of(&result),
+            Some(entity_ecf::integer(7)),
+            "{position}: the closure lost its road in a data position: {result:?}"
+        );
+    }
+}

@@ -4083,14 +4083,21 @@ async fn n_rule4_role_re_derive_under_a_denying_chain_is_refused_and_t_new_stand
     );
 }
 
-/// ⛔ **`define` under a chain that denies a child writes the definition and
-/// re-derives NOTHING: every assignee keeps T_old** (core `-N` rule 4; go
-/// `-10-b` §3 item 2 (c)). A definition is not a mint, so it is not refused;
-/// the cascade's mints are, each as §5.5's skip-and-continue skips an RL2
-/// failure.
+/// ⛔ **CAVEAT-MINT-9: `define` under a presented chain that denies a child is
+/// refused `403 capability_denied` BEFORE ITS FIRST WRITE** (core `-N`
+/// Amendment 2 §11 (c), §11.1: *"An operation any of whose mints it would deny
+/// is refused before its first write, a cascade's mints included"*; arch
+/// `-10-c` ②(c), G-10c-R2; `EXTENSION-ROLE` §8.2 *"Existing tokens are NOT
+/// silently left valid"*). The denial is read from the presented chain, so it
+/// is the request's, as `re-derive`'s is (b). This tree built go's overruled
+/// reading: it wrote the definition and every assignee kept `T_old` (`200`).
+///
+/// Asserted: the pair, the definition still bound to the old entity, the new
+/// definition's entity never stored, the assignee's link unchanged and `T_old`
+/// unmarked. Control (CAVEAT-MINT-9's): the same `define` presenting the leaf
+/// without caveats → `200`, and the assignee holds a token of the new grants.
 #[tokio::test]
-async fn n_rule4_role_define_under_a_denying_chain_writes_the_definition_and_assignees_keep_t_old()
-{
+async fn n_rule4_role_define_under_a_denying_chain_is_refused_before_its_first_write() {
     let (handler, cs, li, pid, identity_hash) = fixture();
     put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
     let (_, seg) = make_assignee(&cs, 0xD6);
@@ -4116,11 +4123,124 @@ async fn n_rule4_role_define_under_a_denying_chain_writes_the_definition_and_ass
         operations: IdScope::new(vec!["get".into()]),
         ..shared_template_grant()
     };
+    // The entity `define` would store for the new grants: never stored.
+    let would_store = RoleData {
+        name: "member".into(),
+        grants: vec![narrower.clone()],
+        metadata: None,
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash;
+    let define = |c: Option<entity_capability::DelegationCaveats>| {
+        build_ctx(
+            "define",
+            &role_path,
+            define_params(std::slice::from_ref(&narrower)),
+            Some(caveated_cap(identity_hash, c)),
+            &pid,
+            identity_hash,
+        )
+    };
+
+    let r = handler
+        .handle(&define(Some(caveats(Some(true), None, None))))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("capability_denied".into())),
+        "-N Am. 2 (c): the presented chain denies every child, so define is refused"
+    );
+    assert_eq!(li.get(&role_path), before, "the definition is unchanged");
+    assert!(
+        cs.load(&would_store).await.unwrap().is_none(),
+        "before its FIRST write: the new definition's entity is not stored"
+    );
+    assert_eq!(
+        linked_token(&cs, &li, &pid, "g", &seg, "member").await,
+        Some(t_old),
+        "the assignee's link is the token it held"
+    );
+    assert!(!marked(&li, &pid, &t_old), "T_old is not revoked");
+
+    // Control: the leaf without caveats.
+    let r = handler.handle(&define(None)).await.unwrap();
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    assert_ne!(
+        li.get(&role_path),
+        before,
+        "control: the definition is written"
+    );
+    let (t_new, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    assert_ne!(t_new, t_old, "control: a T_new was issued");
+    assert!(
+        tok.grants
+            .iter()
+            .all(|g| g.operations == IdScope::new(vec!["get".into()])),
+        "control: T_new carries the new grants"
+    );
+}
+
+/// Order (`-N` §4: *"Where it denies, the mint is refused 403
+/// capability_denied, before rule 1"*): a `define` whose grants the caller's
+/// capability does not cover (RL2, `403 scope_exceeds_authority`) under a
+/// chain that denies a child fails both steps and answers rule 4's
+/// `capability_denied`. Control: the same narrow capability without the
+/// caveat is RL2's refusal.
+#[tokio::test]
+async fn n_rule4_role_define_answers_rule_4_before_rl2() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "member"));
+    let define = |c: Option<entity_capability::DelegationCaveats>| {
+        let mut cap = caveated_cap(identity_hash, c);
+        for g in &mut cap.grants {
+            g.operations = IdScope::new(vec!["get".into()]);
+        }
+        build_ctx(
+            "define",
+            &role_path,
+            define_params(&[shared_template_grant()]),
+            Some(cap),
+            &pid,
+            identity_hash,
+        )
+    };
+    let r = handler
+        .handle(&define(Some(caveats(Some(true), None, None))))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("capability_denied".into())),
+        "rule 4 before rule 1"
+    );
+    let r = handler.handle(&define(None)).await.unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("scope_exceeds_authority".into())),
+        "control: the narrow capability alone is RL2's refusal"
+    );
+}
+
+/// `-N` N-e at `define`: a definition whose `grants` is empty mints tokens that
+/// pass nothing on, so rule 4 does not refuse it under a denying chain (`-N`
+/// §4 *"A mint whose `grants` is empty passes nothing on, and this rule does
+/// not refuse it"*). The definition is written, as `re-derive`'s exemption.
+#[tokio::test]
+async fn n_rule4_role_define_of_no_grants_under_a_denying_chain_is_not_refused() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "member"));
+    let before = li.get(&role_path);
     let r = handler
         .handle(&build_ctx(
             "define",
             &role_path,
-            define_params(&[narrower]),
+            define_params(&[]),
             Some(caveated_cap(
                 identity_hash,
                 Some(caveats(Some(true), None, None)),
@@ -4131,13 +4251,11 @@ async fn n_rule4_role_define_under_a_denying_chain_writes_the_definition_and_ass
         .await
         .unwrap();
     assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
-    assert_ne!(li.get(&role_path), before, "the definition is written");
-    assert_eq!(
-        linked_token(&cs, &li, &pid, "g", &seg, "member").await,
-        Some(t_old),
-        "-N rule 4: no T_new under a definer whose chain forbids a child; T_old stays"
+    assert_ne!(
+        li.get(&role_path),
+        before,
+        "the empty definition is written"
     );
-    assert!(!marked(&li, &pid, &t_old), "T_old is not revoked");
 }
 
 /// ⛔ **A `role.ttl` whose `created_at + ttl` overflows u64 drops out of

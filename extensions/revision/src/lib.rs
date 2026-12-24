@@ -470,19 +470,45 @@ impl Handler for RevisionHandler {
     /// - **`resources` is `/*/*`:** a person may pull any prefix, so it cannot
     ///   be named at bootstrap; the remote bounds what it serves against its
     ///   own grant.
+    ///
+    /// ⛔ **And the tree writes REVISION's own code makes** (core `-C`
+    /// Amendment 8 §14): auto-version and the config coordination hook run
+    /// with no caller, so their writes are *Autonomous writes* under this
+    /// grant. §9.5: *"The handler's own grant covers its managed namespace …
+    /// issued at registration with scope covering `system/revision/*`"* — head,
+    /// branches. §6.1 makes the tracking config REVISION's to keep (*"MUST
+    /// ensure a tracking config exists whenever auto-version is enabled …
+    /// MUST remove or disable"* it), so `system/tree/tracking-config/*` is
+    /// here too, though §9.5's table does not list it (a grant finding,
+    /// routed). `put` only, in the tree's frame. Before this the grant held
+    /// neither and both hooks bypassed it.
     fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
-        Some(vec![entity_capability::GrantEntry {
-            readable: true,
-            handlers: entity_capability::PathScope::new(vec!["system/revision".into()]),
-            operations: entity_capability::IdScope::new(vec![
-                "fetch".into(),
-                "fetch-entities".into(),
-            ]),
-            resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
-            peers: None,
-            constraints: None,
-            allowances: None,
-        }])
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/revision".into()]),
+                operations: entity_capability::IdScope::new(vec![
+                    "fetch".into(),
+                    "fetch-entities".into(),
+                ]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                operations: entity_capability::IdScope::new(vec!["put".into()]),
+                resources: entity_capability::PathScope::new(vec![
+                    "system/revision/*".into(),
+                    "system/tree/tracking-config/*".into(),
+                ]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
     }
 }
 

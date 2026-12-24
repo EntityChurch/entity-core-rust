@@ -13,7 +13,9 @@
 //! fails rather than reading clean:
 //! - the two storage traits name no context, cascade or hook type;
 //! - in production, only the dispatcher (`NotifyingLocationIndex`) and the
-//!   named absence (`Unhooked`) implement the pipeline;
+//!   named absence (`Unhooked`) implement the pipeline — and the
+//!   [`DECORATORS`], each of which runs no consumer and forwards every write
+//!   to the pipeline it wraps;
 //! - no production code builds an `Unhooked`: a peer's write through one
 //!   binds with every Phase-1 consumer skipped.
 //!
@@ -137,6 +139,32 @@ fn the_storage_traits_name_no_pipeline_type() {
     }
 }
 
+/// ⚠ **Pipelines that run NO consumer of their own**: each judges a write and
+/// forwards it — every write form — to the pipeline it wraps, so the Phase-1
+/// order and halting still hold in one place, the dispatcher. `(type, file,
+/// why)`. A decorator is pinned to its file, and the file must forward each
+/// write form to `self.inner`.
+const DECORATORS: &[(&str, &str, &str)] = &[(
+    "HandlerGrantPipeline",
+    "core/peer/src/autonomous_writes.rs",
+    "core `-C` Amendment 8 §14: the peer's pipeline bound to one handler's own grant, \
+     for what that handler's hooks write — a write the grant does not cover is refused \
+     before it reaches the dispatcher, a covered one is forwarded with its attribution",
+)];
+
+/// The write forms a decorator must forward, each to `self.inner` — matched
+/// with whitespace removed, so a `rustfmt` reflow does not switch the row off.
+const FORWARDED: &[&str] = &[
+    "self.inner.set_async(",
+    "self.inner.set_carrying_async(",
+    "self.inner.keep_before_bind_async(",
+    "self.inner.merge_committed_async(",
+    "self.inner.remove_async(",
+    "self.inner.compare_and_swap_async(",
+    "self.inner.compare_and_remove_async(",
+    "self.inner.compare_and_create_async(",
+];
+
 #[test]
 fn in_production_only_the_dispatcher_and_unhooked_implement_the_pipeline() {
     let mut seen = Vec::new();
@@ -161,9 +189,34 @@ fn in_production_only_the_dispatcher_and_unhooked_implement_the_pipeline() {
         names.contains(&"NotifyingLocationIndex") && names.contains(&"Unhooked"),
         "the scan did not see the two it must: {seen:?}"
     );
+    for (name, file, _why) in DECORATORS {
+        let at: Vec<&String> = seen
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, f)| f)
+            .collect();
+        assert!(
+            at.len() == 1 && at[0].ends_with(file),
+            "decorator {name} is not (only) at {file}: {at:?}"
+        );
+        let src: String = std::fs::read_to_string(repo_root().join(file))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for form in FORWARDED {
+            assert!(
+                src.contains(form),
+                "decorator {name} does not forward `{form}` to the pipeline it wraps"
+            );
+        }
+    }
     let others: Vec<_> = seen
         .iter()
-        .filter(|(n, _)| n != "NotifyingLocationIndex" && n != "Unhooked")
+        .filter(|(n, _)| {
+            n != "NotifyingLocationIndex"
+                && n != "Unhooked"
+                && !DECORATORS.iter().any(|(d, _, _)| d == n)
+        })
         .collect();
     assert!(
         others.is_empty(),

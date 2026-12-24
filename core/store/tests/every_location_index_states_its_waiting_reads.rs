@@ -149,6 +149,10 @@ fn the_scanner_sees_every_production_location_index() {
         "UnreadableUnder",
         // -K DRAFT 2 §11.1's double: a listing whose second page fails.
         "FailsPartway",
+        // core -C Am. 8 §14 (`core/peer/src/autonomous_writes.rs`): the peer's
+        // pipeline bound to one handler's own grant, for what that handler's
+        // hooks write. No overlay: its waiting reads forward to the pipeline.
+        "HandlerGrantPipeline",
     ];
     want.sort();
     assert_eq!(seen, want);
