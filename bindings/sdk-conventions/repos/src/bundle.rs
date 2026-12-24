@@ -2,15 +2,18 @@
 //! and reading a version back as one, with its bundle name — the name a build input carries (§7).
 //!
 //! Through a [`DispatchHandle`], so the page reads a version as B does. Producing the bundle from a
-//! directory is the host's ([`crate::dir`], native): this module binds what it is handed.
+//! directory is the host's ([`crate::dir`], native): this module binds what it is handed. A version is
+//! read through [`Content`], so this peer's store and a published origin's content route (§13.1 item
+//! 3, [`crate::publish::Origin`]) are one reader with two backings.
 //!
 //! ⛔ **Exactly** means both halves: every entry the bundle binds is bound, and every path under the
 //! prefix the bundle does not bind is unbound, so the next commit records it as a deletion (REVISION
 //! §6.1). A bind that only added would carry a removed file into every later version.
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 
-use entity_entity::canonical_deletion_marker_hash;
+use entity_entity::{canonical_deletion_marker_hash, Entity};
 use entity_hash::Hash;
 use entity_local_files::BundleEntry;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
@@ -106,6 +109,18 @@ pub struct VersionFiles {
     pub deleted: usize,
 }
 
+/// **Where a version's entities are read, by hash**: this peer's store, or a published origin's content
+/// route ([`crate::publish::Origin`]). `Ok(None)`: not held there; `Err`: could not look.
+pub trait Content {
+    fn load(&self, hash: Hash) -> impl Future<Output = Result<Option<Entity>, String>>;
+}
+
+impl Content for DispatchHandle {
+    async fn load(&self, hash: Hash) -> Result<Option<Entity>, String> {
+        self.content_load(&hash).await.map_err(|e| e.to_string())
+    }
+}
+
 /// **Read `version` as a file bundle** from what this peer holds: the version entry, its trie, every
 /// entry the trie binds. The bundle name is computed here, so a reader never takes it on trust.
 ///
@@ -116,20 +131,24 @@ pub async fn version_files(
     dispatch: &DispatchHandle,
     version: &Hash,
 ) -> Result<VersionFiles, RepoActError> {
-    let entry = held(dispatch, version, "the version").await?;
-    let root = entity_revision::dag::decode_revision_entry(&entry)
-        .ok_or_else(|| RepoActError::Bundle(format!("{} is not a version", version.to_hex())))?
-        .root;
+    version_files_in(dispatch, version).await
+}
 
+/// [`version_files`] from any [`Content`]: what a static reader calls over a published origin.
+pub async fn version_files_in(
+    src: &impl Content,
+    version: &Hash,
+) -> Result<VersionFiles, RepoActError> {
+    let root = version_entry(src, version).await?.root;
     let marker = canonical_deletion_marker_hash();
     let mut entries = BTreeMap::new();
     let mut deleted = 0;
-    for (rel, hash) in trie_bindings(dispatch, root).await? {
+    for (rel, hash) in trie_bindings(src, root).await? {
         if hash == marker {
             deleted += 1;
             continue;
         }
-        let e = held(dispatch, &hash, &rel).await?;
+        let e = held(src, &hash, &rel).await?;
         let entry = BundleEntry::from_entity(&e)
             .map_err(|why| RepoActError::Bundle(format!("{rel}: {why}")))?;
         entries.insert(rel, entry);
@@ -142,19 +161,39 @@ pub async fn version_files(
     })
 }
 
-/// The `(relative path, hash)` bindings of the trie at `root`, every node read from the store.
-async fn trie_bindings(
-    dispatch: &DispatchHandle,
+/// `version`'s entry (`EXTENSION-REVISION` §2.1): its trie's root and its parents.
+pub async fn version_entry(
+    src: &impl Content,
+    version: &Hash,
+) -> Result<entity_revision::dag::RevisionEntryData, RepoActError> {
+    let entry = held(src, version, "the version").await?;
+    entity_revision::dag::decode_revision_entry(&entry)
+        .ok_or_else(|| RepoActError::Bundle(format!("{} is not a version", version.to_hex())))
+}
+
+/// The `(relative path, hash)` bindings of the trie at `root`, every node read from `src`.
+pub(crate) async fn trie_bindings(
+    src: &impl Content,
     root: Hash,
 ) -> Result<BTreeMap<String, Hash>, RepoActError> {
+    Ok(trie_walk(src, root).await?.0)
+}
+
+/// The trie at `root`: its bindings, and the hash of every node read on the way.
+pub(crate) async fn trie_walk(
+    src: &impl Content,
+    root: Hash,
+) -> Result<(BTreeMap<String, Hash>, Vec<Hash>), RepoActError> {
     let mut out = BTreeMap::new();
+    let mut nodes = Vec::new();
     let mut pending = vec![root];
     let mut seen = HashSet::new();
     while let Some(h) = pending.pop() {
         if !seen.insert(h) {
             continue;
         }
-        let node = held(dispatch, &h, "a trie node").await?;
+        let node = held(src, &h, "a trie node").await?;
+        nodes.push(h);
         let node = entity_tree::trie::SnapshotNodeData::from_cbor(&node.data)
             .ok_or_else(|| RepoActError::Bundle(format!("{} is not a trie node", h.to_hex())))?;
         for entry in node.data {
@@ -164,16 +203,15 @@ async fn trie_bindings(
             }
         }
     }
-    Ok(out)
+    Ok((out, nodes))
 }
 
-async fn held(
-    dispatch: &DispatchHandle,
+pub(crate) async fn held(
+    src: &impl Content,
     hash: &Hash,
     what: &str,
-) -> Result<entity_entity::Entity, RepoActError> {
-    dispatch
-        .content_load(hash)
+) -> Result<Entity, RepoActError> {
+    src.load(*hash)
         .await
         .map_err(|e| RepoActError::Dispatch(format!("{what}: {e}")))?
         .ok_or_else(|| RepoActError::Bundle(format!("{what} ({}) is not held here", hash.to_hex())))

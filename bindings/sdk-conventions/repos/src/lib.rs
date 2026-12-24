@@ -14,7 +14,12 @@
 //!   read live through a `TreeSource`.
 //! - [`live`] — a version's files and a file's bytes, from the author over the link (§4.1).
 //! - [`serve`] — `app/repos` `get-request`: a file's bytes, through the file (CONTENT §4.1).
+//! - [`source`] — where a publisher's repositories are read: live, or their static publication, and the
+//!   version, a file's bytes and a file's diff over either.
 //! - [`dir`] — native: committing a directory on the peer whose disk holds it (§2.2).
+//! - [`diff`] — what changed between two versions, by path, and a file's lines.
+//! - [`publish`] — what a static publication of the repositories a publisher names holds (§13.1), and a
+//!   published origin's content route as a version's source.
 //!
 //! **Not here yet:** a version's listing (`FILE-BUNDLE` §2.4 has no writer), bundles (§4.2) and
 //! contributions (§6).
@@ -22,11 +27,14 @@
 pub mod bundle;
 pub mod commit;
 pub mod create;
+pub mod diff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dir;
 pub mod live;
 pub mod log;
 pub mod offer;
+pub mod publish;
 pub mod read;
 pub mod records;
 pub mod serve;
+pub mod source;

@@ -15,7 +15,9 @@ use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::error::DispatchError;
 use entity_sdk_dispatch::remote_read::{remote_execute, resource_opts};
 
-use crate::{get_request_params, handler_uri, GET_REQUEST};
+use crate::{
+    get_request_params, get_version_request_params, handler_uri, GET_REQUEST, GET_VERSION_REQUEST,
+};
 
 /// Chunks asked per request. Each answer stays inside the serving side's frame
 /// budget whatever the chunk sizes (CONTENT caps a chunk at 2 MiB).
@@ -71,20 +73,29 @@ fn error_text(error: &Entity) -> String {
     }
 }
 
-/// One `get-request`: the entities served for `hashes`, each re-hashed.
+/// One `get-request`, or `get-version-request` when `version` is given: the entities served for
+/// `hashes`, each re-hashed.
 async fn ask(
     dispatch: &DispatchHandle,
     peer: &str,
     pattern: &str,
     path: &str,
+    version: Option<&Hash>,
     blob: &Hash,
     hashes: &[Hash],
 ) -> Result<HashMap<Hash, Entity>, ClosureMiss> {
-    let params = get_request_params(pattern, blob, hashes).map_err(ClosureMiss::Failed)?;
+    let (operation, params) = match version {
+        Some(v) => (
+            GET_VERSION_REQUEST,
+            get_version_request_params(pattern, v, blob, hashes),
+        ),
+        None => (GET_REQUEST, get_request_params(pattern, blob, hashes)),
+    };
+    let params = params.map_err(ClosureMiss::Failed)?;
     let result = remote_execute(
         dispatch,
         handler_uri(peer, pattern),
-        GET_REQUEST.to_string(),
+        operation.to_string(),
         params,
         resource_opts(path),
     )
@@ -116,7 +127,20 @@ pub async fn closure_through(
     path: &str,
     blob: &Hash,
 ) -> Result<Vec<Entity>, ClosureMiss> {
-    let mut first = ask(dispatch, peer, pattern, path, blob, &[*blob]).await?;
+    closure_through_at(dispatch, peer, pattern, path, None, blob).await
+}
+
+/// [`closure_through`] for the record at `path` **in `version`** when given (`get-version-request`,
+/// FILES A18-1 / REPOS 13f.1), else the record bound now.
+pub async fn closure_through_at(
+    dispatch: &DispatchHandle,
+    peer: &str,
+    pattern: &str,
+    path: &str,
+    version: Option<&Hash>,
+    blob: &Hash,
+) -> Result<Vec<Entity>, ClosureMiss> {
+    let mut first = ask(dispatch, peer, pattern, path, version, blob, &[*blob]).await?;
     let blob_entity = first.remove(blob).ok_or(ClosureMiss::NotServed)?;
     let chunks = crate::layout::layout(&blob_entity)
         .map_err(|e| ClosureMiss::Failed(format!("blob decode: {e}")))?
@@ -126,7 +150,7 @@ pub async fn closure_through(
     wanted.dedup();
     while !wanted.is_empty() {
         let batch: Vec<Hash> = wanted.iter().take(FETCH_BATCH).copied().collect();
-        let served = ask(dispatch, peer, pattern, path, blob, &batch).await?;
+        let served = ask(dispatch, peer, pattern, path, version, blob, &batch).await?;
         if !batch.iter().any(|h| served.contains_key(h)) {
             return Err(ClosureMiss::NotServed);
         }

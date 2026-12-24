@@ -106,8 +106,10 @@ fn rows(me: &str, srv: &str, addr: &str, src: &str) -> Vec<Row> {
         ),
         row(
             "process",
-            format!("process spawn /{srv}/host/process/ /bin/sh"),
-            format!("← started /{srv}/host/process/"),
+            // Under the prefix that is the caller's own peer id (Am. 7 18.2), which `:terminal`'s read
+            // covers (19.4): the record the verb prints is the prefix's, never `host/process/{id}`.
+            format!("process spawn /{srv}/host/process/{me}/ /bin/sh"),
+            format!("← started /{srv}/host/process/{me}/"),
         ),
         row(
             "disconnect",
@@ -251,25 +253,15 @@ async fn every_row_runs_through_entity_shell_on_a_native_peer() {
                 .map(|p| p.trim().to_string())
         })
         .expect("the identity's peer id");
-    // Starting and typing are the flag's entry; reading the output is an ordinary read grant, which
-    // the operator gives in the seed-policy file (process §15.7, Am. 8 §19). Both name `cli`, so the
-    // peer has to merge them into one entry: the second written would otherwise be dropped.
-    let policy = home.join("policy.json");
-    std::fs::write(
-        &policy,
-        format!(
-            r#"{{"version":1,"entries":[{{"grantee":"{me}","grants":[{{"handlers":{{"include":["system/tree"]}},"resources":{{"include":["host/process/*"]}},"operations":{{"include":["get"]}}}}]}}]}}"#
-        ),
-    )
-    .unwrap();
+    // Starting and typing are the flag's entry, and `:terminal` adds the read of `cli`'s own terminals
+    // (process Am. 8 19.4): what the verbs below read is under the prefix that is its peer id. Nothing
+    // else is granted; the output of a terminal under any other prefix is not `cli`'s to read.
     let srv = serve(
         &home,
         &[
             "--host-process".into(),
             "--host-process-grant".into(),
             format!("{me}=/bin/sh:terminal"),
-            "--seed-policy".into(),
-            policy.display().to_string(),
         ],
     )
     .await;

@@ -9,8 +9,15 @@
 //! ⛔ **A write that cannot land now is pending, never dropped** (§5.3, §5.6): bytes not held yet,
 //! or a refusal by the filesystem, records the path in the root's disk-state record with what the
 //! disk held then. It runs again on the next notification for the path, when the root's watcher
-//! starts, and when whatever fetched the bytes signals ([`LocalFilesHandler::bytes_held`]) — an
-//! event, never a poll, and never in a loop.
+//! starts, and when what it waits for arrives — an event, never a poll, and never in a loop.
+//!
+//! ⛔ **The arrival is the peer's own, on two roads** (go G-15f-1; arch `-15-f` R-15f-1): a hash
+//! entering the content store ([`LocalFilesHandler::content_stored`], which the peer registers as
+//! the store's put observer) and a binding at `system/content/{hex}` (this loop's own tree events).
+//! Each is judged for the waiting write's WRITER before it counts, since a held blob is not an
+//! admitted one, and the write runs once nothing it waits for is missing. A write restored after a
+//! restart has no writer and waits for nothing: it lands when its path is written again (A10-4 as
+//! corrected). [`LocalFilesHandler::bytes_held`] stays, for a fetcher that knows the path.
 //!
 //! ⛔ **A deletion that arrives from elsewhere never unlinks** (§5.4): the file moves to the root's
 //! trash, and only when the disk holds what the tree deleted; otherwise it stays, as a conflict.
@@ -57,14 +64,49 @@ async fn reverse_write_loop(
     tracker: Arc<ReverseTracker>,
 ) {
     loop {
-        match events.recv().await {
-            Ok(evt) => {
-                if let Err(e) = process_event(&handler, &evt, &tracker).await {
-                    tracing::trace!(error = %e, path = %evt.path, "reverse write skipped");
+        tokio::select! {
+            received = events.recv() => match received {
+                Ok(evt) => {
+                    if let Err(e) = process_event(&handler, &evt, &tracker).await {
+                        tracing::trace!(error = %e, path = %evt.path, "reverse write skipped");
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = handler.disks.arrival() => {}
+        }
+        // Here, between events, so a write an arrival runs is ordered with the tree's changes.
+        run_arrived(&handler).await;
+    }
+}
+
+/// §5.3: each arrived hash, judged for the writer of every pending write waiting for it; a write
+/// with nothing left to wait for runs again.
+async fn run_arrived(handler: &LocalFilesHandler) {
+    let arrived = handler.disks.take_arrived();
+    if arrived.is_empty() {
+        return;
+    }
+    let roots: Vec<RootMapping> = handler.roots.read().unwrap().values().cloned().collect();
+    let mut ready = std::collections::BTreeSet::new();
+    for h in arrived {
+        for root in &roots {
+            for bare in root.disk.awaiting(&h) {
+                let Some(writer) = root.disk.writer_for(&bare) else {
+                    continue;
+                };
+                if crate::operations::held_for_writer(handler, &writer, h).await
+                    && root.disk.arrived(&bare, &h)
+                {
+                    ready.insert((root.name.clone(), bare));
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    for (name, bare) in ready {
+        if let Some(root) = roots.iter().find(|r| r.name == name) {
+            retry_one(handler, root, &bare).await;
         }
     }
 }
@@ -82,6 +124,13 @@ async fn process_event(
             if let Some(w) = handler.watchers.read().unwrap().get(root) {
                 w.confirm();
             }
+        }
+        return Ok(());
+    }
+    if let Some(hex) = bare.strip_prefix("system/content/") {
+        // §5.3's second road: a binding here is the admission's second arm.
+        if let Some(h) = content_leaf_hash(hex) {
+            handler.disks.note_arrived(h);
         }
         return Ok(());
     }
@@ -182,6 +231,11 @@ async fn reverse_write_one(
         path: bare,
         hash: entity,
     };
+    let content = match &bound {
+        crate::entry::BoundFile::Entry(BundleEntry::File { content, .. })
+        | crate::entry::BoundFile::Legacy { content, .. } => Some(*content),
+        crate::entry::BoundFile::Entry(_) => None,
+    };
     let wrote = match bound {
         crate::entry::BoundFile::Entry(BundleEntry::Link { target }) => {
             settled(write_link(handler, &fs_path, &target, &mark))
@@ -208,11 +262,13 @@ async fn reverse_write_one(
             let disk = crate::watcher::disk_blob(&fs_path);
             if root
                 .disk
-                .record_pending(bare, entity, disk, Some(writer))
+                .record_pending(bare, entity, disk, Some(writer.clone()))
                 .await
                 .is_err()
             {
                 record_full(handler, root).await;
+            } else if let Some(blob) = content {
+                await_bytes(handler, root, bare, entity, &writer, blob).await;
             }
         }
         Wrote::Refused(code, why) => {
@@ -230,6 +286,39 @@ async fn reverse_write_one(
         }
     }
     Ok(())
+}
+
+/// The hash a `system/content/{hex}` leaf names: the hex of its full wire form. `None` for
+/// anything else under `system/content/` (a descriptor, a malformed segment).
+fn content_leaf_hash(hex: &str) -> Option<Hash> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Hash::from_bytes(&bytes).ok()
+}
+
+/// §5.3: what `bare`'s pending write waits for, so its arrival runs it. A hash that arrived while
+/// this was being read has already signalled, so each one held now is looked at again.
+async fn await_bytes(
+    handler: &LocalFilesHandler,
+    root: &RootMapping,
+    bare: &str,
+    entity: Hash,
+    writer: &entity_handler::WriterSnapshot,
+    blob: Hash,
+) {
+    let waits = crate::operations::awaited_by_write(handler, writer, blob).await;
+    root.disk.await_hashes(bare, entity, &waits);
+    for h in waits {
+        if handler.content_store.has(&h) {
+            handler.disks.note_arrived(h);
+        }
+    }
 }
 
 /// A link or directory write's result, as a [`Wrote`].
@@ -288,6 +377,14 @@ async fn retry_one(handler: &LocalFilesHandler, root: &RootMapping, bare: &str) 
 }
 
 impl LocalFilesHandler {
+    /// ⛔ **§5.3's signal from the store: `hash` was just stored.** The peer registers this as its
+    /// content store's put observer, so it runs inside a put: it only notes the hash, and the
+    /// reverse-write loop judges and runs what waited for it. A hash nothing waits for costs a
+    /// lookup per root.
+    pub fn content_stored(&self, hash: Hash) {
+        self.disks.note_arrived(hash);
+    }
+
     /// ⛔ **§5.3's signal: the bytes of the file bound at `qualified_path` are all held now.**
     /// Whatever fetches a file's bytes for a path under a root calls this once the file's chunks
     /// are all in the content store, and a reverse write pending for that path runs. Local, with

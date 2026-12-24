@@ -1487,7 +1487,13 @@ with something.
   called it BEFORE the loop that re-mints a stale grant (§14.4), so a restart judged each root by
   the old grant and left a covered root unmounted, every row green. Enforcement:
   `a_restart_judges_a_root_by_the_grant_it_reminted.rs`, a sqlite restart, red with the call moved
-  back. **Ask of a function a builder calls: what has run before it there?** Two unit rows
+  back. **Ask of a function a builder calls: what has run before it there?** ⚠ **Seventh
+  (2026-12-15, go G-15f-1): a SIGNAL nothing calls.** `LocalFilesHandler::bytes_held` was HOST-
+  FILESYSTEM §5.3's *"run the pending write, the bytes are here"*, and HFS-10 called it by hand, so
+  in a running peer no pending write ever ran on its bytes' arrival, every row green. go found it
+  reading our tree. Enforcement: `core/peer/tests/a_pending_reverse_write_runs_when_its_bytes_arrive.rs`,
+  a built peer, both arrival roads, red with either road cut. **Ask of a `pub` entry point whose
+  doc says *whatever does X calls this*: what calls it in a running peer?** Two unit rows
   drove `hop_authorized` with three ceilings each and were green, precise and mutation-verified
   against `DispatchCeiling::PeerRoot`. **Deleting `if !hop_authorized(..)` from
   `PeerRelayForwarder::forward` left both green** — a test path that does not reach the gate,
@@ -1948,6 +1954,12 @@ Use it rather than writing another.
 round of eleven `-N` mutations ran against stale builds (it caught this itself and re-ran). **A brief for an agent that
 will mutate names `scripts/mutate.sh`**; the tool does nothing for an agent that never hears of it.
 
+⚠ **Fourth time, 2026-12-15 (FOLLOWING Am. 10):** a session that knew the tool wrote a runner anyway, to run the
+mutations in the toolchain container rather than on host cargo, restored with `shutil.move`, and read a row red against
+intact source for a run. The five mutated runs themselves were sound (each write was newest); only the build after the
+last restore was stale. **`scripts/mutate.sh` runs host cargo under this checkout's bounded `-native` key: that is not a
+reason to bypass it.**
+
 ## Two more ways a mutation reads wrong: a second guard, and a weak instrument (2026-12-09)
 
 - **Two guards on one rule hide a mutation.** `resume`'s `resolution` map check sat in the request judge *and* in the
@@ -2365,3 +2377,33 @@ The HOST-FILESYSTEM 0.4 session wrote `~/.cache/scratch/.../mut.py` without open
 - the one mutation that did not compile (`E0004`) was re-run in a compiling form.
 
 The rule did not fire, though. **Before writing any mutation loop, `ls scripts/`.**
+
+*2026-12-15: used, six mutations, all RED (K-88).* It runs the **host's** `cargo` (`~/.cargo/bin`, present on this host)
+on the checkout's `-native` target key, not the podman toolchain. So its first run is a full native build (~minutes),
+and ⛔ **nothing else may build from this tree while it runs**: it edits the working file in place.
+
+## ⚠ A SURVIVED mutation may be EQUIVALENT: trace the value at the site before calling the row blind (2026-12-15)
+
+*Candidate, bit once.* Process Am. 7: the handler reads `run`'s prefix from the CANONICALIZED effective target. The
+mutation "read the raw target" survived a row that sends a peer-relative `host/process/rel/`. An `eprintln!` at the
+handler showed the target arriving already qualified, `/{pid}/host/process/rel/`. **Both dispatch roads qualify every
+target before any handler** (`connection.rs`: the inbound EXECUTE boundary and the local-dispatch arm), so no road can
+hand the handler a relative one. The mutant is equivalent. No row could kill it, and the row was not blind.
+
+**Do:** when a mutation survives, put the value on screen at the mutated site under the row's own input (A1) before
+writing a stronger row. **Then say "equivalent, traced"** in the row's comment and the commit, never "covered".
+
+## A race row whose workload never reaches the changed branch is green under every mutation of it (2026-12-15)
+
+*(First instance, a candidate.)* `REV-MUTUAL-FOLLOW-SETTLES`, built first as two handlers pulling each other through a
+burst on disjoint paths, was green under `max(local, remote)` **and** under the storm's mint, ten runs each. A probe of
+the pull answers showed why: `already_in_sync`, `already_ahead`, `merged`, `fast_forward`, and **`converged_identical`
+zero times**. The branch Am. 10 changes was never reached, so no mutation of it could move the row. Spreading the
+writes 1 ms apart reached it once or twice a run. One edit both sides make (two content versions of one root, §21.1's
+case) reached it ~34 times, and `max` then went red 10/10. **Before reading a race row's red rate, count how often its
+workload reaches the branch under test** (a temporary probe on the answer, reverted), and write the count in the row's
+doc. A red rate of 0 over a branch reached 0 times says nothing about the branch.
+
+Enforcement: none yet beyond the row's doc (`r4::two_mutual_follows_settle_after_a_burst_on_both_sides`, which records
+the count and both red rates). A second bite makes it a discipline.
+

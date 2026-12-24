@@ -2,6 +2,10 @@
 //! log and ends its record from what the OS reports (§4.5, §5.2, §5.4, 13.1); applies `input` in each
 //! caller's order (§5.3), `resize` and `signal`; marks what a restart cannot account for `lost`; and ends
 //! what it holds when the peer stops.
+//!
+//! **A process is named by its place under `host/process/`, `{prefix}{id}`** (Am. 7 18.2), called
+//! `rel` below: the record is at `host/process/{rel}` and its output at
+//! `host/process-output/{rel}/output` (Am. 8 19.1). The record's `id` is the last segment alone (Am. 9).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -23,7 +27,7 @@ use crate::records::{
     output_item, InputRequest, ProcessRecord, RunRequest, SpawnRequest, ENDED_BY_BRIDGE,
     ENDED_BY_CALLER, ENDED_BY_HANGUP, ENDED_BY_PROCESS, ENDED_BY_TIMEOUT, OVERFLOW_DROP_OLDEST,
     OVERFLOW_PAUSE, STATE_EXITED, STATE_LOST, STATE_RUNNING, STATE_SIGNALLED, STATE_STARTING,
-    TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE,
+    TYPE_OUTPUT_HEAD, TYPE_OUTPUT_PAGE, TYPE_RECORD,
 };
 
 // Every code this bridge emits, each defined in a specification (§3.3's force).
@@ -32,6 +36,7 @@ pub(crate) const CODE_INVALID_REQUEST: &str = "invalid_request";
 pub(crate) const CODE_STORAGE_ERROR: &str = "storage_error";
 pub(crate) const CODE_SERVICE_UNAVAILABLE: &str = "service_unavailable";
 pub(crate) const CODE_NOT_FOUND: &str = "not_found";
+pub(crate) const CODE_INTERNAL_ERROR: &str = "internal_error";
 /// §4.2: an OS refusal is the bridge's own domain error, carrying the OS's reason, never a
 /// capability denial (`PROC-6`).
 pub(crate) const CODE_OS_REFUSED: &str = "os_refused";
@@ -200,16 +205,24 @@ struct Policy {
     live: Option<Arc<Live>>,
 }
 
+/// How many ids a start may mint before it gives up: each is 128 random bits, so a second is already
+/// a collision with a prefix or a record nobody should meet (19.2).
+const MINT_ATTEMPTS: usize = 8;
+
 pub struct Bridge {
     peer: Weak<PeerContext>,
     peer_id: String,
     config: BridgeConfig,
-    /// One admission at a time, so two requests under one key start one process (13.1).
+    /// One admission at a time, so two requests under one key start one process (13.1), and an id is
+    /// judged free and taken in one step (19.2).
     admit: Mutex<()>,
+    /// The processes held, by `rel`.
     live: StdMutex<HashMap<String, Arc<Live>>>,
-    /// Per ended process, each caller's next `seq` (15.4: an ended process's `input` answers the
-    /// caller's own `next_seq`). One small map per process this bridge ran; a restart forgets it.
+    /// Per ended process (by `rel`), each caller's next `seq` (15.4: an ended process's `input`
+    /// answers the caller's own `next_seq`). One small map per process this bridge ran; a restart
+    /// forgets it.
     ended_seqs: StdMutex<HashMap<String, HashMap<String, u64>>>,
+    mint: Box<dyn Fn() -> String + Send + Sync>,
 }
 
 impl Bridge {
@@ -221,19 +234,31 @@ impl Bridge {
             admit: Mutex::new(()),
             live: StdMutex::new(HashMap::new()),
             ended_seqs: StdMutex::new(HashMap::new()),
+            mint: Box::new(Self::mint_id),
         }
+    }
+
+    /// Mint ids with `mint` instead of [`Self::mint_id`]: for a row that needs the bridge to meet an id
+    /// it chose (19.2's bridge side, which nothing outside can drive). Never in production.
+    #[doc(hidden)]
+    pub fn with_minter(mut self, mint: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        self.mint = Box::new(mint);
+        self
     }
 
     pub fn peer_id(&self) -> &str {
         &self.peer_id
     }
 
-    pub fn record_path(&self, id: &str) -> String {
-        format!("/{}/{}/{id}", self.peer_id, crate::PATTERN)
+    /// The record of the process at `rel` (`{prefix}{id}`): `/{peer}/host/process/{rel}`.
+    pub fn record_path(&self, rel: &str) -> String {
+        format!("/{}/{}/{rel}", self.peer_id, crate::PATTERN)
     }
 
-    pub fn output_path(&self, id: &str) -> String {
-        format!("{}/output", self.record_path(id))
+    /// Its output log's head (Am. 8 19.1): `/{peer}/host/process-output/{rel}/output`, a subtree of its
+    /// own, so a grant over the records reads none of it.
+    pub fn output_path(&self, rel: &str) -> String {
+        format!("/{}/{}/{rel}/output", self.peer_id, crate::OUTPUT_PATTERN)
     }
 
     /// A fresh process id: 128 random bits, never the host's process id (§6 question 6).
@@ -259,19 +284,20 @@ impl Bridge {
         })
     }
 
-    fn held(&self, id: &str) -> Option<Arc<Live>> {
-        self.live.lock().expect("live").get(id).cloned()
+    fn held(&self, rel: &str) -> Option<Arc<Live>> {
+        self.live.lock().expect("live").get(rel).cloned()
     }
 
-    /// The processes this bridge holds right now.
+    /// The processes this bridge holds right now, each by `rel`.
     pub fn running(&self) -> Vec<String> {
         self.live.lock().expect("live").keys().cloned().collect()
     }
 
-    /// `run` (§5.1): admit, record, start, wait, end. `id` is the one the authority was judged at.
+    /// `run` (§5.1): admit, record, start, wait, end, under `prefix` (Am. 7 18.2: `""` or `a/`, `a/b/`, …
+    /// beneath `host/process/`, which the handler read from the resource dispatch judged).
     pub async fn run(
         &self,
-        id: String,
+        prefix: String,
         req: RunRequest,
         authority: Authority,
     ) -> Result<Ran, Refusal> {
@@ -292,10 +318,10 @@ impl Bridge {
             )));
         }
         admit_program(&authority, &req.program, false)?;
-        let record = match self
+        let (rel, record) = match self
             .admit_record(
                 &peer,
-                id,
+                &prefix,
                 &authority,
                 &req.idempotency_key,
                 |r| req.matches(r),
@@ -319,8 +345,8 @@ impl Bridge {
             )
             .await?
         {
-            Admitted::Repeat(prior) => return Ok(self.repeat(prior)),
-            Admitted::New(record) => record,
+            Admitted::Repeat(rel, prior) => return Ok(self.repeat(&rel, prior)),
+            Admitted::New(rel, record) => (rel, record),
         };
         let spec = Spec {
             program: &req.program,
@@ -342,9 +368,11 @@ impl Bridge {
             idle_hangup_ms: None,
             live: None,
         };
-        let (record, started, output_log) = self.start(&peer, &spec, record, &policy).await?;
-        let log = self.output_path(&record.id);
-        let (record, output) = self.supervise(record, started, output_log, policy).await;
+        let (record, started, output_log) = self.start(&peer, &spec, &rel, record, &policy).await?;
+        let log = self.output_path(&rel);
+        let (record, output) = self
+            .supervise(&rel, record, started, output_log, policy)
+            .await;
         Ok(Ran {
             record,
             log,
@@ -354,10 +382,10 @@ impl Bridge {
     }
 
     /// `spawn` (§5.1): admit, record, start, and answer at once with the record running and its log;
-    /// the process is supervised until it ends.
+    /// the process is supervised until it ends. `prefix` as for [`Self::run`].
     pub async fn spawn(
         self: &Arc<Self>,
-        id: String,
+        prefix: String,
         req: SpawnRequest,
         authority: Authority,
     ) -> Result<Ran, Refusal> {
@@ -365,10 +393,10 @@ impl Bridge {
         // 16.4: the program and the terminal, both the authorizing entry's.
         admit_program(&authority, &req.program, req.terminal.is_some())?;
         let policy = self.spawn_policy(&req)?;
-        let record = match self
+        let (rel, record) = match self
             .admit_record(
                 &peer,
-                id,
+                &prefix,
                 &authority,
                 &req.idempotency_key,
                 |r| req.matches(r),
@@ -392,8 +420,8 @@ impl Bridge {
             )
             .await?
         {
-            Admitted::Repeat(prior) => return Ok(self.repeat(prior)),
-            Admitted::New(record) => record,
+            Admitted::Repeat(rel, prior) => return Ok(self.repeat(&rel, prior)),
+            Admitted::New(rel, record) => (rel, record),
         };
         let spec = Spec {
             program: &req.program,
@@ -403,7 +431,8 @@ impl Bridge {
             terminal: req.terminal.as_ref(),
             stdin: true,
         };
-        let (record, mut started, output_log) = self.start(&peer, &spec, record, &policy).await?;
+        let (record, mut started, output_log) =
+            self.start(&peer, &spec, &rel, record, &policy).await?;
         let (ended, _) = watch::channel(false);
         let live = Arc::new(Live {
             record: StdMutex::new(record.clone()),
@@ -419,16 +448,17 @@ impl Bridge {
         self.live
             .lock()
             .expect("live")
-            .insert(record.id.clone(), live.clone());
+            .insert(rel.clone(), live.clone());
         let me = self.clone();
         let supervised = record.clone();
+        let log = self.output_path(&rel);
         tokio::spawn(async move {
-            let id = supervised.id.clone();
             let policy = Policy {
                 live: Some(live.clone()),
                 ..policy
             };
-            me.supervise(supervised, started, output_log, policy).await;
+            me.supervise(&rel, supervised, started, output_log, policy)
+                .await;
             // Each caller's count outlives the process, before an `input` can stop finding it live.
             let seqs = live
                 .input
@@ -440,12 +470,12 @@ impl Bridge {
             me.ended_seqs
                 .lock()
                 .expect("ended seqs")
-                .insert(id.clone(), seqs);
-            me.live.lock().expect("live").remove(&id);
+                .insert(rel.clone(), seqs);
+            me.live.lock().expect("live").remove(&rel);
             let _ = live.ended.send(true);
         });
         Ok(Ran {
-            log: self.output_path(&record.id),
+            log,
             record,
             output: None,
             repeated: false,
@@ -521,40 +551,112 @@ impl Bridge {
         })
     }
 
-    fn repeat(&self, prior: ProcessRecord) -> Ran {
+    fn repeat(&self, rel: &str, prior: ProcessRecord) -> Ran {
         Ran {
-            log: self.output_path(&prior.id),
+            log: self.output_path(rel),
             record: prior,
             output: None,
             repeated: true,
         }
     }
 
-    /// 13.1 and §4.5: a repeated key answers the record it caused (a different request under it is
-    /// refused); otherwise the record is written **before** anything starts, and a host that cannot
-    /// write it starts nothing.
+    /// 13.1 and §4.5: a repeated key answers the record it caused (a different request under it,
+    /// another prefix included, is refused); otherwise an id is minted under `prefix` and the record
+    /// written **before** anything starts, and a host that cannot write it starts nothing.
     async fn admit_record(
         &self,
         peer: &PeerContext,
-        id: String,
+        prefix: &str,
         authority: &Authority,
         key: &str,
         matches: impl Fn(&ProcessRecord) -> bool,
         build: impl FnOnce(String, String) -> ProcessRecord,
     ) -> Result<Admitted, Refusal> {
         let _one = self.admit.lock().await;
-        if let Some(prior) = self.by_key(peer, &authority.author, key).await? {
+        self.refuse_a_prefix_at_a_record(peer, prefix).await?;
+        if let Some((rel, prior)) = self.by_key(peer, &authority.author, key).await? {
+            // 18.2: the prefix is one of the parameters 13.1 compares.
+            if prefix_of(&rel) != prefix {
+                return Err(bad(format!(
+                    "idempotency_key `{key}` already started a process under another prefix ({})",
+                    self.record_path(&rel)
+                )));
+            }
             if !matches(&prior) {
                 return Err(bad(format!(
                     "idempotency_key `{key}` already started a different process ({})",
-                    prior.id
+                    self.record_path(&rel)
                 )));
             }
-            return Ok(Admitted::Repeat(prior));
+            return Ok(Admitted::Repeat(rel, prior));
         }
+        let id = self.fresh_id(peer, prefix).await?;
+        let rel = format!("{prefix}{id}");
         let record = build(id, authority.author.clone());
-        put_record(peer, &self.record_path(&record.id), &record).await?;
-        Ok(Admitted::New(record))
+        put_record(peer, &self.record_path(&rel), &record).await?;
+        Ok(Admitted::New(rel, record))
+    }
+
+    /// ⛔ **19.2, the caller's side (`PROC-23`): a prefix that is, or lies under, a record's path is
+    /// `400 invalid_request`** — the output of record `a` and of every process started under `a/` would
+    /// share `host/process-output/a/`, so a grant to watch one would read the others. A store that
+    /// cannot say refuses.
+    async fn refuse_a_prefix_at_a_record(
+        &self,
+        peer: &PeerContext,
+        prefix: &str,
+    ) -> Result<(), Refusal> {
+        let mut at = String::new();
+        for segment in prefix.split_terminator('/') {
+            at.push_str(segment);
+            let path = self.record_path(&at);
+            match peer.store().load(&path).await {
+                Ok(Some(e)) if e.entity_type == TYPE_RECORD => {
+                    let asked = self.record_path(prefix);
+                    let why = format!("the prefix {asked} is or lies under the record {path}");
+                    return Err(refused(400, CODE_INVALID_REQUEST, format!("{why} (19.2)")));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(refused(500, CODE_STORAGE_ERROR, format!("{path}: {e}"))),
+            }
+            at.push('/');
+        }
+        Ok(())
+    }
+
+    /// ⛔ **19.2, the bridge's side: an id is never a segment in use as a prefix at its level** (one any
+    /// record is kept under), nor a record's own. Under the admission lock, so judged and taken in one
+    /// step.
+    async fn fresh_id(&self, peer: &PeerContext, prefix: &str) -> Result<String, Refusal> {
+        for _ in 0..MINT_ATTEMPTS {
+            let id = (self.mint)();
+            let path = self.record_path(&format!("{prefix}{id}"));
+            let storage = |e: String| refused(500, CODE_STORAGE_ERROR, format!("{path}: {e}"));
+            let a_record = peer
+                .store()
+                .load(&path)
+                .await
+                .map_err(|e| storage(e.to_string()))?
+                .is_some();
+            let under = peer
+                .store()
+                .list_entities_async(&format!("{path}/"))
+                .await
+                .map_err(|e| storage(e.to_string()))?
+                .iter()
+                .any(|(_, e)| e.entity_type == TYPE_RECORD);
+            if !a_record && !under {
+                return Ok(id);
+            }
+        }
+        Err(refused(
+            500,
+            CODE_INTERNAL_ERROR,
+            format!(
+                "host/process: no free id under {} after {MINT_ATTEMPTS} tries",
+                self.record_path(prefix)
+            ),
+        ))
     }
 
     /// Open its output log, then start it (append-log rule 10: the path `run` and `spawn` answer, and a
@@ -564,11 +666,12 @@ impl Bridge {
         &self,
         peer: &PeerContext,
         spec: &Spec<'_>,
+        rel: &str,
         mut record: ProcessRecord,
         policy: &Policy,
     ) -> Result<(ProcessRecord, exec::Started, Log), Refusal> {
-        let path = self.record_path(&record.id);
-        let log_prefix = self.output_path(&record.id);
+        let path = self.record_path(rel);
+        let log_prefix = self.output_path(rel);
         let mut log = Log::new(policy.cut, policy.retain);
         let opened = append_log::bind(peer, &log_prefix, &output_tags(), &log.open(now_ms())).await;
         let refusal = match opened {
@@ -607,12 +710,13 @@ impl Bridge {
     /// and the record (§4.5, §5.2, §5.4).
     async fn supervise(
         &self,
+        rel: &str,
         mut record: ProcessRecord,
         mut started: exec::Started,
         mut log: Log,
         policy: Policy,
     ) -> (ProcessRecord, Option<Vec<Value>>) {
-        let log_prefix = self.output_path(&record.id);
+        let log_prefix = self.output_path(rel);
         let tags = output_tags();
         let mut inline: Option<Vec<Value>> = policy.max_inline.map(|_| Vec::new());
         let max_inline = policy.max_inline.unwrap_or(0);
@@ -751,7 +855,7 @@ impl Bridge {
             *live.record.lock().expect("record") = record.clone();
         }
         if let Some(peer) = self.peer.upgrade() {
-            if let Err(r) = put_record(&peer, &self.record_path(&record.id), &record).await {
+            if let Err(r) = put_record(&peer, &self.record_path(rel), &record).await {
                 tracing::warn!(id = %record.id, "host/process: the end not recorded: {}", r.message);
             }
         }
@@ -806,13 +910,13 @@ impl Bridge {
         })
     }
 
-    /// The record at `id`: the held copy, else the tree's. `None` names no process (`404`).
-    pub async fn record_of(&self, id: &str) -> Result<Option<ProcessRecord>, Refusal> {
-        if let Some(l) = self.held(id) {
+    /// The record at `rel`: the held copy, else the tree's. `None` names no process (`404`).
+    pub async fn record_of(&self, rel: &str) -> Result<Option<ProcessRecord>, Refusal> {
+        if let Some(l) = self.held(rel) {
             return Ok(Some(l.record()));
         }
         let peer = self.peer()?;
-        let path = self.record_path(id);
+        let path = self.record_path(rel);
         match peer.store().load(&path).await {
             Ok(Some(e)) => Ok(ProcessRecord::from_entity(&e).ok()),
             Ok(None) => Ok(None),
@@ -820,14 +924,14 @@ impl Bridge {
         }
     }
 
-    /// The process `id` names, or `404`. Who may act on it is the grant covering its path, which
+    /// The process at `rel`, or `404`. Who may act on it is the grant covering its path, which
     /// dispatch judged (Am. 5 16.3): no owner rule here.
-    async fn existing(&self, id: &str) -> Result<ProcessRecord, Refusal> {
-        self.record_of(id).await?.ok_or_else(|| {
+    async fn existing(&self, rel: &str) -> Result<ProcessRecord, Refusal> {
+        self.record_of(rel).await?.ok_or_else(|| {
             refused(
                 404,
                 CODE_NOT_FOUND,
-                format!("host/process: no process {id}"),
+                format!("host/process: no process at {}", self.record_path(rel)),
             )
         })
     }
@@ -836,19 +940,19 @@ impl Bridge {
     /// again; one ahead is held for a bounded time, then refused `input_gap`.
     pub async fn input(
         &self,
-        id: &str,
+        rel: &str,
         req: InputRequest,
         authority: Authority,
     ) -> Result<InputAnswer, Refusal> {
-        let record = self.existing(id).await?;
-        let Some(live) = self.held(id) else {
+        let record = self.existing(rel).await?;
+        let Some(live) = self.held(rel) else {
             // 15.4: answered, not refused — the caller's own `next_seq` (0 if it sent none, or this
             // bridge did not run it), and the state.
             let next_seq = self
                 .ended_seqs
                 .lock()
                 .expect("ended seqs")
-                .get(id)
+                .get(rel)
                 .and_then(|m| m.get(&authority.author))
                 .copied()
                 .unwrap_or(0);
@@ -919,17 +1023,20 @@ impl Bridge {
     /// `resize` (§5.1): a terminal's size. Answers the record as it stands.
     pub async fn resize(
         &self,
-        id: &str,
+        rel: &str,
         cols: u16,
         rows: u16,
         // Who asked; dispatch judged the grant over the process's path (16.3), and nothing here reads it.
         _authority: Authority,
     ) -> Result<ProcessRecord, Refusal> {
-        let record = self.existing(id).await?;
+        let record = self.existing(rel).await?;
         if record.terminal.is_none() {
-            return Err(bad(format!("process {id} has no terminal to resize")));
+            return Err(bad(format!(
+                "the process at {} has no terminal to resize",
+                self.record_path(rel)
+            )));
         }
-        if let Some(master) = self.held(id).and_then(|l| l.master.clone()) {
+        if let Some(master) = self.held(rel).and_then(|l| l.master.clone()) {
             master
                 .resize(cols, rows)
                 .map_err(|e| refused(403, CODE_OS_REFUSED, format!("resize: {e}")))?;
@@ -941,13 +1048,13 @@ impl Bridge {
     /// the record as it stands.
     pub async fn signal(
         &self,
-        id: &str,
+        rel: &str,
         signal: i32,
         // Who asked; dispatch judged the grant over the process's path (16.3), and nothing here reads it.
         _authority: Authority,
     ) -> Result<ProcessRecord, Refusal> {
-        let record = self.existing(id).await?;
-        if let Some(live) = self.held(id) {
+        let record = self.existing(rel).await?;
+        if let Some(live) = self.held(rel) {
             if signal == libc::SIGINT {
                 exec::signal_group(live.pgid, signal);
             } else {
@@ -970,15 +1077,13 @@ impl Bridge {
             .await
             .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{prefix}: {e}")))?;
         let mut lost = 0;
+        // Every record under every prefix (Am. 7): nothing else is kept under `host/process/` (19.1).
         for (path, e) in listed {
-            if path[prefix.len()..].contains('/') {
-                continue;
-            }
             let Ok(mut r) = ProcessRecord::from_entity(&e) else {
                 continue;
             };
             if (r.state == STATE_STARTING && r.ended_at.is_none() || r.state == STATE_RUNNING)
-                && self.held(&r.id).is_none()
+                && self.held(&path[prefix.len()..]).is_none()
             {
                 r.state = STATE_LOST.into();
                 put_record(&peer, &path, &r).await?;
@@ -1023,33 +1128,39 @@ impl Bridge {
         }
     }
 
-    /// The record `author` started under `key`, if any. ⛔ **Loaded, never listed from the snapshot**
-    /// (WORKLOAD's WL-3): after a restart a repeat must still find it; a store that cannot answer
-    /// refuses the request rather than reading as "no prior process". Keys are the author's: another
-    /// caller's key never answers this one.
+    /// The record `author` started under `key`, under any prefix, with its `rel`. ⛔ **Loaded, never
+    /// listed from the snapshot** (WORKLOAD's WL-3): after a restart a repeat must still find it; a
+    /// store that cannot answer refuses the request rather than reading as "no prior process". Keys
+    /// are the author's: another caller's key never answers this one.
     async fn by_key(
         &self,
         peer: &PeerContext,
         author: &str,
         key: &str,
-    ) -> Result<Option<ProcessRecord>, Refusal> {
+    ) -> Result<Option<(String, ProcessRecord)>, Refusal> {
         let prefix = format!("/{}/{}/", self.peer_id, crate::PATTERN);
         let listed = peer
             .store()
             .list_entities_async(&prefix)
             .await
             .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{prefix}: {e}")))?;
-        Ok(listed
-            .into_iter()
-            .filter(|(p, _)| !p[prefix.len()..].contains('/'))
-            .filter_map(|(_, e)| ProcessRecord::from_entity(&e).ok())
-            .find(|r| r.idempotency_key == key && r.author == author))
+        Ok(listed.into_iter().find_map(|(p, e)| {
+            let r = ProcessRecord::from_entity(&e).ok()?;
+            (r.idempotency_key == key && r.author == author)
+                .then(|| (p[prefix.len()..].to_string(), r))
+        }))
     }
 }
 
+/// Each with its `rel`.
 enum Admitted {
-    Repeat(ProcessRecord),
-    New(ProcessRecord),
+    Repeat(String, ProcessRecord),
+    New(String, ProcessRecord),
+}
+
+/// The prefix a process at `rel` was started under: `rel` up to and with its last `/`, `""` for none.
+fn prefix_of(rel: &str) -> &str {
+    rel.rfind('/').map_or("", |i| &rel[..=i])
 }
 
 fn bad(message: impl Into<String>) -> Refusal {

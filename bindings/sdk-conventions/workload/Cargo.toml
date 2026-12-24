@@ -2,7 +2,8 @@
 # runner, writes the run record before the attempt starts, and keeps the ended run at `app/builds/runs/`
 # and one signed `build-provenance` per output at `app/builds/provenance/`. A convention, not a kernel
 # extension: `host/workload/` is "an extension outside the entity system's own set" (WORKLOAD's Target).
-# Native only — a driver starts host processes (rootless podman first, R-11e-2).
+# The host's half is native only (a driver starts host processes; rootless podman first, R-11e-2);
+# the caller's half (`records`, `client`) builds on every target.
 [package]
 name = "entity-sdk-workload"
 version = "0.11.0"
@@ -29,6 +30,8 @@ entity-content = { path = "../../../extensions/content" }
 entity-sdk-file-bundle = { path = "../file-bundle" }
 # `BundleEntry`: the `app/file-bundle/*` vocabulary, one definition.
 entity-local-files = { path = "../../../extensions/local-files" }
+# `client`: a caller's operations over dispatch, on every arm that has a handle (a native peer, a page).
+entity-sdk-dispatch = { path = "../dispatch" }
 ciborium = "0.2"
 tracing = "0.1"
 async-trait = "0.1"

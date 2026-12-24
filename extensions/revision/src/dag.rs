@@ -598,8 +598,104 @@ async fn walk_toward(
 }
 
 // ---------------------------------------------------------------------------
-// Oscillation detection (EXTENSION-REVISION §4.4.4)
+// Two heads with one root (FOLLOWING Am. 10 §21.3; EXTENSION-REVISION 3.20)
 // ---------------------------------------------------------------------------
+
+/// Where `merge` moves head when the two heads are diverged with one root (§21.3 steps 1–2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SameRootTarget {
+    /// `N` has one member, a version this peer holds.
+    Held(Hash),
+    /// `{root, parents: sorted(N)}`: a cross-link, stored before head moves to it.
+    CrossLink(Hash, Entity),
+    /// A version, a parent, or an ancestry walk this peer cannot read through: `409
+    /// shallow_history` naming it, as any merge answers (§3.3).
+    Shallow(Hash),
+}
+
+/// ⛔ **Two heads with one root go to `X`, named by the content versions under them** (FOLLOWING
+/// Am. 10 §21.3 `[MUST]`). A *cross-link* is a version with two or more parents each sharing its
+/// root; every other version is a *content version*. `N` is the members of `under(local) ∪
+/// under(remote)` that no other member descends from, and `X` is `N`'s one member or `{root,
+/// parents: sorted(N)}`. Never `max(local, remote)`, which drops the lower head's content
+/// versions from head's ancestry (§21.1, K-70 as first built here), and never a cross-link of the
+/// two heads themselves, which a stale view re-mints every round (the storm).
+///
+/// `X` depends only on the content versions covered, so two peers covering the same ones hold
+/// one hash (§21.4). `under` is gathered as the content versions reached by descending through
+/// cross-links only: the members `under`'s own filtering drops are each descended from by
+/// another member reached, so the maximal set is the same `N`. "Descends from" is
+/// [`check_relationship`]'s `behind`, so a boundary answers here exactly as it does there.
+pub async fn same_root_target(
+    store: &dyn ContentStore,
+    root: Hash,
+    local: Hash,
+    remote: Hash,
+) -> Result<SameRootTarget, StoreError> {
+    let mut covered = std::collections::BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![local, remote];
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let Some(entry) = store
+            .load(&v)
+            .await?
+            .as_ref()
+            .and_then(decode_revision_entry)
+        else {
+            return Ok(SameRootTarget::Shallow(v));
+        };
+        // The test reads only the version and its parents' entries; one not held leaves the
+        // version unclassified.
+        let mut cross_link = entry.parents.len() >= 2;
+        if cross_link {
+            for p in &entry.parents {
+                match store
+                    .load(p)
+                    .await?
+                    .as_ref()
+                    .and_then(decode_revision_entry)
+                {
+                    Some(pe) => cross_link &= pe.root == entry.root,
+                    None => return Ok(SameRootTarget::Shallow(v)),
+                }
+            }
+        }
+        if cross_link {
+            stack.extend(entry.parents.iter().copied());
+        } else {
+            covered.insert(v);
+        }
+    }
+
+    let mut n = Vec::new();
+    for &a in &covered {
+        let mut descended_from = false;
+        for &b in covered.iter().filter(|&&b| b != a) {
+            match check_relationship(store, a, b).await? {
+                RelationshipAnswer::Found(Relationship::Behind) => {
+                    descended_from = true;
+                    break;
+                }
+                RelationshipAnswer::Found(_) => {}
+                RelationshipAnswer::Shallow(s) => return Ok(SameRootTarget::Shallow(s)),
+            }
+        }
+        if !descended_from {
+            n.push(a);
+        }
+    }
+
+    if let [only] = n[..] {
+        return Ok(SameRootTarget::Held(only));
+    }
+    entity_tree::trie::sorted_parents(&mut n);
+    let entity = build_revision_entry(&RevisionEntryData { root, parents: n })
+        .map_err(StoreError::Internal)?;
+    Ok(SameRootTarget::CrossLink(entity.content_hash, entity))
+}
 
 #[cfg(test)]
 mod tests {

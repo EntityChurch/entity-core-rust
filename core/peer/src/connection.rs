@@ -1175,11 +1175,15 @@ pub async fn handle_connection(
     //
     // Leaving it registered is safe because it now fails fast: the next
     // dispatch gets a transport error, the §A1 seam evicts and demotes, and the
-    // one after that re-establishes. `register_inbound` is an unconditional
-    // insert, so a reconnect from the same peer replaces it — which is also why
-    // dropping the old `Arc::ptr_eq` teardown check costs nothing: the state is
-    // now per-endpoint, so an older connection's teardown cannot touch a newer
-    // connection the way a map removal could.
+    // one after that re-establishes.
+    //
+    // ⛔ **But only while it is the peer's LAST session** (`K-88`, browser-rust
+    // `-14-j`): a peer may hold two sessions with us, and when one ends the
+    // other is the way back. The registry keeps every session, newest bound,
+    // and `release_inbound` removes this one iff another remains — so the
+    // survivor binds, and a lone session still stays as the husk. When this
+    // was one slot, overwritten by each registration, the second session's
+    // close left the dead one bound and the live one unregistered.
     //
     // Stated cost: a peer that dialed us, went away, and is never dispatched at
     // again leaves one endpoint husk in the registry until it reconnects. It
@@ -1190,6 +1194,10 @@ pub async fn handle_connection(
         endpoint: Option<Arc<crate::remote::InboundReentryEndpoint>>,
         pending: crate::remote::Pending,
         drain: Arc<crate::session_drain::SessionDrain>,
+        /// The registration to release: weak, as a keepalive loop holds the
+        /// pool, so an accept loop never keeps a dropped peer's state alive.
+        registry: std::sync::Weak<crate::remote::RemoteState>,
+        registered: Option<(String, Arc<dyn crate::remote::RemoteEndpoint>)>,
     }
     impl Drop for ReentryGuard {
         fn drop(&mut self) {
@@ -1200,6 +1208,13 @@ pub async fn handle_connection(
             }
             self.pending.lock().unwrap().clear();
             self.drain.mark_inbound_ended();
+            // After `connection_over`: a dispatch that took this endpoint before
+            // the release fails at once rather than waiting on a dead writer.
+            if let (Some(registry), Some((peer_id, endpoint))) =
+                (self.registry.upgrade(), &self.registered)
+            {
+                registry.release_inbound(peer_id, endpoint);
+            }
         }
     }
     // §6.5 mutual minting: keep a handle to the reentry endpoint so the message
@@ -1217,6 +1232,10 @@ pub async fn handle_connection(
         endpoint: reentry_concrete,
         pending: reentry_pending.clone(),
         drain: drain.clone(),
+        registry: Arc::downgrade(&shared.remote),
+        registered: reentry_ep_handle
+            .clone()
+            .map(|endpoint| (remote_peer_id.as_str().to_string(), endpoint)),
     };
 
     // ⛔ **The reader outlives this end's `CLOSE`, and is bounded after it**

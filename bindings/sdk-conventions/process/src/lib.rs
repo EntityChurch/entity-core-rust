@@ -1,4 +1,4 @@
-//! **`host/process`** (`EXTENSION-HOST-PROCESS` DRAFT 1, Amendments 1–5): a host's processes, reached
+//! **`host/process`** (`EXTENSION-HOST-PROCESS` DRAFT 1, Amendments 1–9): a host's processes, reached
 //! by grant. `run` (a program started with pipes and waited for), `spawn` (a long-lived one, with pipes
 //! or a terminal), `input`, `resize`, `signal`.
 //!
@@ -20,8 +20,14 @@
 //! - **§5.4 a timeout or a hangup ends the process group**; `lost` after a restart, and an orderly stop
 //!   ends what the bridge holds.
 //! - **13.1 `idempotency_key`**: a repeat starts nothing and answers the record it caused.
+//! - ⛔ **Am. 7 18.2 a start names the prefix it is started under**, `host/process/{prefix}`, which the
+//!   caller's grant covers; the record is at `host/process/{prefix}{id}`, its `id` the one segment the
+//!   bridge minted (Am. 9). No path is both a record and a prefix (19.2).
+//! - ⛔ **Am. 8 19.1 the output log is its own subtree**, `host/process-output/{prefix}{id}/output`, so a
+//!   grant that lists records reads no terminal. The record has nothing beneath it.
 //!
-//! Not yet built: 13.2's terminal of a workload run (`within`), `both` mode (§7, deferred by the text),
+//! Not yet built: 13.2's terminal of a workload run (`within`), and so 19.3's place for it under
+//! `host/process/workload/{name}/` (`PROC-27`), `both` mode (§7, deferred by the text),
 //! and `pause` on a spawn (no release exists, `A-HP-2` item 2).
 //!
 //! **Two halves.** The bridge and the handler start host processes, so they are native: a browser
@@ -60,8 +66,11 @@ pub use records::{
     TYPE_RECORD, TYPE_RESIZE, TYPE_RESULT, TYPE_RUN, TYPE_SIGNAL, TYPE_SPAWN,
 };
 
-/// The handler's pattern and the namespace it writes (§3).
+/// The handler's pattern and the namespace its records are at (§3).
 pub const PATTERN: &str = "host/process";
+
+/// The namespace the output logs are at (Am. 8 19.1): `host/process-output/{prefix}{id}/output`.
+pub const OUTPUT_PATTERN: &str = "host/process-output";
 
 /// The operations (§5.1). `get` and `list` are tree reads of the namespace, not operations.
 pub const OP_RUN: &str = "run";

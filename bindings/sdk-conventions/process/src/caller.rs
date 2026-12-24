@@ -146,7 +146,8 @@ pub enum Follow {
     Nothing,
 }
 
-/// ⭐ **Where a caller is in a process's output log** at `log` (`{record}/output`).
+/// ⭐ **Where a caller is in a process's output log** at `log`
+/// (`/{host}/host/process-output/{prefix}{id}/output`, Am. 8 19.1).
 #[derive(Debug, Clone)]
 pub struct OutputFollower {
     log: String,
@@ -436,7 +437,7 @@ mod tests {
         assert_eq!(q.next_send(), Some((7, b"x".to_vec())));
     }
 
-    const LOG: &str = "/b/host/process/p1/output";
+    const LOG: &str = "/b/host/process-output/p1/output";
 
     /// Page `n` as the bridge writes it: the append log's own page, holding one terminal item.
     fn page(n: u64, bytes: &[u8]) -> Entity {

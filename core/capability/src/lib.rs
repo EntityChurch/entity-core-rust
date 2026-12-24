@@ -506,13 +506,11 @@ pub fn deliver_to_names_a_pattern(deliver_to_uri: &str, deliver_to_operation: &s
     deliver_to_uri.contains('*') || deliver_to_operation.contains('*')
 }
 
-/// `deliver_to.uri` as the one path a deliver token names: an
-/// `entity://{peer}/…` URI is the absolute path `/{peer}/…`; a path is itself.
+/// `deliver_to.uri` as the one path a deliver token names: §1.4's `normalize`, so an
+/// `entity://{peer}/…` URI is the absolute path `/{peer}/…` and a path is itself. One statement
+/// of the rule; an empty authority survives as `//…` and covers nothing.
 fn deliver_to_path(uri: &str) -> String {
-    match uri.strip_prefix("entity://") {
-        Some(rest) => format!("/{}", rest),
-        None => uri.to_string(),
-    }
+    entity_entity::EntityUri::normalize(uri)
 }
 
 /// Resource target from an EXECUTE message (§3.2).

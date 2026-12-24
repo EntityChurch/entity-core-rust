@@ -1059,3 +1059,52 @@ async fn row15_both_spellings_of_one_in_grant_address_give_one_answer() {
          satisfy an equality-only row, which is how an over-refusal hides in a pairing"
     );
 }
+
+/// ⛔ **An `entity://` URI whose authority or first path segment is empty names no address**
+/// (core §1.4's grammar; §5.2 `dispatch_path`; A3). Over the wire, at the established ladder:
+/// `qualify_path` cleaned both into `/{peer}/system/tree` and served them. Row 0 is the control:
+/// the same request at the well-formed address is served.
+#[tokio::test]
+async fn row_a3_an_entity_uri_with_an_empty_authority_or_segment_is_refused() {
+    let link = linked(151, 152).await;
+    let resource = in_grant_resource(&link.server_pid);
+    let p = &link.server_pid;
+    for (label, uri) in [
+        (
+            "empty authority before the peer-id",
+            format!("entity:///{p}/system/tree"),
+        ),
+        (
+            "empty segment after the authority",
+            format!("entity://{p}//system/tree"),
+        ),
+    ] {
+        assert_eq!(
+            request(
+                &link,
+                &format!("ord-a3-{label}"),
+                &uri,
+                "get",
+                Some(&resource)
+            )
+            .await,
+            Answer::Refused {
+                status: 400,
+                code: "invalid_path".to_string()
+            },
+            "{label}: {uri}"
+        );
+    }
+    assert_eq!(
+        request(
+            &link,
+            "ord-a3-control",
+            &format!("entity://{p}/system/tree"),
+            "get",
+            Some(&resource)
+        )
+        .await,
+        Answer::Served,
+        "control: the well-formed entity:// spelling is served"
+    );
+}

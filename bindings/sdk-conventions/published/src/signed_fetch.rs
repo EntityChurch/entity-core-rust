@@ -410,6 +410,9 @@ pub struct SignedSession {
     /// The declared prefix of the last root that verified: what *seen signing*
     /// covers (DX §20-3's scope). `None` before one has.
     verified_prefix: std::cell::RefCell<Option<String>>,
+    /// [`Self::for_one_walk`]: the manifest is read once.
+    one_walk: bool,
+    manifest_read: std::cell::Cell<bool>,
 }
 
 /// A root that verified, and what it binds at one key — **with no floor
@@ -478,6 +481,8 @@ impl SignedSession {
             manifest,
             client: std::cell::RefCell::new(client),
             verified_prefix: std::cell::RefCell::new(None),
+            one_walk: false,
+            manifest_read: std::cell::Cell::new(false),
         }
     }
 
@@ -511,6 +516,38 @@ impl SignedSession {
         self.verified_prefix.borrow().clone()
     }
 
+    /// ⭐ **A session for ONE walk: the manifest is read once, on its first call** (operator 12-15 (d):
+    /// a followed feed took 20–30 s to open). A [`Self::new`] session re-reads it on every call, which
+    /// is right for one held across page loads and is one request per key in a walk: 117 of the 255 a
+    /// 50-post feed pass made. One read also means one root for the whole walk, never a walk that
+    /// crosses a republish. ⛔ Not for a session that outlives the walk: it would never see a new root.
+    pub fn for_one_walk(pin: PinnedPublisher) -> Self {
+        Self {
+            one_walk: true,
+            ..Self::new(pin)
+        }
+    }
+
+    /// Read the manifest into the slot: on every call, or once in [`Self::for_one_walk`].
+    async fn refresh_manifest<S: BinSource + ?Sized>(
+        &self,
+        src: &S,
+    ) -> Result<(), SignedFetchError> {
+        if self.one_walk && self.manifest_read.get() {
+            return Ok(());
+        }
+        let bytes = src
+            .get(self.pin.manifest_url(), Freshness::Mutable)
+            .await
+            .map_err(manifest_error)?;
+        match self.manifest.lock() {
+            Ok(mut m) => *m = bytes,
+            Err(_) => return Err(SignedFetchError::Transport("manifest slot poisoned".into())),
+        }
+        self.manifest_read.set(true);
+        Ok(())
+    }
+
     /// ⭐ **Prove the root, then walk it, and apply no floor** (DX §20-3; the
     /// kernel's two halves, core-rust). The caller orders
     /// [`RootAnswer::seq`] against the floor it keeps, so an older root is an
@@ -524,14 +561,7 @@ impl SignedSession {
         src: &S,
         peer_relative_key: &str,
     ) -> Result<RootAnswer, SignedFetchError> {
-        let bytes = src
-            .get(self.pin.manifest_url(), Freshness::Mutable)
-            .await
-            .map_err(manifest_error)?;
-        match self.manifest.lock() {
-            Ok(mut m) => *m = bytes,
-            Err(_) => return Err(SignedFetchError::Transport("manifest slot poisoned".into())),
-        }
+        self.refresh_manifest(src).await?;
         for _ in 0..MAX_ROUNDS {
             // One synchronous borrow per round: the proof, then the walk under it.
             let round = {
@@ -664,14 +694,7 @@ impl SignedSession {
         &self,
         src: &S,
     ) -> Result<String, SignedFetchError> {
-        let bytes = src
-            .get(self.pin.manifest_url(), Freshness::Mutable)
-            .await
-            .map_err(manifest_error)?;
-        match self.manifest.lock() {
-            Ok(mut m) => *m = bytes,
-            Err(_) => return Err(SignedFetchError::Transport("manifest slot poisoned".into())),
-        }
+        self.refresh_manifest(src).await?;
         // The root carries its own detached signature, so reading it needs the
         // same async hop `resolve` makes — `fetch_root` is sync and reports the
         // miss rather than fetching it. One round is enough in practice (there
@@ -738,14 +761,7 @@ impl SignedSession {
         // `no-store` on every resolve rather than cached with the content. That
         // refresh is also what makes the `seq` floor meaningful: a stale
         // manifest can never roll back, because we never look at it twice.
-        let bytes = src
-            .get(self.pin.manifest_url(), Freshness::Mutable)
-            .await
-            .map_err(manifest_error)?;
-        match self.manifest.lock() {
-            Ok(mut m) => *m = bytes,
-            Err(_) => return Err(SignedFetchError::Transport("manifest slot poisoned".into())),
-        }
+        self.refresh_manifest(src).await?;
 
         for _ in 0..MAX_ROUNDS {
             let resolved = self.client.borrow().resolve(relative_key);
@@ -976,14 +992,7 @@ impl SignedSession {
         // Same refresh-per-call contract as `resolve`: the manifest is the one
         // mutable artifact, and re-fetching it is what keeps the `seq` floor
         // meaningful.
-        let bytes = src
-            .get(self.pin.manifest_url(), Freshness::Mutable)
-            .await
-            .map_err(manifest_error)?;
-        match self.manifest.lock() {
-            Ok(mut m) => *m = bytes,
-            Err(_) => return Err(SignedFetchError::Transport("manifest slot poisoned".into())),
-        }
+        self.refresh_manifest(src).await?;
 
         for _ in 0..MAX_ROUNDS {
             // `fetch_root` verifies the signature and enforces the `seq` floor,

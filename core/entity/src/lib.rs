@@ -404,7 +404,8 @@ fn decode_sig_target_signer(data: &[u8]) -> Option<(Hash, Hash)> {
 /// A parsed entity URI: `entity://<peer_id>/<path>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityUri {
-    /// Peer identifier (PeerID or empty for local).
+    /// The authority: never empty, since an `entity://` with no peer is not a URI (§1.4). Not
+    /// checked to be a peer-id here; [`EntityUri::dispatch_path`] is what admits one.
     pub peer_id: String,
     /// Path (e.g., "system/tree"). No leading slash.
     pub path: String,
@@ -413,11 +414,18 @@ pub struct EntityUri {
 impl EntityUri {
     /// Parse an entity URI string.
     ///
-    /// Format: `entity://<peer_id>/<path>` or `entity://<peer_id>`.
+    /// Format: `entity://<peer_id>/<path>` or `entity://<peer_id>`. ⛔ An empty authority
+    /// (`entity://`, `entity:///x`) is refused: it names no peer and is never the local one
+    /// (§5.2 `extract_peer`).
     pub fn parse(s: &str) -> Result<Self, EntityError> {
         let rest = s
             .strip_prefix(URI_SCHEME)
             .ok_or_else(|| EntityError::InvalidUri(format!("expected '{}' prefix", URI_SCHEME)))?;
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err(EntityError::InvalidUri(format!(
+                "'{s}' names no peer: §1.4's grammar is entity://{{peer_id}}/{{path}}"
+            )));
+        }
         match rest.find('/') {
             Some(idx) => Ok(Self {
                 peer_id: rest[..idx].to_string(),
@@ -562,6 +570,20 @@ impl EntityUri {
         }
     }
 
+    /// The peer a URI **names**, or `None`: [`Self::extract_peer`] on an absolute form only, so
+    /// it never substitutes the local peer. `entity://{p}/…` and `/{p}/…` name `p` when
+    /// [`Self::dispatch_path`] admits them; a peer-relative path and a refused URI (`entity://`,
+    /// `entity:///x`, a non-peer authority) name none. For a record of *which peer was aimed at*
+    /// (CONTINUATION §3.10.6's `target_peer_id`), where an unknown peer is absent, never `""`.
+    /// Mirrors go's `capability.ExtractPeerStrict`.
+    pub fn extract_peer_strict(uri: &str) -> Option<String> {
+        if !Self::normalize(uri).starts_with('/') {
+            return None;
+        }
+        // An absolute form qualifies without the local peer, so NO_PEER stands in for it.
+        Some(Self::extract_peer(uri, NO_PEER)).filter(|p| p != NO_PEER)
+    }
+
     /// Qualify a path to absolute form. Idempotent.
     ///
     /// - `entity://peer/path` → `/peer/path`
@@ -584,9 +606,12 @@ impl EntityUri {
     /// caller-controlled input is a defect whichever answer is correct; the
     /// answer here is the one §5.4 already gives its sibling `canonicalize`.
     pub fn qualify_path(path: &str, local_peer_id: &str) -> String {
-        // Strip entity:// scheme → produce absolute path
-        if let Some(rest) = path.strip_prefix(URI_SCHEME) {
-            return Self::clean_path(&format!("/{}", rest));
+        // ⛔ `entity://{authority}/{path}` → `/{authority}/{path}` through §1.4's `normalize`,
+        // never cleaned: cleaning collapsed `//`, so an empty authority (`entity:///{p}/x`) read
+        // as peer `p` and an empty segment (`entity://{p}//x`) as `/{p}/x`, both of which §1.4's
+        // rules refuse (`400 invalid_path`) once they can see them. Go's `DispatchPath` agrees.
+        if path.starts_with(URI_SCHEME) {
+            return Self::normalize(path);
         }
         // Reserved directory-relative paths (§1.4).
         if path.starts_with("./") || path.starts_with("../") {
@@ -1849,5 +1874,64 @@ mod tests {
         // here and nowhere else.
         Entity::new_with_format("app/thing", data, entity_hash::HASH_ALGORITHM_SHA384)
             .expect("a CONTENT entity may be authored at any supported format");
+    }
+
+    /// ⛔ **An `entity://` URI with no peer names no peer, at every parser** (core §1.4's grammar
+    /// `"entity://" peer_id "/" path`; §5.2 `extract_peer`: *"an `entity://` authority that is
+    /// not a peer_id is not a URI, and it is never read as the local peer"*). `dispatch_path` is
+    /// `normalize` then `canonicalize` then §1.4's rules, so an empty authority or an empty
+    /// segment survives to the rules and is refused. `qualify_path` used to clean the URI first,
+    /// collapsing `//`, so `entity:///{p}/x` read as peer `p` and `entity://{p}//x` as `/{p}/x`.
+    #[test]
+    fn an_entity_uri_with_no_peer_names_no_peer_at_any_parser() {
+        let p = "2K6HyJnd8vQuSRoxigVyBWRDKKHqFm7XoR3vXeAfnHMieb";
+        let local = "1".repeat(46);
+        let bad = [
+            "entity://".to_string(),
+            "entity:///x".to_string(),
+            format!("entity:///{p}/x"),
+            format!("entity://{p}//x"),
+            "entity://notapeer/x".to_string(),
+        ];
+        for uri in &bad {
+            assert!(
+                EntityUri::dispatch_path(uri, &local).is_err(),
+                "dispatch_path({uri})"
+            );
+            assert_eq!(
+                EntityUri::extract_peer(uri, &local),
+                NO_PEER,
+                "extract_peer({uri})"
+            );
+            assert_eq!(
+                EntityUri::extract_peer_strict(uri),
+                None,
+                "extract_peer_strict({uri})"
+            );
+            assert!(
+                EntityUri::validate_absolute_path(&EntityUri::qualify_path(uri, &local)).is_err(),
+                "qualify_path({uri}) then §1.4"
+            );
+        }
+        for empty in ["entity://", "entity:///x"] {
+            assert!(EntityUri::parse(empty).is_err(), "parse({empty}): no peer");
+        }
+
+        let good = format!("entity://{p}/x");
+        assert_eq!(
+            EntityUri::dispatch_path(&good, &local).unwrap(),
+            format!("/{p}/x")
+        );
+        assert_eq!(EntityUri::extract_peer_strict(&good).as_deref(), Some(p));
+        assert_eq!(
+            EntityUri::extract_peer_strict(&format!("/{p}/x")).as_deref(),
+            Some(p)
+        );
+        assert_eq!(
+            EntityUri::extract_peer_strict("system/tree"),
+            None,
+            "peer-relative"
+        );
+        assert_eq!(EntityUri::extract_peer(&good, &local), p);
     }
 }

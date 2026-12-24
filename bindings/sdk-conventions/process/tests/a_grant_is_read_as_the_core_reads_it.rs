@@ -278,17 +278,24 @@ async fn a_grant_runs_the_programs_it_names_or_any_under_the_star() {
     );
 }
 
-/// `PROC-21` (16.2): `run` names exactly `host/process/`, the namespace with its slash. Absent, the
-/// namespace without its slash, or a process path is `400 invalid_request` — under a grant the core
-/// admits all of them on, so the refusal is the bridge's rule and not the core's.
+/// `PROC-21` (replaced by Am. 7 18.4): `run` names a PREFIX — `host/process/`, or a path under it
+/// ending in `/`. Absent, the namespace without its slash, or a path not ending in `/` (a process's) is
+/// `400 invalid_request`, under a grant the core admits all of them on, so the refusal is the bridge's
+/// rule and not the core's; `host/process/a/` creates its record under `a/`.
 #[tokio::test(flavor = "multi_thread")]
-async fn run_names_the_namespace() {
+async fn run_names_the_prefix_it_starts_under() {
     let w = wire(0x61).await;
     let all = || vec![entry("host/process", "/*/*", "run", &[SH])];
     for (label, resource) in [
         ("absent", None),
         ("without its slash", Some(w.s.ns())),
         ("a process path", Some(format!("{}/someone", w.s.ns()))),
+        ("a pattern", Some(format!("{}/a/*", w.s.ns()))),
+        ("a wildcard segment", Some(format!("{}/a*/", w.s.ns()))),
+        (
+            "outside the namespace",
+            Some(format!("/{}/host/files/", w.pid)),
+        ),
     ] {
         assert_eq!(
             w.run_at(resource.as_deref(), all(), &run_params(SH, label))
@@ -298,20 +305,50 @@ async fn run_names_the_namespace() {
             "PROC-21: `run` with its resource {label}"
         );
     }
-    ran(
+    let at_root = ran(
         &w.run_at(Some(&w.s.start()), all(), &run_params(SH, "slash"))
             .await,
         "CONTROL: host/process/",
     );
-    let ns = format!("{}/", w.s.ns());
-    let records = w.s.ctx.store().list(&ns);
-    let records = records
-        .iter()
-        .filter(|e| !e.path[ns.len()..].contains('/'))
-        .count();
+    let under = ran(
+        &w.run_at(
+            Some(&format!("{}a/", w.s.start())),
+            all(),
+            &run_params(SH, "under"),
+        )
+        .await,
+        "PROC-21: host/process/a/",
+    );
+    // Peer-relative, as a caller may write it: qualified in this peer's frame at the dispatch boundary
+    // (both roads), so the handler reads the target dispatch judged. A handler reading the raw target
+    // is an equivalent mutant here, traced 2026-12-15: no road hands it a relative one.
+    let relative = ran(
+        &w.run_at(
+            Some("host/process/rel/"),
+            all(),
+            &run_params(SH, "relative"),
+        )
+        .await,
+        "PROC-21: a peer-relative prefix",
+    );
+    assert_eq!(w.s.record(&format!("rel/{}", relative.id)), relative);
     assert_eq!(
-        records, 1,
-        "one record (its log is beneath it): the refused three wrote none"
+        w.s.record(&at_root.id),
+        at_root,
+        "the empty prefix: today's path"
+    );
+    assert_eq!(
+        w.s.record(&format!("a/{}", under.id)),
+        under,
+        "PROC-21: its record is under the prefix it named"
+    );
+    let listed = w.s.ctx.store().list(&w.s.start());
+    assert_eq!(
+        listed.len(),
+        3,
+        "three records and nothing else: the output is its own subtree (Am. 8 19.1), and the refused \
+         five wrote none: {:?}",
+        listed.iter().map(|e| &e.path).collect::<Vec<_>>()
     );
 }
 

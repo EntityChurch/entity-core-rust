@@ -145,9 +145,10 @@ impl Driver for Fake {
     }
 
     fn isolation(&self, _stack: &Stack) -> Isolation {
+        // Mixed, so a record that writes a constant cannot match it by luck (P33).
         Isolation {
             network: true,
-            files: true,
+            files: false,
             privilege: true,
         }
     }
@@ -689,7 +690,7 @@ async fn a_build_step_mints_one_signed_build_provenance_per_output_where_its_out
         BTreeMap::from([("src".to_string(), src), ("request".to_string(), req)]),
     );
     apply.build = Some(BuildStep {
-        request: "request".into(),
+        request: Some("request".into()),
         source: "src".into(),
         format: "test-recipe".into(),
         target: Some("x86_64-linux".into()),
@@ -773,7 +774,7 @@ async fn a_failed_run_is_kept_and_attests_nothing() {
         BTreeMap::from([("src".to_string(), src), ("request".to_string(), req)]),
     );
     apply.build = Some(BuildStep {
-        request: "request".into(),
+        request: Some("request".into()),
         source: "src".into(),
         format: "test-recipe".into(),
         target: Some("t".into()),
@@ -1083,7 +1084,7 @@ async fn one_builder_running_one_step_twice_binds_one_attestation_and_keeps_two_
     let d = describe(&r.ctx, &stack(&["src", "request"]), Resources::default()).await;
     let inputs = BTreeMap::from([("src".to_string(), src), ("request".to_string(), req)]);
     let step = || BuildStep {
-        request: "request".into(),
+        request: Some("request".into()),
         source: "src".into(),
         format: "test-recipe".into(),
         target: Some("x86_64-linux".into()),
@@ -1163,7 +1164,7 @@ async fn a_build_with_no_target_decodes_and_is_refused_where_no_format_states_on
     let inputs = BTreeMap::from([("src".to_string(), src), ("request".to_string(), req)]);
     let apply = |key: &str, target: Option<&str>| {
         let step = BuildStep {
-            request: "request".into(),
+            request: Some("request".into()),
             source: "src".into(),
             format: "test-recipe".into(),
             target: target.map(str::to_string),
@@ -1203,4 +1204,317 @@ async fn a_build_with_no_target_decodes_and_is_refused_where_no_format_states_on
         .await
         .unwrap();
     assert_eq!(ok.status, 202, "control: with a target it applies");
+}
+
+/// One property of an attestation's `properties`, or of a map value inside it.
+fn member(m: &[(Value, Value)], k: &str) -> Option<Value> {
+    m.iter()
+        .find(|(key, _)| key.as_text() == Some(k))
+        .map(|(_, v)| v.clone())
+}
+
+/// Every `build-provenance` record about `out`, decoded, once `want` of them are bound.
+async fn records_about(ctx: &PeerContext, out: &Hash, want: usize) -> Vec<Vec<(Value, Value)>> {
+    let prefix = format!("/{}/app/builds/provenance/{}/", ctx.peer_id(), out.to_hex());
+    let mut found = Vec::new();
+    for _ in 0..300 {
+        found = ctx.store().list_entities(&prefix);
+        if found.len() >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    found
+        .iter()
+        .map(|(_, e)| {
+            entity_attestation::AttestationData::from_entity(e)
+                .unwrap()
+                .properties
+        })
+        .collect()
+}
+
+/// A record's `request.hash`.
+fn request_hash_of(props: &[(Value, Value)]) -> Option<Hash> {
+    member(props, "request")
+        .and_then(|v| v.as_map().cloned())
+        .and_then(|req| member(&req, "hash"))
+        .and_then(|v| v.as_bytes().cloned())
+        .map(|b| Hash::from_bytes(&b).unwrap())
+}
+
+/// **WL-28, RN-35, P33** (WORKLOAD Am. 8 16.1, 16.2; RUNNER 22.1, 22.4; PACKAGE A6-3). A step under
+/// `container-stack` names no request: its record's `request` is `{format: "container-stack",
+/// hash: <the run's container_stack>}`, `target` is `""`, the source is not among `build_inputs`,
+/// and `environment` carries the run's `isolation` and `instance` verbatim. Two stacks differing
+/// only in `command`, on one input set, are two requests.
+///
+/// Mutations (each through `scripts/mutate.sh`, 2026-12-15): the stack-format arm's `request.hash`
+/// read from the run's `container` key (the image) → RED; `isolation` dropped from `environment` →
+/// RED; `instance` dropped → RED. (The description's `payload` is the same hash as the run's
+/// `container_stack`, so reading it there is not a mutation this row can see, nor a defect.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_stack_step_is_recorded_with_the_stack_as_its_request_and_the_runs_settings() {
+    let r = rig(
+        "stackfmt",
+        Script::CopyInputs,
+        Resources::default(),
+        None,
+        true,
+    )
+    .await;
+    let src = held_input(&r.ctx, &r.dir, &[("main.c", b"int main(){}")]).await;
+    let mut other = stack(&["src"]);
+    other.command = vec!["/bin/build".into(), "--other".into()];
+    let mut asked = Vec::new();
+    for (key, s) in [("k1", stack(&["src"])), ("k2", other)] {
+        let d = describe(&r.ctx, &s, Resources::default()).await;
+        let mut apply = request(
+            &format!("b-{key}"),
+            d,
+            key,
+            BTreeMap::from([("src".to_string(), src)]),
+        );
+        apply.build = Some(BuildStep {
+            request: None,
+            source: "src".into(),
+            format: KIND_CONTAINER_STACK.into(),
+            target: None,
+        });
+        let a = r.sup.apply(apply, Authority::PeerOwnAct).await.unwrap();
+        let run = ended(&r.ctx, &format!("b-{key}"), &a.run).await;
+        // Both stacks copy one input, so the second run's output is the first's: one more record
+        // under it each time, told apart by the request.
+        let stack_hash = run.runner.get("container_stack").copied();
+        let all = records_about(&r.ctx, &run.outputs["out"], asked.len() + 1).await;
+        assert_eq!(
+            all.len(),
+            asked.len() + 1,
+            "one record per request under the output"
+        );
+        let mine: Vec<_> = all
+            .into_iter()
+            .filter(|p| request_hash_of(p) == stack_hash)
+            .collect();
+        assert_eq!(
+            mine.len(),
+            1,
+            "WL-28: exactly one record's request.hash is this run's container_stack"
+        );
+        let props = &mine[0];
+        let req = member(props, "request")
+            .and_then(|v| v.as_map().cloned())
+            .expect("request");
+        assert_eq!(
+            member(&req, "format").and_then(|v| v.as_text().map(str::to_string)),
+            Some(KIND_CONTAINER_STACK.to_string())
+        );
+        let hash = request_hash_of(props);
+        assert_eq!(
+            member(props, "target").and_then(|v| v.as_text().map(str::to_string)),
+            Some(String::new()),
+            "WL-28: target is \"\""
+        );
+        assert_eq!(
+            member(props, "build_inputs").and_then(|v| v.as_array().map(Vec::len)),
+            Some(0),
+            "the source is source_ref, not a build input"
+        );
+        let env = member(props, "environment")
+            .and_then(|v| v.as_map().cloned())
+            .expect("environment");
+        let iso = member(&env, "isolation")
+            .and_then(|v| v.as_map().cloned())
+            .expect("P33: environment.isolation");
+        let flag = |k: &str| member(&iso, k).and_then(|v| v.as_bool());
+        assert_eq!(
+            (flag("network"), flag("files"), flag("privilege")),
+            (
+                Some(run.isolation.network),
+                Some(run.isolation.files),
+                Some(run.isolation.privilege)
+            ),
+            "P33: the run's isolation, verbatim"
+        );
+        assert_eq!(
+            member(&env, "instance").and_then(|v| v.as_text().map(str::to_string)),
+            Some(run.instance.clone()),
+            "P33: the run's instance, verbatim"
+        );
+        asked.push(hash);
+    }
+    assert_ne!(asked[0], asked[1], "RN-35: two commands, two requests");
+}
+
+/// **WL-29, RN-36** (WORKLOAD Am. 8 16.1), through the handler: each refusal is `400
+/// invalid_params` naming its member, before any run record. A `container-stack` format with a
+/// `request`; one naming a stack kind other than the payload's; another format with no `request`;
+/// a `target` other than `""` under `container-stack`. Control: `container-stack` with `target: ""`
+/// applies.
+///
+/// Mutations (`scripts/mutate.sh`, 2026-12-15): each of the four checks removed → RED on its arm.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_refusal_of_a_stack_format_step_is_invalid_params_before_any_run() {
+    let r = rig("wl29", Script::CopyInputs, Resources::default(), None, true).await;
+    let _h = entity_sdk_workload::install_on(&r.ctx, r.sup.clone())
+        .await
+        .expect("installed");
+    let src = held_input(&r.ctx, &r.dir, &[("main.c", b"int main(){}")]).await;
+    let req = held_file(&r.ctx, &r.dir, b"{\"recipe\":1}").await;
+    let d = describe(&r.ctx, &stack(&["src", "request"]), Resources::default()).await;
+    let inputs = BTreeMap::from([("src".to_string(), src), ("request".to_string(), req)]);
+    let at = entity_handler::ExecuteOptions {
+        resource: Some(entity_capability::ResourceTarget {
+            targets: vec![r.sup.instance_path("wl29")],
+            exclude: vec![],
+        }),
+        ..Default::default()
+    };
+    let step = |request: Option<&str>, format: &str, target: Option<&str>| BuildStep {
+        request: request.map(str::to_string),
+        source: "src".into(),
+        format: format.into(),
+        target: target.map(str::to_string),
+    };
+    for (i, (s, names)) in [
+        (
+            step(Some("request"), KIND_CONTAINER_STACK, None),
+            "build.request",
+        ),
+        (step(None, "virtual-machine-stack", None), "build.format"),
+        (
+            step(None, "test-recipe", Some("x86_64-linux")),
+            "build.request",
+        ),
+        (
+            step(None, KIND_CONTAINER_STACK, Some("x86_64-linux")),
+            "build.target",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let params =
+            entity_sdk_workload::apply_params(&d, "job", &inputs, &format!("k{i}"), None, Some(&s))
+                .unwrap();
+        let res = r
+            .ctx
+            .execute("host/workload", "apply", params, at.clone())
+            .await
+            .unwrap();
+        let (code, message) = entity_handler::decode_error_entity(&res.result).unwrap_or_default();
+        assert_eq!(
+            (res.status, code.as_deref()),
+            (400, Some("invalid_params")),
+            "arm {i}: {s:?}"
+        );
+        assert!(
+            message.as_deref().unwrap_or_default().contains(names),
+            "arm {i} names `{names}`: {message:?}"
+        );
+    }
+    assert!(
+        runs(&r.ctx, "wl29").is_empty(),
+        "16.1: before any run record"
+    );
+    let ok = entity_sdk_workload::apply_params(
+        &d,
+        "job",
+        &inputs,
+        "control",
+        None,
+        Some(&step(None, KIND_CONTAINER_STACK, Some(""))),
+    )
+    .unwrap();
+    let res = r
+        .ctx
+        .execute("host/workload", "apply", ok, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status, 202,
+        "control: target \"\" under container-stack applies"
+    );
+}
+
+/// Every run bound under `app/builds/inputs/{input}/`, once `want` of them are.
+async fn runs_from_input(ctx: &PeerContext, input: &Hash, want: usize) -> Vec<(String, Run, Hash)> {
+    let prefix = format!("/{}/app/builds/inputs/{}/", ctx.peer_id(), input.to_hex());
+    let mut found = Vec::new();
+    for _ in 0..300 {
+        found = ctx
+            .store()
+            .list_entities(&prefix)
+            .into_iter()
+            .filter_map(|(p, e)| Run::from_entity(&e).ok().map(|r| (p, r, e.content_hash)))
+            .collect();
+        if found.len() >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    found
+}
+
+/// **WL-30, P31, P32** (WORKLOAD Am. 8 16.2, PACKAGE A6-2). A run handed `src` = `T` is found from
+/// `T` alone at `app/builds/inputs/{T}/{run_hex}`, `{run_hex}` the hash it is kept under at
+/// `app/builds/runs/`; a failed run is found the same way; each input of a run indexes it, so a
+/// second input `U` finds the same run.
+///
+/// Mutation (`scripts/mutate.sh`, 2026-12-15): the index loop removed → RED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_succeeded_or_failed_is_found_from_every_input_it_was_handed() {
+    let r = rig("wl30", Script::CopyInputs, Resources::default(), None, true).await;
+    let t = held_input(&r.ctx, &r.dir, &[("main.c", b"int main(){}")]).await;
+    let u = held_input(&r.ctx, &r.dir, &[("x", b"x"), ("y", b"y")]).await;
+    let d = describe(&r.ctx, &stack(&["src", "dep"]), Resources::default()).await;
+    let handed = BTreeMap::from([("src".to_string(), t), ("dep".to_string(), u)]);
+    let mut apply = request("ok", d, "k", handed.clone());
+    apply.build = Some(BuildStep {
+        request: None,
+        source: "src".into(),
+        format: KIND_CONTAINER_STACK.into(),
+        target: None,
+    });
+    let a = r.sup.apply(apply, Authority::PeerOwnAct).await.unwrap();
+    let run = ended(&r.ctx, "ok", &a.run).await;
+
+    *r.fake.script.lock().unwrap() = Script::Exit(2);
+    let a2 = r
+        .sup
+        .apply(request("bad", d, "k", handed), Authority::PeerOwnAct)
+        .await
+        .unwrap();
+    let failed = ended(&r.ctx, "bad", &a2.run).await;
+    assert_eq!(failed.exit_code, Some(2), "control: the second run failed");
+
+    for input in [t, u] {
+        let found = runs_from_input(&r.ctx, &input, 2).await;
+        let ids: Vec<&str> = found.iter().map(|(_, k, _)| k.id.as_str()).collect();
+        assert!(
+            ids.contains(&run.id.as_str()),
+            "P31: the run from {input:?}: {ids:?}"
+        );
+        assert!(
+            ids.contains(&failed.id.as_str()),
+            "P32: the failed run too: {ids:?}"
+        );
+        for (path, _, kept_hash) in &found {
+            assert!(
+                path.ends_with(&kept_hash.to_hex()),
+                "named by the kept run's hash: {path}"
+            );
+            assert!(
+                r.ctx
+                    .store()
+                    .get(&format!(
+                        "/{}/app/builds/runs/{}",
+                        r.ctx.peer_id(),
+                        kept_hash.to_hex()
+                    ))
+                    .is_some(),
+                "the same entity is kept at app/builds/runs/"
+            );
+        }
+    }
 }

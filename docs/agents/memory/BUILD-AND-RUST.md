@@ -581,3 +581,9 @@ start real containers are `#[ignore]`d in `make test` and run by this verb on th
 podman; image = `make build`'s, by manifest digest). **Run it for any change to `bindings/sdk-conventions/workload`'s
 driver, bundle presentation or supervisor end path** — `make test` covers the supervisor only against a scripted
 driver. It names every container `wl-*` and removes it; `podman ps -a --filter name=wl-` empty after is the check.
+
+## ⚠ `make fmt` then `make lint` fails on formatting: rustfmt is not idempotent past an over-long string (2026-12-15)
+
+*Candidate, bit once.* A `match` arm whose `format!` literal could not fit the width: `cargo fmt` rewrote the arm as
+`=> return Err(refused(…))`, and `cargo fmt --check` then asked for the block form. Each run flips it. **Fix the input:**
+shorten the literal, or bind it to a `let` first, so one form fits. Do not run `make fmt` twice and hope.

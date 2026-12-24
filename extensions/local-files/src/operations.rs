@@ -834,6 +834,63 @@ fn content_namespace(h: &LocalFilesHandler) -> String {
     format!("/{}/system/content", h.local_peer_id)
 }
 
+/// ⛔ **One hash, as [`admit_content_blob`] judges each of its hashes for a tree write's
+/// `writer`, and held**: supplied in the write, or bound in `system/content` and gettable there by
+/// the writer and in the store. What a pending reverse write waits for is every hash this is
+/// `false` for (HOST-FILESYSTEM §5.3, R-15f-1: held alone is not admitted). A binding that cannot
+/// be read is `false`: the write keeps waiting, and the full admission that runs it reports it.
+pub(crate) async fn held_for_writer(
+    h: &LocalFilesHandler,
+    writer: &entity_handler::WriterSnapshot,
+    hash: Hash,
+) -> bool {
+    if writer.supplied(&hash).is_some() {
+        return true;
+    }
+    let bound = entity_content::admit_content_leaf_for_writer(
+        writer,
+        Some(h.location_index.as_ref()),
+        &h.local_peer_id,
+        &content_namespace(h),
+        &hash,
+        Some(&entity_content::content_serve_bound()),
+    )
+    .await;
+    matches!(bound, Ok(entity_content::Admission::Bound)) && h.content_store.has(&hash)
+}
+
+/// What a reverse write of the file whose content is `blob` waits for, for `writer`: the blob
+/// itself while it is not [`held_for_writer`] (its chunk list is not known until it is), else each
+/// listed chunk that is not. Empty when nothing is missing, or the blob lists nothing readable:
+/// then no arrival can run the write, and it waits for its path to be written again.
+pub(crate) async fn awaited_by_write(
+    h: &LocalFilesHandler,
+    writer: &entity_handler::WriterSnapshot,
+    blob: Hash,
+) -> Vec<Hash> {
+    if !held_for_writer(h, writer, blob).await {
+        return vec![blob];
+    }
+    let blob_entity = match writer.supplied(&blob) {
+        Some(e) => e.clone(),
+        None => match h.content_store.load(&blob).await {
+            Ok(Some(e)) => e,
+            _ => return vec![blob],
+        },
+    };
+    let Ok((_, chunks)) = entity_content::blob_entity_chunk_hashes(&blob_entity) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut waits = Vec::new();
+    for chunk in chunks {
+        if seen.insert(chunk) && !held_for_writer(h, writer, chunk).await {
+            waits.push(chunk);
+        }
+    }
+    waits
+}
+
 /// ⛔ **A-67 §15.5 at DOMAIN-LOCAL-FILES §4.3 content mode: the blob `blob`
 /// names, and every chunk it lists, is admitted only by core `-L` Amendment 5
 /// item 3** — never by this peer holding it, since the store holds blobs for

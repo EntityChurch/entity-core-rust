@@ -1245,9 +1245,19 @@ impl RemoteEndpoint for InboundReentryEndpoint {
 /// that an outbound dispatch to a peer that IS independently dialable still
 /// prefers a fresh dial / pooled outbound connection; the inbound endpoint
 /// is consulted only as a fallback when transport resolution misses.
+///
+/// ⛔ **`inbound` holds EVERY session a peer opened to us, oldest first; the
+/// binding is the newest** (browser-rust `-14-j`, `K-88`). It was one slot,
+/// overwritten by each registration and never cleared by a teardown, so a
+/// peer that opened two sessions and closed the second left this peer holding
+/// the closed one while the live one carried its requests unregistered: every
+/// delivery back failed `503 connection_broken`, then `no transport profile`.
+/// A session that ends leaves the list only while another remains
+/// ([`Self::release_inbound`]), so a peer's LAST session still stays as the
+/// husk the §A1 seam needs to demote it.
 pub struct RemoteState {
     conns: Mutex<HashMap<String, Arc<dyn RemoteEndpoint>>>,
-    inbound: Mutex<HashMap<String, Arc<dyn RemoteEndpoint>>>,
+    inbound: Mutex<HashMap<String, Vec<Arc<dyn RemoteEndpoint>>>>,
     /// EXTENSION-NETWORK §10.3 obligation 5 — the per-peer establishment
     /// single-flight gate map. Keyed by target `peer_id`; the value is a
     /// `tokio::sync::Mutex` a caller holds (async) across its `establish_live`
@@ -1269,6 +1279,14 @@ pub struct RemoteState {
     /// flight and finds it failed answers that failure instead
     /// ([`DialGuard::failed_while_waiting`]). One that arrives after dials anew.
     dialing: Mutex<HashMap<String, DialGate>>,
+    /// [`connect_and_pool`]'s single flight, keyed by the dialed ADDRESS (and
+    /// the peer it must answer as, if named), because an address names no peer
+    /// until the handshake and `dialing` is keyed by peer (browser-rust
+    /// `BR-14j-2`). A caller arriving while a dial is in flight takes that
+    /// dial's outcome, its failure included (K-73); one arriving after dials
+    /// anew. Two explicit dials to one address were two sessions, and the
+    /// acceptor held the pair (`K-88`). GC'd as `dialing` is.
+    addr_dials: Mutex<HashMap<String, AddrFlight>>,
     /// The **sequential** twin of `dialing`: per-peer consecutive-failure
     /// bookkeeping for the §10.3 seam, so a caller that keeps re-dispatching to
     /// an unreachable peer spaces its consultations out instead of running them
@@ -1292,6 +1310,16 @@ pub struct RemoteState {
     pub retentions: Arc<entity_store::Retentions>,
 }
 
+/// One address's dial in flight, and once it ends, its outcome — read by the
+/// callers that queued behind it (see `RemoteState::addr_dials`).
+type AddrFlight = Arc<tokio::sync::Mutex<Option<AddrDialOutcome>>>;
+
+/// What a finished [`connect_and_pool`] dial answered, and when.
+struct AddrDialOutcome {
+    finished: web_time::Instant,
+    result: Result<Arc<dyn RemoteEndpoint>, String>,
+}
+
 /// One peer's consecutive-failure streak at the §10.3 seam.
 #[derive(Debug, Clone, Copy)]
 struct EstablishBackoff {
@@ -1309,6 +1337,7 @@ impl Default for RemoteState {
             conns: Mutex::new(HashMap::new()),
             inbound: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
+            addr_dials: Mutex::new(HashMap::new()),
             establish_backoff: Mutex::new(HashMap::new()),
             retentions: Arc::new(entity_store::Retentions::new()),
         }
@@ -1458,6 +1487,29 @@ impl RemoteState {
         }
     }
 
+    /// The address gate for `key` (see `addr_dials`), joined or created.
+    fn addr_flight(&self, key: &str) -> AddrFlight {
+        self.addr_dials
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Leave `key`'s gate; the last caller out removes it, under the map lock,
+    /// so a caller joining concurrently either finds it or makes a new one.
+    fn release_addr_flight(&self, key: &str, flight: AddrFlight) {
+        let mut map = self.addr_dials.lock().unwrap();
+        drop(flight);
+        if map
+            .get(key)
+            .is_some_and(|held| Arc::strong_count(held) == 1)
+        {
+            map.remove(key);
+        }
+    }
+
     /// How long until the §10.3 seam may be consulted again for `peer_id`, or
     /// `None` if it may be consulted now.
     ///
@@ -1597,7 +1649,7 @@ impl RemoteState {
         let dialed = self.conns.lock().unwrap().remove(peer_id);
         let accepted = self.inbound.lock().unwrap().remove(peer_id);
         let mut closing = false;
-        for endpoint in dialed.into_iter().chain(accepted) {
+        for endpoint in dialed.into_iter().chain(accepted.into_iter().flatten()) {
             closing |= spawn_session_close(endpoint);
         }
         closing
@@ -1611,7 +1663,11 @@ impl RemoteState {
         let endpoints: Vec<_> = {
             let dialed = self.conns.lock().unwrap();
             let accepted = self.inbound.lock().unwrap();
-            dialed.values().chain(accepted.values()).cloned().collect()
+            dialed
+                .values()
+                .chain(accepted.values().flatten())
+                .cloned()
+                .collect()
         };
         endpoints
             .into_iter()
@@ -1620,18 +1676,48 @@ impl RemoteState {
     }
 
     /// Register a bidirectional endpoint over an accepted (inbound)
-    /// connection for §6.11(b) reentry, keyed by the dialer's peer_id.
-    /// Distinct from the outbound `conns` pool — see [`RemoteState`].
+    /// connection for §6.11(b) reentry, keyed by the dialer's peer_id. It
+    /// becomes the binding; a session the peer opened earlier stays registered
+    /// behind it. Distinct from the outbound `conns` pool — see [`RemoteState`].
     pub fn register_inbound(&self, peer_id: &str, endpoint: Arc<dyn RemoteEndpoint>) {
+        let mut map = self.inbound.lock().unwrap();
+        let sessions = map.entry(peer_id.to_string()).or_default();
+        sessions.retain(|held| !Arc::ptr_eq(held, &endpoint));
+        sessions.push(endpoint);
+    }
+
+    /// The reentry binding for `peer_id`: the newest accepted session it
+    /// holds open with us.
+    pub fn get_inbound(&self, peer_id: &str) -> Option<Arc<dyn RemoteEndpoint>> {
         self.inbound
             .lock()
             .unwrap()
-            .insert(peer_id.to_string(), endpoint);
+            .get(peer_id)
+            .and_then(|sessions| sessions.last())
+            .cloned()
     }
 
-    /// Look up a reentry endpoint for an accepted connection from `peer_id`.
-    pub fn get_inbound(&self, peer_id: &str) -> Option<Arc<dyn RemoteEndpoint>> {
-        self.inbound.lock().unwrap().get(peer_id).cloned()
+    /// Whether `endpoint` is still one of `peer_id`'s accepted sessions here,
+    /// the binding or behind it — what an accepted keepalive loop waits on.
+    pub(crate) fn holds_inbound(&self, peer_id: &str, endpoint: &Arc<dyn RemoteEndpoint>) -> bool {
+        self.inbound
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .is_some_and(|sessions| sessions.iter().any(|held| Arc::ptr_eq(held, endpoint)))
+    }
+
+    /// An accepted session's loop has ended: it leaves the registry **iff
+    /// another session from `peer_id` remains**, which then binds. A peer's
+    /// only session stays, ended, so the next dispatch over it fails at once
+    /// and the §A1 seam demotes the peer — see `connection.rs`'s teardown.
+    pub(crate) fn release_inbound(&self, peer_id: &str, endpoint: &Arc<dyn RemoteEndpoint>) {
+        let mut map = self.inbound.lock().unwrap();
+        if let Some(sessions) = map.get_mut(peer_id) {
+            if sessions.len() > 1 {
+                sessions.retain(|held| !Arc::ptr_eq(held, endpoint));
+            }
+        }
     }
 
     /// ⛔ **The session open with `peer_id`, in either direction, or none** —
@@ -1675,21 +1761,27 @@ impl RemoteState {
     }
 
     /// [`evict_outbound_if_bound`](Self::evict_outbound_if_bound) for the
-    /// §6.11(b) inbound-reentry registry (its registration is that path's
-    /// binding).
+    /// §6.11(b) inbound-reentry registry, whose binding is the newest session.
+    /// `endpoint` leaves the registry wherever it stands; only the binding's
+    /// eviction answers `true`, because a session behind it failing says
+    /// nothing about the peer the binding still reaches.
     pub fn evict_inbound_if_bound(
         &self,
         peer_id: &str,
         endpoint: &Arc<dyn RemoteEndpoint>,
     ) -> bool {
         let mut map = self.inbound.lock().unwrap();
-        if let Some(existing) = map.get(peer_id) {
-            if Arc::ptr_eq(existing, endpoint) {
-                map.remove(peer_id);
-                return true;
-            }
+        let Some(sessions) = map.get_mut(peer_id) else {
+            return false;
+        };
+        let was_binding = sessions
+            .last()
+            .is_some_and(|bound| Arc::ptr_eq(bound, endpoint));
+        sessions.retain(|held| !Arc::ptr_eq(held, endpoint));
+        if sessions.is_empty() {
+            map.remove(peer_id);
         }
-        false
+        was_binding
     }
 
     /// ⛔ **S-9 §7.7 — *"Binding a revocation, or a deny entry without
@@ -1712,8 +1804,8 @@ impl RemoteState {
         if self.conns.lock().unwrap().remove(peer_id).is_some() {
             dropped += 1;
         }
-        if self.inbound.lock().unwrap().remove(peer_id).is_some() {
-            dropped += 1;
+        if let Some(sessions) = self.inbound.lock().unwrap().remove(peer_id) {
+            dropped += sessions.len();
         }
         dropped
     }
@@ -1745,13 +1837,18 @@ impl RemoteState {
 /// the endpoint is handed back, and a commit that failed is the dial's `Err`.
 /// Called from a dispatch it joins that scope; from the app, a worker message
 /// or a spawned delivery it is its own root, where it wrote unscoped before.
+///
+/// ⛔ **One dial per address in flight** (browser-rust `BR-14j-2`): a call
+/// arriving while another dials the same address answers what that dial
+/// answers, committed — the session, or its failure (K-73) — rather than
+/// opening a second session the acceptor must then hold beside the first
+/// (`K-88`). A call arriving after it ended dials anew, so an explicit re-dial
+/// still replaces a dead binding.
 pub async fn connect_and_pool(
     shared: &Arc<crate::PeerShared>,
     addr: &str,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
-    let (dialed, kept) =
-        entity_store::scope::run(connect_and_pool_unscoped(shared, addr, None)).await;
-    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+    connect_and_pool_once(shared, addr, None).await
 }
 
 /// [`connect_and_pool`] at an address that must answer as `peer_id`: §4.7's
@@ -1763,9 +1860,50 @@ pub async fn connect_and_pool_to(
     addr: &str,
     peer_id: &str,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
-    let (dialed, kept) =
-        entity_store::scope::run(connect_and_pool_unscoped(shared, addr, Some(peer_id))).await;
-    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+    connect_and_pool_once(shared, addr, Some(peer_id)).await
+}
+
+/// The single flight both [`connect_and_pool`] forms dial through: the scoped
+/// dial runs under the address's gate, and its committed outcome is what a
+/// caller that queued behind it answers.
+async fn connect_and_pool_once(
+    shared: &Arc<crate::PeerShared>,
+    addr: &str,
+    expected_peer_id: Option<&str>,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let arrived = web_time::Instant::now();
+    let key = match expected_peer_id {
+        Some(peer_id) => format!("{addr}\u{0}{peer_id}"),
+        None => addr.to_string(),
+    };
+    let flight = shared.remote.addr_flight(&key);
+    let answer = {
+        let mut slot = flight.lock().await;
+        match slot.as_ref().filter(|outcome| outcome.finished >= arrived) {
+            Some(outcome) => outcome.result.clone().map_err(|error| {
+                PeerError::ConnectionError(format!(
+                    "the dial to {addr} in flight when this one began failed: {error}"
+                ))
+            }),
+            None => {
+                let (dialed, kept) = entity_store::scope::run(connect_and_pool_unscoped(
+                    shared,
+                    addr,
+                    expected_peer_id,
+                ))
+                .await;
+                let answer =
+                    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from));
+                *slot = Some(AddrDialOutcome {
+                    finished: web_time::Instant::now(),
+                    result: answer.as_ref().map(Arc::clone).map_err(|e| e.to_string()),
+                });
+                answer
+            }
+        }
+    };
+    shared.remote.release_addr_flight(&key, flight);
+    answer
 }
 
 /// [`connect_and_pool`]'s body, outside a scope.

@@ -37,6 +37,10 @@ use entity_sdk::PeerContext;
 /// The operation — CONTENT §4.2's convention name.
 pub const GET_REQUEST: &str = "get-request";
 
+/// The version road's operation: the record at the path **in a past version** (FILES A18-1, REPOS
+/// Am. 9 13f.1 — one shape in two conventions; REPOS Q14 asks whether CONTENT §4.2 states it once).
+pub const GET_VERSION_REQUEST: &str = "get-version-request";
+
 /// The answer's type (CONTENT §4.2).
 pub const CONTENT_RESPONSE: &str = "system/content/content-response";
 
@@ -54,6 +58,22 @@ pub fn request_type(pattern: &str) -> String {
 /// `entity://{owner}/{pattern}` — what a reader dispatches to.
 pub fn handler_uri(owner: &str, pattern: &str) -> String {
     format!("entity://{owner}/{pattern}")
+}
+
+/// The version road's request type for the handler at `pattern`: `{pattern}/get-version-request`.
+pub fn version_request_type(pattern: &str) -> String {
+    format!("{pattern}/{GET_VERSION_REQUEST}")
+}
+
+/// `get-version-request` params for the handler at `pattern`: the bytes the record at the path in
+/// `version` names.
+pub fn get_version_request_params(
+    pattern: &str,
+    version: &Hash,
+    blob: &Hash,
+    hashes: &[Hash],
+) -> Result<Entity, String> {
+    request_params(&version_request_type(pattern), Some(version), blob, hashes)
 }
 
 /// The request params for the handler at `pattern`: `blob_hash` and the

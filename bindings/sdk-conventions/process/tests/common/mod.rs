@@ -171,6 +171,11 @@ pub struct Server {
 }
 
 pub async fn server(seed: u8, config: BridgeConfig) -> Server {
+    server_with(seed, |ctx| Bridge::new(ctx, config)).await
+}
+
+/// [`server`] around the bridge `make` builds (a row that sets how ids are minted).
+pub async fn server_with(seed: u8, make: impl FnOnce(&Arc<PeerContext>) -> Bridge) -> Server {
     let registry = MemoryTransportRegistry::new();
     let kp = entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([seed; 32]));
     let ctx = Arc::new(
@@ -185,7 +190,7 @@ pub async fn server(seed: u8, config: BridgeConfig) -> Server {
     );
     ctx.start_engines();
     let pid = ctx.peer_id().to_string();
-    let bridge = Arc::new(Bridge::new(&ctx, config));
+    let bridge = Arc::new(make(&ctx));
     let installed = install_on(&ctx, bridge.clone())
         .await
         .expect("host/process installs");
@@ -223,8 +228,14 @@ impl Server {
         format!("{}/*", self.ns())
     }
 
-    pub fn path(&self, id: &str) -> String {
-        format!("{}/{id}", self.ns())
+    /// The record of the process at `rel` (`{prefix}{id}`).
+    pub fn path(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.ns())
+    }
+
+    /// Its output log's head (Am. 8 19.1): `/{peer}/host/process-output/{rel}/output`.
+    pub fn output(&self, rel: &str) -> String {
+        format!("/{}/host/process-output/{rel}/output", self.pid)
     }
 
     pub async fn client(&self, seed: u8) -> Client {
@@ -246,6 +257,29 @@ impl Server {
         &self,
         client: &Client,
         grants: Vec<GrantEntry>,
+        operation: &str,
+        resource: Option<&str>,
+        params: &Entity,
+    ) -> Reply {
+        self.call_on(client, grants, &self.ns(), operation, resource, params)
+            .await
+    }
+
+    /// `system/tree` `get` of `path` from `client`, under a capability holding `grants`: how a record
+    /// and its output are read (15.7), through §5.2's dispatch.
+    pub async fn tree_get(&self, client: &Client, grants: Vec<GrantEntry>, path: &str) -> Reply {
+        let none = Entity::new("primitive/any", entity_ecf::to_ecf(&Value::Null)).unwrap();
+        let tree = format!("/{}/system/tree", self.pid);
+        self.call_on(client, grants, &tree, "get", Some(path), &none)
+            .await
+    }
+
+    /// As [`Self::call`], to the handler at `handler` (`/{peer}/…`).
+    pub async fn call_on(
+        &self,
+        client: &Client,
+        grants: Vec<GrantEntry>,
+        handler: &str,
         operation: &str,
         resource: Option<&str>,
         params: &Entity,
@@ -274,8 +308,10 @@ impl Server {
         ] {
             included.insert(e.content_hash, e);
         }
-        self.send(client, &cap, &included, operation, resource, params)
-            .await
+        self.send(
+            client, &cap, &included, handler, operation, resource, params,
+        )
+        .await
     }
 
     /// As [`Self::call`], under a CHAIN: a root this server signs and records holding `root_grants`,
@@ -331,15 +367,25 @@ impl Server {
         ] {
             included.insert(e.content_hash, e);
         }
-        self.send(client, &leaf, &included, operation, resource, params)
-            .await
+        self.send(
+            client,
+            &leaf,
+            &included,
+            &self.ns(),
+            operation,
+            resource,
+            params,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         client: &Client,
         cap: &Entity,
         included: &HashMap<Hash, Entity>,
+        handler: &str,
         operation: &str,
         resource: Option<&str>,
         params: &Entity,
@@ -355,7 +401,7 @@ impl Server {
             included,
             &HashMap::new(),
             &rid,
-            &self.ns(),
+            handler,
             &self.pid,
             operation,
             params,
@@ -377,12 +423,12 @@ impl Server {
         }
     }
 
-    pub fn record(&self, id: &str) -> ProcessRecord {
+    pub fn record(&self, rel: &str) -> ProcessRecord {
         ProcessRecord::from_entity(
             &self
                 .ctx
                 .store()
-                .get(&self.path(id))
+                .get(&self.path(rel))
                 .expect("the record is bound"),
         )
         .unwrap()

@@ -50,7 +50,10 @@ so entities it called valid can now be invalid. `entity_sdk_process::authority::
 an optional `capability`, `allowances`; `Admitting` is removed) and `authority()` no longer takes an operation or a
 path. `host/process`'s record and `host/workload`'s instance name their requester `author` where they named it
 `owner`, on the wire too (a record stored as `owner` still reads). `host/process` now refuses a `run` or `spawn` whose
-resource is not `host/process/` with `400 invalid_request`, where an absent resource was served.
+resource is not `host/process/` or a prefix beneath it with `400 invalid_request`, where an absent resource was served.
+A `host/process` output log moved from beneath its record to `host/process-output/{prefix}{id}/output`, and
+`entity_sdk_process::client::output_log` now returns `Option<String>`. `Bridge::run`, `spawn`, `input`, `resize`,
+`signal` and `record_of` take the process's place beneath `host/process/` (`{prefix}{id}`) where they took its id.
 The host filesystem moved from `local/files` to `host/filesystem` (below), so its handler, its types, its
 configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed.
 
@@ -88,9 +91,14 @@ holds instead (`"held"`, `held_unbinds`, `hold`) until the owner writes `confirm
 be asked for with `LocalFilesHandler::rescan_root`. **A deletion that arrives from elsewhere never unlinks**: the file
 moves to the root's trash (`.host-filesystem-trash`, never served, listed or watched; `with_trash_retention`, default
 30 days) only when the disk holds what the tree deleted, and otherwise stays as a recorded conflict and is bound
-again. **A reverse write that cannot land is pending**: one waiting for its bytes runs when
-`LocalFilesHandler::bytes_held` is called for its path, at the root's next watcher start, or on the next change at the
-path; one the filesystem refused is recorded. **Names are bound NFC**: a disk name in another form is bound and served
+again. **A reverse write that cannot land is pending**: one waiting for its bytes runs when they arrive, that is
+when the last of its blob and chunks has entered the peer's content store and is bound at `system/content/{hex}` where
+the write's writer may read it (a hash that is held but not readable by the writer does not count). It also runs at
+the root's next watcher start, on the next change at the path, or when `LocalFilesHandler::bytes_held` is called for
+its path. A write restored from the record after a restart has no writer, so it waits for the next change at its path.
+One the filesystem refused is recorded. A peer built with `PeerBuilder` wires the arrival itself, through
+`NotifyingContentStore::observe_puts` (new; a `PutObserver` is told each new entity's hash after its write commits,
+and copies no body) and `LocalFilesHandler::content_stored` (new). **Names are bound NFC**: a disk name in another form is bound and served
 under its NFC form and a write reaches that file; a request naming a path that is not NFC is `400
 malformed_resource`; a name the disk cannot hold apart from another entry is `409 conflict`; two disk names with one
 NFC form bind the first by bytes order, the other kept and recorded; a name that is not UTF-8 is recorded and not
@@ -134,6 +142,21 @@ that builds one with a struct literal; `entity_handler::authorizing_entry` state
   `allowances`, such as a broad connection grant, no longer hides one that names the program or the kind.
   `entity_sdk_process::authority::Authority` replaces `allowances` with `passing`, and
   `entity_sdk_workload::supervisor::Authority::Caller` replaces `payload_kinds` with `passing`.
+- **A process is started under a prefix its caller's grant names, and its output is a subtree of its own** (the
+  `host/process` draft, Amendments 7, 8 and 9). `run` and `spawn` name `host/process/` or a path beneath it ending in
+  `/`, and the record is written at `host/process/{prefix}{id}`, so a grant over `host/process/bob/*` starts and drives
+  Bob's processes and no others. The record's `id` is the one segment the bridge minted, never the prefix with it. A
+  prefix that is, or lies under, a record's path is refused `400 invalid_request`, the bridge never mints an id already
+  in use as a prefix at its level, and a repeated `idempotency_key` naming another prefix is refused `400
+  invalid_params`. **The output log is at `host/process-output/{prefix}{id}/output`**, with nothing beneath the record,
+  so a grant that lists processes (`get` over `host/process/*`) reads no terminal; `run`'s and `spawn`'s `log` names
+  the new path, and a subscription watching a process names it too. A restart marks `lost` the records under every
+  prefix. The client gains `record_under`; `output_log` maps a record's path to its log's, or `None` for a path that
+  names no record. The `process spawn` verb prints the record under the prefix it was given.
+- **`--host-process-grant …:terminal` also grants the read of the grantee's own terminals**: `get` and `subscribe`
+  over `host/process/{grantee}/*` and `host/process-output/{grantee}/*`, as two entries, one per handler, so that the
+  handshake mint keeps both. A terminal the grantee starts under the prefix that is its own peer id is one it can
+  watch; it reads no other grantee's. The start-and-drive entry is unchanged.
 
 For `system/compute` (companion §2 and Amendment 1):
 - **An evaluation names the content store.** `eval` and `install` params gain `content_store_access` (`true` asks;
@@ -208,6 +231,28 @@ cross-link and is committed, as before. Removed: `entity_revision::dag::detect_o
 `entity_revision::engine::RevisionConfig::oscillation_depth`, and the `400 config/oscillation-depth-below-minimum`
 a config `set` answered for a depth below 2. A config carrying `oscillation_depth` is stored as before; the member is
 not read.
+
+**Two diverged heads with one root now go to one version named by the content versions under them, and
+`converged_identical` names it** (`EXTENSION-REVISION` §4.4.4, the `FOLLOWING` amendment folding as 3.20). A
+*cross-link* is a version with two or more parents that all share its root; every other version is a content version.
+`merge` now moves head to the version whose parents are the newest content versions under the two heads, `{root,
+parents}`, storing it if it is new, or to that one content version when there is only one. Before, head moved to the
+larger of the two hashes, which dropped the other head's content versions from history: a third peer still holding
+them then merged against an older base and could conflict where it should have merged cleanly. Two peers whose heads
+cover the same content versions now hold one hash, so peers following each other settle with every lineage kept.
+`converged_identical` now carries `version`, the head after the merge; under `dry_run` it names the same version and
+nothing is stored or moved. A version this peer cannot read through answers `409 shallow_history`, as any merge does.
+Added: `entity_revision::dag::same_root_target` and `SameRootTarget`.
+
+**An `entity://` URI with no peer names no peer anywhere** (`ENTITY-CORE-PROTOCOL` §1.4's grammar
+`entity://{peer_id}/{path}`; §5.2 `extract_peer`). `EntityUri::qualify_path` no longer cleans an `entity://` URI, so
+`entity:///{peer}/x` (an empty authority) and `entity://{peer}//x` (an empty segment) reach §1.4's rules and are
+refused, `400 invalid_path` on a request, where they were read as `/{peer}/x` and served. `EntityUri::parse` refuses
+`entity://` and `entity:///x` instead of answering an empty `peer_id`. A chain-error `lost` marker leaves
+`target_peer_id` out when the URI it records names no peer, where it wrote `""` or the authority as given.
+`system/network:status` and the reconnect restore of subscriptions now read a deliver URI's peer from its
+`/{peer}/…` spelling too, which is the same address. Added: `EntityUri::extract_peer_strict`, the peer a URI names
+or none, never the local peer.
 
 **A continuation, a join or a `network` reconnect graph advances only if this peer's own operation stored it** (the
 binding-admission draft §20.1, §22.1 and §22.2). `system/continuation:install`, each rebind of a continuation's
@@ -948,7 +993,8 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   sites and other peers' copies keep their old blob. `file_offer::own_blob_is_pre_v3_9` answers which shape one of our
   own blobs is.
 - **`entity-sdk-workload`: `host/workload`, a job run under a supervisor, with its run and build records** (the
-  `host/workload` draft DRAFT 1 + Amendments 1–5, the runner draft's Amendments 1–9, `EXTENSION-PACKAGE` §2 and A3-3).
+  `host/workload` draft DRAFT 1 + Amendments 1–8, the runner draft's Amendments 1–11, `EXTENSION-PACKAGE` §2, A3-3 and
+  A6).
   A job is applied by description hash and admitted before any run record is written, in this order: the payload kind
   the authorizing grant entry names in `allowances.payload_kinds` (`*` admits every kind, and none named admits none); the runner this host offers for the
   stack's environment, by identity; the idempotency key; the runner's ceilings; and every input bound, held and
@@ -957,9 +1003,18 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `app/builds/provenance/{attested_hex}/{attestation_hex}`. Outputs are file-bundle names, derivation 1, in the floor
   format, held by name, and inputs are presented by the runner draft's 12.1 table. The first runner is rootless
   podman for a `container-stack` on an image named by OCI manifest digest. It is offered only after a no-op run on it
-  passed, and only where podman is rootless with its cgroup controllers delegated. Native hosts only.
-  A build step's `target` is optional in `apply`; where the request's format states no spelling, the caller's is
-  required, and its absence is refused before any run. No runner offered is `503 no_runner_offered`; a limit or reserve above a ceiling is `503 insufficient_capacity`. A
+  passed, and only where podman is rootless with its cgroup controllers delegated. The host's half runs on native
+  hosts only. **`client`, the caller's half, builds on every target**, a page included: `apply_job` (`202` a new run,
+  `200` a repeated key), `stop`, `runs`, `read_run`, `records_about` an output and `runs_from` an input, each answering
+  an `OpError`. A prefix with nothing under it reads as empty, and a refusal stays a refusal.
+  Under a `{kind}-stack` format (`container-stack`) the stack is the request (the runner draft's Amendment 11,
+  `host/workload` Amendment 8): `apply`'s `build` names no `request`, the record's `request.hash` is the run's
+  `container_stack`, and its `target` is `""`. A stack format with a `request`, one naming a kind other than the
+  payload's, a `target` other than `""` under it, and any other format with no `request` are each refused `400
+  invalid_params` before any run (`BuildStep::request` is an `Option`). Under any other format the request is a bound
+  one-file input, and where the format states no spelling of `target`, the caller's is required. Every kept run is
+  also bound at `app/builds/inputs/{input_hex}/{run_hex}` for each input it was handed, failed runs included, and a
+  record carries the run's `isolation` and `instance` (`EXTENSION-PACKAGE` A6-2, A6-3). No runner offered is `503 no_runner_offered`; a limit or reserve above a ceiling is `503 insufficient_capacity`. A
   stack is closed: a member the runner does not implement is refused `400 unsupported_mode`, naming it, before any
   run. `processes` is a ceiling the podman runner always states (`--pids-limit`); a payload that reached it and then
   exited non-zero ended at the limit (`limit: "processes"`), counted from the container's `pids.events` while it runs.
@@ -981,6 +1036,43 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   refused, never told there is nothing. **Breaking for a caller of `create`, `commit`, `mint_commit` or
   `mint_listing`**: each takes a `commit::Signer` (an `IdentityKeypair` or a `PeerContext`) where it took an
   `IdentityKeypair`, and `RepoActError` gains `Bundle` and `Lift`.
+- **`entity-sdk-site`: an `entity://` link takes its peer from the one parser** (core-rust `-15-i` R-15i-1; core
+  §1.4, §5.2). `location::classify_link` reads the peer with `EntityUri::extract_peer_strict`, so `entity:///sites/x`
+  (no peer) and `entity://{p}//sites/x` (no URI) are external links, where they read as `sites`'s and `p`'s.
+- **`entity-sdk-repos`: a repository's bytes at any version, and only bytes the host admitted** (`APP-CONVENTION-REPOS`
+  Am. 9, 13f.1–13f.3, C29, C30; arch `-15-o`, browser-rust `B-374`). `app/repos` answers `get-version-request`
+  `{version, blob_hash, hashes}` with the record at the path in that version, `version` reached from a branch of the
+  prefix. Both operations serve a blob only when the host admitted it for that repository: a marker at
+  `serve::admitted_path`, written by `dir`'s lift before it binds and, once per peer, for every file already in a
+  listed repository's history (`serve::admit_history`). `read_grants` adds `get-version-request`.
+  `entity-sdk-content-handler` gains `GET_VERSION_REQUEST`, `get_version_request_params` and
+  `client::closure_through_at`. **Breaking for a caller of `live::file_bytes`, `source::file_bytes` or
+  `source::file_diff`**: each takes the version a side is read at (`source::Side`); a live read asks
+  `get-version-request` and, if refused, the head's record.
+- **`entity-sdk-repos`: a commit that changes nothing writes no record, and a plain directory keeps its empty
+  directories** (`APP-CONVENTION-REPOS` Am. 7 §13d.1, C25; go `R-15j-1`, `R-15j-2`). `create::commit` answers an
+  unchanged tree with `Committed { unchanged: true, commit: None }` and writes no record, log entry or anything else;
+  a version's record key is never rebound. `dir::stage` stages every directory of a directory that is not a git
+  checkout, an empty one included, so go and rust name one bundle for it. **Breaking for a caller that builds
+  `Committed`**: it gains `unchanged`. `repo commit` says *nothing changed*.
+- **`entity-sdk-repos::source`: one source for a publisher's repositories, live or published** (browser-rust
+  `B-374`). `Source::{Live, Published}` is a `read::Records`; `source::version`, `source::file_bytes` and
+  `source::file_diff` (a `FileDiff`: a unified diff, a binary side's size, or too different) read over either, so a
+  window and a verb browse a static publication as they browse a live peer. `Published::new(origin, author, bin)`
+  verifies the publication against the author's key. `diff::unified` renders a file's line diff; `live::Live` gains
+  `dispatch()` and `author()`.
+- **`entity-sdk-repos::publish`: what a static publication of a repository holds, and reading one back**
+  (`APP-CONVENTION-REPOS` §13.1, §13a.2; browser-rust `B-374`). `publish::plan(dispatch, ids)` answers, for the
+  repositories named and no other, the entities a publication binds by key (a catalog listing only those, each repo
+  record, its default branch's ref, its log, every version's commit and listing records with their signatures) and the
+  bodies it serves by hash (every version reached by `parents`, each one's trie nodes and entries, each file's blob and
+  chunks). It writes and signs nothing. `bundle::Content` is where a version is read by hash: a `DispatchHandle`, or
+  `publish::Origin` over a published origin's content route, each body checked against its hash;
+  `bundle::version_files_in` and `bundle::version_entry` read through either. `diff::between` names the paths whose
+  entry differs between two versions, and `diff::lines` is a bounded line diff of one file (`MAX_EDITS`).
+  `dir::stage` copies what is versioned of a directory (a git checkout as its git sees it, else every file but
+  `dir::SKIPPED`), naming each listed name that is not UTF-8 in `Staged::refused`, and `dir::repo_id_for` is the id a
+  directory's name makes: moved from browser-rust's B so every host versions a directory alike.
 - **`entity-sdk-repos::dir::sync_dir`: keep a repository in step with a directory** (browser-rust `B-374`): created
   from the directory when absent, a new version when its files are not the head version's, and nothing when they are,
   judged by bundle name against the head version recomputed, never by what is bound under the prefix. What a host that
@@ -1213,6 +1305,33 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+- **A feed pass over an unchanged publication costs the signed root, not the feed** (browser-rust: 255 requests on
+  every open of a followed 50-post feed, warm as cold). The published leg reads the signed root first and, when it is
+  the `seq` the held window was read under from that origin, answers the held window without walking it
+  (`OriginFeedSource::current_root`). And a pass reads the manifest once: `SignedSession::for_one_walk` and
+  `OriginFeedSource::for_one_walk`, where every key had re-fetched it (117 of the 255). A session or source held
+  across reads keeps `new`, which re-reads it.
+
+- **A peer that opens two sessions to this one and closes one keeps its way back on the other.** The accepting end
+  held one session per connected peer, replaced by each new one and kept after it ended. So when a peer's second
+  session closed while its first stayed open, this peer kept the closed one and could no longer reach the peer:
+  every delivery to a peer with no dialable address (a browser page) failed `503 connection_broken`, then `no
+  transport profile`. Every session a peer opens is now held, the newest is the one used, and a session that ends
+  gives way to one still open. A peer's last session is still kept after it ends, so the next request over it fails
+  at once and marks the peer `suspect`, as before. A failure on a session that another one has replaced no longer
+  marks the peer `suspect` while the newer session still reaches it.
+
+- **Two `connect_and_pool` calls to one address at the same time open one session.** A call that arrives while a
+  dial to the same address (and expected peer) is in flight now answers that dial's result, including its failure,
+  instead of opening a second session. A call made after the dial has finished still dials again, so an explicit
+  re-dial still replaces a dead connection.
+
+- **A subscription's delivery-failure markers keep landing however often it fails.** With no chain in play, each
+  `lost` marker was written as part of a chain named after the subscription. The store's cross-peer cascade bound
+  added every such write to that one chain, so after about a dozen failures it refused the marker (`409
+  cascade_depth_exceeded`) and later failures went unrecorded. A marker is now written in the chain the failure
+  belongs to, or in none. Its path and body are unchanged.
 
 - **A grantee named twice in a peer's seed policy keeps every grant.** A policy entry is written once per grantee, so
   when two supplies named the same grantee (a `--seed-policy` file and a `--host-process-grant` flag, or a file entry

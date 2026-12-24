@@ -148,6 +148,60 @@ async fn c19_a_repository_created_and_committed_twice_names_the_second_version_o
     );
 }
 
+/// ⛔ **C25 (§13d.1): one writer commits an unchanged directory twice, with two messages: one version,
+/// one record, the first; the record's path is bound once.** go `R-15j-1`: the second message used to
+/// mint a second record for the head at `commit_key(head)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn c25_an_unchanged_commit_writes_no_second_record_and_says_nothing_changed() {
+    let ctx = peer();
+    let d = DispatchHandle::Direct(ctx.clone());
+    let me = d.local_peer_id();
+    let r = repo("wt/");
+    d.put(format!("/{me}/wt/README.md"), file_entry(b"hello"))
+        .await
+        .unwrap();
+    let first = create(&d, &signer(), &r, Some("first"), 1_000)
+        .await
+        .expect("created");
+    let key = format!("/{me}/{}", commit_key(&first.version));
+    let record = at(&d, &key).await.expect("the first record");
+
+    for (message, now) in [(Some("second"), 2_000), (None, 3_000)] {
+        let again = commit(&d, &signer(), &r, message, now)
+            .await
+            .expect("an unchanged commit is not an error");
+        assert!(
+            again.unchanged,
+            "{message:?}: nothing changed, and it says so"
+        );
+        assert_eq!(again.version, first.version, "one version");
+        assert_eq!(again.commit, None, "no record for it");
+    }
+    let still = at(&d, &key).await.expect("the record");
+    assert_eq!(
+        still.content_hash, record.content_hash,
+        "the first record stands, never rebound"
+    );
+    let page = LogPage::from_entity(
+        &at(&d, &format!("/{me}/{}", log_page_key(&r.id, 0)))
+            .await
+            .expect("a log page"),
+        0,
+    )
+    .unwrap();
+    assert_eq!(page.versions, vec![first.version], "the log names it once");
+
+    // A change after it commits as before: a new version, its own record.
+    d.put(format!("/{me}/wt/src/main.rs"), file_entry(b"fn main() {}"))
+        .await
+        .unwrap();
+    let changed = commit(&d, &signer(), &r, Some("third"), 4_000)
+        .await
+        .expect("committed");
+    assert!(!changed.unchanged && changed.version != first.version);
+    assert!(changed.commit.is_some());
+}
+
 /// Refused before anything is written: a second create of one id, a prefix that would hold the records
 /// (§2.1, C2), a signer that is not this peer, and a commit to a repository that is not here.
 #[tokio::test(flavor = "multi_thread")]

@@ -23,6 +23,8 @@ entity-store = { path = "../../../core/store" }
 # §3.2.1 descent is the revision DAG's own `check_relationship` (`EXTENSION-REVISION` §3.4).
 entity-revision = { path = "../../../extensions/revision" }
 ciborium = "0.2"
+# `serve`: the admission ledger says when it begins, and what it skipped.
+tracing = "0.1"
 # §2.2: a version's files are a file bundle — its name and W3–W5, and the entry vocabulary.
 entity-sdk-file-bundle = { path = "../file-bundle" }
 entity-local-files = { path = "../../../extensions/local-files" }
@@ -35,6 +37,13 @@ entity-sdk-content-handler = { path = "../content-handler" }
 entity-content = { path = "../../../extensions/content" }
 entity-handler = { path = "../../../core/handler" }
 entity-capability = { path = "../../../core/capability" }
+# `publish`: a version read from a published origin's content route, each body checked by its hash.
+entity-sdk-port = { path = "../port" }
+entity-sdk-published = { path = "../published" }
+# `source`: a publication's signed root read as any published tree is (`origin::OriginFeedSource`), and
+# a file's blob reassembled from its chunks (`blob::reassemble_blob`).
+entity-sdk-feed = { path = "../feed" }
+entity-sdk-files = { path = "../files" }
 
 # `dir`: committing a directory lifts it on the host that holds it (FILE-BUNDLE §3). Native only.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

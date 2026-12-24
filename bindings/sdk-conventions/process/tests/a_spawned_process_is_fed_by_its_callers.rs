@@ -132,7 +132,7 @@ async fn ended(s: &Server, id: &str, secs: u64) -> ProcessRecord {
 
 /// Every byte on `channel` the log holds so far (the head is bound once a page is).
 fn so_far(s: &Server, id: &str, channel: &str) -> Vec<u8> {
-    let prefix = format!("{}/output", s.path(id));
+    let prefix = s.output(id);
     if s.ctx.store().get(&prefix).is_none() {
         return Vec::new();
     }
@@ -182,7 +182,7 @@ async fn a_spawned_process_takes_its_owners_input_in_order_and_ends_with_its_rec
     got.ok("spawn");
     let record = got.record();
     assert_eq!(record.state, "running", "§5.1: the record, running");
-    assert_eq!(got.log(), format!("{}/output", s.path(&record.id)));
+    assert_eq!(got.log(), s.output(&record.id));
     assert_eq!(record.author, c.peer_id(), "16.3: the request's author");
 
     let a = input(&s, &c, &record.id, 0, b"hello ").await;
@@ -362,7 +362,7 @@ async fn a_terminal_is_one_channel_sized_by_its_caller_and_resized() {
         (end.state.as_str(), end.exit_code, end.ended_by.as_deref()),
         ("exited", Some(3), Some("process"))
     );
-    let (_, items) = s.log(&format!("{}/output", s.path(&id)));
+    let (_, items) = s.log(&s.output(&id));
     assert!(
         items.iter().all(|(ch, _)| ch == CHANNEL_TERMINAL),
         "§5.2: a terminal has one channel"
@@ -618,7 +618,7 @@ async fn a_restarted_bridge_records_lost_and_asserts_nothing_else() {
         ("lost", None, None, None),
         "PROC-7: lost, and nothing asserted"
     );
-    let (head, _) = s.log(&format!("{}/output", s.path(&id)));
+    let (head, _) = s.log(&s.output(&id));
     assert!(!head.ended, "append-log rule 7: silence is not an end");
     s.bridge.shutdown().await;
 }
@@ -648,7 +648,7 @@ async fn an_orderly_stop_ends_what_the_bridge_holds() {
         let r = s.record(id);
         assert_eq!(r.ended_by.as_deref(), Some("bridge"), "{r:?}");
         assert!(r.ended_at.is_some());
-        let (head, _) = s.log(&format!("{}/output", s.path(id)));
+        let (head, _) = s.log(&s.output(id));
         assert!(head.ended, "its log is ended");
     }
     assert!(s.bridge.running().is_empty());

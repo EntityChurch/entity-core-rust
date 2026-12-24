@@ -356,9 +356,12 @@ enum PeerAction {
         /// `<PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]`: the five operations
         /// over every process on this peer, the programs named by absolute
         /// path or `*` for any (16.4 `allowances.programs`), and `:terminal`
-        /// to let `spawn` open one. Repeatable, one entry per flag, in order
-        /// (the first entry covering a request is the one applied); requires
-        /// `--host-process`.
+        /// to let `spawn` open one. `:terminal` also grants `get` and
+        /// `subscribe` over the grantee's own terminals, those under
+        /// `host/process/{PEER_ID}/` and their output under
+        /// `host/process-output/{PEER_ID}/` (process Am. 8 19.4), and no
+        /// one else's. Repeatable, in order (the first entry covering a
+        /// request is the one applied); requires `--host-process`.
         ///
         /// A §6.9a seed entry, so it reaches the caller in the connection
         /// grant this peer signs at the handshake. The seed-policy FILE

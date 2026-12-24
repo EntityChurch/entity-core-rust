@@ -100,8 +100,8 @@ pub fn classify_link(href: &str, current: &Location) -> LinkTarget {
         return LinkTarget::External { url: h.to_string() };
     }
 
-    if let Some(rest) = h.strip_prefix("entity://") {
-        if let Some(parsed) = parse_entity_link(rest) {
+    if h.starts_with("entity://") {
+        if let Some(parsed) = parse_entity_link(h) {
             return parsed;
         }
         // Unparseable entity:// — treat as external rather than guess.
@@ -146,17 +146,22 @@ pub fn resolve_target(target: &LinkTarget, current: &Location) -> Option<Locatio
     }
 }
 
-/// Parse the part after `entity://` into a cross-peer target.
-/// Expected shape (v0.5): `{peer}/sites/{site_id}/pages/{page}`.
+/// Parse an `entity://` link into a cross-peer target.
+/// Expected shape (v0.5): `entity://{peer}/sites/{site_id}/pages/{page}`.
 /// Tolerant: locates the `sites` and `pages` segments rather than
 /// assuming fixed offsets — so the legacy `{peer}/content/sites/…` form
 /// (pre-v0.5) still resolves. Returns `None` if it can't find a site.
-fn parse_entity_link(rest: &str) -> Option<LinkTarget> {
+///
+/// ⛔ **The peer is the one the URI NAMES, read by the one parser**
+/// (`EntityUri::extract_peer_strict`, core §1.4 / §5.2; core-rust `-15-i`
+/// R-15i-1): `entity:///sites/x` names no peer (it is not `sites`'s), and
+/// `entity://{p}//sites/x` is no URI. Either is `None`, never a guess.
+fn parse_entity_link(href: &str) -> Option<LinkTarget> {
+    let peer_id = entity_entity::EntityUri::extract_peer_strict(href)?;
+    let rest = href
+        .strip_prefix("entity://")?
+        .strip_prefix(peer_id.as_str())?;
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.len() < 2 {
-        return None;
-    }
-    let peer_id = segs[0].to_string();
     let sites_idx = segs.iter().position(|s| *s == "sites")?;
     let site_id = segs.get(sites_idx + 1)?.to_string();
     let page = match segs.iter().position(|s| *s == "pages") {
@@ -363,6 +368,13 @@ mod tests {
         assert_eq!(p("/"), ""); // site root → empty → manifest root page
     }
 
+    /// A peer id the one parser admits (core §1.4): what a real link names.
+    fn peer() -> String {
+        entity_crypto::Keypair::from_seed([7; 32])
+            .peer_id()
+            .to_string()
+    }
+
     #[test]
     fn cross_site_links_classified() {
         assert_eq!(
@@ -376,11 +388,14 @@ mod tests {
 
     #[test]
     fn cross_peer_link_parsed() {
-        let t = classify_link("entity://PEERX/sites/labs/pages/post1", &cur());
+        let t = classify_link(
+            &format!("entity://{}/sites/labs/pages/post1", peer()),
+            &cur(),
+        );
         assert_eq!(
             t,
             LinkTarget::CrossPeer {
-                peer_id: "PEERX".into(),
+                peer_id: peer(),
                 site_id: "labs".into(),
                 page: "post1".into()
             }
@@ -389,11 +404,14 @@ mod tests {
 
     #[test]
     fn cross_peer_nested_page_path() {
-        let t = classify_link("entity://PEERX/sites/labs/pages/docs/deep", &cur());
+        let t = classify_link(
+            &format!("entity://{}/sites/labs/pages/docs/deep", peer()),
+            &cur(),
+        );
         assert_eq!(
             t,
             LinkTarget::CrossPeer {
-                peer_id: "PEERX".into(),
+                peer_id: peer(),
                 site_id: "labs".into(),
                 page: "docs/deep".into()
             }
@@ -405,11 +423,14 @@ mod tests {
         // The tolerant parser locates the `sites` segment, so a pre-v0.5
         // `content/sites/…` link published before the placement erratum
         // still resolves to the same target (back-compat by construction).
-        let t = classify_link("entity://PEERX/content/sites/labs/pages/post1", &cur());
+        let t = classify_link(
+            &format!("entity://{}/content/sites/labs/pages/post1", peer()),
+            &cur(),
+        );
         assert_eq!(
             t,
             LinkTarget::CrossPeer {
-                peer_id: "PEERX".into(),
+                peer_id: peer(),
                 site_id: "labs".into(),
                 page: "post1".into()
             }
@@ -422,6 +443,21 @@ mod tests {
             classify_link("entity://nope", &cur()),
             LinkTarget::External { .. }
         ));
+    }
+
+    /// core-rust `-15-i` R-15i-1: a link with no peer is not a cross-peer link, and an empty
+    /// segment is no URI (`400 invalid_path` at both kernels) — never read as `sites`'s or `p`'s.
+    #[test]
+    fn an_entity_link_naming_no_peer_is_external_never_a_guess() {
+        for href in [
+            &"entity:///sites/labs/pages/post1".to_string(),
+            &format!("entity://{}//sites/labs/pages/post1", peer()),
+        ] {
+            assert!(
+                matches!(classify_link(href, &cur()), LinkTarget::External { .. }),
+                "{href}"
+            );
+        }
     }
 
     #[test]

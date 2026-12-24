@@ -2759,24 +2759,16 @@ fn decode_hash_field(data: &[u8], field: &str) -> Option<Hash> {
         })
 }
 
-/// Whether a subscription's deliver URI routes to the given remote peer
-/// (§7.2: `entity://{peer_id}/...`).
+/// Whether a subscription's deliver URI routes to the given remote peer: the peer the URI names
+/// (§7.2), through core §5.2's one parser. `entity://{peer}/…` and `/{peer}/…` are one address
+/// (core §1.4 *normalize*); an `entity://` with no peer names none.
 fn delivery_targets_peer(deliver_uri: &str, peer_id: &str) -> bool {
-    deliver_uri.starts_with(&format!("entity://{}/", peer_id))
-        || deliver_uri == format!("entity://{}", peer_id)
+    peer_from_deliver_uri(deliver_uri).as_deref() == Some(peer_id)
 }
 
-/// Extracts the peer id from an `entity://{peer}/...` URI.
+/// The peer a deliver URI names, or `None` ([`entity_entity::EntityUri::extract_peer_strict`]).
 fn peer_from_deliver_uri(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("entity://")?;
-    if rest.is_empty() {
-        return None;
-    }
-    match rest.find('/') {
-        Some(i) if i > 0 => Some(rest[..i].to_string()),
-        Some(_) => None,
-        None => Some(rest.to_string()),
-    }
+    entity_entity::EntityUri::extract_peer_strict(uri)
 }
 
 fn outcome_result(outcome: &str) -> Result<HandlerResult, HandlerError> {
@@ -4032,24 +4024,74 @@ mod tests {
         assert_eq!(p.backoff.strategy, "linear");
     }
 
-    #[test]
-    fn deliver_uri_peer_extraction() {
-        assert!(delivery_targets_peer("entity://abc/system/inbox/x", "abc"));
-        assert!(delivery_targets_peer("entity://abc", "abc"));
-        assert!(!delivery_targets_peer(
-            "entity://abcd/system/inbox/x",
-            "abc"
-        ));
-        assert!(!delivery_targets_peer("system/inbox/x", "abc"));
-        assert_eq!(
-            peer_from_deliver_uri("entity://abc/x").as_deref(),
-            Some("abc")
+    /// ⛔ `status` counts a peer's subscriptions by the peer each deliver URI NAMES, through
+    /// core §5.2's one parser: `entity://{p}/…` and `/{p}/…` are one address, so both count,
+    /// and an `entity://` with no peer, a non-peer authority and a peer-relative path name no
+    /// peer. The `/{p}/…` spelling used to count for nobody.
+    #[tokio::test]
+    async fn status_counts_a_subscription_for_the_peer_its_deliver_uri_names() {
+        let p = "2K6HyJnd8vQuSRoxigVyBWRDKKHqFm7XoR3vXeAfnHMieb";
+        let local = "1".repeat(46);
+        let store: Arc<dyn ContentStore> = Arc::new(entity_store::MemoryContentStore::new());
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let h = NetworkHandler::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            local.clone(),
         );
-        assert_eq!(
-            peer_from_deliver_uri("entity://abc").as_deref(),
-            Some("abc")
+        let put = |path: String, ty: &str, fields: Vec<(&str, &str)>| {
+            let fields = fields
+                .into_iter()
+                .map(|(k, v)| (entity_ecf::text(k), entity_ecf::text(v)))
+                .collect();
+            let e = Entity::new(ty, entity_ecf::to_ecf(&entity_ecf::Value::Map(fields))).unwrap();
+            index.set(&path, store.put(e).unwrap());
+        };
+        put(
+            format!("/{local}/system/peer/status/{p}"),
+            "system/peer/status",
+            vec![("peer_id", p), ("status", "connected")],
         );
-        assert_eq!(peer_from_deliver_uri("/abc/x"), None);
+        let uris = [
+            format!("entity://{p}/system/inbox/a"),
+            format!("/{p}/system/inbox/b"),
+            "entity:///system/inbox/c".to_string(),
+            "entity://notapeer/system/inbox/d".to_string(),
+            "system/inbox/e".to_string(),
+        ];
+        for (i, uri) in uris.iter().enumerate() {
+            put(
+                format!("/{local}/system/subscription/s{i}"),
+                "system/subscription",
+                vec![("deliver_uri", uri)],
+            );
+        }
+        let execute = Entity::new("system/protocol/execute", vec![0xa0]).unwrap();
+        let params = Entity::new("primitive/any", vec![0xa0]).unwrap();
+        let ctx = entity_handler::HandlerContext::builder(execute, params)
+            .pattern(HANDLER_PATTERN)
+            .operation("status")
+            .build();
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        let body: ciborium::Value = ciborium::from_reader(r.result.data.as_slice()).unwrap();
+        let field = |m: &ciborium::Value, k: &str| {
+            m.as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_text() == Some(k))
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let peers = field(&body, "maintained_peers");
+        let peers = peers.as_array().unwrap();
+        assert_eq!(peers.len(), 1, "control: one peer status");
+        let subs = field(&peers[0], "subscriptions");
+        assert_eq!(
+            subs.as_integer().map(i128::from),
+            Some(2),
+            "both spellings of {p}, nothing else"
+        );
     }
 
     /// ⛔ **A subscription that is held and cannot be read is `500`, never

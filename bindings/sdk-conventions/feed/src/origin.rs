@@ -80,10 +80,33 @@ impl<B: BinSource + 'static> OriginFeedSource<B> {
 }
 
 impl<B: BinSource + 'static> OriginFeedSource<B> {
+    /// [`Self::new`] for ONE walk (one feed pass): the manifest is read once and the walk stays under
+    /// that root ([`SignedSession::for_one_walk`]). ⛔ Not for a source held across reads, which would
+    /// never see a republish.
+    pub fn for_one_walk(origin: &str, author: &str, bin: Rc<B>) -> Result<Self, String> {
+        let pin = PinnedPublisher::from_peer_id(origin, author).ok_or_else(|| {
+            format!("{author} does not carry its own key, so its tree cannot be verified")
+        })?;
+        Ok(Self {
+            session: Rc::new(SignedSession::for_one_walk(pin)),
+            bin,
+            origin: origin.to_string(),
+            refused: Rc::default(),
+        })
+    }
+
     /// The signed root this source read under, as `(seq, declared prefix)`: the session carries no
     /// floor of its own here, so this is the root it accepted (B-324 4d: the model orders it).
     pub fn accepted_root(&self) -> Option<(u64, String)> {
         self.session.floor().zip(self.session.verified_prefix())
+    }
+
+    /// ⭐ **Read the signed root and nothing under it**: `(seq, declared prefix)`, or `None` when it
+    /// does not verify or is not there (the walk then says which). Two requests, the manifest and its
+    /// signature; the walk that follows reuses both (a one-walk session).
+    pub async fn current_root(&self) -> Option<(u64, String)> {
+        self.session.declared_prefix(self.bin.as_ref()).await.ok()?;
+        self.accepted_root()
     }
 
     /// ⭐ **The origin answered and what it served did not verify** (`SignedFetchError::Verify`: a root

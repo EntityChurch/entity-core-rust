@@ -332,7 +332,7 @@ where
     let echo = format!("process spawn {at} {program}");
     let road = road(binding, peer_id, &at);
     let fut: BoxFuture<'static, Result<(String, String, String), String>> = Box::pin(async move {
-        let (handle, host) = road?;
+        let (handle, _) = road?;
         let key = client::fresh_key("shell");
         let a = client::spawn_terminal_at(
             &handle,
@@ -346,7 +346,7 @@ where
         )
         .await?;
         Ok((
-            client::record_path(&host, &a.record.id),
+            client::record_under(&at, &a.record.id),
             a.record.state,
             a.log,
         ))
@@ -499,7 +499,10 @@ where
     let road = road(binding, peer_id, &at);
     let fut: BoxFuture<'static, Result<client::OutputRead, String>> = Box::pin(async move {
         let (handle, host) = road?;
-        Ok(client::read_output(&handle, &host, &client::output_log(&at), from).await?)
+        let log = client::output_log(&at).ok_or_else(|| {
+            format!("{at}: not a process record (`/{{peer}}/host/process/{{prefix}}{{id}}`)")
+        })?;
+        Ok(client::read_output(&handle, &host, &log, from).await?)
     });
     streamed(
         echo,

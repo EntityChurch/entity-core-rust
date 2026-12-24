@@ -3438,6 +3438,14 @@ impl PeerBuilder {
                 .with_root_cover(own),
             );
             handler_registry.register(h.clone());
+            // ⛔ HOST-FILESYSTEM §5.3's signal from the store (go G-15f-1): a pending reverse
+            // write runs when its bytes arrive. Weak: the handler holds this store.
+            let signalled = Arc::downgrade(&h);
+            content_dispatcher.observe_puts(Arc::new(move |hash| {
+                if let Some(h) = signalled.upgrade() {
+                    h.content_stored(hash);
+                }
+            }));
             bootstrap_handler(
                 &content_store,
                 &pipeline,

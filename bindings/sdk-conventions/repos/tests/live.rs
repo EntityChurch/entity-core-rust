@@ -152,7 +152,7 @@ async fn a_granted_reader_reads_a_repository_live_from_its_author() {
     let entity_local_files::BundleEntry::File { content, .. } = files.entries["src/big.bin"] else {
         panic!("a file");
     };
-    let bytes = live::file_bytes(&d, &author_pid, &repo, "src/big.bin", &content)
+    let bytes = live::file_bytes(&d, &author_pid, &repo, "src/big.bin", None, &content)
         .await
         .expect("the bytes arrive through the file");
     assert_eq!(bytes, big);

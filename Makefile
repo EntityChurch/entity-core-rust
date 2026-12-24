@@ -189,7 +189,7 @@ lint: toolchain
 # session's `BoxAttempts` drop `Send` on wasm32, and the page's Worker arm runs the shell there.
 WASM_SDK_CLIPPY := -p entity-sdk-dispatch -p entity-sdk-feed -p entity-sdk-files -p entity-sdk-port -p entity-sdk-process \
                    -p entity-sdk-program -p entity-sdk-published -p entity-sdk-records -p entity-sdk-site \
-                   -p entity-shell -p entity-shell-port
+                   -p entity-sdk-workload -p entity-shell -p entity-shell-port
 WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test idb_worker_browser --test opfs_browser
 clippy-wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \

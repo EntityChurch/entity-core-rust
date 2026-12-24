@@ -89,6 +89,9 @@ fn held_signature_path(me: &str, author: &str, entry: &Hash) -> String {
 pub struct Raw {
     entries: Vec<ReadEntry>,
     signed: Option<(u64, String)>,
+    /// The published leg found the signed root the held window was read under, and walked nothing:
+    /// the held witness, which the model orders as the same.
+    same: Option<Witness>,
 }
 
 /// What one leg said, in the feed's own terms: kept beside the walker's outcome because B-17's two
@@ -125,7 +128,11 @@ fn answer(
         // serving*), and it never removes a held copy. That is `Absent`.
         Ok(entries) if entries.is_empty() => Asked::NotServed(NotServed::Absent),
         Ok(entries) => Asked::Answered {
-            raw: Raw { entries, signed },
+            raw: Raw {
+                entries,
+                signed,
+                same: None,
+            },
             resume: None,
         },
         Err(e) => Asked::NotServed(feed_not_served(e)),
@@ -267,7 +274,7 @@ impl<B: BinSource + 'static> Source<Raw> for PublishedLeg<B> {
     fn ask<'a>(
         &'a self,
         _: &'a Subject,
-        _: Option<&'a Held>,
+        held: Option<&'a Held>,
         _: Option<&'a Resume>,
         dial: DialMode,
     ) -> LocalBoxFuture<'a, Asked<Raw>> {
@@ -277,14 +284,36 @@ impl<B: BinSource + 'static> Source<Raw> for PublishedLeg<B> {
             if dial == DialMode::OpenOnly {
                 return Asked::NotAttempted(NotAttempted::NoOpenLink);
             }
-            let src = match OriginFeedSource::new(&self.origin, &self.author, Rc::clone(&self.bin))
-            {
+            let src = match OriginFeedSource::for_one_walk(
+                &self.origin,
+                &self.author,
+                Rc::clone(&self.bin),
+            ) {
                 Ok(s) => s,
                 Err(why) => {
                     *self.said.borrow_mut() = Some(LegFact::Failed(why.clone()));
                     return Asked::NotServed(NotServed::Faulted(why));
                 }
             };
+            // ⭐ **A conditional read: the root has not moved, so the window has not** (12-15 (d): a
+            // warm pass over 50 unchanged posts made the same 255 requests as a cold one). A held
+            // window read from THIS origin under the `seq` it serves now is that window: a signed
+            // root names one tree. Two requests instead of the walk.
+            if let Some(h) = held.filter(|h| h.from == self.id()) {
+                let now = src.current_root().await;
+                if now.is_some() && now.as_ref().map(|r| r.0) == split_witness(&h.witness).1 {
+                    *self.accepted.borrow_mut() = now.clone();
+                    *self.said.borrow_mut() = Some(LegFact::Entries(0));
+                    return Asked::Answered {
+                        raw: Raw {
+                            entries: Vec::new(),
+                            signed: now,
+                            same: Some(h.witness.clone()),
+                        },
+                        resume: None,
+                    };
+                }
+            }
             let read = read_feed(&src, &self.author, WINDOW).await;
             *self.said.borrow_mut() = Some(fact_of(&read, |e| {
                 matches!(e, FeedReadError::NoFeedPublished { .. })
@@ -368,6 +397,7 @@ impl<B: BinSource + 'static> Source<Raw> for MirrorLeg<B> {
                     raw: Raw {
                         entries,
                         signed: None,
+                        same: None,
                     },
                     resume: None,
                 },
@@ -432,6 +462,13 @@ impl Model for FeedModel {
         _: &SourceId,
         raw: Raw,
     ) -> Result<Verified<Vec<ReadEntry>>, Unusable> {
+        if let Some(witness) = raw.same {
+            // Ordered as the same by `compare`, so the value is never read.
+            return Ok(Verified {
+                value: None,
+                witness,
+            });
+        }
         let witness = window_witness(&raw.entries, raw.signed.as_ref().map(|s| s.0));
         Ok(Verified {
             value: Some(raw.entries),
@@ -1211,6 +1248,28 @@ mod tests {
         assert_eq!(
             FeedModel { floor: None }.compare(&s, Some(&held), (&published(), &w("bb", Some(0)))),
             Order::Newer
+        );
+    }
+
+    /// ⭐ **A conditional read is the held window, and nothing else** (12-15 (f)): the published leg
+    /// that found the held `seq` hands back the held witness, which verifies to no value and orders
+    /// as the same, so the walker answers *current* and never applies an empty window.
+    #[test]
+    fn an_unmoved_root_verifies_to_the_held_witness_and_orders_as_the_same() {
+        let s = subject("alice");
+        let model = FeedModel { floor: Some(5) };
+        let held = held_from(published(), &w("aa", Some(5)));
+        let raw = Raw {
+            entries: Vec::new(),
+            signed: Some((5, "/alice/".into())),
+            same: Some(held.witness.clone()),
+        };
+        let v = model.verify(&s, &published(), raw).expect("verifies");
+        assert!(v.value.is_none(), "no window to apply");
+        assert_eq!(v.witness, held.witness);
+        assert_eq!(
+            model.compare(&s, Some(&held), (&published(), &v.witness)),
+            Order::Same
         );
     }
 

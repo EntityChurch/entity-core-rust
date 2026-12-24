@@ -1118,11 +1118,13 @@ async fn a_put_under_a_root_the_grant_does_not_cover_reaches_no_disk() {
 /// ⛔ `HFS-10` (§5.3, §5.6): **a file bound under a root before its bytes arrive is written to the
 /// disk when they arrive, with no tree write in between.** Bound with nothing supplied and nothing
 /// held: no file, no placeholder, and the write is pending. The bytes then arrive the honest way
-/// (`system/content:ingest`, a write under no root, so no reverse write fires for it); the
-/// fetcher's signal, `bytes_held`, runs the pending write.
+/// (`system/content:ingest`, a write under no root): each one bound at `system/content/{hex}` is
+/// §5.3's signal (go G-15f-1), judged for the write's writer, and the last one runs the write.
+/// Nothing calls [`LocalFilesHandler::bytes_held`]. The store-put road and the peer's own wiring
+/// are `core/peer/tests/a_pending_reverse_write_runs_when_its_bytes_arrive.rs`.
 ///
-/// Falsified: the `Waiting` arm not recording the write as pending → RED (the signal finds
-/// nothing to run); `bytes_held` doing nothing → RED.
+/// Falsified: the `Waiting` arm not recording what the write waits for → RED; the loop not reading
+/// a `system/content/{hex}` binding as an arrival → RED.
 #[tokio::test]
 async fn hfs_10_a_write_waiting_for_its_bytes_runs_when_they_arrive() {
     let rig = Rig::new().await;
@@ -1143,13 +1145,6 @@ async fn hfs_10_a_write_waiting_for_its_bytes_runs_when_they_arrive() {
         .unwrap();
 
     rig.ingest(&all).await;
-    rig.barrier().await;
-    assert_eq!(
-        rig.on_disk("late.bin"),
-        None,
-        "fixture: an arrival is not a tree change under the root"
-    );
-    rig.files.bytes_held(&rig.tree_path("late.bin")).await;
     rig.lands("late.bin", &raw).await;
     assert_eq!(
         rig.pipeline

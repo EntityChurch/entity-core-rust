@@ -85,6 +85,7 @@ pub fn help(_args: &[&str]) -> Result<VerbOutput, ShellError> {
         "  repo list [peer]             The repositories a peer's catalog lists.",
         "  repo log <id> [page]         Its versions, newest first, and who made each.",
         "  repo ls <id> [version]       The files at a version (the head by default) and its bundle name.",
+        "  repo diff <id> <from> [to]   The paths that differ between two versions (to: the head).",
         "  repo create <id> <dir> [--prefix p/] [-m message]   A repository from a directory on this host.",
         "  repo commit <id> <dir> [-m message]   The directory's files are the next version, exactly.",
         "",

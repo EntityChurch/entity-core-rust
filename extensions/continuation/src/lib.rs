@@ -374,25 +374,6 @@ fn sanitize_reason_segment(reason: &str) -> String {
         .to_string()
 }
 
-/// Best-effort extract the target peer ID (base58) from an absolute URI of
-/// the form `entity://{peer_id}/...` or `/{peer_id}/...`. Used to populate
-/// `target_peer_id` per §3.10.6. Returns `None` for handler-relative URIs.
-fn peer_id_from_uri(uri: &str) -> Option<String> {
-    if let Some(rest) = uri.strip_prefix("entity://") {
-        if let Some(slash) = rest.find('/') {
-            return Some(rest[..slash].to_string());
-        }
-        return Some(rest.to_string());
-    }
-    if let Some(rest) = uri.strip_prefix('/') {
-        if let Some(slash) = rest.find('/') {
-            return Some(rest[..slash].to_string());
-        }
-        return Some(rest.to_string());
-    }
-    None
-}
-
 /// Read `result.data.code` from an emitted error response's result-entity
 /// data. Pre-v1.19 helper retained as `error_code_from_result` below for
 /// the existing flows; this is the explicit-string accessor used by the
@@ -1200,7 +1181,10 @@ impl ContinuationHandler {
         // ruling 2) while the path holds the sanitized forms — the body is
         // the record, the path is an index. That split is what makes
         // collapsing a hostile coordinate lossless.
-        let target_peer_id = peer_id_from_uri(failed_uri).unwrap_or_default();
+        // §3.10.6: the peer the dispatch was aimed at, when the URI names one. A peer-relative
+        // or refused URI names none, and the member is absent, never `""` (§1.4; go's
+        // `ExtractPeerStrict`).
+        let target_peer_id = entity_entity::EntityUri::extract_peer_strict(failed_uri);
         let mut body_fields = vec![
             (entity_ecf::text("chain_id"), entity_ecf::text(&ce.chain_id)),
             (entity_ecf::text("code"), entity_ecf::text(reason)),
@@ -1213,16 +1197,15 @@ impl ContinuationHandler {
                 entity_ecf::text("step_index"),
                 entity_ecf::text(&ce.step_index),
             ),
-            (
-                entity_ecf::text("target_peer_id"),
-                entity_ecf::text(&target_peer_id),
-            ),
             (entity_ecf::text("target_uri"), entity_ecf::text(failed_uri)),
             (
                 entity_ecf::text("timestamp"),
                 entity_ecf::integer(timestamp_ms as i64),
             ),
         ];
+        if let Some(peer) = &target_peer_id {
+            body_fields.push((entity_ecf::text("target_peer_id"), entity_ecf::text(peer)));
+        }
         if let Some(h) = rejected_marker_hash {
             body_fields.push((
                 entity_ecf::text("rejected_marker_hash"),
@@ -9044,6 +9027,57 @@ mod tests {
         assert_eq!(marker.content_hash.to_hex(), tail);
     }
 
+    /// ⛔ §3.10.6's `target_peer_id` is the peer the URI NAMES, and absent when it names none
+    /// (core §1.4: an `entity://` with no peer is not a URI; one value, one encoding). Driven
+    /// through the marker writer: it used to write `""` for `entity://` and `entity:///x`, and
+    /// a non-peer authority verbatim.
+    #[tokio::test]
+    async fn a_lost_marker_names_the_target_peer_only_when_the_uri_names_one() {
+        let peer = "2K6HyJnd8vQuSRoxigVyBWRDKKHqFm7XoR3vXeAfnHMieb";
+        let named = format!("entity://{peer}/system/tree");
+        let cases: [(&str, Option<&str>); 5] = [
+            (&named, Some(peer)),
+            ("entity://", None),
+            ("entity:///system/tree", None),
+            ("entity://peerB/system/tree", None),
+            ("system/tree", None),
+        ];
+        for (i, (uri, want)) in cases.into_iter().enumerate() {
+            let h = make_handler();
+            let mut ce = marker_chainerr();
+            ce.chain_id = format!("chain-{i}");
+            h.write_lost_error_marker(
+                &ce,
+                uri,
+                403,
+                CODE_CAPABILITY_DENIED,
+                1_700_000_000_000,
+                None,
+            )
+            .await;
+            let prefix = format!(
+                "/{}/system/runtime/chain-errors/lost/chain-{i}/",
+                test_peer_id()
+            );
+            let entries = h.location_index.list(&prefix);
+            assert_eq!(entries.len(), 1, "{uri}: one marker");
+            let marker = h
+                .content_store
+                .load(&entries[0].hash)
+                .await
+                .unwrap()
+                .unwrap();
+            let body: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
+            let got = body
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("target_peer_id"))
+                .map(|(_, v)| v.as_text().unwrap().to_string());
+            assert_eq!(got.as_deref(), want, "{uri}");
+        }
+    }
+
     /// v1.20 §3.10.6 — distinct timestamps captured at failure-origination
     /// yield distinct marker `content_hash` → distinct terminal segments →
     /// distinct paths. Tree IS the event log: 3 occurrences → 3 paths
@@ -9534,19 +9568,6 @@ mod tests {
         // makes all three coordinates one function, which settles it in favour
         // of the spec's letter.
         assert_eq!(sanitize_reason_segment("has space"), "has space");
-    }
-
-    #[test]
-    fn test_peer_id_from_uri() {
-        assert_eq!(
-            peer_id_from_uri("entity://abcd/system/tree").as_deref(),
-            Some("abcd")
-        );
-        assert_eq!(
-            peer_id_from_uri("/abcd/system/tree").as_deref(),
-            Some("abcd")
-        );
-        assert_eq!(peer_id_from_uri("system/tree"), None);
     }
 
     // -----------------------------------------------------------------------

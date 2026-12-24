@@ -6,23 +6,36 @@
 //! `app/builds/runs/{run_hex}` (PACKAGE A3-3) and, for a build step, one signed `build-provenance`
 //! attestation per output at `app/builds/provenance/{attested_hex}/{attestation_hex}` (§2, §4.6).
 //!
-//! Native only: a driver starts host processes. The first driver is rootless podman for
-//! `container-stack` on an image named by OCI manifest digest (RUNNER 12.6) — [`podman`].
-#![cfg(not(target_arch = "wasm32"))]
+//! **Two halves, by target.** The host's half is native only, because a driver starts host
+//! processes: the supervisor, the driver, [`podman`] (the first driver, rootless podman for
+//! `container-stack` on an image named by OCI manifest digest, RUNNER 12.6), the handler and the
+//! bundle lift. The **caller's half builds on every target**: [`records`] and [`client`], the typed
+//! operations a verb and a window call, on a native peer or in a page (arch `-15-p` R-15p-4).
 
-pub mod bundle;
-pub mod driver;
-pub mod podman;
+pub mod client;
 pub mod records;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod driver;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod podman;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod supervisor;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use driver::{Cancel, Described, Driver, EndedBy, RunEnd, RunSpec};
-pub use supervisor::{ApplyRequest, BuildStep, Supervisor};
+pub use records::{
+    apply_params, BuildStep, OP_APPLY, OP_STOP, TYPE_APPLIED, TYPE_APPLY, TYPE_STOP,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use supervisor::{ApplyRequest, Supervisor};
 
 /// The handler's bare pattern, and the namespace it owns (WORKLOAD Amendment 1).
 pub const PATTERN: &str = "host/workload";
 
+#[cfg(not(target_arch = "wasm32"))]
 mod handler;
-pub use handler::{
-    apply_params, install_on, OP_APPLY, OP_STOP, TYPE_APPLIED, TYPE_APPLY, TYPE_STOP,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use handler::install_on;

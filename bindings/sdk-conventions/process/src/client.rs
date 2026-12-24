@@ -22,7 +22,7 @@ use crate::caller::OutputFollower;
 use crate::records::{
     self, Answer, InputAnswer, InputRequest, ProcessRecord, SpawnRequest, Terminal,
 };
-use crate::{OP_INPUT, OP_RESIZE, OP_SIGNAL, OP_SPAWN, PATTERN};
+use crate::{OP_INPUT, OP_RESIZE, OP_SIGNAL, OP_SPAWN, OUTPUT_PATTERN, PATTERN};
 
 /// The terminal type an interactive client emulates and the program is told (`TERM`).
 pub const TERM: &str = "xterm-256color";
@@ -100,9 +100,15 @@ pub fn host_of(path: &str) -> Option<&str> {
         .filter(|h| !h.is_empty())
 }
 
-/// The output log of the process at `at` (§5.2): `{at}/output`, a head there and pages at `{log}/{n}`.
-pub fn output_log(at: &str) -> String {
-    format!("{}/output", at.trim_end_matches('/'))
+/// ⛔ **The output log of the process whose record is at `at`** (Am. 8 19.1): `/{host}/host/process/{rel}`
+/// → `/{host}/host/process-output/{rel}/output`, a head there and pages at `{log}/{n}`. The log is NOT
+/// under the record. For a client that holds only the record's path (attaching to a running process);
+/// one that started the process follows its answer's `log`. `None`: `at` names no process record.
+pub fn output_log(at: &str) -> Option<String> {
+    let host = host_of(at)?;
+    let rel = at.strip_prefix(&namespace(host))?;
+    (!rel.is_empty() && !rel.ends_with('/'))
+        .then(|| format!("/{host}/{OUTPUT_PATTERN}/{rel}/output"))
 }
 
 /// A fresh idempotency key for a start (13.1), `{tag}-{16 hex}`. A caller that retries a start sends
@@ -113,9 +119,16 @@ pub fn fresh_key(tag: &str) -> String {
     format!("{tag}-{hex}")
 }
 
-/// A process record's path on `host`: `/{host}/host/process/{id}`.
+/// A process record's path on `host` under the empty prefix: `/{host}/host/process/{id}`.
 pub fn record_path(host: &str, id: &str) -> String {
     format!("/{host}/{PATTERN}/{id}")
+}
+
+/// ⛔ **The record a start under `prefix` made** (Am. 9 20.1): `{prefix}{id}`, `prefix` the start's own
+/// resource (`/{host}/host/process/…/`). The record's `id` is the one segment the host minted and never
+/// carries the prefix, so a path made from the id alone is another process's.
+pub fn record_under(prefix: &str, id: &str) -> String {
+    format!("{}/{id}", prefix.trim_end_matches('/'))
 }
 
 /// The namespace on `host`, `/{host}/host/process/`: the resource a start names (Am. 5 16.2).
@@ -390,8 +403,24 @@ mod tests {
             "a relative path names no peer"
         );
         assert_eq!(host_of("/"), None);
-        assert_eq!(output_log("/H/host/process/7"), "/H/host/process/7/output");
-        assert_eq!(output_log("/H/host/process/7/"), "/H/host/process/7/output");
+        assert_eq!(
+            output_log("/H/host/process/7").as_deref(),
+            Some("/H/host/process-output/7/output"),
+            "Am. 8 19.1: the log is its own subtree, never under the record"
+        );
+        assert_eq!(
+            output_log("/H/host/process/bob/7").as_deref(),
+            Some("/H/host/process-output/bob/7/output"),
+            "the prefix travels into the output's path"
+        );
+        for not_a_record in [
+            "/H/host/process/",
+            "/H/host/process/bob/",
+            "/H/host/files/7",
+            "host/process/7",
+        ] {
+            assert_eq!(output_log(not_a_record), None, "{not_a_record}");
+        }
     }
 
     #[test]
@@ -409,5 +438,10 @@ mod tests {
         assert_eq!(record_path("H", "7"), "/H/host/process/7");
         assert_eq!(namespace("H"), "/H/host/process/");
         assert!(record_path("H", "7").starts_with(&namespace("H")));
+        assert_eq!(
+            record_under("/H/host/process/bob/", "7"),
+            "/H/host/process/bob/7"
+        );
+        assert_eq!(record_under(&namespace("H"), "7"), record_path("H", "7"));
     }
 }

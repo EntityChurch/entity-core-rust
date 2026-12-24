@@ -12,7 +12,7 @@ use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_repos::bundle::{bind_bundle, version_files};
 use entity_sdk_repos::commit::read_commit;
 use entity_sdk_repos::create::RepoActError;
-use entity_sdk_repos::dir::{commit_dir, create_from_dir, sync_dir, Synced};
+use entity_sdk_repos::dir::{commit_dir, create_from_dir, stage, sync_dir, Synced};
 use entity_sdk_repos::records::*;
 use entity_sdk_repos::{live, read};
 
@@ -292,4 +292,96 @@ async fn a_synced_directory_makes_a_version_only_when_its_files_change() {
         ),
         "bound and not committed is not committed"
     );
+}
+
+fn staged(dest: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        for child in std::fs::read_dir(dest.join(&rel)).unwrap() {
+            let child = child.unwrap();
+            let r = rel.join(child.file_name());
+            if child.file_type().unwrap().is_dir() {
+                pending.push(r);
+            } else {
+                out.push(r.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Not a checkout: everything but what a build writes, and what was staged before is gone.
+#[test]
+fn a_plain_directory_is_staged_without_what_a_build_writes() {
+    let (src, dest) = (scratch("stage-plain-src"), scratch("stage-plain-dest"));
+    for f in [
+        "a.txt",
+        "sub/b.txt",
+        "target/debug/x",
+        "node_modules/m/i.js",
+    ] {
+        write(&src, f, f.as_bytes());
+    }
+    write(&dest, "stale.txt", b"old");
+    assert_eq!(stage(&src, &dest).unwrap().files, 2);
+    assert_eq!(staged(&dest), ["a.txt", "sub/b.txt"]);
+}
+
+/// ⛔ go `R-15j-2`: a plain directory's empty directories are versioned (FILE-BUNDLE §2), so go and
+/// rust name one bundle for `a.txt` + `empty/`; a build's directory still is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_directory_keeps_its_empty_directories_and_skips_what_a_build_writes() {
+    let (src, dest) = (scratch("stage-empty-src"), scratch("stage-empty-dest"));
+    write(&src, "a.txt", b"a");
+    std::fs::create_dir_all(src.join("empty/deeper")).unwrap();
+    std::fs::create_dir_all(src.join("target/debug")).unwrap();
+    assert_eq!(stage(&src, &dest).unwrap().files, 1);
+    assert!(
+        dest.join("empty/deeper").is_dir(),
+        "an empty directory is staged"
+    );
+    assert!(!dest.join("target").exists(), "what a build writes is not");
+    let lifted = entity_sdk_workload::bundle::lift_dir(&peer(41), &dest)
+        .await
+        .expect("lifts");
+    let dirs: Vec<_> = lifted
+        .entries
+        .iter()
+        .filter(|(_, e)| matches!(e, entity_local_files::BundleEntry::Directory))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        dirs,
+        ["empty/deeper"],
+        "one empty directory in the bundle, the deepest"
+    );
+    assert_eq!(
+        lifted.entries.len(),
+        2,
+        "a.txt and empty/deeper: {:?}",
+        lifted.entries.keys()
+    );
+}
+
+/// A checkout: as its git sees it, so what `.gitignore` excludes is not versioned and an untracked
+/// file it does not exclude is.
+#[test]
+fn a_checkout_is_staged_as_its_git_sees_it() {
+    let (src, dest) = (scratch("stage-git-src"), scratch("stage-git-dest"));
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&src)
+        .status();
+    assert!(
+        git.is_ok_and(|s| s.success()),
+        "git runs where this is built: this arm is measured, never skipped"
+    );
+    for f in ["a.txt", "build/out.bin", "new.txt"] {
+        write(&src, f, f.as_bytes());
+    }
+    std::fs::write(src.join(".gitignore"), "build/\n").unwrap();
+    assert_eq!(stage(&src, &dest).unwrap().files, 3);
+    assert_eq!(staged(&dest), [".gitignore", "a.txt", "new.txt"]);
 }

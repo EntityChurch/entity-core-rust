@@ -1111,3 +1111,21 @@ harness files a pull that never left our peer as WARN, not FAIL.
 - **Measure the cause before routing it.** `validate-peer -category <c>` A/B on one tip (as is vs one changed
   declaration), plus a grep of our peer's log (`outbound sub-dispatch denied`), took 10 minutes and turned a reading
   into a decision: 122 P · 12 W · 1 F → 135 P (`22b6d2c3`).
+
+## `host_process` A/B against go's rows: PASS 10's posture on our own binary, and the identity's REAL peer id (2026-12-15)
+
+PASS 10 starts the target with `--debug --host-process` and two grants for `framework-admin`. Without go's
+peer-manager, start ours directly, one scratch `ENTITY_HOME` and port per arm:
+
+```text
+ENTITY_HOME=$S/home-X $BIN peer init srv
+ENTITY_HOME=$S/home-X $BIN peer start srv --listen 127.0.0.1:<port> --debug-grants --host-process \
+  --host-process-grant "<ADMIN>=/bin/sh,/bin/echo,/nonexistent/host-process-program:terminal" \
+  --host-process-grant "<ADMIN>=*"
+$S/validate-peer -addr 127.0.0.1:<port> -identity framework-admin -category host_process -json-out $S/hp-X.json
+```
+
+⚠ **`<ADMIN>` is NOT the `peer_id` field of `~/.entity/identities/framework-admin.json`**: that field is stale, and our
+flag refuses it as not a peer-id. Derive the id from the key: `ENTITY_HOME=~/.entity entity identity show
+framework-admin` (public fields only). peer-manager resolves the name the same way (`resolveGrantee`). The parent arm is a
+scratch `git worktree` at the parent commit, built in the toolchain image with a scratch target dir. Remove both after.

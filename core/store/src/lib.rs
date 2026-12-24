@@ -1374,6 +1374,8 @@ pub trait SyncContentHook: Send + Sync {
 pub struct NotifyingContentStore {
     inner: Arc<dyn ContentStore>,
     sync_hooks: RwLock<Vec<Arc<dyn SyncContentHook>>>,
+    /// [`Self::observe_puts`]: told the hash of each genuinely new entity, and nothing else.
+    put_observers: RwLock<Vec<PutObserver>>,
     on_store_broadcast: Arc<dyn Fn(ContentStoreEvent) + Send + Sync>,
     /// Whether the broadcast has anyone to tell ([`Self::with_listeners`]).
     listening: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1387,6 +1389,7 @@ impl NotifyingContentStore {
         Self {
             inner,
             sync_hooks: RwLock::new(Vec::new()),
+            put_observers: RwLock::new(Vec::new()),
             on_store_broadcast,
             listening: Arc::new(|| true),
         }
@@ -1408,7 +1411,31 @@ impl NotifyingContentStore {
     pub fn register_hook(&self, hook: Arc<dyn SyncContentHook>) {
         self.sync_hooks.write().unwrap().push(hook);
     }
+
+    /// Be told the hash of every genuinely new entity, once its write commits. Unlike a
+    /// [`SyncContentHook`] or the broadcast, an observer is handed no entity, so observing
+    /// copies no body: a consumer that needs only *"this hash is held now"* (HOST-FILESYSTEM
+    /// §5.3's signal) costs a put nothing beyond its call. Lossless, unlike the broadcast's
+    /// bounded channel. The observer runs on the putting thread: it must not block or put.
+    pub fn observe_puts(&self, observer: PutObserver) {
+        self.put_observers.write().unwrap().push(observer);
+    }
+
+    fn tell_observers(&self, hash: Hash) {
+        let observers: Vec<PutObserver> = self.put_observers.read().unwrap().clone();
+        if observers.is_empty() {
+            return;
+        }
+        scope::after_commit(Box::new(move || {
+            for observe in &observers {
+                observe(hash);
+            }
+        }));
+    }
 }
+
+/// What [`NotifyingContentStore::observe_puts`] calls with a new entity's hash.
+pub type PutObserver = Arc<dyn Fn(Hash) + Send + Sync>;
 
 impl ContentStore for NotifyingContentStore {
     fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
@@ -1425,11 +1452,14 @@ impl ContentStore for NotifyingContentStore {
 
         let hooks: Vec<Arc<dyn SyncContentHook>> = self.sync_hooks.read().unwrap().clone();
         if hooks.is_empty() && !(self.listening)() {
-            return self.inner.put(entity);
+            let result = self.inner.put(entity)?;
+            self.tell_observers(result);
+            return Ok(result);
         }
 
         // Store the entity in the inner store.
         let result = self.inner.put(entity.clone())?;
+        self.tell_observers(result);
 
         let event = ContentStoreEvent {
             hash,

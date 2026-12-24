@@ -588,3 +588,53 @@ async fn a_fifo_and_an_inadmissible_name_are_refused_and_reported() {
     let e = bundle::hold(&ctx, &dots).await.unwrap_err();
     assert!(e.contains("W5"), "{e}");
 }
+
+/// ⭐ **T1 across two implementations** (`PROPOSAL-APP-CONVENTION-SOFTWARE-TREE` §9 T1; go `-15-d` G-15d-2): go's
+/// six-binding fixture, lifted off a disk here, has go's name. A file, an executable file, a link, its target, a name
+/// whose `é` is DECOMPOSED (`e` + U+0301, kept as the disk spells it: a producer MUST NOT normalize), and an empty
+/// directory. go reached `001222392f…` from the entries and from the same files lifted; this is the rust side.
+#[tokio::test]
+async fn t1_gos_fixture_lifted_here_has_gos_name() {
+    const GO: &str = "001222392f3df04b0656436a90f5feb5dba3ca704633a3f42b20f0e51c76843dc1";
+    let s = Scratch::new("t1-go");
+    let root = s.path("t1");
+    let write = |rel: &str, bytes: &[u8], mode: u32| {
+        let at = root.join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, bytes).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("README.md", b"hello\n", 0o644);
+    write("bin/tool", b"#!/bin/sh\necho tool\n", 0o755);
+    write("lib/libx.so.1", b"x", 0o644);
+    std::os::unix::fs::symlink("libx.so.1", root.join("lib/libx.so")).unwrap();
+    let decomposed = "cafe\u{301}.txt";
+    write(decomposed, b"decomposed\n", 0o644);
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+
+    let lifted = bundle::lift_dir(&peer(), &root).await.expect("lift");
+    assert!(
+        lifted.report.is_empty(),
+        "a lossless lift: {:?}",
+        lifted.report
+    );
+    let keys: Vec<&str> = lifted.entries.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "README.md",
+            "bin/tool",
+            decomposed,
+            "empty",
+            "lib/libx.so",
+            "lib/libx.so.1"
+        ],
+        "the six bindings, the decomposed name as the disk spells it"
+    );
+    assert_eq!(
+        lifted.name.to_hex(),
+        GO,
+        "T1: rust's name for go's fixture is {}, go's is {GO}",
+        lifted.name.to_hex()
+    );
+}

@@ -2709,3 +2709,40 @@ readers with the OWED ones named, admission-check callers). Wire row: `every_ent
 ⚠ Its first run showed the old census's matcher had lost dispatch outright when the call moved to
 `check_permission_passing`: a false GONE, the ratified *"a new carrier is invisible"*.
 
+
+## ⛔ A grant entry naming TWO handlers reaches a caller through the handshake as NOTHING (ratified 2026-12-15)
+
+**Symptom.** A grantee's connection grant lacks an entry the seed, the policy file or a flag clearly wrote, and every
+request it should cover answers `403 capability_denied`. A `warn!` at the handshake names the dropped entry.
+
+**Mechanism.** `assemble_inbound_grants` (`core/peer/src/connection.rs`) keeps a policy or seed entry only if ONE
+advertised entry covers it (§3's advertisement discipline, arch's 2026-08-05 ruling). This peer advertises one entry
+per handler, so an entry with `handlers: ["system/tree", "system/subscription"]` is a subset of none. Inside a
+capability a holder delegates itself, the same entry is judged as written and works. Only the mint drops it.
+
+**Bit twice, two shapes.** browser-rust's `Share` entries (K-24, their grant authoring). Then ours (2026-12-15): process
+Am. 8 §19.4's *informative* worked grant writes its read as one two-handler entry, the `:terminal` flag copied it, and
+the grantee received the start entry and no read. A served-peer row without `--debug-grants` caught it, because
+`--debug-grants` skips the filter. **A spec example is not a policy example.**
+
+**Rule.** Write every entry that travels through a seed, a policy or a flag as one handler per entry. Gate:
+`commands::bridges::tests::every_entry_a_grant_flag_mints_names_one_handler` (red with the read merged). Wire row:
+`a_terminal_grant_reads_its_own_terminals_and_no_one_elses`, which asserts both entries survive the handshake. **A row
+under `--debug-grants` cannot see this.** Routed to arch as R-15c-3 (write 19.4 per handler).
+
+## ⚠ A one-time sweep that admits "what is already here" is safe only under an ORDERING, and the ordering is the invariant (2026-12-15, REPOS 13f.2)
+
+**Candidate (one instance, found in review, not in production).** `entity_sdk_repos::serve::admit_history` writes, once
+per peer, an admission marker for every file in every listed repository's history. That is right because, until
+then, every such history was made by the host's own commits. **The premise is about time, not code.** The first road
+that merges another party's version into a listed repository (a standing follow, REPOS Am. 8's followed `--repo`)
+makes it false for any peer whose sweep has not run yet. On that peer the sweep would admit, once, every blob the
+follow placed, which is C30's shape: a collaborator's entry naming bytes the host holds for another repository.
+
+**So the ordering goes into the build that could break it, with a row:** the follow starts only after `app/repos` is
+installed and its ledger has begun, and it is refused where the ledger cannot begin. A comment on the sweep is not an
+enforcement point, because the sweep is already correct and the defect would be in the new road.
+
+**Enforcement point (owed with the followed `--repo` build):** a row that follows a repository on a fresh peer and
+asserts a merged entry naming a blob held elsewhere is not served. Grep for the class:
+`grep -rn "once per peer\|admit_history\|ledger" bindings/sdk-conventions/`.

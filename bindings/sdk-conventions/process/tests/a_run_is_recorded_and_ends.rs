@@ -166,7 +166,7 @@ async fn a_program_the_host_refuses_is_os_refused_and_its_record_was_written_fir
     );
     // Rule 10: its log was opened before the attempt, and ends with no page — so the `log` a repeat
     // of the key answers is a head, never nothing.
-    let (head, logged) = r.log(&format!("{prefix}{}/output", record.id));
+    let (head, logged) = r.log(&r.s.output(&record.id));
     assert!(head.ended, "the log ends with the record");
     assert_eq!((head.current, head.oldest), (0, 1), "rule 10: no page");
     assert!(logged.is_empty());

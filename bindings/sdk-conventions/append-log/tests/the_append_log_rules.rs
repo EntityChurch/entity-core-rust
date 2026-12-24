@@ -280,7 +280,7 @@ async fn bound_through_a_peer_the_head_and_pages_read_back() {
         .generate_keypair()
         .build()
         .expect("peer");
-    let prefix = format!("/{}/host/process/p1/output", peer.peer_id());
+    let prefix = format!("/{}/host/process-output/p1/output", peer.peer_id());
     let tags = Tags {
         head: "host/process/output-head".into(),
         page: "host/process/output-page".into(),

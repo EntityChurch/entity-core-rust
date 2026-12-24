@@ -64,10 +64,11 @@ impl HostBridges {
         Ok(())
     }
 
-    /// The §6.9a seed entries `--host-process-grant` declares, one per grantee. Each flag is ONE
+    /// The §6.9a seed entries `--host-process-grant` declares, one per grantee. Each flag is a
     /// `host/process` entry over `/{peer_id}/host/process/*` — every process there (Am. 5 16.3) —
     /// with 16.4's allowances on that same entry, in the order the flags were given (core §5.2: the
-    /// first entry that passes is the one applied). A seed entry reaches the caller in the connection grant this peer signs and records
+    /// first entry that passes is the one applied); `:terminal` adds the read of the grantee's own
+    /// terminals ([`ProcessGrant::entries`]). A seed entry reaches the caller in the connection grant this peer signs and records
     /// at the handshake; the canonical seed-policy FILE cannot carry it, because `allowances` has
     /// no ratified JSON form.
     ///
@@ -83,7 +84,7 @@ impl HostBridges {
             by_grantee
                 .entry(g.grantee.clone())
                 .or_default()
-                .push(g.entry(peer_id));
+                .extend(g.entries(peer_id));
         }
         for g in &self.workload_grants {
             by_grantee
@@ -144,7 +145,42 @@ impl ProcessGrant {
         })
     }
 
-    fn entry(&self, peer_id: &str) -> GrantEntry {
+    /// The flag's entries. The first starts and drives: the five operations over every process,
+    /// with the programs and the terminal on it, as go's `-host-process-grant` mints it (one flag, two
+    /// kernels). ⛔ **`:terminal` adds the read of the grantee's OWN terminals, never everyone's**
+    /// (process Am. 8 19.4's first worked grant): `get` and `subscribe` over
+    /// `host/process/{grantee}/*` and `host/process-output/{grantee}/*`, so a terminal it starts under
+    /// the prefix that is its peer id is one it can watch. A read over `host/process-output/*` would
+    /// read every grantee's terminals.
+    ///
+    /// ⛔ **One entry per handler** (K-24): 19.4 writes the read as one entry naming `system/tree`
+    /// and `system/subscription`, and the handshake mint drops an entry no single advertised entry
+    /// covers, so that one would reach the grantee as nothing.
+    fn entries(&self, peer_id: &str) -> Vec<GrantEntry> {
+        let mut entries = vec![self.start_and_drive(peer_id)];
+        if self.terminal {
+            let own = |pattern: &str| format!("/{peer_id}/{pattern}/{}/*", self.grantee);
+            for (handler, operation) in
+                [("system/tree", "get"), ("system/subscription", "subscribe")]
+            {
+                entries.push(GrantEntry {
+                    readable: true,
+                    handlers: PathScope::new(vec![handler.into()]),
+                    resources: PathScope::new(vec![
+                        own(entity_sdk_process::PATTERN),
+                        own(entity_sdk_process::OUTPUT_PATTERN),
+                    ]),
+                    operations: IdScope::new(vec![operation.into()]),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                });
+            }
+        }
+        entries
+    }
+
+    fn start_and_drive(&self, peer_id: &str) -> GrantEntry {
         let mut allowances = BTreeMap::new();
         allowances.insert(
             "programs".to_string(),
@@ -406,6 +442,40 @@ mod tests {
             handlers,
             ["host/process", "host/workload", "host/filesystem"]
         );
+    }
+
+    /// ⛔ **Every entry a grant flag mints names ONE handler** (K-24, and this flag's own first `:terminal`
+    /// build): the handshake mint keeps an entry only if one advertised entry covers it, and this peer
+    /// advertises one per handler, so an entry naming two reaches the grantee as nothing.
+    #[test]
+    fn every_entry_a_grant_flag_mints_names_one_handler() {
+        let peer = entity_core::crypto::Keypair::from_seed([7; 32]).peer_id();
+        let p = peer.as_str();
+        let asked = HostBridges {
+            host_process: true,
+            process_grants: vec![
+                ProcessGrant::parse(&format!("{p}=/bin/sh:terminal")).unwrap(),
+                ProcessGrant::parse(&format!("{p}=/bin/echo")).unwrap(),
+            ],
+            workload_runner: Some("localhost/x@sha256:00".into()),
+            workload_grants: vec![p.to_string()],
+            filesystem_grants: vec![FilesystemGrant::parse(&format!("{p}=shared")).unwrap()],
+        };
+        let entries: Vec<GrantEntry> = asked
+            .seed_entries("me")
+            .into_iter()
+            .flat_map(|(_, e)| e)
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|g| g.handlers.include == ["system/subscription"]),
+            "the census includes `:terminal`'s read"
+        );
+        for g in &entries {
+            assert_eq!(g.handlers.include.len(), 1, "{g:#?}");
+            assert!(g.handlers.exclude.is_empty(), "{g:#?}");
+        }
     }
 
     /// §7.1: the grant names its roots literally, each root and beneath it, in one entry that

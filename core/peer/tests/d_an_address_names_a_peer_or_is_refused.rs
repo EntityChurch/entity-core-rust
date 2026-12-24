@@ -67,6 +67,14 @@ async fn a_sub_dispatch_at_an_authority_that_is_no_peer_is_400_invalid_path() {
         ("empty authority", |_: &str| {
             "entity:///system/tree".to_string()
         }),
+        // ⛔ The two spellings `qualify_path` cleaned into a peer's address by collapsing `//`
+        // (A3): an empty authority before a peer-id, and an empty segment after one.
+        ("empty authority before a peer-id", |p: &str| {
+            format!("entity:///{p}/system/tree")
+        }),
+        ("empty segment after the authority", |p: &str| {
+            format!("entity://{p}//system/tree")
+        }),
         // ⚠ Re-taken under I-3 (`is_peer_id` is a MINIMUM of 46), not ported.
         // This row was `{p}x` — "one character past a peer_id" — which
         // decodes to key_type 0x3a, a reserved code with NO declared form, so

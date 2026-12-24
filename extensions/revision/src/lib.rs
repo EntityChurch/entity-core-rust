@@ -30,8 +30,8 @@ use entity_tree::trie;
 
 use admit::{refuse_no_principal, version_not_found, Supplied};
 use dag::{
-    build_revision_entry, check_relationship, decode_revision_entry, merge_base, walk_history,
-    MergeBase, Relationship, RelationshipAnswer, RevisionEntryData,
+    build_revision_entry, check_relationship, decode_revision_entry, merge_base, same_root_target,
+    walk_history, MergeBase, Relationship, RelationshipAnswer, RevisionEntryData, SameRootTarget,
 };
 use merge::{merge_snapshots, store_conflict_async};
 
@@ -2399,14 +2399,34 @@ impl RevisionHandler {
 
         if let (Some(ref le), Some(ref re)) = (&local_entry, &remote_entry) {
             if le.root == re.root {
-                // ⛔ **§4.4.4's tie-break: the head moves to `max(local, remote)`**
-                // (browser-rust `-27-d`, K-70). Answered without it, two
-                // members holding different versions of one root each kept
-                // their own head, and every later pull answered this status
-                // again — three members, three heads, for good. One root means
-                // one set of bindings, so only the head (and the active branch,
-                // as a fast-forward moves it) is written.
-                let winner = std::cmp::max(local_head, remote_version);
+                // ⛔ **FOLLOWING Am. 10 §21.3: head moves to `X`, named by the
+                // content versions under the two heads** — never `max(local,
+                // remote)` (K-70's first build here, which dropped the lower
+                // head's versions from head's ancestry, §21.1), never a
+                // cross-link of the two heads (the storm). Answered without a
+                // move, three members kept three heads for good (browser-rust
+                // `-27-d`). One root means one set of bindings, so only the
+                // head (and the active branch, as a fast-forward moves it) is
+                // written; under `dry_run` nothing is, and the answer is the same.
+                let winner = match same_root_target(
+                    self.content_store.as_ref(),
+                    le.root,
+                    local_head,
+                    remote_version,
+                )
+                .await?
+                {
+                    SameRootTarget::Held(x) => x,
+                    SameRootTarget::CrossLink(x, entity) => {
+                        if !dry_run && x != local_head {
+                            self.content_store
+                                .put(entity)
+                                .map_err(|e| HandlerError::Internal(e.to_string()))?;
+                        }
+                        x
+                    }
+                    SameRootTarget::Shallow(v) => return Ok(shallow_history_result(v)?),
+                };
                 if !dry_run && winner != local_head {
                     // Invariant (2): every head writer CASes from the head it read.
                     match self
@@ -2443,9 +2463,10 @@ impl RevisionHandler {
                         self.bind(&branch_path, winner).await?;
                     }
                 }
+                // §21.6: `converged_identical` names `version`, the head after.
                 return Ok(merge_status_result(
                     "converged_identical",
-                    None,
+                    Some(winner),
                     &[],
                     0,
                     0,
@@ -8310,66 +8331,211 @@ mod tests {
         );
     }
 
-    /// ⛔ **K-70 (browser-rust `-27-d`): two versions of ONE root converge on
-    /// `max(local, remote)`** (§4.4.4's content-identity tie-break). Driven
-    /// from both sides, as two members pulling each other: before, each
-    /// answered `converged_identical` and kept its own head, so a ring of three
-    /// held three heads for good. Both merges must land on one head.
-    #[tokio::test]
-    async fn a_merge_of_one_root_under_two_versions_moves_the_head_to_the_larger() {
-        let (store, li) = make_stores();
-        let handler = Arc::new(make_handler(store.clone(), li.clone()));
-        let peer = test_peer_id();
-        let tph = test_ph("data/");
-        let qp = |p: &str| format!("/{}/{}", peer, p);
-        let commit = |msg: &'static str| {
-            let handler = handler.clone();
-            async move {
-                let ctx = owner_ctx(
-                    "commit",
-                    make_params("data/", vec![("message", entity_ecf::text(msg))]),
-                );
-                extract_version_hash(&handler.handle(&ctx).await.unwrap().result)
-            }
-        };
-        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "v0");
-        let base = commit("base").await;
-        // Two members reach the same bytes by different histories (versions
-        // are structural, so one parent and one root would be one version):
-        // member a through an intermediate commit, member b directly.
-        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "mid");
-        commit("member a, mid").await;
-        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "same");
-        let a = commit("member a").await;
-        li.set(&rev_head_path(&peer, &tph), base);
-        let b = commit("member b").await;
-        assert_ne!(
-            a, b,
-            "two versions of one root, so the relationship is diverged"
-        );
-        let winner = std::cmp::max(a, b);
+    /// One member's merge of `remote` from `head`, for the §21.7 rows: the
+    /// answer's `status` and `version`, and the head after.
+    async fn merge_from(
+        handler: &RevisionHandler,
+        li: &MemoryLocationIndex,
+        head: Hash,
+        remote: Hash,
+        dry_run: bool,
+    ) -> (String, Option<Hash>, Hash) {
+        let head_path = rev_head_path(&test_peer_id(), &test_ph("data/"));
+        li.set(&head_path, head);
+        let mut fields = vec![
+            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+            (
+                entity_ecf::text("remote_version"),
+                entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+            ),
+        ];
+        if dry_run {
+            fields.push((entity_ecf::text("dry_run"), entity_ecf::Value::Bool(true)));
+        }
+        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
+        let params = Entity::new(
+            "system/revision/merge-params",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap();
+        let result = handler.handle(&owner_ctx("merge", params)).await.unwrap();
+        assert_eq!(result.status, STATUS_OK);
+        let status = decode_result_field(&result.result, "status")
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .to_string();
+        let version = decode_result_field(&result.result, "version")
+            .map(|v| Hash::from_bytes(v.as_bytes().unwrap()).unwrap());
+        (status, version, li.get(&head_path).unwrap())
+    }
 
-        let merge = |head: Hash, remote: Hash| {
-            let (handler, li, tph, peer) = (handler.clone(), li.clone(), tph.clone(), peer.clone());
-            async move {
-                li.set(&rev_head_path(&peer, &tph), head);
-                let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
-                    (
-                        entity_ecf::text("remote_version"),
-                        entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
-                    ),
-                ]));
-                let params = Entity::new("system/revision/merge-params", params_data).unwrap();
-                let result = handler.handle(&owner_ctx("merge", params)).await.unwrap();
-                assert_eq!(result.status, STATUS_OK);
-                let status = decode_result_field(&result.result, "status").unwrap();
-                assert_eq!(status.as_text().unwrap(), "converged_identical");
-                li.get(&rev_head_path(&peer, &tph)).unwrap()
+    /// Commit `data/f = value` on `parent` (or on head when `None`), returning
+    /// the version: content versions of one root are made by reaching one
+    /// value through different histories (versions are structural).
+    async fn commit_f_on(
+        handler: &RevisionHandler,
+        store: &MemoryContentStore,
+        li: &MemoryLocationIndex,
+        parent: Option<Hash>,
+        value: &str,
+    ) -> Hash {
+        if let Some(p) = parent {
+            li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), p);
+        }
+        put_entity(store, li, &format!("/{}/data/f", test_peer_id()), value);
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
+        extract_version_hash(&handler.handle(&ctx).await.unwrap().result)
+    }
+
+    async fn entry_of(store: &MemoryContentStore, v: Hash) -> RevisionEntryData {
+        let entity = store.load(&v).await.unwrap().expect("held");
+        decode_revision_entry(&entity).expect("a version")
+    }
+
+    /// ⛔ **REV-SAME-ROOT-ONE-CROSS-LINK and REV-SAME-ROOT-KEEPS-LINEAGE**
+    /// (FOLLOWING Am. 10 §21.3, §21.7). Two content heads `a`, `b` of one root,
+    /// neither descending: a merge each way leaves both heads at `{root,
+    /// sorted[a, b]}`, one hash, `converged_identical` naming it; `a` and `b`
+    /// are both under it; the next merge answers `already_in_sync`. A dry run
+    /// answers the same and stores and moves nothing. Red under `max(local,
+    /// remote)` (K-70's first build: head lands on `a` or `b`, the other's
+    /// lineage dropped) and under a missing `version`.
+    #[tokio::test]
+    async fn two_heads_of_one_root_go_to_one_cross_link_and_keep_both_lineages() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let (h, s, l) = (&handler, store.as_ref(), li.as_ref());
+        let base = commit_f_on(h, s, l, None, "0").await;
+        let a = commit_f_on(h, s, l, Some(base), "1").await;
+        let b00 = commit_f_on(h, s, l, Some(base), "7").await;
+        let b = commit_f_on(h, s, l, Some(b00), "1").await;
+        let root = entry_of(s, a).await.root;
+        assert_eq!(entry_of(s, b).await.root, root, "control: one root");
+        assert_ne!(a, b, "control: two content versions");
+
+        let mut parents = vec![a, b];
+        trie::sorted_parents(&mut parents);
+        let x = build_revision_entry(&RevisionEntryData {
+            root,
+            parents: parents.clone(),
+        })
+        .unwrap()
+        .content_hash;
+
+        let (status, version, head) = merge_from(h, l, a, b, true).await;
+        assert_eq!(
+            (status.as_str(), version, head),
+            ("converged_identical", Some(x), a)
+        );
+        assert!(!s.has(&x), "a dry run stores nothing");
+
+        for (from, remote, who) in [(a, b, "a pulling b"), (b, a, "b pulling a")] {
+            let (status, version, head) = merge_from(h, l, from, remote, false).await;
+            assert_eq!(status, "converged_identical", "{who}");
+            assert_eq!(
+                version,
+                Some(x),
+                "{who}: the answer names the head after (§21.6)"
+            );
+            assert_eq!(head, x, "{who}: head is the cross-link, never max(a, b)");
+            assert_eq!(entry_of(s, x).await.parents, parents, "{who}");
+            for kept in [a, b] {
+                assert!(
+                    dag::is_ancestor(s, kept, head).await.unwrap(),
+                    "{who}: lineage kept"
+                );
             }
-        };
-        assert_eq!(merge(a, b).await, winner, "member a's head after pulling b");
-        assert_eq!(merge(b, a).await, winner, "member b's head after pulling a");
+        }
+        let (status, version, head) = merge_from(h, l, x, x, false).await;
+        assert_eq!(
+            (status.as_str(), version, head),
+            ("already_in_sync", None, x)
+        );
+    }
+
+    /// ⛔ **REV-SAME-ROOT-STALE** (§21.7): head is a cross-link of `a` and
+    /// `b0`, and `b0` is an ancestor of `b`. Merged with `b`, head is `{root,
+    /// sorted[a, b]}`, and no version names `b0` beside `b`. Red under a
+    /// cross-link of the two heads (the storm's mint: `{X0, b}`) and under
+    /// `max`. The history is go's wire row's (`revision_same_root.go`).
+    #[tokio::test]
+    async fn a_stale_cross_link_is_replaced_by_the_content_versions_under_it() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let (h, s, l) = (&handler, store.as_ref(), li.as_ref());
+        let base = commit_f_on(h, s, l, None, "0").await;
+        let a = commit_f_on(h, s, l, Some(base), "1").await;
+        let b00 = commit_f_on(h, s, l, Some(base), "7").await;
+        let b0 = commit_f_on(h, s, l, Some(b00), "1").await;
+        let b1 = commit_f_on(h, s, l, Some(b0), "9").await;
+        let b = commit_f_on(h, s, l, Some(b1), "1").await;
+
+        let (_, x0, _) = merge_from(h, l, a, b0, false).await;
+        let x0 = x0.expect("control: the first cross-link is named");
+        assert_eq!(
+            entry_of(s, x0).await.parents.len(),
+            2,
+            "control: x0 is {{a, b0}}"
+        );
+
+        let (status, version, head) = merge_from(h, l, x0, b, false).await;
+        assert_eq!(status, "converged_identical");
+        assert_eq!(version, Some(head));
+        let mut want = vec![a, b];
+        trie::sorted_parents(&mut want);
+        assert_eq!(
+            entry_of(s, head).await.parents,
+            want,
+            "{{a, b}}: never {{x0, b}}, never b0 beside b"
+        );
+        for kept in [a, b0, b] {
+            assert!(dag::is_ancestor(s, kept, head).await.unwrap());
+        }
+    }
+
+    /// ⛔ **REV-SAME-ROOT-RING** (§21.7; K-70, browser-rust `-27-d`): three
+    /// members in a chain, each holding a content head of one root, each
+    /// pulling its neighbours until nothing moves. Every member ends at one
+    /// head with all three content versions under it. Before K-70 each kept
+    /// its own head for good; under `max` they agreed and two lineages were
+    /// dropped.
+    #[tokio::test]
+    async fn a_chain_of_three_heads_of_one_root_ends_at_one_head_over_all_three() {
+        let (store, li) = make_stores();
+        let handler = make_handler(store.clone(), li.clone());
+        let (h, s, l) = (&handler, store.as_ref(), li.as_ref());
+        let base = commit_f_on(h, s, l, None, "0").await;
+        let mid = commit_f_on(h, s, l, Some(base), "2").await;
+        let mid2 = commit_f_on(h, s, l, Some(base), "3").await;
+        let contents = [
+            commit_f_on(h, s, l, Some(mid), "1").await,
+            commit_f_on(h, s, l, Some(base), "1").await,
+            commit_f_on(h, s, l, Some(mid2), "1").await,
+        ];
+        let mut heads = contents;
+        // Neighbours pull each other (A↔B, B↔C) until a full round moves nothing.
+        for round in 0.. {
+            assert!(round < 10, "the chain settles: {heads:?}");
+            let before = heads;
+            for (i, j) in [(1, 0), (2, 1), (1, 2), (0, 1)] {
+                heads[i] = merge_from(h, l, heads[i], heads[j], false).await.2;
+            }
+            if heads == before {
+                break;
+            }
+        }
+        assert!(heads.iter().all(|&x| x == heads[0]), "one head: {heads:?}");
+        for kept in contents {
+            assert!(dag::is_ancestor(s, kept, heads[0]).await.unwrap());
+        }
+        let mut want = contents.to_vec();
+        trie::sorted_parents(&mut want);
+        assert_eq!(
+            entry_of(s, heads[0]).await.parents,
+            want,
+            "named by the three content versions"
+        );
     }
 
     /// ⛔ **H-11 item 2 for cherry-pick: head after the last binding.** ⚠
@@ -14708,6 +14874,7 @@ mod tests {
     mod r4 {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
 
         type Log = Arc<std::sync::Mutex<Vec<(String, Entity)>>>;
 
@@ -14757,6 +14924,164 @@ mod tests {
             let mut fields = vec![("remote", entity_ecf::text(remote_peer_id()))];
             fields.extend(extra);
             make_params("data/", fields)
+        }
+
+        /// ⛔ **REV-MUTUAL-FOLLOW-SETTLES** (FOLLOWING Am. 10 §21.7; go's
+        /// B-568 posture). Two handlers over their own stores, each pulling
+        /// the other without pause over a wire with latency, and a burst
+        /// committed on both sides every round, ending in one edit both make
+        /// (two content versions of one root). Each round the heads meet; after
+        /// the last write both heads stop changing on one hash, the versions
+        /// minted after it are bounded by the content versions written, and
+        /// every version either side committed is under the head.
+        ///
+        /// ⚠ **Measured, not assumed** (2026-12-15): a run reaches §21.3's
+        /// branch ~34 times. Without the shared edit and the spread writes it
+        /// reached it **zero** times, and no mutation of the branch could move
+        /// it. Red 10/10 under `max(local, remote)`. ⚠ **Green 10/10 under the
+        /// storm's mint (a cross-link of the two heads)**: for two content heads
+        /// that mint *is* `X`, and the storm needs a stale cross-link head,
+        /// which is chance here as at go. The deterministic teeth for it are
+        /// `a_stale_cross_link_is_replaced_by_the_content_versions_under_it`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn two_mutual_follows_settle_after_a_burst_on_both_sides() {
+            use std::sync::atomic::AtomicBool;
+            const ROUNDS: usize = 30;
+            const PER_ROUND: usize = 5;
+            let (sa, la) = make_stores();
+            let (sb, lb) = make_stores();
+            let a = Arc::new(make_handler(sa.clone(), la.clone()));
+            let b = Arc::new(make_handler(sb.clone(), lb.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let pulls = Arc::new(AtomicUsize::new(0));
+
+            let follow_loop = |me: Arc<RevisionHandler>, other: Arc<RevisionHandler>| {
+                let (stop, pulls) = (stop.clone(), pulls.clone());
+                tokio::spawn(async move {
+                    let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                        let other = other.clone();
+                        Box::pin(async move {
+                            // A wire's latency: what lets a pull read the other's head stale.
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            other.handle(&owner_ctx(&op, params)).await
+                        })
+                    });
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut ctx = owner_ctx("pull", follow(vec![]));
+                        ctx.execute_fn = Some(wire.clone());
+                        let r = me.handle(&ctx).await.unwrap();
+                        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+                        pulls.fetch_add(1, Ordering::Relaxed);
+                        tokio::task::yield_now().await;
+                    }
+                })
+            };
+            let followers = [
+                follow_loop(a.clone(), b.clone()),
+                follow_loop(b.clone(), a.clone()),
+            ];
+
+            let met = |budget: Duration| {
+                let (la, lb) = (la.clone(), lb.clone());
+                async move {
+                    let end = tokio::time::Instant::now() + budget;
+                    while tokio::time::Instant::now() < end {
+                        if head(&la).is_some() && head(&la) == head(&lb) {
+                            return true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    false
+                }
+            };
+
+            let mut committed = Vec::new();
+            for round in 0..ROUNDS {
+                let write = |h: Arc<RevisionHandler>,
+                             s: Arc<MemoryContentStore>,
+                             l: Arc<MemoryLocationIndex>,
+                             side: &'static str| {
+                    tokio::spawn(async move {
+                        let mut out = Vec::new();
+                        for i in 0..PER_ROUND {
+                            let path = format!("/{}/data/{side}/f{i}", test_peer_id());
+                            put_entity(
+                                s.as_ref(),
+                                l.as_ref(),
+                                &path,
+                                &format!("r{round} i{i} {side}"),
+                            );
+                            out.push(commit(&h).await);
+                            // Edits arrive over time, so a follow reads an intermediate head.
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        // ⛔ And one edit both make: two content versions of one
+                        // root (§21.1's case), the one `max` drops a lineage on.
+                        let both = format!("/{}/data/both", test_peer_id());
+                        put_entity(s.as_ref(), l.as_ref(), &both, &format!("r{round}"));
+                        out.push(commit(&h).await);
+                        out
+                    })
+                };
+                let (wa, wb) = tokio::join!(
+                    write(a.clone(), sa.clone(), la.clone(), "a"),
+                    write(b.clone(), sb.clone(), lb.clone(), "b")
+                );
+                committed.extend(wa.unwrap());
+                committed.extend(wb.unwrap());
+                assert!(
+                    met(Duration::from_secs(5)).await,
+                    "round {round}: the heads did not meet in 5 s ({} pulls so far)",
+                    pulls.load(Ordering::Relaxed)
+                );
+            }
+
+            let versions = |s: &MemoryContentStore| {
+                s.entries()
+                    .iter()
+                    .filter(|(_, e)| e.entity_type == dag::TYPE_REVISION_ENTRY)
+                    .count()
+            };
+            let at_last_write = versions(&sa) + versions(&sb);
+
+            // Quiet after the last write: both heads unchanged for 500 ms, one hash.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let (mut last, mut since) = ((head(&la), head(&lb)), tokio::time::Instant::now());
+            while since.elapsed() < Duration::from_millis(500) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no quiet in 10 s after the last write: heads {last:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = (head(&la), head(&lb));
+                if now != last {
+                    (last, since) = (now, tokio::time::Instant::now());
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for f in followers {
+                f.await.unwrap();
+            }
+            let (ha, hb_) = (head(&la).unwrap(), head(&lb).unwrap());
+            assert_eq!(ha, hb_, "quiet, but two heads");
+            assert_eq!(
+                live(&la).await,
+                live(&lb).await,
+                "one head, one set of files"
+            );
+            let minted_after = versions(&sa) + versions(&sb) - at_last_write;
+            assert!(
+                minted_after <= committed.len(),
+                "{minted_after} versions minted after the last write, for {} content versions written",
+                committed.len()
+            );
+            for v in committed {
+                let s: &dyn ContentStore = sa.as_ref();
+                assert!(
+                    dag::is_ancestor(s, v, ha).await.unwrap(),
+                    "every lineage kept"
+                );
+            }
         }
 
         /// The wire to `remote`: every call recorded, then served by it as owner.

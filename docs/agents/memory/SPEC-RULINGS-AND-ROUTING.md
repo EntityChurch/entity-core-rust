@@ -975,3 +975,18 @@ against what has been ruled since): `core/handler/src/lib.rs` (cache-miss policy
 registration.rs` (`-09-03-c` §3a hold), `extensions/network/src/lib.rs` (never-connected curve), `core/peer/src/
 liveness.rs`, `extensions/relay/src/store.rs`, `bindings/sdk/src/identity_bundle.rs`; browser-rust's lane (theirs to
 check): `convention/src/app_paths.rs`, `published/src/publish_layout.rs`, `files/src/share/mod.rs`.
+
+## ⚠ A routed ask can name work in another seat's lane — split it on the lane line before building (2026-12-15, R-15p-4)
+
+**Candidate (one instance).** Arch's `-15-p` asked rust for *"a shell verb for `host/workload`"*. Two days before,
+the operator had moved `bindings/shell` to browser-rust (their CR-14c-1, moved in this directory's
+`BUILD-AND-RUST.md` lane table). The ask was written from the composition guide's order (operation → verb → window)
+and from who had built `process` and `repo`. It was not written from the lane table, and a routing seat has no reason
+to know that table.
+
+**Built as asked**, the verb would have been a write into another seat's lane: the *"ask before each verb"* that seat
+gave the lane up to avoid. **Built as the line splits it**, the operation (a typed client in our crate, on every
+target) is ours, the verb over it is theirs, and the packet says so to both (`-15-j` R-15j-1, `-15-k` R-15k-2).
+
+**Enforcement point:** before building a routed ask, look up every path it names in `BUILD-AND-RUST.md`'s lane table
+(*Two seats, one tree*). A path in another lane goes back as a split, with our half built, never silently in full.

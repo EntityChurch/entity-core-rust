@@ -26,6 +26,13 @@ pub const TYPE_OFFERED: &str = "host/workload/offered";
 /// record's `runner` map stays `tstr => hash` (§4) while recording the image by digest (18.5).
 pub const TYPE_OCI_IMAGE: &str = "host/workload/oci-image";
 
+// ── the operations (WORKLOAD §4.1): one spelling for the handler and every caller ───────────────
+pub const OP_APPLY: &str = "apply";
+pub const OP_STOP: &str = "stop";
+pub const TYPE_APPLY: &str = "host/workload/apply";
+pub const TYPE_STOP: &str = "host/workload/stop";
+pub const TYPE_APPLIED: &str = "host/workload/applied";
+
 /// RUNNER §3's payload kind for a stack on an OCI image (12.6), the one kind this supervisor runs.
 pub const KIND_CONTAINER_STACK: &str = "container-stack";
 /// The environment kind of [`KIND_CONTAINER_STACK`], and the `offered` entry's `kind`.
@@ -558,6 +565,17 @@ pub struct Isolation {
     pub privilege: bool,
 }
 
+impl Isolation {
+    /// One encoding, for the run and for the record that copies it verbatim (PACKAGE A6-3).
+    pub(crate) fn to_value(&self) -> Value {
+        map(vec![
+            ("files", Value::Bool(self.files)),
+            ("network", Value::Bool(self.network)),
+            ("privilege", Value::Bool(self.privilege)),
+        ])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: String,
@@ -602,14 +620,7 @@ impl Run {
             ("system", text(&self.system)),
             ("sandbox", Value::Bool(self.sandbox)),
             ("hermetic", Value::Bool(self.hermetic)),
-            (
-                "isolation",
-                map(vec![
-                    ("files", Value::Bool(self.isolation.files)),
-                    ("network", Value::Bool(self.isolation.network)),
-                    ("privilege", Value::Bool(self.isolation.privilege)),
-                ]),
-            ),
+            ("isolation", self.isolation.to_value()),
             ("instance", text(&self.instance)),
             ("presented", Value::from(self.presented)),
             ("started_at", Value::from(self.started_at)),
@@ -808,4 +819,66 @@ impl Offered {
 
 pub fn oci_image_entity(digest: &str) -> Result<Entity, String> {
     entity_of(TYPE_OCI_IMAGE, &map(vec![("oci", text(digest))]))
+}
+
+// ── a build step, and `apply`'s params as a caller writes them (WORKLOAD §4.1, 13.3, 16.1) ──────
+
+/// Which inputs a build step's request and source are (PACKAGE A3-3: the plan's to say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildStep {
+    /// The input holding the request: a one-file bundle, whose bytes `request.hash` is over (§2.2).
+    /// ⛔ **Absent under a `{kind}-stack` format, and refused present** (WORKLOAD Am. 8 16.1): the
+    /// stack is the request. Required under any other format.
+    pub request: Option<String>,
+    /// The input that is `source_ref` (§3); every other input but the request is `build_inputs`.
+    pub source: String,
+    pub format: String,
+    /// WORKLOAD 13.3's `? target`: the request's (PACKAGE §2.5). Optional on the wire, for a
+    /// format whose document states the spelling; no format here does yet, so admission requires
+    /// the caller's.
+    pub target: Option<String>,
+}
+
+/// `apply`'s params, as a caller writes them.
+pub fn apply_params(
+    description: &Hash,
+    lifecycle: &str,
+    inputs: &BTreeMap<String, Hash>,
+    idempotency_key: &str,
+    timeout_ms: Option<u64>,
+    build: Option<&BuildStep>,
+) -> Result<Entity, String> {
+    let mut e = vec![
+        ("description", hash_value(description)),
+        ("idempotency_key", text(idempotency_key)),
+        ("lifecycle", text(lifecycle)),
+    ];
+    if !inputs.is_empty() {
+        e.push((
+            "bind",
+            map(vec![(
+                "inputs",
+                Value::Map(
+                    inputs
+                        .iter()
+                        .map(|(k, v)| (text(k), hash_value(v)))
+                        .collect(),
+                ),
+            )]),
+        ));
+    }
+    if let Some(t) = timeout_ms {
+        e.push(("timeout_ms", Value::from(t)));
+    }
+    if let Some(b) = build {
+        let mut m = vec![("format", text(&b.format)), ("source", text(&b.source))];
+        if let Some(r) = &b.request {
+            m.push(("request", text(r)));
+        }
+        if let Some(t) = &b.target {
+            m.push(("target", text(t)));
+        }
+        e.push(("build", map(m)));
+    }
+    entity_of(TYPE_APPLY, &map(e))
 }

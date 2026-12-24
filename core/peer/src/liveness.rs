@@ -625,6 +625,47 @@ mod tests {
         );
     }
 
+    /// ⛔ **`K-88`: a peer holding two sessions with us is demoted by the
+    /// BINDING's failure only.** The session behind it failing leaves the
+    /// registry and writes nothing, since the binding still reaches the peer;
+    /// the binding's own failure then demotes as before.
+    #[tokio::test]
+    async fn a12_a_failed_session_behind_the_inbound_binding_demotes_nothing() {
+        let peer = test_peer(0x5a);
+        let shared = peer.shared();
+        let remote_kp = Keypair::from_seed([0x5b; 32]);
+        let remote_pid = remote_kp.peer_id().to_string();
+        let remote_hash = remote_kp.peer_identity_hash();
+
+        let older: Arc<dyn RemoteEndpoint> =
+            Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
+        let newer: Arc<dyn RemoteEndpoint> =
+            Arc::new(FakeEndpoint::for_remote(&remote_kp, remote_hash));
+        shared.remote.register_inbound(&remote_pid, older.clone());
+        shared.remote.register_inbound(&remote_pid, newer.clone());
+        seed_connected(&shared, &remote_pid, &remote_hash).await;
+
+        demote_peer_on_transport_error(&shared, &remote_pid, &older, "older send failed").await;
+        assert_eq!(
+            status_of(&shared, &remote_hash).await.unwrap().status,
+            PEER_STATUS_CONNECTED,
+            "a session behind the binding demoted the peer the binding reaches"
+        );
+        assert!(!shared.remote.holds_inbound(&remote_pid, &older));
+        assert!(Arc::ptr_eq(
+            &shared.remote.get_inbound(&remote_pid).unwrap(),
+            &newer
+        ));
+
+        demote_peer_on_transport_error(&shared, &remote_pid, &newer, "binding send failed").await;
+        assert_eq!(
+            status_of(&shared, &remote_hash).await.unwrap().status,
+            PEER_STATUS_SUSPECT,
+            "control: the binding's own failure demotes"
+        );
+        assert!(shared.remote.get_inbound(&remote_pid).is_none());
+    }
+
     /// Rulings 7/8: the first demotion OPENS the failure episode, and
     /// every later demotion write in that episode carries the original
     /// stamp forward. Re-stamping on escalation would restart the

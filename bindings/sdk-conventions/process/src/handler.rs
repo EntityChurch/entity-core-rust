@@ -3,9 +3,11 @@
 //!
 //! **Admission is dispatch's** (Am. 5 16.2, core §5.2): this handler adds no rule, and applies the
 //! terms of the entry that authorized the request ([`crate::authority`]). Every operation names its
-//! resource: `run` and `spawn` the namespace with its slash, `/{peer}/host/process/` (absent, or any
-//! other path, is `400 invalid_request`); `input`, `resize` and `signal` the process,
-//! `/{peer}/host/process/{id}`. Whoever's grant covers a process's path reaches it (16.3).
+//! resource: `run` and `spawn` the PREFIX the process is started under (Am. 7 18.2),
+//! `/{peer}/host/process/` or a path under it ending in `/` (absent, or any other path, is `400
+//! invalid_request`); `input`, `resize` and `signal` the process, `/{peer}/host/process/{prefix}{id}`.
+//! Whoever's grant covers a process's path reaches it (16.3). The output log is not this handler's to
+//! serve: it is a tree read of `host/process-output/` (Am. 8 19.1).
 
 use std::sync::Arc;
 
@@ -168,13 +170,13 @@ fn prepare(
     let judged =
         || authority(ctx, pid, lookup).map_err(|m| refused(403, CODE_CAPABILITY_DENIED, m));
     Some(match operation {
-        OP_RUN => starting(ctx, pid, OP_RUN).and_then(|id| {
+        OP_RUN => starting(ctx, pid, OP_RUN).and_then(|prefix| {
             let req = RunRequest::decode(&ctx.params).map_err(bad)?;
-            Ok(Prepared::Run(id, req, judged()?))
+            Ok(Prepared::Run(prefix, req, judged()?))
         }),
-        OP_SPAWN => starting(ctx, pid, OP_SPAWN).and_then(|id| {
+        OP_SPAWN => starting(ctx, pid, OP_SPAWN).and_then(|prefix| {
             let req = SpawnRequest::decode(&ctx.params).map_err(bad)?;
-            Ok(Prepared::Spawn(id, req, judged()?))
+            Ok(Prepared::Spawn(prefix, req, judged()?))
         }),
         OP_INPUT => process(ctx, pid).and_then(|id| {
             let a = judged()?;
@@ -195,26 +197,48 @@ fn prepare(
     })
 }
 
-/// Am. 5 16.2: `run`/`spawn` name exactly one resource, the namespace with its slash,
-/// `/{peer}/host/process/`; absent, or any other path, is `400 invalid_request`. Mints the process id.
+/// ⛔ **Am. 7 18.2: `run`/`spawn` name the prefix the process is started under** — exactly one
+/// resource, `/{peer}/host/process/` or a path under it ending in `/`, each segment literal (no `*`).
+/// Absent, any other path, or more than one: `400 invalid_request`. Answers the prefix beneath
+/// `host/process/` (`""`, `a/`, `a/b/`, …). Read from the effective target CANONICALIZED, the value
+/// dispatch judged, never the raw one the caller wrote. Whether the prefix lies under a record is
+/// the bridge's to judge, against the store (19.2).
 fn starting(ctx: &HandlerContext, pid: &str, op: &str) -> Result<String, Refusal> {
     let namespace = format!("/{pid}/{PATTERN}/");
-    let named = ctx
-        .resource_target
-        .as_ref()
-        .map(|rt| rt.targets.as_slice())
-        .unwrap_or_default();
-    if !matches!(named, [one] if *one == namespace) {
-        return Err(refused(
+    let refuse = || {
+        refused(
             400,
             CODE_INVALID_REQUEST,
-            format!("`{op}`'s resource is {namespace}, the namespace with its slash (Am. 5 16.2)"),
-        ));
+            format!(
+                "`{op}`'s resource is a prefix: {namespace}, or a path under it ending in `/` \
+                 (Am. 7 18.2)"
+            ),
+        )
+    };
+    let target = match entity_handler::single_effective_target(
+        ctx.resource_target.as_ref(),
+        pid,
+        "host/process (the prefix to start under)",
+    ) {
+        Ok(entity_handler::ResourceSubject::One(t)) => t,
+        _ => return Err(refuse()),
+    };
+    match target.strip_prefix(&namespace) {
+        Some(prefix)
+            if prefix.is_empty()
+                || prefix.ends_with('/')
+                    && !prefix.contains('*')
+                    && prefix.split_terminator('/').all(|s| !s.is_empty()) =>
+        {
+            Ok(prefix.to_string())
+        }
+        _ => Err(refuse()),
     }
-    Ok(Bridge::mint_id())
 }
 
-/// `input`/`resize`/`signal`: the one process the resource target names, `/{peer}/host/process/{id}`.
+/// `input`/`resize`/`signal`: the one process the resource target names,
+/// `/{peer}/host/process/{prefix}{id}`. Answers `{prefix}{id}`, the process's place beneath the
+/// namespace.
 fn process(ctx: &HandlerContext, pid: &str) -> Result<String, Refusal> {
     let path = entity_handler::require_single_resource_path(
         ctx.resource_target.as_ref(),
@@ -228,18 +252,18 @@ fn process(ctx: &HandlerContext, pid: &str) -> Result<String, Refusal> {
             format!("the resource names no process: one /{pid}/{PATTERN}/{{id}}"),
         )
     })?;
-    let id = path
+    let rel = path
         .strip_prefix(&format!("/{pid}/{PATTERN}/"))
-        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .filter(|rel| !rel.is_empty())
         .ok_or_else(|| {
             refused(
                 400,
                 CODE_INVALID_PARAMS,
-                format!("`{path}` names no process: one /{pid}/{PATTERN}/{{id}}"),
+                format!("`{path}` names no process: one /{pid}/{PATTERN}/{{prefix}}{{id}}"),
             )
         })?
         .to_string();
-    Ok(id)
+    Ok(rel)
 }
 
 /// `run`'s params, as a caller writes them.

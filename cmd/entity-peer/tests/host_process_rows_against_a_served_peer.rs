@@ -92,7 +92,20 @@ struct Target {
     _served: Option<Served>,
 }
 
+/// How our peer is started for a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Posture {
+    /// go's PASS 10: `--debug-grants`, whose floor `{*, /*/*, *}` covers every read.
+    Gate,
+    /// No `--debug-grants`: a caller holds only what the flags seeded for it.
+    Seeded,
+}
+
 async fn target(name: &str) -> Target {
+    target_in(name, Posture::Gate).await
+}
+
+async fn target_in(name: &str, posture: Posture) -> Target {
     if let Ok(addr) = std::env::var("HOST_PROCESS_PEER") {
         let pid = connect(&addr, A).await.remote_peer_id.clone();
         return Target {
@@ -114,7 +127,8 @@ async fn target(name: &str) -> Target {
     let mut child = Command::new(BIN)
         .env("ENTITY_HOME", &home)
         .args(["peer", "start", "srv", "--listen", "127.0.0.1:0"])
-        .args(["--debug-grants", "--host-process"])
+        .args(["--host-process"])
+        .args((posture == Posture::Gate).then_some("--debug-grants"))
         .args([
             "--host-process-grant",
             &format!("{}={A_PROGRAMS}", peer_id(A)),
@@ -240,8 +254,14 @@ impl Target {
         format!("/{}/host/process", self.pid)
     }
 
-    fn path(&self, id: &str) -> String {
-        format!("{}/{id}", self.ns())
+    /// The record of the process at `rel` (`{prefix}{id}`).
+    fn path(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.ns())
+    }
+
+    /// Its output log (Am. 8 19.1): `/{peer}/host/process-output/{rel}/output`.
+    fn output(&self, rel: &str) -> String {
+        format!("/{}/host/process-output/{rel}/output", self.pid)
     }
 
     /// `/{peer}/host/process/`: what `run` and `spawn` name (Am. 5 16.2).
@@ -393,20 +413,24 @@ impl Target {
         r.record().id
     }
 
+    /// `system/tree` `get` of `path` under `c`'s connection grant, answered as it came.
+    async fn read(&self, c: &Caller, path: &str) -> Reply {
+        let none = Entity::new("primitive/any", entity_core::ecf::to_ecf(&Value::Null)).unwrap();
+        self.send(
+            c,
+            &c.link.capability,
+            &c.link.auth_included,
+            "system/tree",
+            "get",
+            Some(path),
+            &none,
+        )
+        .await
+    }
+
     /// The entity bound at `path`, through `system/tree` `get`; `None` when nothing is.
     async fn get(&self, c: &Caller, path: &str) -> Option<Entity> {
-        let none = Entity::new("primitive/any", entity_core::ecf::to_ecf(&Value::Null)).unwrap();
-        let r = self
-            .send(
-                c,
-                &c.link.capability,
-                &c.link.auth_included,
-                "system/tree",
-                "get",
-                Some(path),
-                &none,
-            )
-            .await;
+        let r = self.read(c, path).await;
         match r.status {
             200 => Some(r.result),
             404 => None,
@@ -580,7 +604,7 @@ async fn a_run_answers_its_record_its_log_and_its_output() {
     );
     assert_eq!(record.author, peer_id(A), "16.3: the request's author");
     let log = r.log();
-    assert_eq!(log, format!("{}/output", t.path(&record.id)));
+    assert_eq!(log, t.output(&record.id), "Am. 8 19.1: its own subtree");
     assert_eq!(t.record(&a, &record.id).await, record, "PROC-4");
     assert_eq!(
         t.head(&a, &log).await.map(|h| h.0),
@@ -828,9 +852,80 @@ async fn a_grant_covering_the_path_reaches_the_process_whoever_started_it() {
         .await
         .ok("close");
     t.ended(&a, &theirs).await;
+    assert_eq!(t.logged(&a, &t.output(&theirs), "stdout").await, b"wx");
+}
+
+/// ⛔ **`--host-process-grant …:terminal` reads the grantee's OWN terminals, and no one else's**
+/// (process Am. 8 19.4's first worked grant; arch `-14-j`). Our flag's reach, so our peer only, and
+/// WITHOUT `--debug-grants`, whose floor would cover every read: A, granted `:terminal`, reads the
+/// record and output of a process under `host/process/{A}/` and is refused one under `host/process/{W}/`
+/// that it started itself; W, granted without `:terminal`, is refused even its own prefix's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_grant_reads_its_own_terminals_and_no_one_elses() {
+    if std::env::var("HOST_PROCESS_PEER").is_ok() {
+        eprintln!("not run against HOST_PROCESS_PEER: this row is the reach of OUR flag");
+        return;
+    }
+    let t = target_in("seeded", Posture::Seeded).await;
+    let (a, w) = (t.caller(A).await, t.caller(W).await);
+    let spawn_under = |prefix: String, key: &'static str| {
+        let t = &t;
+        let a = &a;
+        async move {
+            let req = spawn_req("/bin/cat", &format!("{key}-{}", stamp()))
+                .to_entity()
+                .unwrap();
+            let r = t
+                .call(a, "spawn", Some(&format!("{}{prefix}/", t.start())), &req)
+                .await;
+            r.ok("A's grant starts and drives every process");
+            format!("{prefix}/{}", r.record().id)
+        }
+    };
+    // Both reads reach A through the handshake: an entry the mint dropped would be invisible here.
+    let held = CapabilityToken::from_entity(&a.link.capability)
+        .unwrap()
+        .grants;
+    for (handler, operation) in [("system/tree", "get"), ("system/subscription", "subscribe")] {
+        assert!(
+            held.iter().any(|g| g.handlers.include == [handler]
+                && g.operations.include == [operation]
+                && g.resources.include
+                    == [
+                        format!("{}/{}/*", t.ns(), peer_id(A)),
+                        format!("/{}/host/process-output/{}/*", t.pid, peer_id(A)),
+                    ]),
+            "A's connection grant carries {handler} {operation} over its own two subtrees: {held:#?}"
+        );
+    }
+    let own = spawn_under(peer_id(A), "own").await;
+    let other = spawn_under(peer_id(W), "other").await;
+    t.read(&a, &t.path(&own))
+        .await
+        .ok("`:terminal` reads its own record");
+    t.read(&a, &t.output(&own))
+        .await
+        .ok("`:terminal` reads its own terminal's output");
+    for (what, path) in [("record", t.path(&other)), ("output", t.output(&other))] {
+        assert_eq!(
+            t.read(&a, &path).await.pair(),
+            (403, Some("capability_denied")),
+            "`:terminal` reads no {what} under another grantee's prefix"
+        );
+    }
     assert_eq!(
-        t.logged(&a, &format!("{}/output", t.path(&theirs)), "stdout")
-            .await,
-        b"wx"
+        t.read(&w, &t.output(&other)).await.pair(),
+        (403, Some("capability_denied")),
+        "a grant without `:terminal` mints no read"
     );
+    for rel in [&own, &other] {
+        t.call(
+            &a,
+            "signal",
+            Some(&t.path(rel)),
+            &signal_params("kill").unwrap(),
+        )
+        .await
+        .ok("kill");
+    }
 }

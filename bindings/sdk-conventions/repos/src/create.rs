@@ -73,10 +73,13 @@ impl From<RepoError> for RepoActError {
 /// What a create or a commit made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
-    /// The new version (the `system/revision/entry`).
+    /// The new version (the `system/revision/entry`), or the head when nothing changed.
     pub version: Hash,
     /// The commit record's hash, when one was written.
     pub commit: Option<Hash>,
+    /// ⭐ **Nothing changed** (§13d.1, C25): the commit answered the head it already had, and no
+    /// record was written for it. A host says so, never *committed*.
+    pub unchanged: bool,
 }
 
 /// **Create `repo` here** (§3.1, §13.3): commit what is bound under its prefix as the first version,
@@ -167,11 +170,20 @@ pub async fn create(
     put(dispatch, abs(&me, &catalog_key()), catalog.to_entity()?).await?;
 
     append_log(dispatch, &me, repo, version, now_ms).await?;
-    Ok(Committed { version, commit })
+    Ok(Committed {
+        version,
+        commit,
+        unchanged: false,
+    })
 }
 
 /// **Commit what is bound under `repo`'s prefix now** as a new version on the checked-out branch,
 /// with a commit record when there is a message, and put it at the front of the log.
+///
+/// ⛔ **§13d.1, C25: a commit that changes nothing writes no record.** REVISION answers an unchanged
+/// tree with the head it has (§6.2), and a second record at `commit_key(head)` would be a second
+/// signed statement about one version that no reader can order. So: [`Committed::unchanged`], and
+/// the head's record, if any, stays the one written first.
 pub async fn commit(
     dispatch: &DispatchHandle,
     signer: &(impl Signer + ?Sized),
@@ -186,10 +198,23 @@ pub async fn commit(
     {
         return Err(RepoActError::NotFound(repo.id.as_str().to_string()));
     }
-    let version = revision_commit(dispatch, &versioned_prefix(&me, repo)).await?;
+    let prefix = versioned_prefix(&me, repo);
+    let before = revision_head(dispatch, &prefix).await?;
+    let version = revision_commit(dispatch, &prefix).await?;
+    if before == Some(version) {
+        return Ok(Committed {
+            version,
+            commit: None,
+            unchanged: true,
+        });
+    }
     let commit = annotate(dispatch, signer, &me, version, message, now_ms).await?;
     append_log(dispatch, &me, repo, version, now_ms).await?;
-    Ok(Committed { version, commit })
+    Ok(Committed {
+        version,
+        commit,
+        unchanged: false,
+    })
 }
 
 /// Read this peer's repository `id`, if it is here.
@@ -217,6 +242,13 @@ async fn annotate(
     let Some(message) = message else {
         return Ok(None);
     };
+    // ⛔ §13d.1 [MUST NOT]: a writer never rebinds a version's record key, whatever led here.
+    if load(dispatch, &abs(me, &crate::records::commit_key(&version)))
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
     let minted = mint_commit(
         signer,
         &Commit {
@@ -254,6 +286,25 @@ async fn append_log(
         put(dispatch, abs(me, &key), entity).await?;
     }
     Ok(())
+}
+
+/// The prefix's head before a commit (`system/revision:status`); `None` when it has none.
+async fn revision_head(
+    dispatch: &DispatchHandle,
+    prefix: &str,
+) -> Result<Option<Hash>, RepoActError> {
+    let result = execute(
+        dispatch,
+        "status",
+        entity_sdk::revision::build_prefix_params(
+            "system/revision/status-params",
+            prefix.to_string(),
+        ),
+    )
+    .await?;
+    entity_sdk::revision::decode_status_result(&result)
+        .map(|s| s.head)
+        .map_err(|e| RepoActError::Dispatch(e.to_string()))
 }
 
 async fn revision_commit(dispatch: &DispatchHandle, prefix: &str) -> Result<Hash, RepoActError> {

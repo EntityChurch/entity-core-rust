@@ -1,7 +1,7 @@
 //! Subscription-side chain-error marker emission per EXTENSION-SUBSCRIPTION §4.7.
 //!
 //! Mirrors the EXTENSION-CONTINUATION §3.10 `write_lost_error_marker` pattern.
-//! Helpers (sanitize_reason_segment, peer_id_from_uri, classify_transport_failure)
+//! Helpers (sanitize_reason_segment, classify_transport_failure)
 //! are duplicated rather than imported because cross-extension deps beyond the
 //! substrate-style three (quorum→attestation, role→attestation,
 //! identity→attestation+quorum) are forbidden per CLAUDE.md. If the pattern
@@ -60,24 +60,6 @@ pub(crate) struct MarkerAttribution {
     /// Where the marker was bound: `"notify"` for the synchronous limit/token
     /// sites inside `on_tree_change`, `"deliver"` for the async delivery worker.
     pub operation: &'static str,
-}
-
-/// Best-effort extract the target peer ID from an absolute URI of the form
-/// `entity://{peer_id}/...` or `/{peer_id}/...`.
-pub(crate) fn peer_id_from_uri(uri: &str) -> Option<String> {
-    if let Some(rest) = uri.strip_prefix("entity://") {
-        if let Some(slash) = rest.find('/') {
-            return Some(rest[..slash].to_string());
-        }
-        return Some(rest.to_string());
-    }
-    if let Some(rest) = uri.strip_prefix('/') {
-        if let Some(slash) = rest.find('/') {
-            return Some(rest[..slash].to_string());
-        }
-        return Some(rest.to_string());
-    }
-    None
 }
 
 /// Classify a delivery-side `HandlerError::Internal`-shaped failure into a
@@ -177,7 +159,6 @@ pub(crate) async fn write_lost_error_marker_async(
     let Some(LostMarker {
         path: marker_path,
         entity,
-        chain_id: chain_id_original,
     }) = lost_marker(
         local_peer_id,
         chain_id,
@@ -194,17 +175,15 @@ pub(crate) async fn write_lost_error_marker_async(
     let component_grant = location_index
         .lookup(&component_grant_path(local_peer_id))
         .await?;
-    let bind_ctx = marker_context(&chain_id_original, component_grant, attribution);
+    let bind_ctx = marker_context(chain_id, component_grant, attribution);
     let cascade = location_index.set_async(&marker_path, h, bind_ctx).await;
     entity_handler::refused_as_store_error(&cascade, &marker_path)
 }
 
-/// A §4.7 `lost` marker: where it binds, the body, and the chain id its body
-/// records (the original, where the path carries the sanitized segment).
+/// A §4.7 `lost` marker: where it binds and the body.
 struct LostMarker {
     path: String,
     entity: Entity,
-    chain_id: String,
 }
 
 /// The marker [`write_lost_error_marker_async`] binds, built once for both roads.
@@ -241,9 +220,11 @@ fn lost_marker(
         subscription_id,
         entity_entity::SENTINEL_UNSPECIFIED_STEP_INDEX,
     );
-    let target_peer_id = peer_id_from_uri(deliver_uri).unwrap_or_default();
+    // CONTINUATION §3.10.6: the peer the delivery was aimed at, when the URI names one; absent,
+    // never `""`, when it names none (§1.4; go's `ExtractPeerStrict`).
+    let target_peer_id = entity_entity::EntityUri::extract_peer_strict(deliver_uri);
 
-    let body_fields = vec![
+    let mut body_fields = vec![
         (
             entity_ecf::text("chain_id"),
             entity_ecf::text(chain_id_original),
@@ -259,10 +240,6 @@ fn lost_marker(
             entity_ecf::text(subscription_id),
         ),
         (
-            entity_ecf::text("target_peer_id"),
-            entity_ecf::text(&target_peer_id),
-        ),
-        (
             entity_ecf::text("target_uri"),
             entity_ecf::text(deliver_uri),
         ),
@@ -271,6 +248,9 @@ fn lost_marker(
             entity_ecf::integer(timestamp_ms as i64),
         ),
     ];
+    if let Some(peer) = &target_peer_id {
+        body_fields.push((entity_ecf::text("target_peer_id"), entity_ecf::text(peer)));
+    }
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(body_fields));
     let entity = match Entity::new("system/runtime/chain-error-lost", data) {
         Ok(e) => e,
@@ -295,7 +275,6 @@ fn lost_marker(
     Some(LostMarker {
         path: marker_path,
         entity,
-        chain_id: chain_id_original.to_string(),
     })
 }
 
@@ -306,13 +285,20 @@ fn lost_marker(
 /// the binding itself is byte-identical to a plain `set`. A `None` grant (the
 /// grant not yet bootstrapped, or a foreign build) degrades to the pre-W6
 /// unattributed bind, exactly as the continuation twin.
+///
+/// ⛔ **The context carries the chain the failure was IN, and none when there
+/// was none** — never the subscription-id fallback the path and body record.
+/// The store adds every write's depth to its chain's cross-peer total (P1), so
+/// a fallback here made each failure of one long-lived subscription a step of
+/// one invented chain: about a dozen failures in, the bound refused the marker
+/// (`409 cascade_depth_exceeded`; browser-rust `-14-j`, a terminal's doorbell).
 fn marker_context(
-    chain_id_original: &str,
+    chain_id: &str,
     component_grant: Option<Hash>,
     attribution: &MarkerAttribution,
 ) -> ExecutionContext {
     ExecutionContext {
-        chain_id: Some(chain_id_original.to_string()),
+        chain_id: (!chain_id.is_empty()).then(|| chain_id.to_string()),
         author: attribution.author,
         caller_capability: attribution.caller_capability,
         request_id: attribution.request_id.clone(),
@@ -463,6 +449,48 @@ mod tests {
         assert_eq!(bind_ctx.operation.as_deref(), Some("deliver"));
     }
 
+    /// ⛔ **A subscription that fails with no chain opens none** (browser-rust
+    /// `-14-j`). The fallback names the path and the body; it is not the
+    /// write's chain, and when it was, the store's cross-peer bound summed every
+    /// failure of one subscription into one chain and refused about the
+    /// thirteenth marker (`409 cascade_depth_exceeded`). Forty failures, the
+    /// bound's own index, every marker landing at the doubled-segment path.
+    #[tokio::test]
+    async fn a_chainless_subscriptions_failures_never_accumulate_into_a_chain() {
+        let peer = "1".repeat(46);
+        let notifying = Arc::new(NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_evt| {}),
+        ));
+        let content_store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let location_index: Arc<dyn entity_store::WritePipeline> = notifying.clone();
+        for failure in 0..40u64 {
+            write_lost_error_marker_async(
+                content_store.as_ref(),
+                location_index.as_ref(),
+                &peer,
+                "",
+                "sub-long-lived",
+                "entity://target-peer/user/inbox",
+                "connection_broken",
+                503,
+                failure,
+                &MarkerAttribution {
+                    author: None,
+                    caller_capability: None,
+                    request_id: None,
+                    operation: "deliver",
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("failure {failure}'s marker did not land: {e}"));
+        }
+        let prefix = format!(
+            "/{peer}/system/runtime/chain-errors/lost/sub-long-lived/sub-long-lived/connection_broken/"
+        );
+        assert_eq!(notifying.list(&prefix).len(), 40, "every marker bound");
+    }
+
     /// A `None` component grant degrades to the pre-W6 unattributed bind rather
     /// than dropping the marker — the write still lands so the failure remains
     /// observable even before the grant is bootstrapped.
@@ -526,17 +554,58 @@ mod tests {
         assert_eq!(sanitize_reason_segment("recv_timeout"), "recv_timeout");
     }
 
-    #[test]
-    fn peer_id_from_uri_handles_both_schemes() {
-        assert_eq!(
-            peer_id_from_uri("entity://peer123/path/to/thing"),
-            Some("peer123".to_string())
-        );
-        assert_eq!(
-            peer_id_from_uri("/peer123/path/to/thing"),
-            Some("peer123".to_string())
-        );
-        assert_eq!(peer_id_from_uri("relative/path"), None);
+    /// ⛔ CONTINUATION §3.10.6's `target_peer_id` is the peer the deliver URI NAMES, absent
+    /// when it names none (core §1.4: an `entity://` with no peer is not a URI). Driven through
+    /// the marker writer every road calls: it used to write `""` for `entity://` and
+    /// `entity:///x`, and a non-peer authority verbatim.
+    #[tokio::test]
+    async fn a_lost_marker_names_the_target_peer_only_when_the_uri_names_one() {
+        let peer = "2K6HyJnd8vQuSRoxigVyBWRDKKHqFm7XoR3vXeAfnHMieb";
+        let named = format!("entity://{peer}/user/inbox");
+        let cases: [(&str, Option<&str>); 5] = [
+            (&named, Some(peer)),
+            ("entity://", None),
+            ("entity:///user/inbox", None),
+            ("entity://target-peer/user/inbox", None),
+            ("user/inbox", None),
+        ];
+        for (i, (uri, want)) in cases.into_iter().enumerate() {
+            let content_store = MemoryContentStore::new();
+            let location_index = entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new()));
+            let chain = format!("chain-{i}");
+            write_lost_error_marker_async(
+                &content_store,
+                location_index.as_ref(),
+                "peerx",
+                &chain,
+                "sub-x",
+                uri,
+                "recv_timeout",
+                0,
+                1u64,
+                &MarkerAttribution {
+                    author: None,
+                    caller_capability: None,
+                    request_id: None,
+                    operation: "deliver",
+                },
+            )
+            .await
+            .unwrap();
+            let bound = location_index.list(&format!(
+                "/peerx/system/runtime/chain-errors/lost/{chain}/sub-x/recv_timeout"
+            ));
+            assert_eq!(bound.len(), 1, "{uri}: one marker");
+            let marker = content_store.load(&bound[0].hash).await.unwrap().unwrap();
+            let body: ciborium::Value = ciborium::from_reader(marker.data.as_slice()).unwrap();
+            let got = body
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("target_peer_id"))
+                .map(|(_, v)| v.as_text().unwrap().to_string());
+            assert_eq!(got.as_deref(), want, "{uri}");
+        }
     }
 
     #[test]

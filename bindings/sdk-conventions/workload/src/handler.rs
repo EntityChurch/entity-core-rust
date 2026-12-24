@@ -17,20 +17,17 @@ use entity_sdk::register_handler::{HandlerBody, HandlerSpec, OperationSpec, Regi
 use entity_sdk::PeerContext;
 
 use crate::bundle::{held_entry_path, held_tree_prefix};
+use crate::records::BuildStep;
 use crate::records::{
     self, decode, get, get_hash, get_text, get_uint, map, req_hash, req_text, text,
 };
 use crate::supervisor::{
-    refused, ApplyRequest, Authority, BuildStep, Refusal, Supervisor, CODE_CAPABILITY_DENIED,
+    refused, ApplyRequest, Authority, Refusal, Supervisor, CODE_CAPABILITY_DENIED,
     CODE_INVALID_PARAMS,
 };
 use crate::PATTERN;
 
-pub const OP_APPLY: &str = "apply";
-pub const OP_STOP: &str = "stop";
-pub const TYPE_APPLY: &str = "host/workload/apply";
-pub const TYPE_STOP: &str = "host/workload/stop";
-pub const TYPE_APPLIED: &str = "host/workload/applied";
+use crate::records::{OP_APPLY, OP_STOP, TYPE_APPLIED, TYPE_APPLY, TYPE_STOP};
 
 const STATUS_ACCEPTED: u32 = 202;
 
@@ -228,7 +225,8 @@ fn decode_apply(params: &Entity, name: &str) -> Result<ApplyRequest, String> {
     };
     let build = match get(&m, "build") {
         Some(Value::Map(b)) => Some(BuildStep {
-            request: req_text(b, "request")?,
+            // Am. 8 16.1: optional on the wire; admission says where it is owed.
+            request: get_text(b, "request")?,
             source: req_text(b, "source")?,
             format: req_text(b, "format")?,
             target: get_text(b, "target")?,
@@ -250,49 +248,4 @@ fn decode_apply(params: &Entity, name: &str) -> Result<ApplyRequest, String> {
         idempotency_key: req_text(&m, "idempotency_key")?,
         build,
     })
-}
-
-/// `apply`'s params, as a caller writes them.
-pub fn apply_params(
-    description: &Hash,
-    lifecycle: &str,
-    inputs: &BTreeMap<String, Hash>,
-    idempotency_key: &str,
-    timeout_ms: Option<u64>,
-    build: Option<&BuildStep>,
-) -> Result<Entity, String> {
-    let mut e = vec![
-        ("description", records::hash_value(description)),
-        ("idempotency_key", text(idempotency_key)),
-        ("lifecycle", text(lifecycle)),
-    ];
-    if !inputs.is_empty() {
-        e.push((
-            "bind",
-            map(vec![(
-                "inputs",
-                Value::Map(
-                    inputs
-                        .iter()
-                        .map(|(k, v)| (text(k), records::hash_value(v)))
-                        .collect(),
-                ),
-            )]),
-        ));
-    }
-    if let Some(t) = timeout_ms {
-        e.push(("timeout_ms", Value::from(t)));
-    }
-    if let Some(b) = build {
-        let mut m = vec![
-            ("format", text(&b.format)),
-            ("request", text(&b.request)),
-            ("source", text(&b.source)),
-        ];
-        if let Some(t) = &b.target {
-            m.push(("target", text(t)));
-        }
-        e.push(("build", map(m)));
-    }
-    records::entity_of(TYPE_APPLY, &map(e))
 }

@@ -52,24 +52,19 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
         d.record.to_entity().unwrap().content_hash
     });
 
-    // A source tree and a one-file request, held by name.
+    // A source tree, held by name. The command is the recipe (RUNNER 22.1: `container-stack`).
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("greeting.txt"), b"hello from the source\n").unwrap();
     let src = bundle::lift_dir(&ctx, &src).await.unwrap();
     bundle::hold(&ctx, &src).await.unwrap();
-    let req_file = dir.join("recipe");
-    std::fs::write(&req_file, b"concatenate the source\n").unwrap();
-    let req = bundle::lift_file(&ctx, &req_file).await.unwrap();
-    bundle::hold(&ctx, &req).await.unwrap();
 
     let stack = Stack {
         environment: Environment::ContainerOci(digest),
         command: vec![
             "/bin/sh".into(),
             "-c".into(),
-            "cat /in/src/greeting.txt /in/recipe > /out/result.txt && chmod 0755 /out/result.txt"
-                .into(),
+            "cat /in/src/greeting.txt > /out/result.txt && chmod 0755 /out/result.txt".into(),
         ],
         env: BTreeMap::new(),
         workdir: None,
@@ -79,14 +74,6 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
                 Mount {
                     dir: MountDir::In,
                     at: "/in/src".into(),
-                    is_file: false,
-                },
-            ),
-            (
-                "recipe".into(),
-                Mount {
-                    dir: MountDir::In,
-                    at: "/in/recipe".into(),
                     is_file: false,
                 },
             ),
@@ -123,15 +110,15 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
         name: "greeting".into(),
         description,
         lifecycle: "job".into(),
-        inputs: BTreeMap::from([("src".into(), src.name), ("recipe".into(), req.name)]),
+        inputs: BTreeMap::from([("src".into(), src.name)]),
         timeout_ms: Some(120_000),
         runner: Some(offered.runner),
         idempotency_key: key.into(),
         build: Some(BuildStep {
-            request: "recipe".into(),
+            request: None,
             source: "src".into(),
-            format: "test-shell-recipe".into(),
-            target: Some("x86_64-linux".into()),
+            format: KIND_CONTAINER_STACK.into(),
+            target: None,
         }),
     };
 
@@ -192,6 +179,30 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
             .await
             .unwrap();
         assert!(v.valid, "{:?}", v.reason);
+        // WL-28 / RN-34: the request is the stack that ran.
+        let att = entity_attestation::AttestationData::from_entity(e).unwrap();
+        let request = att
+            .properties
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("request"))
+            .and_then(|(_, v)| v.as_map())
+            .expect("a request");
+        let field = |k: &str| {
+            request
+                .iter()
+                .find(|(f, _)| f.as_text() == Some(k))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            field("format")
+                .and_then(|v| v.as_text().map(str::to_string))
+                .as_deref(),
+            Some(KIND_CONTAINER_STACK)
+        );
+        assert_eq!(
+            field("hash").and_then(|v| v.as_bytes().cloned()),
+            Some(payload.to_bytes().to_vec())
+        );
     }
     let kept = ctx
         .store()

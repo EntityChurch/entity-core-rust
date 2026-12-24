@@ -15,9 +15,15 @@
 //!   The peer's own act needs no grant entry;
 //! - the runner's `offered` entry is at `host/workload/offered/{kind}` (13.2);
 //! - a run's `runner.container` is the hash of a `host/workload/oci-image` entity `{oci}` (20.1);
-//! - a job is a **build step** only when `apply` names its request and source ([`BuildStep`],
-//!   13.3); without one the ended run is kept and no `build-provenance` is minted (WL-25). No
-//!   request format here states `target`'s spelling yet, so the caller's is recorded;
+//! - a job is a **build step** only when `apply` names its source and format ([`BuildStep`],
+//!   13.3); without one the ended run is kept and no `build-provenance` is minted (WL-25). Under
+//!   a **`{kind}-stack` format the request is the stack** (Am. 8 16.1, RUNNER 22.1): no `request`
+//!   input, `request.hash` is the run's `{kind}_stack`, `target` is `""`. Under any other format
+//!   `request` names a bound input, and no such format here states `target`'s spelling yet, so
+//!   the caller's is recorded;
+//! - every kept run is also bound at `app/builds/inputs/{input_hex}/{run_hex}` for each input it
+//!   was handed (Am. 8 16.2, PACKAGE A6-2), and a record copies the run's `isolation` and
+//!   `instance` (A6-3);
 //! - `environment.engine` is `{name: command[0], digest: the image entity}` (20.2);
 //! - no runner offered is `503 no_runner_offered`, a limit or reserve over a ceiling `503
 //!   insufficient_capacity` (13.4, WL-27); a stack member the runner does not implement is `400
@@ -145,19 +151,7 @@ fn payload_kinds(entry: &GrantEntry) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Which inputs a build step's request and source are (PACKAGE A3-3: the plan's to say).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildStep {
-    /// The input holding the request: a one-file bundle, whose bytes `request.hash` is over (§2.2).
-    pub request: String,
-    /// The input that is `source_ref` (§3); every other input but the request is `build_inputs`.
-    pub source: String,
-    pub format: String,
-    /// WORKLOAD 13.3's `? target`: the request's (PACKAGE §2.5). Optional on the wire, for a
-    /// format whose document states the spelling; no format here does yet, so admission requires
-    /// the caller's.
-    pub target: Option<String>,
-}
+pub use crate::records::BuildStep;
 
 /// An `apply` (WORKLOAD §4.1), as decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,7 +617,7 @@ impl Supervisor {
             inputs.insert(name.to_string(), held);
         }
         if let Some(step) = &request.build {
-            check_build_step(step, &inputs)?;
+            check_build_step(step, &description.payload_kind, &inputs)?;
         }
 
         // The run's identity and its records, written before the attempt (§3.6, WL-8).
@@ -856,6 +850,19 @@ impl Supervisor {
         if let Err(e) = peer.store().put_async(&kept_at, run_entity.clone()).await {
             tracing::warn!(run = %run.id, "host/workload: the ended run was not kept at {kept_at}: {e}");
         }
+        // PACKAGE A6-2 / Am. 8 16.2: and found from every input it was handed, failed runs too.
+        let handed: std::collections::BTreeSet<&Hash> = run.inputs.values().collect();
+        for input in handed {
+            let at = format!(
+                "/{}/app/builds/inputs/{}/{}",
+                self.peer_id,
+                input.to_hex(),
+                run_entity.content_hash.to_hex()
+            );
+            if let Err(e) = peer.store().put_async(&at, run_entity.clone()).await {
+                tracing::warn!(run = %run.id, "host/workload: the ended run was not indexed at {at}: {e}");
+            }
+        }
         if succeeded {
             if let Some(step) = &build {
                 for (output, attested) in &run.outputs {
@@ -986,9 +993,17 @@ impl Supervisor {
                 ("hash", records::hash_value(h)),
             ])
         };
-        let request_blob = match inputs.get(&step.request).and_then(|b| b.entries.get("")) {
-            Some(BundleEntry::File { content, .. }) => *content,
-            _ => return Err("the request input is not a one-file bundle".into()),
+        let request_hash = match &step.request {
+            Some(request) => match inputs.get(request).and_then(|b| b.entries.get("")) {
+                Some(BundleEntry::File { content, .. }) => *content,
+                _ => return Err("the request input is not a one-file bundle".into()),
+            },
+            // RUNNER 22.1: the request is the stack that ran, named as the run names it.
+            None => run
+                .runner
+                .get(&format!("{}_stack", stack.environment.kind()))
+                .copied()
+                .ok_or("the run records no stack")?,
         };
         let source = inputs
             .get(&step.source)
@@ -996,7 +1011,7 @@ impl Supervisor {
             .name;
         let build_inputs: Vec<Value> = inputs
             .iter()
-            .filter(|(n, _)| **n != step.request && **n != step.source)
+            .filter(|(n, _)| Some(*n) != step.request.as_ref() && **n != step.source)
             .map(|(_, b)| entity_ref(&b.name))
             .collect();
         let artifact_size = self.closure_size(peer, attested).await?;
@@ -1016,6 +1031,9 @@ impl Supervisor {
             ),
             ("sandbox", Value::Bool(run.sandbox)),
             ("hermetic", Value::Bool(run.hermetic)),
+            // PACKAGE A6-3 / Am. 8 16.2: the run's, verbatim.
+            ("isolation", run.isolation.to_value()),
+            ("instance", text(&run.instance)),
         ];
         environment.push((
             "runner",
@@ -1036,7 +1054,7 @@ impl Supervisor {
                 "request",
                 map(vec![
                     ("format", text(&step.format)),
-                    ("hash", records::hash_value(&request_blob)),
+                    ("hash", records::hash_value(&request_hash)),
                 ]),
             ),
             ("target", text(step.target.as_deref().unwrap_or_default())),
@@ -1115,12 +1133,82 @@ impl Supervisor {
     }
 }
 
-fn check_build_step(step: &BuildStep, inputs: &BTreeMap<String, Bundle>) -> Result<(), Refusal> {
-    let request = inputs.get(&step.request).ok_or_else(|| {
+/// RUNNER 22.1: a `{kind}-stack` format, whose request is the stack that runs.
+pub fn is_stack_format(format: &str) -> bool {
+    format.ends_with("-stack")
+}
+
+/// WORKLOAD 13.3 as Am. 8 16.1 amends it; each refusal before any run record.
+fn check_build_step(
+    step: &BuildStep,
+    payload_kind: &str,
+    inputs: &BTreeMap<String, Bundle>,
+) -> Result<(), Refusal> {
+    if step.format.is_empty() {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            "build.format is required",
+        ));
+    }
+    if is_stack_format(&step.format) {
+        if step.format != payload_kind {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!(
+                    "build.format `{}` names a stack kind other than the payload's `{payload_kind}` \
+                     (WORKLOAD 16.1)",
+                    step.format
+                ),
+            ));
+        }
+        if step.request.is_some() {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!(
+                    "build.request: under `{}` the request is the stack, so none is named \
+                     (WORKLOAD 16.1)",
+                    step.format
+                ),
+            ));
+        }
+        if step.target.as_deref().is_some_and(|t| !t.is_empty()) {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!(
+                    "build.target: under `{}` it is \"\"; the stack's environment says what it \
+                     runs on (RUNNER 22.1)",
+                    step.format
+                ),
+            ));
+        }
+        if !inputs.contains_key(&step.source) {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!("build.source `{}` is not a bound input", step.source),
+            ));
+        }
+        return Ok(());
+    }
+    let Some(request_name) = &step.request else {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            format!(
+                "build.request is required under format `{}` (WORKLOAD 16.1)",
+                step.format
+            ),
+        ));
+    };
+    let request = inputs.get(request_name).ok_or_else(|| {
         refused(
             400,
             CODE_INVALID_PARAMS,
-            format!("build.request `{}` is not a bound input", step.request),
+            format!("build.request `{request_name}` is not a bound input"),
         )
     })?;
     if !matches!(request.entries.get(""), Some(BundleEntry::File { .. }))
@@ -1132,7 +1220,7 @@ fn check_build_step(step: &BuildStep, inputs: &BTreeMap<String, Bundle>) -> Resu
             "build.request must be a one-file bundle: request.hash is over its bytes (PACKAGE §2.2)",
         ));
     }
-    if !inputs.contains_key(&step.source) || step.source == step.request {
+    if !inputs.contains_key(&step.source) || step.source == *request_name {
         return Err(refused(
             400,
             CODE_INVALID_PARAMS,
@@ -1140,13 +1228,6 @@ fn check_build_step(step: &BuildStep, inputs: &BTreeMap<String, Bundle>) -> Resu
                 "build.source `{}` is not a bound input other than the request",
                 step.source
             ),
-        ));
-    }
-    if step.format.is_empty() {
-        return Err(refused(
-            400,
-            CODE_INVALID_PARAMS,
-            "build.format is required",
         ));
     }
     // 13.3: `target` is the request's where its format states the spelling; no format here does,

@@ -462,3 +462,27 @@ paths-dropped, each red.
 ⚠ **A store is more files than its path** (go's L-10 trap, its `-13-c` §3): SQLite keeps `-journal`, `-wal` and `-shm`
 beside the database, each with the store's pages. Declaring `store.db` alone left them served under a root that held
 a store outside `peers/`. Declare a store by `OwnState::sqlite_files(db)`; a new store backend owes the same list.
+
+## `entity://{p}//x` and `entity:///{p}/x` were served: the pre-check saw the stripped path, and `qualify_path` cleaned the rest (A3, 2026-12-15)
+
+**Symptom:** an `entity://` URI with an empty authority or an empty first segment is answered as `/{p}/x` where
+core §1.4 / §5.2 `dispatch_path` refuses it `400 invalid_path` (go's `DispatchPath` does).
+
+**Mechanism, two halves.** The wire's pre-check `validate_path_input` refuses `//`, but it runs on
+`extract_handler_path(uri)`, which has already dropped the authority, so it never sees the URI's `//`. Then
+`qualify_path`'s `entity://` arm ran `clean_path`, which **collapses `//`**, so the post-qualify §1.4 check saw a clean
+`/{p}/x`. This is the ratified *a narrowed value guards the check while the unnarrowed one reaches the write*
+(`AGENTS.md`), in path form: the check read one projection and dispatch another, and a cleaning step between them
+erased the evidence. **`qualify_path`'s `entity://` arm is now `EntityUri::normalize`** (no cleaning), which is §1.4's
+`normalize`.
+
+The same session put **"which peer does this URI name"** behind one function, `EntityUri::extract_peer_strict` (go's
+`ExtractPeerStrict`): three hand-written extractors had answered `Some("")` for `entity://`, a non-peer authority
+verbatim, and nothing for the `/{p}/x` spelling. ⚠ `bindings/sdk-conventions/site`'s `parse_entity_link` is a fourth,
+in browser-rust's lane, relayed (rust `-15-i`).
+
+**Enforcement:** `an_entity_uri_with_no_peer_names_no_peer_at_any_parser` (core/entity), the sub-dispatch table in
+`d_an_address_names_a_peer_or_is_refused.rs`, `fold_refusal_order.rs` `row_a3` over a socket. Each red under the
+cleaning mutation. **Grep before adding a URI parser:** `grep -rn 'strip_prefix("entity://")' --include=*.rs`; every hit
+outside `core/entity` should be a call to `EntityUri`, not a parser.
+

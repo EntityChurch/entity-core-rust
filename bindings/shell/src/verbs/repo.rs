@@ -1,4 +1,4 @@
-//! `repo <list|log|ls|create|commit>` — a repository (`APP-CONVENTION-REPOS`), on the shell's peer.
+//! `repo <list|log|ls|diff|create|commit>` — a repository (`APP-CONVENTION-REPOS`), on the shell's peer.
 //!
 //! **Each sub-op calls the SAME typed op a window calls** (D2): `entity_sdk_repos::read` for the
 //! catalog, the head and the log, `live::fetch_version` for a version's files and its bundle name,
@@ -11,6 +11,7 @@
 //! repo list [peer]                         a peer's catalog (the shell's peer by default)
 //! repo log [peer/]<id> [page]              newest first; who made each version, when it says
 //! repo ls [peer/]<id> [version]            the files at a version (the head by default), its bundle name
+//! repo diff [peer/]<id> <from> [to]        the paths that differ between two versions (`to`: the head)
 //! repo create <id> <dir> [--prefix p/] [-m message…]
 //! repo commit <id> <dir> [-m message…]     the directory's files are the new version, exactly
 //! ```
@@ -31,10 +32,10 @@ use crate::result::{DispatchChunk, ShellError, VerbOutput};
 use crate::runtime::BoxFuture;
 use crate::shell::Shell;
 
-const USAGE: &str = "repo: usage: repo <list|log|ls|create|commit> [args...]";
+const USAGE: &str = "repo: usage: repo <list|log|ls|diff|create|commit> [args...]";
 
 /// The sub-ops, for `help` and the router.
-pub const SUB_OPS: &[&str] = &["list", "log", "ls", "create", "commit"];
+pub const SUB_OPS: &[&str] = &["list", "log", "ls", "diff", "create", "commit"];
 
 /// Verb-parser (§8.1): the sub-op router.
 pub fn repo<S>(
@@ -103,6 +104,27 @@ where
             Ok(streamed(
                 format!("repo ls {}", id.as_str()),
                 Box::pin(ls(handle, publisher, id, version)),
+                spawn,
+            ))
+        }
+        "diff" => {
+            let version = |v: &str| {
+                hash_of(v).ok_or_else(|| {
+                    ShellError::usage(format!("repo diff: '{v}' is not a version hash"))
+                })
+            };
+            let ((publisher, id), from, to) = match rest {
+                [id, from] => (whose(&me, "diff", id)?, version(from)?, None),
+                [id, from, to] => (whose(&me, "diff", id)?, version(from)?, Some(version(to)?)),
+                _ => {
+                    return Err(ShellError::usage(
+                        "repo diff: usage: repo diff [peer/]<id> <from> [to]",
+                    ))
+                }
+            };
+            Ok(streamed(
+                format!("repo diff {}", id.as_str()),
+                Box::pin(diff(handle, publisher, id, from, to)),
                 spawn,
             ))
         }
@@ -291,6 +313,51 @@ async fn ls(
     Ok(lines.join("\n"))
 }
 
+/// `repo diff`: each path whose entry differs from `from` to `to` (the head when none), `+` added, `-`
+/// removed, `~` changed, as `entity_sdk_repos::diff::between` answers from the two versions.
+async fn diff(
+    handle: DispatchHandle,
+    publisher: String,
+    id: RepoId,
+    from: entity_hash::Hash,
+    to: Option<entity_hash::Hash>,
+) -> Result<String, String> {
+    use entity_sdk_repos::diff::{between, Change};
+    let src = live::source(&handle, &publisher);
+    let repo = read::repo(&src, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))?;
+    let to = match to {
+        Some(v) => v,
+        None => read::head(&src, &publisher, &repo)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}'s default branch has no version", id.as_str()))?,
+    };
+    let (a, b) = (
+        live::fetch_version(&handle, &publisher, &repo, &from)
+            .await
+            .map_err(|e| e.to_string())?,
+        live::fetch_version(&handle, &publisher, &repo, &to)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let changes = between(&a, &b);
+    let mut lines = vec![format!("{} → {}", from.to_hex(), to.to_hex())];
+    if changes.is_empty() {
+        lines.push("  the same files".to_string());
+    }
+    for (rel, c) in changes {
+        lines.push(match c {
+            Change::Added(_) => format!("+ {rel}"),
+            Change::Removed(_) => format!("- {rel}"),
+            Change::Changed { .. } => format!("~ {rel}"),
+        });
+    }
+    Ok(lines.join("\n"))
+}
+
 fn short_peer(peer: &str) -> &str {
     &peer[..peer.len().min(12)]
 }
@@ -331,7 +398,15 @@ fn write_op(
         }
         .map_err(|e| e.to_string())?;
         let mut lines = vec![
-            format!("version {}", done.committed.version.to_hex()),
+            // §13d.1: an unchanged directory is said to be one, and no record was written for it.
+            if done.committed.unchanged {
+                format!(
+                    "nothing changed: version {} is the head",
+                    done.committed.version.to_hex()
+                )
+            } else {
+                format!("version {}", done.committed.version.to_hex())
+            },
             format!("bundle  {}", done.bundle.to_hex()),
             format!(
                 "{} bound, {} removed, {} unchanged",

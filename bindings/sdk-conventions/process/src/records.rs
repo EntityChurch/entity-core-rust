@@ -4,8 +4,9 @@
 //! **The type tags are this build's** (§12 item 7: §5.1's names and fields are Band C, settled by the
 //! builds; `-13-i` §2 proposes them to go): params `host/process/run`, `…/spawn`, `…/input`, `…/resize`,
 //! `…/signal`; one answer `host/process/result` for `run` and `spawn`; `host/process/input-result`
-//! (go's); `host/process/record` at `host/process/{id}`, and the output log's
-//! `host/process/output-head` / `host/process/output-page`. `resize` and `signal` answer the record.
+//! (go's); `host/process/record` at `host/process/{prefix}{id}`, and the output log's
+//! `host/process/output-head` / `host/process/output-page` at `host/process-output/{prefix}{id}/output`
+//! (Am. 7, Am. 8). `resize` and `signal` answer the record.
 
 use std::collections::BTreeMap;
 
@@ -435,7 +436,8 @@ fn is_env_name(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The process record at `host/process/{id}` (§5.1, 13.1).
+/// The process record at `host/process/{prefix}{id}` (§5.1, 13.1, Am. 7 18.2). `id` is the one segment
+/// the bridge minted, never the prefix with it (Am. 9 20.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessRecord {
     pub id: String,

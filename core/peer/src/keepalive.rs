@@ -272,6 +272,23 @@ impl KeepaliveCtx {
         }
         Some((pool, endpoint))
     }
+
+    /// An accepted session a newer one from the same peer stands in front of
+    /// (`K-88`): still registered, not the binding. Its loop waits rather than
+    /// exits, because when the binding ends this session binds again and §5.0
+    /// owes it a loop. Only the binding pings and writes liveness.
+    fn standing_by(&self) -> bool {
+        if self.role != Role::Accepted {
+            return false;
+        }
+        let (Some(pool), Some(endpoint)) = (self.pool.upgrade(), self.endpoint.upgrade()) else {
+            return false;
+        };
+        pool.holds_inbound(&self.peer_id, &endpoint)
+            && !pool
+                .get_inbound(&self.peer_id)
+                .is_some_and(|bound| Arc::ptr_eq(&bound, &endpoint))
+    }
 }
 
 /// Spawn the §5 keepalive loop for one freshly-bound endpoint — **the dialed
@@ -367,6 +384,10 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         // §5.4a: losing the binding does NOT end the failure episode.
         // Take §5.4's grace step before concluding anything (see
         // [`escalate_after_grace`]), then hand off or escalate.
+        if ctx.standing_by() {
+            missed = 0;
+            continue;
+        }
         let Some((_pool, endpoint)) = ctx.live_binding() else {
             escalate_after_grace(&ctx).await;
             if ctx.live_binding().is_some() {
@@ -942,6 +963,55 @@ mod tests {
                 ))
             })
         }
+    }
+
+    /// ⛔ **`K-88`: an accepted session behind a newer one from the same peer
+    /// stands by, and binds again when the newer one ends.** Its loop must not
+    /// exit (§5.0 owes the survivor one) and must not ping (only the binding
+    /// writes liveness). Then the release order the teardown runs: the newer
+    /// one leaves while the older remains, and the last one stays, as the husk.
+    #[test]
+    fn an_accepted_session_behind_the_binding_stands_by_and_rebinds() {
+        let probe = || -> Arc<dyn RemoteEndpoint> {
+            Arc::new(WireProbe {
+                reached: std::sync::atomic::AtomicBool::new(false),
+                capability: entity_entity::Entity::new("test/cap", b"\xa0".to_vec()).unwrap(),
+                included: Default::default(),
+            })
+        };
+        let pool = Arc::new(RemoteState::new());
+        let (older, newer) = (probe(), probe());
+        pool.register_inbound("probe", older.clone());
+        pool.register_inbound("probe", newer.clone());
+        let ctx = |endpoint: &Arc<dyn RemoteEndpoint>| KeepaliveCtx {
+            pool: Arc::downgrade(&pool),
+            endpoint: Arc::downgrade(endpoint),
+            content_store: Arc::new(entity_store::MemoryContentStore::new()),
+            pipeline: entity_store::Unhooked::over(Arc::new(
+                entity_store::MemoryLocationIndex::new(),
+            )),
+            local_peer_id: "local".into(),
+            peer_id: "probe".into(),
+            remote_identity_hash: Hash::zero(),
+            role: Role::Accepted,
+            cfg: KeepaliveConfig::default(),
+        };
+        let (old_ctx, new_ctx) = (ctx(&older), ctx(&newer));
+        assert!(old_ctx.standing_by() && old_ctx.live_binding().is_none());
+        assert!(!new_ctx.standing_by() && new_ctx.live_binding().is_some());
+
+        pool.release_inbound("probe", &newer);
+        assert!(
+            !old_ctx.standing_by() && old_ctx.live_binding().is_some(),
+            "the survivor binds once the newer session ends"
+        );
+        assert!(!new_ctx.standing_by() && new_ctx.live_binding().is_none());
+
+        pool.release_inbound("probe", &older);
+        assert!(
+            old_ctx.live_binding().is_some(),
+            "a peer's last session stays registered, for the §A1 seam to demote"
+        );
     }
 
     /// ⛔ K-48: a write some other road took outside a scope, stuck on quota,

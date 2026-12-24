@@ -17,6 +17,12 @@ from here.** Memory is where a finding waits while it is still only prose.
   `RwLock<...>` and refresh only on events under their own config subtree — never
   `location_index.list()` + `content_store.get()` + decode per put (that was a 100×+
   regression). Canary: `core/peer/src/lib.rs::perf_treeput_1100` (`--release`).
+- ⚠ **A content-store `SyncContentHook` (or a broadcast receiver) costs a body copy per put**
+  *(candidate, 2026-12-15, G-15f-1)*: `NotifyingContentStore` builds a `ContentStoreEvent` owning a
+  clone of the entity for any hook or listener, which is the copy `B-153` P3 measured on the
+  browser's upload path. A consumer that needs only *"this hash is held now"* registers
+  `observe_puts` (hash only, after commit, lossless); HOST-FILESYSTEM §5.3's signal is the first.
+  The observer runs on the putting thread: note and wake, never put or block.
 
 ## Read-modify-write and the comment that claims serialization
 
@@ -653,3 +659,34 @@ passes without the counter**: pass the clock in and pin it. Grep: `as_nanos()` o
 `two_backoff_advances_carry_two_request_ids`, each red with its counter removed (2026-12-14). ⚠ **Not covered:**
 `local-files`' `random_suffix` (`atomic.rs`, native only, `nanos ^ pid`). Its successor's atomic write is
 HOST-FILESYSTEM 0.3 §4.3's MUST, built on the `host-filesystem` branch, which owes it a unique temp name.
+
+## ⚠ A registry with one slot per peer, for a thing a peer may hold several of, keeps whichever registered LAST (2026-12-15, K-88)
+
+*Candidate (first occurrence; browser-rust `-14-j`).* `RemoteState`'s inbound registry was
+`HashMap<peer_id, endpoint>`: each accepted session overwrote it, and a teardown deliberately left it registered so
+the §A1 seam could demote a vanished peer. The overwrite looked like reconnect handling. It hid the case where one
+peer holds two sessions: when the **second** closed, the dead one stayed bound and the live one was in no registry,
+so every delivery back failed `503 connection_broken`, then `no transport profile`. A native caller dials once, so
+**no row could see it**. The two ends also disagreed: our dialer's pool is *rebind* (the last wins) on
+`connect_and_pool` and *insert-if-absent* on `get_or_connect`. **Hold every instance, bind the newest, and let one
+that ends give way to one still live** (`release_inbound`). Then re-ask every consumer what *bound* means:
+the §A1 seam demotes on the binding only, and a keepalive loop behind the binding stands by instead of exiting.
+Grep: a `HashMap<String, Arc<dyn …>>` keyed by peer that `insert`s on accept.
+
+**Enforcement:** `core/peer/tests/a_peer_holding_two_sessions_keeps_the_live_one.rs` (two dials, the second
+closed, then a dispatch back), `a12_a_failed_session_behind_the_inbound_binding_demotes_nothing`,
+`an_accepted_session_behind_the_binding_stands_by_and_rebinds`, each red under its mutation (2026-12-15).
+
+## ⚠ A fallback NAME used as an accounting KEY joins every fallback into one account (2026-12-15)
+
+*Candidate (first occurrence; browser-rust `-14-j`'s third finding).* A subscription's §4.7 `lost` marker names its
+chain segment by the subscription id when no chain is in play, which is correct for the path and the body. The same
+fallback went into the write's `ExecutionContext.chain_id`, where the store's cross-peer cascade bound **sums every
+write's depth per chain**. So every failure of one long-lived subscription counted as a step of one invented chain,
+and about the thirteenth marker was refused `409 cascade_depth_exceeded`. **A fallback chosen for display or
+addressing stays out of any field something counts by.** Pass the real value (`None` when absent). Grep: a
+`unwrap_or(<other id>)` or `if x.is_empty() { y }` whose result reaches both a path and a context.
+
+**Enforcement:** `a_chainless_subscriptions_failures_never_accumulate_into_a_chain`
+(`extensions/subscription/src/chain_error.rs`), 40 failures on the bound's own index, red with the fallback
+restored (2026-12-15).

@@ -274,15 +274,18 @@ pub struct RevisionCheckoutResult {
 /// - `fast_forward` — local was strictly behind; HEAD advanced. `version` = the new HEAD.
 /// - `would_merge` / `would_conflict` — dry-run preview shapes.
 /// - `merged` / `merged_with_conflicts` — three-way merge committed; `version` = the merge version.
-/// - `converged_identical` — divergent ancestry but trie roots match. Nothing done.
+/// - `converged_identical` — divergent ancestry, one root. HEAD moves to the version named by the
+///   content versions under both heads, stored if new (FOLLOWING Am. 10 §21.3); `version` = that HEAD,
+///   which may be neither member's.
 /// - `oscillation_detected` — merge would walk back to a recent ancestor; rejected.
 #[derive(Debug, Clone)]
 pub struct MergeResult {
     /// Outcome discriminator — see status vocabulary above.
     pub status: String,
     /// New version hash, present when status is `fast_forward`,
-    /// `merged`, `merged_with_conflicts`, or the `would_merge` dry-run
-    /// preview's anticipated version.
+    /// `merged`, `merged_with_conflicts`, `converged_identical` (the head
+    /// after it, §21.3), or the `would_merge` dry-run preview's
+    /// anticipated version.
     pub version: Option<Hash>,
     /// Conflict paths (path under the prefix) — non-empty when status
     /// is `would_conflict` or `merged_with_conflicts`.

@@ -17,8 +17,13 @@
 //! whose write never reached the disk was never seen there, and its absence is no deletion. So
 //! an enumeration right after a start unbinds nothing it did not itself find gone since — which
 //! §6.4 allows (unbinding nothing is never wrong; arch `-14-m`). And the current hold (§6.4).
+//!
+//! **And what each pending write waits for** ([`RootDisk::await_hashes`]): the hashes of its blob
+//! and chunks not yet held and admitted for its writer, so an arrival ([`DiskStates::note_arrived`])
+//! finds the writes it holds up without reading any other. In memory, like the writer it is
+//! judged for: an entry restored after a restart awaits nothing (A10-4 as corrected).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -245,6 +250,24 @@ struct RootState {
     /// (binding-admission §16.1). In memory: after a restart a pending write has no writer,
     /// stays pending, and is visible as such.
     writers: HashMap<String, entity_handler::WriterSnapshot>,
+    /// What each pending write waits for, and the reverse: which pending writes a hash holds
+    /// up. Kept together, under this lock, so neither outlives the other.
+    awaiting: HashMap<String, HashSet<Hash>>,
+    awaited_by: HashMap<Hash, HashSet<String>>,
+}
+
+impl RootState {
+    /// `bare` waits for nothing any more.
+    fn unawait(&mut self, bare: &str) {
+        for h in self.awaiting.remove(bare).unwrap_or_default() {
+            if let Some(paths) = self.awaited_by.get_mut(&h) {
+                paths.remove(bare);
+                if paths.is_empty() {
+                    self.awaited_by.remove(&h);
+                }
+            }
+        }
+    }
 }
 
 /// Where a root's record is read and written: this handler's own road.
@@ -463,6 +486,8 @@ impl RootDisk {
                 s.record
                     .pending
                     .insert(bare.to_string(), PendingWrite { entity, disk });
+                // Another entity: what the old one waited for is not this one's.
+                s.unawait(bare);
             }
             match writer {
                 Some(w) => {
@@ -487,11 +512,69 @@ impl RootDisk {
         let had = {
             let mut s = self.state.lock().unwrap();
             s.writers.remove(bare);
+            s.unawait(bare);
             s.record.pending.remove(bare).is_some()
         };
         if had {
             self.save().await;
         }
+    }
+
+    /// §5.3: `bare`'s pending write of `entity` waits for `hashes`, replacing what it waited for.
+    /// Nothing is recorded when the path is no longer pending for that entity.
+    pub(crate) fn await_hashes(&self, bare: &str, entity: Hash, hashes: &[Hash]) {
+        let mut s = self.state.lock().unwrap();
+        if s.record.pending.get(bare).map(|p| p.entity) != Some(entity) {
+            return;
+        }
+        s.unawait(bare);
+        if hashes.is_empty() {
+            return;
+        }
+        for h in hashes {
+            s.awaited_by.entry(*h).or_default().insert(bare.to_string());
+        }
+        s.awaiting
+            .insert(bare.to_string(), hashes.iter().copied().collect());
+    }
+
+    /// Whether a pending write here waits for `h`.
+    pub(crate) fn awaits(&self, h: &Hash) -> bool {
+        self.state.lock().unwrap().awaited_by.contains_key(h)
+    }
+
+    /// The paths whose pending write waits for `h`.
+    pub(crate) fn awaiting(&self, h: &Hash) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .awaited_by
+            .get(h)
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// `h` is held and admitted for `bare`'s writer: `true` when that was the last thing its
+    /// write waited for, and it is ready to run.
+    pub(crate) fn arrived(&self, bare: &str, h: &Hash) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let Some(waits) = s.awaiting.get_mut(bare) else {
+            return false;
+        };
+        if !waits.remove(h) {
+            return false;
+        }
+        let ready = waits.is_empty();
+        if ready {
+            s.awaiting.remove(bare);
+        }
+        if let Some(paths) = s.awaited_by.get_mut(h) {
+            paths.remove(bare);
+            if paths.is_empty() {
+                s.awaited_by.remove(h);
+            }
+        }
+        ready
     }
 
     pub(crate) async fn record_refusal(&self, path: &str, code: &str) {
@@ -634,6 +717,10 @@ impl RootDisk {
 #[derive(Default)]
 pub(crate) struct DiskStates {
     roots: Mutex<HashMap<String, Arc<RootDisk>>>,
+    /// Hashes a pending write waits for that have entered the store or been bound in
+    /// `system/content` since the reverse-write loop last looked ([`Self::note_arrived`]).
+    arrived: Mutex<HashSet<Hash>>,
+    arrival: tokio::sync::Notify,
 }
 
 impl DiskStates {
@@ -644,6 +731,28 @@ impl DiskStates {
             .entry(root.to_string())
             .or_default()
             .clone()
+    }
+
+    /// ⛔ **§5.3's signal: `h` was stored, or bound at `system/content/{hex}`.** Cheap and
+    /// synchronous, since a store put calls it: a hash no pending write waits for is dropped
+    /// here, and one that is waited for wakes the reverse-write loop, which judges it for each
+    /// waiting write's writer (R-15f-1: held is not admitted).
+    pub(crate) fn note_arrived(&self, h: Hash) {
+        let waited = self.roots.lock().unwrap().values().any(|d| d.awaits(&h));
+        if waited {
+            self.arrived.lock().unwrap().insert(h);
+            self.arrival.notify_one();
+        }
+    }
+
+    /// What arrived since the last call.
+    pub(crate) fn take_arrived(&self) -> Vec<Hash> {
+        self.arrived.lock().unwrap().drain().collect()
+    }
+
+    /// Resolves when something waited for has arrived.
+    pub(crate) async fn arrival(&self) {
+        self.arrival.notified().await
     }
 }
 

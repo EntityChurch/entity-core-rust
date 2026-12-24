@@ -52,6 +52,18 @@ impl crate::read::Records for Live {
     }
 }
 
+impl Live {
+    /// The handle every read is made through.
+    pub fn dispatch(&self) -> &DispatchHandle {
+        &self.dispatch
+    }
+
+    /// The publisher read.
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+}
+
 /// [`Live`] over `dispatch` to `author`.
 pub fn source(dispatch: &DispatchHandle, author: &str) -> Live {
     Live {
@@ -129,27 +141,30 @@ pub async fn fetch_version(
 }
 
 /// **The bytes of the file at `rel` in `author`'s `repo`**, whose entry names `content`: read through
-/// the file's path, the blob and every chunk checked as they arrive. Served for the head's files
-/// ([`crate::serve`]).
+/// the file's path, the blob and every chunk checked as they arrive ([`crate::serve`]). With
+/// `version`, the record at `rel` **in that version** is asked for (`get-version-request`, 13f.1),
+/// which is how an older side of a compare is read; a holder that refuses it (one from before
+/// Am. 9, or a grant written before 13f.3) is asked for the head's record instead, which serves the
+/// file whenever it is unchanged since.
 pub async fn file_bytes(
     dispatch: &DispatchHandle,
     author: &str,
     repo: &Repo,
     rel: &str,
+    version: Option<&Hash>,
     content: &Hash,
 ) -> Result<Vec<u8>, RepoActError> {
+    use entity_sdk_content_handler::client::{closure_through_at, ClosureMiss};
     let closure = if author == dispatch.local_peer_id() {
         local_closure(dispatch, content).await?
     } else {
         let path = format!("{}{rel}", prefix_dir(author, &repo.prefix));
-        entity_sdk_content_handler::client::closure_through(
-            dispatch,
-            author,
-            crate::serve::PATTERN,
-            &path,
-            content,
-        )
-        .await
+        let ask =
+            |v| closure_through_at(dispatch, author, crate::serve::PATTERN, &path, v, content);
+        match ask(version).await {
+            Err(ClosureMiss::Refused { .. }) if version.is_some() => ask(None).await,
+            other => other,
+        }
         .map_err(|e| RepoActError::Dispatch(format!("{rel}: {e}")))?
     };
     let store = entity_store::MemoryContentStore::new();
