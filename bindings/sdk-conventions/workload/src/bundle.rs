@@ -47,15 +47,9 @@ impl Bundle {
     }
 }
 
-/// `app/file-bundle/held/entry/{name_hex}` (§2.3), absolute under `peer_id`.
-pub fn held_entry_path(peer_id: &str, name: &Hash) -> String {
-    format!("/{peer_id}/app/file-bundle/held/entry/{}", name.to_hex())
-}
-
-/// `app/file-bundle/held/tree/{name_hex}/` (§2.3), absolute under `peer_id`, with the slash.
-pub fn held_tree_prefix(peer_id: &str, name: &Hash) -> String {
-    format!("/{peer_id}/app/file-bundle/held/tree/{}/", name.to_hex())
-}
+/// Where a held bundle is bound (§2.3): one definition, in `entity-sdk-file-bundle`, so a reader
+/// over dispatch ([`crate::client::held_files`]) and this holder name one prefix.
+pub use entity_sdk_file_bundle::{held_entry_path, held_tree_prefix};
 
 /// W6's declared pair (§2): `chunking: 1` (FastCDC/NC2) at the 1 MiB target.
 const CANONICAL_CHUNKING: u64 = 1;

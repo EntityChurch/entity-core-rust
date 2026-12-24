@@ -21,7 +21,9 @@
 //!   through a shell it does not name"*. podman clears the image's `CMD` when `--entrypoint` is
 //!   set, and the image's own `ENTRYPOINT` would otherwise run first, so the whole argv goes in the
 //!   JSON form.
-//! - `--network=none`, `--no-hosts`: a stack declares no reach (12.3's `network`).
+//! - `--network=none`, `--no-hosts`: a run reaches nothing (12.3's `network`) unless its description's
+//!   `requests.reach` was served (`connect: "any"`, the only form this runner can enforce), when it
+//!   gets podman's own rootless network and records `hermetic: false` as every run here does (12.4).
 //! - `--cap-drop=all`, `--security-opt=no-new-privileges`, rootless (checked by `describe`), and
 //!   the default user namespace: the container's root is the invoking user, so 12.1's *owner and
 //!   group `0`, as the command sees them* holds for every `in` mount without `--userns=keep-id`.
@@ -570,13 +572,17 @@ pub fn podman_args(
         "create".into(),
         format!("--name={}", container_name(&spec.run_id)),
         "--pull=never".into(),
-        "--network=none".into(),
         "--no-hosts".into(),
         "--cap-drop=all".into(),
         "--security-opt=no-new-privileges".into(),
         format!("--pids-limit={}", processes(&spec.given, ceilings)),
         "--log-driver=none".into(),
     ];
+    // A served `requests.reach` is `connect: "any"` (the supervisor refuses a list of origins, which
+    // this runner cannot enforce): podman's own rootless network, whichever this podman provides.
+    if !spec.reach {
+        args.insert(3, "--network=none".into());
+    }
     if let Some(m) = lower(spec.given.memory_bytes, ceilings.memory_bytes) {
         args.push(format!("--memory={m}"));
         args.push(format!("--memory-swap={m}"));

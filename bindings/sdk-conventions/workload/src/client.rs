@@ -1,7 +1,7 @@
 //! ⭐ **A caller of a host's `host/workload`, over dispatch** (arch `-15-p` R-15p-4): the typed
 //! operations a verb, a window and an agent call. Apply a job or a build step, stop it, read an
-//! instance's runs and one run, the records about an output (PACKAGE §2), and the runs found from an
-//! input (A6-2). Each is one dispatch to the host, or a tree read of what the host binds.
+//! instance's runs and one run, the files of a held output (FILE-BUNDLE §2.3), the records about an
+//! output (PACKAGE §2), and the runs found from an input (A6-2). Each is one dispatch to the host, or a tree read of what the host binds.
 //!
 //! ⛔ **Every operation's error is an [`OpError`]**: the host's refusal arrives as its `status`,
 //! `code` and words, and a verb branches on [`OpError::status`] and [`OpError::code`] (core-rust
@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use entity_attestation::AttestationData;
 use entity_entity::Entity;
 use entity_hash::Hash;
+use entity_local_files::BundleEntry;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::op_error::OpError;
 use entity_sdk_dispatch::remote_read::{
@@ -24,8 +25,9 @@ use entity_sdk_dispatch::remote_read::{
 };
 
 use crate::records::{
-    apply_params, decode, entity_of, get_uint, map, req_text, text, BuildStep, Run, OP_APPLY,
-    OP_STOP, TYPE_APPLIED, TYPE_STOP,
+    apply_params, decode, decode_log_page, entity_of, get_uint, map, req_text, text, BuildStep,
+    Description, Offered, Resources, Run, KIND_CONTAINER_STACK, OP_APPLY, OP_STOP, TYPE_APPLIED,
+    TYPE_LOG_HEAD, TYPE_STACK, TYPE_STOP,
 };
 use crate::PATTERN;
 
@@ -39,9 +41,22 @@ pub fn runs_prefix(host: &str, name: &str) -> String {
     format!("{}/runs/", instance_path(host, name))
 }
 
+/// `/{host}/host/workload/offered/{kind}`: the runner the host offers for `kind` (RUNNER 15.2).
+pub fn offered_path(host: &str, kind: &str) -> String {
+    format!("/{host}/{PATTERN}/offered/{kind}")
+}
+
 /// `/{host}/app/builds/provenance/{output_hex}/`: the records about `output` (PACKAGE §2).
 pub fn provenance_prefix(host: &str, output: &Hash) -> String {
     format!("/{host}/app/builds/provenance/{}/", output.to_hex())
+}
+
+/// `app/builds/runs/`: where a host keeps every ended run, by the hash of its bytes (PACKAGE A3-3).
+pub const KEPT_RUNS: &str = "app/builds/runs/";
+
+/// `/{host}/app/builds/runs/{run_hex}`: the ended run `host` keeps as `run` (PACKAGE A3-3).
+pub fn kept_run_path(host: &str, run: &Hash) -> String {
+    format!("/{host}/{KEPT_RUNS}{}", run.to_hex())
 }
 
 /// `/{host}/app/builds/inputs/{input_hex}/`: every run handed `input` (PACKAGE A6-2).
@@ -50,7 +65,7 @@ pub fn inputs_prefix(host: &str, input: &Hash) -> String {
 }
 
 /// What a job asks (WORKLOAD §4.1). `build` makes it a build step (13.3, 16.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct JobAsk {
     pub description: Hash,
     /// `bind.inputs`: input → bundle name, each held on the host and readable by the caller.
@@ -59,6 +74,12 @@ pub struct JobAsk {
     pub idempotency_key: String,
     pub timeout_ms: Option<u64>,
     pub build: Option<BuildStep>,
+    /// ⛔ **The entities this apply supplies** (WORKLOAD Am. 9 17.1): the description and the stack
+    /// its payload names, carried in the request's `included`. **A host admits a caller's
+    /// description only when it is supplied**. One it holds for someone else is answered as not
+    /// held (`404 entity_not_found`, WL-32). Empty supplies nothing, which only the host's own act
+    /// can apply.
+    pub supplied: Vec<Entity>,
 }
 
 /// What the host answered an `apply`.
@@ -155,14 +176,9 @@ pub async fn apply_job(
         ask.build.as_ref(),
     )
     .map_err(OpError::Invalid)?;
-    let r = remote_execute(
-        dispatch,
-        handler_uri(host),
-        OP_APPLY.into(),
-        params,
-        resource_opts(&instance_path(host, name)),
-    )
-    .await?;
+    let mut opts = resource_opts(&instance_path(host, name));
+    opts.included = ask.supplied.clone();
+    let r = remote_execute(dispatch, handler_uri(host), OP_APPLY.into(), params, opts).await?;
     let repeated = match r.status {
         202 => false,
         200 => true,
@@ -194,6 +210,94 @@ pub async fn stop(dispatch: &DispatchHandle, host: &str, name: &str) -> Result<(
     OpError::ok(r).map(|_| ())
 }
 
+/// What an apply names and supplies (WORKLOAD Am. 9 17.1): the description's hash, and the
+/// entities to carry in [`JobAsk::supplied`].
+#[derive(Debug, Clone)]
+pub struct Supplied {
+    pub description: Hash,
+    pub entities: Vec<Entity>,
+}
+
+/// ⭐ **A `container-stack` description over `stack`, and both to supply** (17.1). The stack is
+/// checked for its type only: whether its members are ones a runner implements is the host's to
+/// answer (RUNNER 20.3), never the caller's to judge. No reserve is stated.
+pub fn describe_stack(stack: Entity) -> Result<Supplied, OpError> {
+    describe_step(stack, false)
+}
+
+/// [`describe_stack`], and with `reach` the description asks for the network
+/// (`requests.reach = {connect: "any"}`): the host gives it to a caller whose entry carries
+/// `allowances.reach: true`, and to its own act.
+pub fn describe_step(stack: Entity, reach: bool) -> Result<Supplied, OpError> {
+    if stack.entity_type != TYPE_STACK {
+        return Err(OpError::Invalid(format!(
+            "a `{}` is not a `{TYPE_STACK}`",
+            stack.entity_type
+        )));
+    }
+    let description = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload: stack.content_hash,
+        reserve: Resources::default(),
+        has_requests: reach,
+        reach,
+    }
+    .to_entity()
+    .map_err(OpError::Invalid)?;
+    Ok(Supplied {
+        description: description.content_hash,
+        entities: vec![description, stack],
+    })
+}
+
+/// ⭐ **Read the stack bound at `at` on `peer`, and describe it to supply** ([`describe_stack`]).
+/// `at` is any path the caller can read: its own tree, a repository's, another peer's. Nothing
+/// bound there is `404`, typed, as [`read_run`]'s is.
+pub async fn supply_stack(
+    dispatch: &DispatchHandle,
+    peer: &str,
+    at: &str,
+) -> Result<Supplied, OpError> {
+    match tree_get(dispatch, peer, at).await? {
+        Some(stack) => describe_stack(stack),
+        None => Err(OpError::Answered {
+            status: 404,
+            code: None,
+            message: Some(format!("no stack at {at}")),
+        }),
+    }
+}
+
+/// ⭐ **The runner `host` offers for `kind`** (RUNNER 15.2, R-11e-2): bound only after its no-op run
+/// passed, so `None` is *no runner offered* — none named, or its probe has not passed.
+pub async fn offered(
+    dispatch: &DispatchHandle,
+    host: &str,
+    kind: &str,
+) -> Result<Option<Offered>, OpError> {
+    match tree_get(dispatch, host, &offered_path(host, kind)).await? {
+        Some(e) => Offered::from_entity(&e)
+            .map(Some)
+            .map_err(OpError::Malformed),
+        None => Ok(None),
+    }
+}
+
+/// ⭐ **The instances `host` keeps runs for**: every name under `/{host}/host/workload/` with
+/// something below it, but the `offered` entries. A host with none answers `[]`.
+pub async fn instances(dispatch: &DispatchHandle, host: &str) -> Result<Vec<String>, OpError> {
+    let prefix = format!("/{host}/{PATTERN}/");
+    let Some(listing) = tree_get(dispatch, host, &prefix).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(listing_children(&listing, &prefix)
+        .map_err(|e| OpError::Malformed(e.to_string()))?
+        .into_iter()
+        .filter(|c| c.has_children && c.name != "offered")
+        .map(|c| c.name)
+        .collect())
+}
+
 /// Every run of the instance `name`, each with the path it is bound at.
 pub async fn runs(
     dispatch: &DispatchHandle,
@@ -201,6 +305,41 @@ pub async fn runs(
     name: &str,
 ) -> Result<Vec<(String, Run)>, OpError> {
     runs_under(dispatch, host, &runs_prefix(host, name)).await
+}
+
+/// One run of a host's, with the instance it is a run of and where it is bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRun {
+    pub instance: String,
+    pub at: String,
+    pub run: Run,
+}
+
+/// ⭐ **Every run `host` keeps, newest first**: each instance's ([`instances`], then [`runs`]),
+/// failed ones too (PACKAGE A4-1). A host with none answers `[]`; a refusal stays one.
+pub async fn host_runs(dispatch: &DispatchHandle, host: &str) -> Result<Vec<HostRun>, OpError> {
+    let mut out = Vec::new();
+    for instance in instances(dispatch, host).await? {
+        for (at, run) in runs(dispatch, host, &instance).await? {
+            out.push(HostRun {
+                instance: instance.clone(),
+                at,
+                run,
+            });
+        }
+    }
+    newest_first(&mut out);
+    Ok(out)
+}
+
+/// By `started_at`, newest first; ties by path, so the order is the same on every read.
+fn newest_first(runs: &mut [HostRun]) {
+    runs.sort_by(|a, b| {
+        b.run
+            .started_at
+            .cmp(&a.run.started_at)
+            .then_with(|| a.at.cmp(&b.at))
+    });
 }
 
 /// The run record at `at`. None there is the host's `404`, typed.
@@ -213,6 +352,78 @@ pub async fn read_run(dispatch: &DispatchHandle, host: &str, at: &str) -> Result
             message: Some(format!("no run at {at}")),
         }),
     }
+}
+
+/// `{run}/log`: the live log of the run bound at `run_at` (WORKLOAD §3.6), a head there and its
+/// pages at `{log}/{n}`.
+pub fn live_log(run_at: &str) -> String {
+    format!("{run_at}/log")
+}
+
+/// What one read of a run's live log found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LogRead {
+    /// Each page read, `(number, its bytes)`, ascending.
+    pub pages: Vec<(u64, Vec<u8>)>,
+    /// The head says the log has ended: the run has, and its whole log is the run's `log`.
+    pub ended: bool,
+    /// Pages before the head's `oldest` were dropped before this caller read them (the retain
+    /// bound): the whole log is the run's `log` once it has ended.
+    pub missed: bool,
+}
+
+impl LogRead {
+    /// The page to read from next, after a read from `from`.
+    pub fn next_page(&self, from: u64) -> u64 {
+        self.pages.last().map_or(from, |(n, _)| n + 1)
+    }
+
+    /// Every page's bytes, in order.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.pages
+            .iter()
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect()
+    }
+}
+
+/// ⭐ **Read the live log of the run at `run_at` from page `from`** (append-log rule 9): the head,
+/// then every held page from `from`; the head is authoritative for `ended` and `oldest`. `None`:
+/// no head there — a host that writes no live log, or a run kept from before one did.
+pub async fn read_live_log(
+    dispatch: &DispatchHandle,
+    host: &str,
+    run_at: &str,
+    from: u64,
+) -> Result<Option<LogRead>, OpError> {
+    let log = live_log(run_at);
+    let Some(head) = tree_get(dispatch, host, &log).await? else {
+        return Ok(None);
+    };
+    let head = entity_sdk_append_log::HeadView::decode(&head, TYPE_LOG_HEAD)
+        .map_err(|e| OpError::Malformed(format!("{log}: {e}")))?;
+    let mut read = LogRead {
+        ended: head.ended,
+        ..Default::default()
+    };
+    if head.oldest > from && head.oldest <= head.current {
+        read.missed = true;
+    }
+    if head.oldest > head.current {
+        return Ok(Some(read)); // nothing held yet (rule 10)
+    }
+    for n in from.max(head.oldest)..=head.current {
+        let at = format!("{log}/{n}");
+        let Some(page) = tree_get(dispatch, host, &at).await? else {
+            // Dropped between the head and this read: the next head says so.
+            read.missed = true;
+            continue;
+        };
+        let (_, bytes) =
+            decode_log_page(&page).map_err(|e| OpError::Malformed(format!("{at}: {e}")))?;
+        read.pages.push((n, bytes));
+    }
+    Ok(Some(read))
 }
 
 /// ⭐ **Every `build-provenance` record bound about `output`** (PACKAGE §2), each with its settings
@@ -245,4 +456,75 @@ pub async fn runs_from(
     input: &Hash,
 ) -> Result<Vec<(String, Run)>, OpError> {
     runs_under(dispatch, host, &inputs_prefix(host, input)).await
+}
+
+/// ⭐ **The files of the bundle `host` holds as `name`** — a run's output, or an input it was handed:
+/// path → entry, `""` alone for a bundle whose root is a file or a link. `None`: `host` holds no
+/// bundle by that name.
+///
+/// FILE-BUNDLE §2.3: *reading a held bundle is a read of that prefix, authorized as any read is*, so
+/// this is tree reads of the held prefix and nothing else: a refusal stays one. **Nothing read is
+/// trusted**: every entry is decoded (W1–W2), a redundant `directory` dropped as §2.2 drops it, and
+/// the name recomputed from what was read. Entries that do not compute `name` are refused, never
+/// shown as the output's (a holder's wrong write misleads nobody who checks, SOFTWARE-TREE O10).
+///
+/// Entries only: a file's bytes are its blob, which this does not fetch.
+pub async fn held_files(
+    dispatch: &DispatchHandle,
+    host: &str,
+    name: &Hash,
+) -> Result<Option<BTreeMap<String, BundleEntry>>, OpError> {
+    let decode = |at: &str, e: &Entity| {
+        BundleEntry::from_entity(e).map_err(|why| OpError::Malformed(format!("{at}: {why}")))
+    };
+    let mut entries = BTreeMap::new();
+    let one = entity_sdk_file_bundle::held_entry_path(host, name);
+    if let Some(e) = tree_get(dispatch, host, &one).await? {
+        entries.insert(String::new(), decode(&one, &e)?);
+    } else {
+        let prefix = entity_sdk_file_bundle::held_tree_prefix(host, name);
+        // A listing names one level: walk it, a directory at a time.
+        let mut pending = vec![prefix.clone()];
+        while let Some(dir) = pending.pop() {
+            let Some(listing) = tree_get(dispatch, host, &dir).await? else {
+                continue;
+            };
+            for child in
+                listing_children(&listing, &dir).map_err(|e| OpError::Malformed(e.to_string()))?
+            {
+                let at = format!("{dir}{}", child.name);
+                if child.bound {
+                    // Unbound between the listing and the read: gone, not an error.
+                    if let Some(e) = tree_get(dispatch, host, &at).await? {
+                        let rel = at[prefix.len()..].to_string();
+                        entries.insert(rel, decode(&at, &e)?);
+                    }
+                }
+                if child.has_children {
+                    pending.push(format!("{at}/"));
+                }
+            }
+        }
+        let empty = entity_sdk_file_bundle::empty_name().map_err(OpError::Malformed)?;
+        if entries.is_empty() && *name != empty {
+            return Ok(None);
+        }
+    }
+    let redundant: Vec<String> = entries
+        .iter()
+        .filter(|(k, e)| entity_sdk_file_bundle::redundant(&entries, k, e))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in redundant {
+        entries.remove(&k);
+    }
+    let (computed, _) = entity_sdk_file_bundle::name_of(&entries).map_err(OpError::Malformed)?;
+    if computed != *name {
+        return Err(OpError::Malformed(format!(
+            "what {host} holds as {} names {} (FILE-BUNDLE §2.2)",
+            name.to_hex(),
+            computed.to_hex()
+        )));
+    }
+    Ok(Some(entries))
 }

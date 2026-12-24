@@ -44,12 +44,13 @@ entity-sdk-published = { path = "../published" }
 # a file's blob reassembled from its chunks (`blob::reassemble_blob`).
 entity-sdk-feed = { path = "../feed" }
 entity-sdk-files = { path = "../files" }
-
-# `dir`: committing a directory lifts it on the host that holds it (FILE-BUNDLE §3). Native only.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `build`: a version built from its build file (`manifest`, `client`, wasm-clean, so a page builds too);
+# `dir` (native) lifts a directory with its `bundle`.
 entity-sdk-workload = { path = "../workload" }
 
 [dev-dependencies]
+# `tests/build.rs`: a scripted `host/workload` driver.
+async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 entity-peer = { path = "../../../core/peer" }
 entity-sdk = { path = "../../../bindings/sdk" }

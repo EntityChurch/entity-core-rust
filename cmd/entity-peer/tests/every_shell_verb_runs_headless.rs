@@ -46,6 +46,9 @@ const NOT_HEADLESS: &[(&str, &str)] = &[
 ];
 const NOT_HEADLESS_CEILING: usize = 5;
 
+/// A SHA-256 hash as `to_hex` writes it (the format byte, then the digest) that no bundle has.
+const NAMED_BY_NOBODY: &str = "0000112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 /// One line and what its output must contain. Matched in order, each after the previous match, so
 /// a failure names the row whose output is missing.
 struct Row {
@@ -97,6 +100,24 @@ fn rows(me: &str, srv: &str, addr: &str, src: &str) -> Vec<Row> {
         row("repo", "repo list", "demo"),
         row("repo", "repo log demo", "first"),
         row("repo", "repo ls demo", "  hello.txt"),
+        // A build's input read back as a version: every version is read, and none has this name.
+        row(
+            "repo",
+            format!("repo version-of demo {NAMED_BY_NOBODY}"),
+            "none of the newest 20 versions of demo",
+        ),
+        // A build host's runs, read as a Builds window reads them: none here, and said so.
+        row(
+            "workload",
+            format!("workload runs /{me}/host/workload/demo"),
+            format!("no runs of /{me}/host/workload/demo"),
+        ),
+        // An output's files, read through the held prefix as a Builds window reads them.
+        row(
+            "workload",
+            format!("workload files /{me} {NAMED_BY_NOBODY}"),
+            format!("{me} holds no bundle named {NAMED_BY_NOBODY}"),
+        ),
         row("peer", "peer list", "local (1)"),
         row("peers", "peers", "local (1)"),
         row(

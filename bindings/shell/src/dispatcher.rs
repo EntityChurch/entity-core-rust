@@ -57,6 +57,7 @@ pub const VERBS: &[&str] = &[
     "inspect",
     "process",
     "repo",
+    "workload",
 ];
 
 /// Returns `true` when `verb` is recognized by the crate's dispatcher.
@@ -170,6 +171,11 @@ where
         // `repo` (APP-CONVENTION-REPOS): ids and host directories, never tree paths, so no alias
         // expansion; the repository is the shell's peer's.
         "repo" => verbs::repo(shell, &args, binding, spawn),
+        // `host/workload` (Tier E): as `process`, every sub-op's path is at position 1, after the
+        // sub-op; the host is the path's peer.
+        "workload" => dispatch_with_path_arg("workload", &args, &[1], binding, |a| {
+            verbs::workload(shell, a, binding, spawn)
+        }),
         _ => return None,
     };
     Some(result)

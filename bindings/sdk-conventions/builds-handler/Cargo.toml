@@ -1,0 +1,35 @@
+# A build's bytes, read through its run (browser-rust B-381): `app/builds:get-request` serves the log and the
+# files of the outputs that a run B kept names, to a caller granted that run's path (CONTENT §4.1–§4.4). In a
+# package of its own so `host/workload`'s supervisor stays core-rust's, and so a page links the reader's half.
+[package]
+name = "entity-sdk-builds-handler"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — a build's log and output files, served through the run that names them (app/builds:get-request)"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+# CONTENT §4.2–§4.4's serve and the reader's fetch, shared with every convention handler that serves the bytes its records name.
+entity-sdk-content-handler = { path = "../content-handler" }
+entity-sdk-dispatch = { path = "../dispatch" }
+# `Run` and the kept run's path: the record whose word admits a blob.
+entity-sdk-workload = { path = "../workload" }
+entity-capability = { path = "../../../core/capability" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+entity-hash = { path = "../../../core/hash" }
+entity-store = { path = "../../../core/store" }
+entity-tree = { path = "../../../core/tree" }
+entity-content = { path = "../../../extensions/content" }
+# `BundleEntry`: an output's entries, the `app/file-bundle/*` vocabulary.
+entity-local-files = { path = "../../../extensions/local-files" }
+
+[dev-dependencies]
+async-trait = "0.1"
+ciborium = "0.2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+entity-crypto = { path = "../../../core/crypto" }
+entity-peer = { path = "../../../core/peer" }
+entity-sdk = { path = "../../../bindings/sdk" }

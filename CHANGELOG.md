@@ -37,14 +37,18 @@ requests now answer with a refusal where they were served. Three public structs 
 with a struct literal and no `..Default::default()`. `PeerError` gained a variant (`RecvTimeout`), which breaks
 an exhaustive `match`. Three public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
 takes the handler's recorded expression hash, `entity_handler::write_revocation_marker_async` no longer takes a
-revoker or an expiry, and `entity_revision::merge::store_conflict_async` takes the merge's order. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
+revoker or an expiry, and `entity_revision::merge::store_conflict_async` takes only the caller's head, reading each conflict's two versions
+from `ConflictInfo`, which gained `version_local` and `version_remote`. `entity_revision::merge::merge_snapshots_with_rule`
+takes the merge's order. `entity_revision::dag::MergeBase::Base(Hash)` is now `Members(Vec<Hash>)`, every maximal
+common ancestor, and `entity_revision::dag::find_common_ancestor` is removed: a criss-cross has no one held base.
+`entity_sdk::revision::RevisionConflict` gained `caller_is_remote`. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
 at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
 `system/protocol/error` are now exactly their core blocks. `system/continuation:resume` now runs the resumed
 request under the resumer's capability, so a resume its caller's capability does not cover is refused. Two more public structs
 gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `entity_peer::remote::PendingEntry`
-(`audience`). `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
+(`audience`), and `entity_sdk_workload::driver::RunSpec` gained `reach`. `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
 so entities it called valid can now be invalid. `entity_sdk_process::authority::Authority` changed shape (`author`,
 an optional `capability`, `allowances`; `Admitting` is removed) and `authority()` no longer takes an operation or a
@@ -142,6 +146,25 @@ that builds one with a struct literal; `entity_handler::authorizing_entry` state
   `allowances`, such as a broad connection grant, no longer hides one that names the program or the kind.
   `entity_sdk_process::authority::Authority` replaces `allowances` with `passing`, and
   `entity_sdk_workload::supervisor::Authority::Caller` replaces `payload_kinds` with `passing`.
+- **A `host/workload` caller supplies what it applies** (the `host/workload` draft, Amendment 9 §17.1). A caller's
+  `apply` admits its description and the stack that description names only when their bytes arrive in the request's
+  `included`. A description or stack the host already holds, for anyone, admits nothing by being named, and is
+  refused `404 entity_not_found`, the same answer as one held nowhere, before any run record. The peer's own apply
+  reads what it holds, as before. What a caller supplies is stored once the apply is admitted.
+  `entity_sdk_workload::ApplyRequest` gains `admission` (`Admission::NotJudged` or `Admission::Supplied`).
+  `entity_sdk_workload::client::JobAsk` gains `supplied`, which `apply_job` carries in `included`, and no longer
+  implements `PartialEq` or `Eq`.
+- **The owner's own `host/workload` apply is the peer's own act, and it may ask for reach** (the `host/workload` draft,
+  §3 and §13.1; the runner draft 12.4). An apply dispatched by the peer itself is admitted whatever capability rides on
+  it, as its admission already was, where the payload-kind step refused it `403 capability_denied` for naming no
+  `allowances.payload_kinds`; its instance records the peer as author and no capability. A description's
+  `requests.reach` of `{connect: "any"}` is served on the peer's own apply: the run gets podman's own rootless
+  network instead of none, so a prepare step can fetch what a later, hermetic build takes as an input. A list of
+  origins is refused `400 unsupported_mode`, since the runner cannot enforce one, as are `media`, `image`, `links` and
+  `slots`; `requests: {}` is `400 invalid_params`. A caller's apply that asks for reach is served when the grant entry
+  that admits its payload kind also admits the reach in `allowances.reach` (`{connect: "any"}`; the draft's Amendment
+  12), and refused `403 capability_denied` otherwise: an entry with no `allowances.reach`, or one naming origins, admits
+  none. `entity_sdk_workload::driver::RunSpec` gains `reach`.
 - **A process is started under a prefix its caller's grant names, and its output is a subtree of its own** (the
   `host/process` draft, Amendments 7, 8 and 9). `run` and `spawn` name `host/process/` or a path beneath it ending in
   `/`, and the record is written at `host/process/{prefix}{id}`, so a grant over `host/process/bob/*` starts and drives
@@ -243,6 +266,27 @@ cover the same content versions now hold one hash, so peers following each other
 `converged_identical` now carries `version`, the head after the merge; under `dry_run` it names the same version and
 nothing is stored or moved. A version this peer cannot read through answers `409 shallow_history`, as any merge does.
 Added: `entity_revision::dag::same_root_target` and `SameRootTarget`.
+
+**A merge no longer reads a version hash to choose anything at a path, and a criss-cross merges against a virtual
+base** (`EXTENSION-REVISION` §2.2–§2.4, §3.3, §5.1, the `FOLLOWING` amendments 11 and 12, folding as 3.21). Under the
+default `merge_order: deterministic`, where both sides changed a path, the entity whose content hash is the smaller
+(compared in the SHA-256 format, as unsigned bytes) is the one kept at the path: at an unresolved conflict, as the
+side `target-wins` takes, and, where `keep_both_order` does not decide, as the side `keep-both` keeps while the other
+goes beside it; `source-wins` takes the other. Before, each of these went to the side whose version hash was the
+smaller, and a version hash records the order merges ran in, so three or more peers meeting the same writes in
+different orders could keep merging without settling. A conflict entity's `version_local` is now the version holding
+the entity at the path, and `caller_side` says which side the caller's was, for each path. A delete against an edit
+left open by `deletion_resolution: three-way-fallthrough` now keeps the edit at the path, with the edit as the
+conflict's `local` and no `remote`; before, it bound whichever side the version order gave, so the document was hidden
+in about half of such merges; under `keep-both` it keeps the edit and records no conflict. Where two heads have more
+than one newest common ancestor, the merge now runs against a virtual base: those ancestors combined in the order of
+their roots, each step deciding nothing — at each path the entity both bind, else the one that changed, else what
+their own common base binds — so no strategy, field merge or merge handler runs inside it and every peer computes one
+base whoever asks. `find-ancestor` answers that base's name, the hash of `{root, parents}` over those ancestors, which
+is not a stored version. Before, the base was whichever of them had the smallest hash. A path both sides changed and
+both resolved the same way can still show a conflict, or under `keep-both` a second copy, and every peer shows the
+same one. `RevisionConflict::caller_sides` now reads the entity's `caller_side`; it
+read the version order, which no longer says which side was the caller's.
 
 **An `entity://` URI with no peer names no peer anywhere** (`ENTITY-CORE-PROTOCOL` §1.4's grammar
 `entity://{peer_id}/{path}`; §5.2 `extract_peer`). `EntityUri::qualify_path` no longer cleans an `entity://` URI, so
@@ -888,6 +932,11 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **A `host/workload` run's log can be read while the run runs** (the `host/workload` draft, §3.6). The supervisor
+  writes an append log at the run's path plus `/log` from before its inputs are laid out, follows the console as it
+  grows, and ends it with the run's state once the run record is kept; the whole console is still the run's `log` at
+  the end. A live log that cannot be written stops with a warning; the run goes on. `workload log <run> [<from>]`
+  reads it from a page.
 - **`entity shell` runs the shell's verbs as lines of text, with no window.** `ls`, `cat`, `put`, `query`, `exec`,
   `compute`, `process` and the rest run over a peer of the command's own, from `-c '<line>'` (repeatable) or one line
   per line of stdin, and exit 1 when any line failed, with the reason on stderr. The peer is in memory, under a fresh
@@ -1085,6 +1134,50 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `commit`) calls the same `entity-sdk-repos` ops a window calls, reading any peer's repositories live. `create` and
   `commit` read a directory on the host that holds the peer, and refuse on any other handle. It has rows in
   `every_shell_verb_runs_headless`.
+- **`entity-shell`: the `workload` verb, builds and jobs on a host by a line of text** (`host/workload` §4.1, §3.6;
+  `EXTENSION-PACKAGE` §2, A4, A6-2). `runner <peer>`, `runs <peer|instance>`, `show <run>`, `from <peer> <input>`,
+  `records <peer> <output>`, `apply <instance> <description> …` and `stop <instance>` call the same
+  `entity_sdk_workload::client` ops a Builds window calls; the path names the host, so `cd` and `@alias` work. The
+  client gains `offered` (the runner a host offers, or none) and `instances` (every name it keeps runs under).
+  **`entity_sdk_workload::review`** reads a `build-provenance` record's settings and its convergence key, and groups
+  records by key: two outputs under one key read as not deterministic under it, or an input went unnamed (A4-2), every
+  record is kept whatever its settings (A4-1), and an absent `isolation` or `instance` reads as not stated (A6-3). It
+  judges nothing. It has a row in `every_shell_verb_runs_headless`.
+- **`workload apply --stack <path>` supplies what it applies** (`host/workload` Amendment 9 §17.1). The verb reads the
+  stack bound at the path (any peer's, resolved like the instance's path), describes it as a `container-stack`, and
+  carries both in the apply's `included`, so a host that holds neither admits it. A description named by hex supplies
+  nothing, which only the host's own apply can use. The same two steps are `entity_sdk_workload::client::supply_stack`
+  (read and describe) and `describe_stack` (describe a stack the caller already holds), for a window.
+- **A repository version builds from its own build file** (`host/workload` Amendment 10 §18.1: an apply admits by
+  what it supplies). `entity_sdk_workload::manifest::stack_from_toml` reads a build file a person writes, TOML with the
+  stack entity's own members, into the stack, checked as the stack entity is, so a member no runner implements is
+  refused by name. `entity_sdk_repos::build::start` reads `.entity/build.toml` at a version through the file's path,
+  describes the stack, and applies a build of the version's bundle on the repository's peer, supplying both; the
+  version is the stack's one `in` mount, and the instance is the repository's id. `repo build [peer/]<id> [version]`
+  runs it from a line of text.
+- **`entity_sdk_workload::client::host_runs`: every run a host keeps, newest first**, each with its instance and
+  path, failed ones too. `workload runs <peer>` lists through it.
+- **A build's output and input read as what they are, not as hashes.** `entity_sdk_workload::client::held_files`
+  reads the files of a bundle a host holds (a run's output, or an input it was handed) through the held prefix, as
+  FILE-BUNDLE §2.3 says a held bundle is read: every entry decoded, the bundle name recomputed from what was read, and
+  a prefix whose entries name another bundle refused. `entity_sdk_repos::build::version_of` reads a build's input back
+  as the repository version it was, from the newest versions on the log, and `build::built_from` answers it from a
+  run's own instance and input (a version, none of the newest, or not a repository's build). `held_entry_path` and `held_tree_prefix` move
+  to `entity-sdk-file-bundle`; `entity-sdk-workload::bundle` re-exports them. `workload files <peer> <bundle>` and
+  `repo version-of [peer/]<id> <bundle> [--look N]` run them from a line of text.
+- **A build file names further inputs** (`entity_sdk_workload::manifest::build_file_from_toml`): an
+  `[inputs.<mount>]` table binds an `in` mount to a version of another repository on the same peer (`repository`,
+  and `version`, or the default branch's head when the build starts). The table is not part of the stack, so a stack's
+  hash is the same with or without it. `entity_sdk_repos::build::start` hands each bound input by its bundle name beside
+  the version's, refusing a binding it cannot resolve before anything is sent, and `built_from` reads a whole run back,
+  each input as the repository version it was. `repo build` prints each further input.
+- **A build's log and output files are read through its run** (`entity-sdk-builds-handler`, new): `app/builds`
+  answers `get-request` (CONTENT §4.2–§4.4) on the path of a run its host kept (`app/builds/runs/{run_hex}`), and
+  serves a blob only when that run names it, as its log or as a file in one of its outputs, read by hash from the
+  output's name. An input the run was handed is held exactly as an output is and is not served, nor is anything else
+  the host holds. `run_bytes` is the reader's half; `read_grant` is the entry a host gives whoever reads its builds.
+  `entity_sdk_workload::client::kept_run_path`. `workload log <run>` and `workload cat <run> <output> [<path>]` run
+  them from a line of text.
 - **`entity-sdk-repos` follows REPOS Amendment 5**: `commits`, `listings` and `catalog` are never a `repo_id`. A writer
   refuses one, and a reader reads one as no repository: no catalog row, and a record naming one is refused.
 - **`entity-sdk-file-bundle`: a file bundle's name and checks, in a crate the page links** (FILE-BUNDLE §2.1, §2.2;
@@ -1305,6 +1398,22 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+- **A put that lands while `checkout` runs is no longer overwritten** (`EXTENSION-REVISION` §4.4.4 invariant (2)).
+  Each of checkout's bindings is now bound only where the path still holds the committed head's value, the check and
+  the write one step, as a merge's already were; a live write made during the checkout stands and is versioned by the
+  next auto-version. Checkout bound and removed unconditionally.
+- **A dispatch made through the browser worker carries the request's `included`** (worker protocol 22). It was
+  dropped at the worker boundary, so a page's `host/workload` apply arrived with nothing supplied and was answered
+  `404 entity_not_found`, which reads as *not held*. An included entity that does not decode is refused, never
+  dropped. A version-21 worker would drop the field, hence the protocol bump.
+- **`workload apply` without `--key` no longer panics in a page.** Its key was made from the system clock, which
+  `wasm32-unknown-unknown` does not provide; it is now made from random bytes, as `process`'s are.
+- **`workload runs /{peer}/{peer}` is refused as not an instance**, where it read as the whole host: the host's
+  prefix was stripped as often as it repeated.
+- **`entity_sdk_workload::review::read` refuses a stated `isolation` missing a member** (`EXTENSION-PACKAGE` A6-3):
+  such a record is malformed, where it read the missing member as `false`. An absent `isolation` is still *not
+  stated*.
 
 - **A feed pass over an unchanged publication costs the signed root, not the feed** (browser-rust: 255 requests on
   every open of a followed 50-post feed, warm as cold). The published leg reads the signed root first and, when it is

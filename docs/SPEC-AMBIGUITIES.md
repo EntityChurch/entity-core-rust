@@ -8882,3 +8882,29 @@ before it asks. Nothing to change; recorded so the difference is known.
 6. **§5.4's trash has no place.** *Interim:* `{root}/.host-filesystem-trash/`, each file under `{millis}-{path with
    / as %2F}`, pruned past the retention (default 30 days, `with_trash_retention`), refused like the exclusion list
    (`403 path_traversal_rejected`), omitted from `list`, never watched.
+
+## `A-F12-1` — FOLLOWING Am. 12 §23.2 with REVISION §5.3: an inner merge dispatches a merge handler under the CALLER's capability, so the virtual base can depend on who asked
+
+**Passage.** §23.2: *"An inner merge is a merge. It is §5 applied to the running base and the next member … and the
+virtual base binds every binding it makes: a resolved entity, …"*. §5.3 (`[MUST, v3.11]`): a merge handler runs under
+the caller's capability, never the revision handler's grant. §22.4: the virtual base's name is *"content-addressed,
+so every peer computes one hash"*.
+
+**Ambiguity.** At a prefix whose rule names a `handler` strategy, the inner merge's resolution at that path is the
+handler's answer to THIS caller. A caller whose capability does not reach the handler (or a handler that answers
+differently per caller) leaves the path unresolved, and the base binds `low` there. So two callers of `merge` or
+`find-ancestor` over the same two heads can name two virtual bases, which §22.4's *"every peer computes one hash"*
+does not allow for. The sides themselves resolved under their own callers, so neither choice is free.
+
+**Interim (built, `base.rs`).** The inner merge delegates exactly as an outer merge does (§23.2 read literally; go
+dispatches with the caller's context too). *Recommendation:* say in §23.2 that a handler-resolved path makes the base
+a function of the caller's authority as well as of the DAG, and that §22.4's one-hash claim holds for a prefix whose
+rule names no handler. The alternative, an inner merge that never delegates, makes the base caller-independent but
+binds `low` where every side holds the handler's entity, which is G-16a-1's spurious conflict brought back at exactly
+those paths.
+
+**Resolved (arch, 2026-12-16, FOLLOWING Am. 13 §24.3; R-16e-2):** our alternative is the rule, with the inner base's
+entity, not `low`, at such a path: no strategy, field merge, deletion resolution or handler runs in an inner merge, so
+every peer computes one virtual base from the DAG alone. Built: the fold (`base.rs`, `decide_nothing`) takes no
+context at all, so nothing the caller holds can reach it. Row `am13_rev_virtual_base_decides_nothing_under_a_handler`,
+red under §23.2's fold at *"resolves=true: one hash"*.

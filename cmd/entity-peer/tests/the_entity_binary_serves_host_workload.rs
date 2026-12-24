@@ -5,6 +5,11 @@
 //! the connection grant the peer signed at the handshake** applies that description under its own
 //! name. What admits it is the `--workload-grant` seed entry; a peer it does not name is refused.
 //!
+//! ⛔ **The client supplies the description and its stack** (WORKLOAD Am. 9 17.1). It builds them
+//! from the same image reference the peer was started with, so their hash is the printed one, and
+//! naming that hash without its bytes is `404 entity_not_found` (WL-32): the peer holding it admits
+//! it for no caller.
+//!
 //! `#[ignore]`d: it starts containers. `make test-workload-podman-native` runs it with
 //! `WORKLOAD_PODMAN_IMAGE` set to a local image's digest reference.
 
@@ -108,7 +113,13 @@ fn hash_of_hex(hex: &str) -> Hash {
 
 /// `apply` at `/{pid}/host/workload/{name}` from the peer holding `seed`'s key, under the grant it
 /// was handed at the handshake.
-async fn apply(s: &Served, seed: u8, name: &str, description: &Hash) -> (u32, Option<String>) {
+async fn apply(
+    s: &Served,
+    seed: u8,
+    name: &str,
+    description: &Hash,
+    supplied: &[entity_core::entity::Entity],
+) -> (u32, Option<String>) {
     let kp = kp(seed);
     let conn = TcpConnector.connect(&s.addr).await.expect("dial");
     let link = remote::perform_connect(conn, &kp, entity_core::hash::HASH_ALGORITHM_SHA256)
@@ -127,10 +138,14 @@ async fn apply(s: &Served, seed: u8, name: &str, description: &Hash) -> (u32, Op
         targets: vec![format!("/{}/host/workload/{name}", s.pid)],
         exclude: Vec::new(),
     };
+    let mut included = link.auth_included.clone();
+    for e in supplied {
+        included.insert(e.content_hash, e.clone());
+    }
     let envelope = remote::build_authenticated_execute(
         &kp,
         &link.capability,
-        &link.auth_included,
+        &included,
         &HashMap::new(),
         "r1",
         &format!("/{}/host/workload", s.pid),
@@ -158,6 +173,26 @@ async fn apply(s: &Served, seed: u8, name: &str, description: &Hash) -> (u32, Op
 #[ignore = "starts containers: make test-workload-podman-native"]
 async fn a_peer_granted_jobs_applies_the_probe_description_and_another_is_refused() {
     let image = std::env::var("WORKLOAD_PODMAN_IMAGE").expect("WORKLOAD_PODMAN_IMAGE");
+    // What a caller supplies: the probe's stack and description, built on the caller's side.
+    let stack = {
+        use entity_sdk_workload::Driver as _;
+        entity_sdk_workload::podman::PodmanDriver::from_reference(&image)
+            .unwrap()
+            .probe_stack()
+            .unwrap()
+            .to_entity()
+            .unwrap()
+    };
+    let supplied_description = entity_sdk_workload::records::Description {
+        payload_kind: entity_sdk_workload::records::KIND_CONTAINER_STACK.into(),
+        payload: stack.content_hash,
+        reserve: Default::default(),
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    let supplied = [supplied_description.clone(), stack];
     let home = home("wl-served");
     let granted = kp(0x53).peer_id().as_str().to_string();
     let s = start(
@@ -175,12 +210,22 @@ async fn a_peer_granted_jobs_applies_the_probe_description_and_another_is_refuse
         .expect("the peer printed the probe's description");
 
     assert_eq!(
-        apply(&s, 0x53, "from-a-peer", &description).await,
-        (202, None),
-        "a granted peer's apply is accepted"
+        supplied_description.content_hash, description,
+        "the caller's description is the one the peer printed"
+    );
+
+    assert_eq!(
+        apply(&s, 0x53, "named-only", &description, &[]).await,
+        (404, Some("entity_not_found".into())),
+        "WL-32: the peer holds it, and that admits it for no caller"
     );
     assert_eq!(
-        apply(&s, 0x54, "from-another", &description).await,
+        apply(&s, 0x53, "from-a-peer", &description, &supplied).await,
+        (202, None),
+        "WL-31: a granted peer's apply, supplying what it applies, is accepted"
+    );
+    assert_eq!(
+        apply(&s, 0x54, "from-another", &description, &supplied).await,
         (403, Some("capability_denied".into())),
         "a peer no grant names"
     );

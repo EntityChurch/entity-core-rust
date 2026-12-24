@@ -18,7 +18,7 @@ use entity_sdk_workload::podman::PodmanDriver;
 use entity_sdk_workload::records::{
     Description, Environment, Mount, MountDir, Resources, Run, Stack, KIND_CONTAINER_STACK,
 };
-use entity_sdk_workload::supervisor::Authority;
+use entity_sdk_workload::supervisor::{Admission, Authority};
 use entity_sdk_workload::{ApplyRequest, BuildStep, Driver, Supervisor};
 
 const NEEDS: &str = "needs rootless podman on the host: make test-workload-podman";
@@ -100,6 +100,7 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
                 payload,
                 reserve: Resources::default(),
                 has_requests: false,
+                reach: false,
             }
             .to_entity()
             .unwrap(),
@@ -120,6 +121,7 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
             format: KIND_CONTAINER_STACK.into(),
             target: None,
         }),
+        admission: Admission::NotJudged,
     };
 
     let mut outputs = Vec::new();
@@ -218,8 +220,17 @@ async fn a_build_step_on_rootless_podman_is_run_recorded_and_attested() {
 }
 
 async fn wait_ended(ctx: &entity_sdk::PeerContext, sup: &Supervisor, id: &str) -> Run {
+    wait_ended_in(ctx, sup, "greeting", id).await
+}
+
+async fn wait_ended_in(
+    ctx: &entity_sdk::PeerContext,
+    sup: &Supervisor,
+    name: &str,
+    id: &str,
+) -> Run {
     for _ in 0..1200 {
-        if let Some(e) = ctx.store().get(&sup.run_path("greeting", id)) {
+        if let Some(e) = ctx.store().get(&sup.run_path(name, id)) {
             let r = Run::from_entity(&e).unwrap();
             if r.state == "ended" || r.state == "failed-to-start" {
                 return r;
@@ -228,4 +239,112 @@ async fn wait_ended(ctx: &entity_sdk::PeerContext, sup: &Supervisor, id: &str) -
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("run {id} never ended");
+}
+
+/// ⭐ **WORKLOAD §3.6 on real podman: a container's console is read while it runs** — what it
+/// printed before a pause is in the live log during the pause, and the ended log holds all of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman on the host: make test-workload-podman"]
+async fn a_containers_console_is_read_while_it_runs() {
+    use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+    use entity_sdk_workload::client;
+
+    let reference = std::env::var("WORKLOAD_PODMAN_IMAGE").expect(NEEDS);
+    let digest = reference.rsplit('@').next().unwrap().to_string();
+    let driver = Arc::new(PodmanDriver::from_reference(&reference).expect("a digest reference"));
+    let ctx = Arc::new(
+        PeerContextBuilder::new()
+            .generate_keypair()
+            .build()
+            .unwrap(),
+    );
+    let dir = PathBuf::from(std::env::var("HOME").unwrap())
+        .join(".cache/scratch/wl-e2e")
+        .join(format!("live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sup = Supervisor::new(&ctx, driver.clone(), dir.join("runs"));
+    let offered = sup
+        .probe(driver.ceilings().clone(), driver.time_ms())
+        .await
+        .expect("the no-op run passes on this host");
+
+    let stack = Stack {
+        environment: Environment::ContainerOci(digest),
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo before-the-pause; sleep 4; echo after-the-pause".into(),
+        ],
+        env: BTreeMap::new(),
+        workdir: None,
+        mounts: BTreeMap::new(),
+    };
+    let payload = ctx
+        .store()
+        .put_content_async(stack.to_entity().unwrap())
+        .await
+        .unwrap();
+    let description = ctx
+        .store()
+        .put_content_async(
+            Description {
+                payload_kind: KIND_CONTAINER_STACK.into(),
+                payload,
+                reserve: Resources::default(),
+                has_requests: false,
+                reach: false,
+            }
+            .to_entity()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let applied = sup
+        .apply(
+            ApplyRequest {
+                name: "live".into(),
+                description,
+                lifecycle: "job".into(),
+                inputs: BTreeMap::new(),
+                timeout_ms: Some(120_000),
+                runner: Some(offered.runner),
+                idempotency_key: "live".into(),
+                build: None,
+                admission: Admission::NotJudged,
+            },
+            Authority::PeerOwnAct,
+        )
+        .await
+        .expect("admitted");
+    let at = sup.run_path("live", &applied.run);
+    let me = ctx.peer_id().to_string();
+    let dispatch = DispatchHandle::Direct(ctx.clone());
+
+    let mut during = String::new();
+    for _ in 0..300 {
+        if let Some(read) = client::read_live_log(&dispatch, &me, &at, 0).await.unwrap() {
+            during = String::from_utf8_lossy(&read.bytes()).into_owned();
+            if during.contains("before-the-pause") {
+                assert!(!read.ended, "read while the container runs");
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(during.contains("before-the-pause"), "{during:?}");
+    assert!(!during.contains("after-the-pause"), "{during:?}");
+
+    let run = wait_ended_in(&ctx, &sup, "live", &applied.run).await;
+    assert_eq!(run.exit_code, Some(0), "{:?}", run.reason);
+    let read = client::read_live_log(&dispatch, &me, &at, 0)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert!(read.ended);
+    let whole = String::from_utf8_lossy(&read.bytes()).into_owned();
+    assert!(
+        whole.contains("before-the-pause") && whole.contains("after-the-pause"),
+        "{whole:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

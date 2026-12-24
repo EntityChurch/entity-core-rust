@@ -1,7 +1,8 @@
 //! The supervisor (WORKLOAD §4.4 for a job; RUNNER §2's only caller).
 //!
 //! **Admission, in this order, each before any run record is written** (§4.1, WL-1/2/3/7/20): the
-//! payload kind against the applying authority · the stack against the kind · the idempotency key ·
+//! payload kind against the applying authority · `requests` (`reach` as `connect: "any"`, on the
+//! peer's own act or an entry whose `allowances.reach` admits it, Am. 12 §20) · the stack against the kind · the idempotency key ·
 //! the runner this host offers for the stack's environment · the driver's `admit` · the limit and the
 //! reserve against the runner's ceilings · every input bound, held, and readable by the caller. Then
 //! the instance, then the run record (**before** the attempt, WL-8), then the attempt in the
@@ -45,6 +46,7 @@ use tokio::sync::Mutex;
 
 use crate::bundle::{self, Bundle};
 use crate::driver::{Cancel, Driver, EndedBy, RunEnd, RunSpec};
+use crate::live_log::{self, LiveLog};
 use crate::records::{
     self, is_io_name, map, oci_image_entity, text, Description, Environment, Instance, MountDir,
     Offered, Resources, Run, Stack, StackRefusal, KIND_CONTAINER_STACK,
@@ -117,6 +119,26 @@ impl Authority {
         }
     }
 
+    /// `requests.reach`: some passing entry that admits `kind` also admits the reach in
+    /// `allowances.reach` (WORKLOAD Am. 12 §20; absent admits none). The peer's own act needs none.
+    fn admits_reach(&self, kind: &str) -> bool {
+        match self {
+            Authority::PeerOwnAct => true,
+            Authority::Caller { passing, .. } => matches!(
+                authorizing_entry(passing, |e| {
+                    if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind)
+                        && allows_reach(e)
+                    {
+                        EntryJudgement::AdmitsAsAsked
+                    } else {
+                        EntryJudgement::Refuses(())
+                    }
+                }),
+                Some(Authorizing::AsAsked(_))
+            ),
+        }
+    }
+
     fn can_read(&self, input: &Hash) -> bool {
         match self {
             Authority::PeerOwnAct => true,
@@ -151,7 +173,45 @@ fn payload_kinds(entry: &GrantEntry) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// WORKLOAD Am. 12 §20: `allowances.reach` is APPLICATION §7's map, and it refuses, never narrows.
+/// This runner serves only `connect: "any"`, so an entry admits it only by `connect: "any"`; an
+/// origin list, or no `reach`, admits none.
+fn allows_reach(entry: &GrantEntry) -> bool {
+    let Some(Value::Map(kinds)) = entry.allowances.as_ref().and_then(|a| a.get("reach")) else {
+        return false;
+    };
+    kinds.iter().any(|(k, v)| {
+        k.as_text() == Some("connect") && matches!(v, Value::Text(any) if any == "any")
+    })
+}
+
 pub use crate::records::BuildStep;
+
+/// ⛔ **How an `apply` reaches the description and its stack** (WORKLOAD Am. 9 17.1, core §6.8).
+/// `apply` names them by hash and names no path they are bound at, so a principal's apply admits
+/// each only when it is **supplied**: its bytes arrived in this request, under the hash the peer
+/// computed. **That the store holds one admits it for no one** (WL-32): a description the host
+/// holds for another caller is answered as not held.
+#[derive(Debug, Clone)]
+pub enum Admission {
+    /// A peer-root dispatch (§6.8 row 3, [`entity_handler::HandlerContext::readable_is_judged`]):
+    /// not judged, so the store answers. The probe's own apply is one.
+    NotJudged,
+    /// Every other dispatch: what this request supplied, by the hash the peer computed.
+    Supplied(BTreeMap<Hash, Entity>),
+}
+
+/// Content-addressed: two admissions are one when they hold one set of hashes.
+impl PartialEq for Admission {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NotJudged, Self::NotJudged) => true,
+            (Self::Supplied(a), Self::Supplied(b)) => a.keys().eq(b.keys()),
+            _ => false,
+        }
+    }
+}
+impl Eq for Admission {}
 
 /// An `apply` (WORKLOAD §4.1), as decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +226,8 @@ pub struct ApplyRequest {
     pub runner: Option<Hash>,
     pub idempotency_key: String,
     pub build: Option<BuildStep>,
+    /// How the description and its stack are admitted (Am. 9 17.1).
+    pub admission: Admission,
 }
 
 /// What `apply` answers (`202`), and what a repeated key answers.
@@ -302,6 +364,7 @@ impl Supervisor {
             payload: stack_hash,
             reserve: Resources::default(),
             has_requests: false,
+            reach: false,
         };
         let description_hash = put_content(&peer, description.to_entity()?).await?;
         let key = format!("probe-{}", hex(&entity_crypto::random_bytes::<16>()));
@@ -314,6 +377,8 @@ impl Supervisor {
             runner: None,
             idempotency_key: key,
             build: None,
+            // The probe is the peer's own act on what it just stored.
+            admission: Admission::NotJudged,
         };
         let (run, handle) = self
             .admit_and_start(&peer, request, Authority::PeerOwnAct, Some(&provisional))
@@ -408,16 +473,14 @@ impl Supervisor {
                 ),
             ));
         }
-        let description_entity = load(peer, &request.description)
-            .await
-            .map_err(storage)?
-            .ok_or_else(|| {
-                refused(
-                    404,
-                    CODE_ENTITY_NOT_FOUND,
-                    "the description is not held here",
-                )
-            })?;
+        // Am. 9 17.1: supplied, or (a peer-root dispatch) held; anything else is not held.
+        let description_entity = admitted(
+            peer,
+            &request.admission,
+            &request.description,
+            "description",
+        )
+        .await?;
         let description = Description::from_entity(&description_entity)
             .map_err(|e| refused(400, CODE_INVALID_PARAMS, e))?;
         // WL-1, WL-24: the authorizing entry names the kind, or `"*"`.
@@ -442,23 +505,25 @@ impl Supervisor {
                 ),
             ));
         }
-        if description.has_requests {
+        let reach = requested_reach(&description_entity)?;
+        // WORKLOAD Am. 12 §20: an entry admits reach by `allowances.reach` (`connect: "any"` here);
+        // absent admits none. The peer's own act needs no grant entry (§13.1).
+        if reach && !authority.admits_reach(&description.payload_kind) {
             return Err(refused(
-                400,
-                CODE_UNSUPPORTED_MODE,
-                "`requests` (slots, reach): this supervisor provides none",
+                403,
+                CODE_CAPABILITY_DENIED,
+                "`requests.reach`: no grant entry that admits this kind admits it in `allowances.reach` \
+                 (WORKLOAD §20: `{connect: \"any\"}`)",
             ));
         }
-        let stack_entity = load(peer, &description.payload)
-            .await
-            .map_err(storage)?
-            .ok_or_else(|| {
-                refused(
-                    404,
-                    CODE_ENTITY_NOT_FOUND,
-                    "the payload stack is not held here",
-                )
-            })?;
+        // A hash inside an admitted entity admits nothing by itself (§6.8): the stack is its own.
+        let stack_entity = admitted(
+            peer,
+            &request.admission,
+            &description.payload,
+            "payload stack",
+        )
+        .await?;
         let stack = Stack::from_entity(&stack_entity).map_err(|e| match e {
             // RUNNER 20.3: a closed stack, refused by the member before any run.
             StackRefusal::Unsupported(_) => refused(400, CODE_UNSUPPORTED_MODE, e.to_string()),
@@ -620,6 +685,13 @@ impl Supervisor {
             check_build_step(step, &description.payload_kind, &inputs)?;
         }
 
+        // 17.1: the supervisor stores what it admitted, once the apply is admitted whole.
+        if let Admission::Supplied(_) = &request.admission {
+            for e in [description_entity, stack_entity] {
+                put_content(peer, e).await.map_err(storage)?;
+            }
+        }
+
         // The run's identity and its records, written before the attempt (§3.6, WL-8).
         let id = hex(&entity_crypto::random_bytes::<16>());
         let oci = match &stack.environment {
@@ -702,7 +774,9 @@ impl Supervisor {
         let build = request.build.clone();
         let handle = tokio::spawn(async move {
             let ended = this
-                .attempt(&peer, &name, stack, run, instance, inputs, build, cancel)
+                .attempt(
+                    &peer, &name, stack, reach, run, instance, inputs, build, cancel,
+                )
                 .await;
             this.running
                 .lock()
@@ -761,6 +835,7 @@ impl Supervisor {
         peer: &Arc<PeerContext>,
         name: &str,
         stack: Stack,
+        reach: bool,
         mut run: Run,
         mut instance: Instance,
         inputs: BTreeMap<String, Bundle>,
@@ -768,6 +843,8 @@ impl Supervisor {
         cancel: Arc<Cancel>,
     ) -> Option<(Run, Hash)> {
         let dir = self.scratch.join(&run.id);
+        // §3.6: the live log is open before anything is laid out, so a reader handed the run finds it.
+        let mut live = LiveLog::open(peer, format!("{}/log", self.run_path(name, &run.id))).await;
         let laid = self.lay_out(peer, &dir, &stack, &inputs).await;
         let end = match laid {
             Ok((mounts, not_presented)) => {
@@ -789,8 +866,19 @@ impl Supervisor {
                     limit_ms: run.limit_ms.unwrap_or(self.default_limit_ms),
                     given: run.given.clone(),
                     log_path: dir.join("log"),
+                    reach,
                 };
-                let end = self.driver.run(spec, cancel).await;
+                let log_path = spec.log_path.clone();
+                let running = self.driver.run(spec, cancel);
+                tokio::pin!(running);
+                let end = loop {
+                    tokio::select! {
+                        end = &mut running => break end,
+                        _ = tokio::time::sleep(live_log::FOLLOW_EVERY) => {
+                            live.follow(peer, &log_path).await;
+                        }
+                    }
+                };
                 if let RunEnd::Ended { .. } = end {
                     self.lift_outputs(peer, &stack, &mounts, &mut run).await;
                 }
@@ -798,8 +886,9 @@ impl Supervisor {
             }
             Err(e) => RunEnd::FailedToStart(e),
         };
-        if let Ok(bytes) = tokio::fs::read(dir.join("log")).await {
-            run.log = bundle::store_blob(peer, &bytes).await.ok();
+        let retained = tokio::fs::read(dir.join("log")).await.ok();
+        if let Some(bytes) = &retained {
+            run.log = bundle::store_blob(peer, bytes).await.ok();
         }
         run.ended_at = Some(now_ms());
         let declared = stack.outputs().count();
@@ -833,7 +922,11 @@ impl Supervisor {
         instance.updated_at = now_ms();
         remove_scratch(&dir);
 
-        let run_entity = run.to_entity().ok()?;
+        let Ok(run_entity) = run.to_entity() else {
+            live.end(peer, retained.as_deref(), records::log_end(&run))
+                .await;
+            return None;
+        };
         let _ = peer
             .store()
             .put_async(&self.run_path(name, &run.id), run_entity.clone())
@@ -842,21 +935,19 @@ impl Supervisor {
             let _ = peer.store().put_async(&self.instance_path(name), e).await;
         }
         // PACKAGE A3-3: the ended run, named by the hash of its bytes. Every run, failed ones too.
-        let kept_at = format!(
-            "/{}/app/builds/runs/{}",
-            self.peer_id,
-            run_entity.content_hash.to_hex()
-        );
+        let kept_at = crate::client::kept_run_path(&self.peer_id, &run_entity.content_hash);
         if let Err(e) = peer.store().put_async(&kept_at, run_entity.clone()).await {
             tracing::warn!(run = %run.id, "host/workload: the ended run was not kept at {kept_at}: {e}");
         }
+        // The live log ends last: a reader told *ended* finds the run ended and kept, its log with it.
+        live.end(peer, retained.as_deref(), records::log_end(&run))
+            .await;
         // PACKAGE A6-2 / Am. 8 16.2: and found from every input it was handed, failed runs too.
         let handed: std::collections::BTreeSet<&Hash> = run.inputs.values().collect();
         for input in handed {
             let at = format!(
-                "/{}/app/builds/inputs/{}/{}",
-                self.peer_id,
-                input.to_hex(),
+                "{}{}",
+                crate::client::inputs_prefix(&self.peer_id, input),
                 run_entity.content_hash.to_hex()
             );
             if let Err(e) = peer.store().put_async(&at, run_entity.clone()).await {
@@ -1083,9 +1174,8 @@ impl Supervisor {
         .to_entity()
         .map_err(|e| e.to_string())?;
         let path = format!(
-            "/{}/app/builds/provenance/{}/{}",
-            self.peer_id,
-            attested.to_hex(),
+            "{}{}",
+            crate::client::provenance_prefix(&self.peer_id, attested),
             att_entity.content_hash.to_hex()
         );
         let params = create_request(&att);
@@ -1260,8 +1350,98 @@ fn create_request(att: &entity_attestation::AttestationData) -> Entity {
     .expect("an attestation create-request is a valid entity")
 }
 
+/// ⛔ **What the description's `requests` asks of this supervisor** (WORKLOAD §3: a supervisor
+/// provides `slots` and `reach`; APPLICATION §6–§7). Served: `reach` as `{connect: "any"}`, and
+/// nothing else — the one form a runner that passes the network or none can enforce, and
+/// APPLICATION §7 forbids presenting reach as enforced when it is not. `true`: reach is asked and
+/// served. Every other request is `400 unsupported_mode`, by name; a malformed one `400
+/// invalid_params`; an empty `requests` or `reach` is spelled absent, never `{}`.
+fn requested_reach(description: &Entity) -> Result<bool, Refusal> {
+    let invalid = |m: String| refused(400, CODE_INVALID_PARAMS, m);
+    let unsupported = |m: String| refused(400, CODE_UNSUPPORTED_MODE, m);
+    let fields = records::decode(description, records::TYPE_DESCRIPTION).map_err(invalid)?;
+    let requests = match records::get(&fields, "requests") {
+        None => return Ok(false),
+        Some(Value::Map(r)) => r,
+        Some(_) => return Err(invalid("`requests` is not a map".into())),
+    };
+    if requests.is_empty() {
+        return Err(invalid(
+            "`requests: {}`: asking for nothing is spelled absent".into(),
+        ));
+    }
+    let mut reach = false;
+    for (key, value) in requests {
+        match key.as_text() {
+            Some("reach") => {
+                let Value::Map(kinds) = value else {
+                    return Err(invalid("`requests.reach` is not a map".into()));
+                };
+                if kinds.is_empty() {
+                    return Err(invalid(
+                        "`requests.reach: {}`: no reach is spelled absent".into(),
+                    ));
+                }
+                for (kind, origins) in kinds {
+                    match (kind.as_text(), origins) {
+                        (Some("connect"), Value::Text(any)) if any == "any" => reach = true,
+                        (Some("connect"), Value::Array(_)) => {
+                            return Err(unsupported(
+                                "`requests.reach.connect` as a list of origins: this runner gives \
+                                 the network or none, so it cannot enforce one; ask for `\"any\"`"
+                                    .into(),
+                            ))
+                        }
+                        (Some(k @ ("media" | "image" | "links")), _) => {
+                            return Err(unsupported(format!(
+                                "`requests.reach.{k}`: a web mechanism a container stack has no seam for"
+                            )))
+                        }
+                        (k, _) => {
+                            return Err(invalid(format!(
+                                "`requests.reach`: `{}` is not a reach kind with a valid value",
+                                k.unwrap_or("?")
+                            )))
+                        }
+                    }
+                }
+            }
+            Some(other) => {
+                return Err(unsupported(format!(
+                    "`requests.{other}`: this supervisor provides `reach` only"
+                )))
+            }
+            None => return Err(invalid("`requests` has a key that is not text".into())),
+        }
+    }
+    Ok(reach)
+}
+
 /// A body by hash, loaded (a cold body is read, never answered absent); a store that cannot
 /// answer is an error, never "not held".
+/// ⛔ **The one admission of an entity an `apply` names by hash** (Am. 9 17.1, core §6.8). A
+/// principal's apply reads only what it supplied; a peer-root one reads the store. Not supplied and
+/// not held are **one answer**, `404 entity_not_found` with one message, at one step, so the answer
+/// says nothing about what the host holds.
+async fn admitted(
+    peer: &PeerContext,
+    admission: &Admission,
+    hash: &Hash,
+    what: &str,
+) -> Result<Entity, Refusal> {
+    let found = match admission {
+        Admission::NotJudged => load(peer, hash).await.map_err(storage)?,
+        Admission::Supplied(supplied) => supplied.get(hash).cloned(),
+    };
+    found.ok_or_else(|| {
+        refused(
+            404,
+            CODE_ENTITY_NOT_FOUND,
+            format!("the {what} is not held here"),
+        )
+    })
+}
+
 async fn load(peer: &PeerContext, hash: &Hash) -> Result<Option<Entity>, String> {
     peer.store()
         .load_by_hash(hash)

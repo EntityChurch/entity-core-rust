@@ -13,12 +13,16 @@
 //! operations a verb and a window call, on a native peer or in a page (arch `-15-p` R-15p-4).
 
 pub mod client;
+pub mod manifest;
 pub mod records;
+pub mod review;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
+#[cfg(not(target_arch = "wasm32"))]
+mod live_log;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod podman;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,7 +34,7 @@ pub use records::{
     apply_params, BuildStep, OP_APPLY, OP_STOP, TYPE_APPLIED, TYPE_APPLY, TYPE_STOP,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use supervisor::{ApplyRequest, Supervisor};
+pub use supervisor::{Admission, ApplyRequest, Supervisor};
 
 /// The handler's bare pattern, and the namespace it owns (WORKLOAD Amendment 1).
 pub const PATTERN: &str = "host/workload";

@@ -343,6 +343,12 @@ pub struct ConflictInfo {
     pub local: Option<Hash>,
     pub remote: Option<Hash>,
     pub strategy: String,
+    /// ⛔ **The version holding `local`, and the one holding the other side** (FOLLOWING Am. 11
+    /// §22.3: *"each side keeps its own version"*). Per conflict: under `deterministic` the side
+    /// at a path is `low`, so which head is `version_local` is the path's question, never the
+    /// merge's. The conflict entity's `caller_side` is read from it.
+    pub version_local: Hash,
+    pub version_remote: Hash,
     /// The §5.3 merge handler this path's strategy names, when it names one:
     /// the revision handler delegates it before the conflict is recorded
     /// (`RevisionHandler::delegate_to_merge_handlers`).
@@ -422,20 +428,20 @@ impl MergeStrategy {
     }
 }
 
-/// ⛔ **Whether a merge swapped its two sides** (§4.4.4 `normalize_merge_sides`) — the one
-/// statement of the rule, read by [`normalize_merge_sides`] and by the conflict entity's
-/// `caller_side` ([`store_conflict_async`]). Under `"deterministic"` the merge's `local` side is
-/// the lower version hash, so the caller's head moves to `remote` exactly when the other version
-/// sorts below it; under `"caller-perspective"` never.
+/// **Whether a merge swapped its two heads** (§4.4.4 `normalize_merge_sides`), read by
+/// [`normalize_merge_sides`]. Under `"deterministic"` the merge's `local` head is the lower
+/// version hash; under `"caller-perspective"` never. ⚠ **That order decides nothing at a path**
+/// (FOLLOWING Am. 11 §22.3): [`merge_snapshots_with_rule`] orders the two sides at each path by
+/// their entities, and each conflict names its own versions ([`ConflictInfo::version_local`]).
 pub fn sides_swapped(caller_version: Hash, other_version: Hash, merge_order: &str) -> bool {
     merge_order == "deterministic" && other_version < caller_version
 }
 
 /// Normalize merge sides for deterministic ordering.
 ///
-/// In "deterministic" mode, the side with the lower hash (by binary comparison)
-/// is always "local" and the higher is "remote". This ensures two peers
-/// independently merging the same versions produce the same result.
+/// In "deterministic" mode, the head with the lower hash (by binary comparison)
+/// is "local" and the higher is "remote". Since FOLLOWING Am. 11 §22.3 that
+/// order decides nothing at a path ([`sides_swapped`]).
 pub fn normalize_merge_sides<'a>(
     local: &'a BTreeMap<String, Hash>,
     remote: &'a BTreeMap<String, Hash>,
@@ -465,6 +471,9 @@ pub fn normalize_merge_sides<'a>(
 /// `local` and `remote` are the two diverged snapshot bindings.
 /// `prefix` is used for conflict storage paths.
 /// `strategy_override` overrides per-path config lookup.
+///
+/// The sides are taken as given (`caller-perspective`): `cherry-pick` and
+/// `revert`, whose `local` is the caller's head.
 ///
 /// ⛔ **`Err` when a merge config or an entity whose type selects one cannot
 /// be READ** (PLAN-2026-11-18-a step 3, K-41): skipping it selected a
@@ -501,6 +510,7 @@ pub async fn merge_snapshots(
         _local_version,
         _remote_version,
         local_peer_id,
+        "caller-perspective",
     )
     .await
 }
@@ -515,6 +525,15 @@ pub async fn merge_snapshots(
 /// per-path config, which two peers do not share); else, with no record, the
 /// peer-local cascade. Only `merge` and the `pull` that wraps it pass a
 /// record (Am. 1 §11.2): cherry-pick's and revert's ancestor is no merge base.
+///
+/// ⛔ **No choice at a path reads a version hash** (FOLLOWING Am. 11 §22.2).
+/// Under `merge_order: "deterministic"` the two sides at a path both changed
+/// are ordered by their entities (§22.3): `low`, the smaller content hash
+/// compared as unsigned bytes, is `local` there — bound at an unresolved
+/// conflict, `target-wins`' pick — and `high` is `remote`, `source-wins`'.
+/// Under `"caller-perspective"` `local` stays the caller's side. Either way
+/// `keep-both`'s fallback is `low`, and an open delete against an edit binds
+/// the edit (Am. 12 §23.3) — under `keep-both` with no conflict (Am. 13 §24.4).
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_snapshots_with_rule(
     ancestor: Option<&BTreeMap<String, Hash>>,
@@ -528,12 +547,11 @@ pub async fn merge_snapshots_with_rule(
     local_version: Hash,
     remote_version: Hash,
     local_peer_id: &str,
+    merge_order: &str,
 ) -> Result<MergeResult, StoreError> {
     let empty = BTreeMap::new();
     let base = ancestor.unwrap_or(&empty);
-    // H-8 / R-4 item 1: `keep-both` keeps the path for the side the
-    // deterministic order (§2.4) ranks first, the smaller version hash.
-    let local_first = local_version.to_bytes() <= remote_version.to_bytes();
+    let by_content = merge_order == "deterministic";
     // H-8 item 2: the call's list outranks the record's (§4.3 item 3).
     let keep_both_fields = rule
         .keep_both_fields
@@ -630,6 +648,22 @@ pub async fn merge_snapshots_with_rule(
 
             // Both changed differently.
             (_, Some(l), Some(r)) => {
+                // ⛔ FOLLOWING Am. 11 §22.3: under `deterministic`, `low` (the
+                // smaller content hash) is `local` at this path, and each side
+                // keeps its own version and its own head — never the order
+                // the two heads' version hashes give, which merges minted.
+                let local_low =
+                    floor_order_key(store, l).await? <= floor_order_key(store, r).await?;
+                let ((l, local, l_ver), (r, remote, r_ver), local_low) = if by_content && !local_low
+                {
+                    ((r, remote, remote_version), (l, local, local_version), true)
+                } else {
+                    (
+                        (l, local, local_version),
+                        (r, remote, remote_version),
+                        local_low,
+                    )
+                };
                 let l_marker = is_marker(l);
                 let r_marker = is_marker(r);
                 if l_marker ^ r_marker {
@@ -656,18 +690,46 @@ pub async fn merge_snapshots_with_rule(
                             deletions.push(path.clone());
                         }
                         DeletionResolution::ThreeWayFallthrough => {
-                            // Surface as conflict (edit-vs-edit shape).
+                            // ⛔ FOLLOWING Am. 13 §24.4: the delete against the
+                            // edit goes to the path's strategy, and under
+                            // `keep-both` the edit holds the path with nothing
+                            // beside it and no conflict. A marker is not
+                            // content: never ranked, copied or bound while an
+                            // edit of the path is kept.
+                            let strategy = strategy_at(
+                                path,
+                                rule,
+                                base_rule,
+                                location_index,
+                                store,
+                                (l, r),
+                                local_peer_id,
+                            )
+                            .await?;
+                            if strategy == MergeStrategy::KeepBoth {
+                                merged.insert(path.clone(), entity_side_hash);
+                                continue;
+                            }
+                            // ⛔ FOLLOWING Am. 12 §23.3: the conflict stays
+                            // open and the EDIT is bound — the document stays
+                            // visible (§2.2); `local` is the edit and `remote`
+                            // absent. It bound the version order's side.
+                            let (edit_ver, marker_ver) = if l_marker {
+                                (r_ver, l_ver)
+                            } else {
+                                (l_ver, r_ver)
+                            };
                             conflicts.push(ConflictInfo {
                                 path: path.clone(),
                                 base: base_hash.copied(),
-                                local: Some(*l),
-                                remote: Some(*r),
+                                local: Some(entity_side_hash),
+                                remote: None,
                                 strategy: "three-way-fallthrough".to_string(),
+                                version_local: edit_ver,
+                                version_remote: marker_ver,
                                 handler: None,
                             });
-                            // Pick local as the placeholder binding (live
-                            // tree apply will translate marker → unbind).
-                            merged.insert(path.clone(), *l);
+                            merged.insert(path.clone(), entity_side_hash);
                         }
                         DeletionResolution::Deterministic => {
                             // EXTENSION-REVISION v3.3 D2: lower hash
@@ -684,23 +746,16 @@ pub async fn merge_snapshots_with_rule(
                     }
                 } else {
                     // Standard edit-vs-edit divergence — both real entities.
-                    // The per-call half first (H-7), else the cascade.
-                    let strategy = match (&rule.strategy, base_rule) {
-                        (Some(s), _) => s.clone(),
-                        (None, Some(record)) => record.strategy_for(path),
-                        (None, None) => {
-                            find_merge_strategy(
-                                path,
-                                None,
-                                location_index,
-                                store,
-                                Some(l),
-                                Some(r),
-                                local_peer_id,
-                            )
-                            .await?
-                        }
-                    };
+                    let strategy = strategy_at(
+                        path,
+                        rule,
+                        base_rule,
+                        location_index,
+                        store,
+                        (l, r),
+                        local_peer_id,
+                    )
+                    .await?;
                     match strategy {
                         MergeStrategy::SourceWins => {
                             merged.insert(path.clone(), *r);
@@ -722,6 +777,8 @@ pub async fn merge_snapshots_with_rule(
                                 local: Some(*l),
                                 remote: Some(*r),
                                 strategy: "three-way".to_string(),
+                                version_local: l_ver,
+                                version_remote: r_ver,
                                 handler: None,
                             });
                             merged.insert(path.clone(), *l);
@@ -737,7 +794,7 @@ pub async fn merge_snapshots_with_rule(
                                 keep_both_order_beside,
                                 (l, local),
                                 (r, remote),
-                                local_first,
+                                local_low,
                             )
                             .await?;
                             if let Some(h) = keep_both_fields_merge(
@@ -780,6 +837,8 @@ pub async fn merge_snapshots_with_rule(
                                 local: Some(*l),
                                 remote: Some(*r),
                                 strategy: strategy.as_str().to_string(),
+                                version_local: l_ver,
+                                version_remote: r_ver,
                                 handler: match &strategy {
                                     MergeStrategy::Handler(h) => Some(h.clone()),
                                     _ => None,
@@ -836,6 +895,36 @@ async fn three_way_fields(
     }
 }
 
+/// ⛔ **The strategy at `path`** (§5.1): the per-call half first (H-7), else the base's rule
+/// record (step 0), else this peer's cascade. One statement, read by the edit-against-edit arm
+/// and by `three-way-fallthrough`'s delete against an edit (FOLLOWING Am. 13 §24.4).
+async fn strategy_at(
+    path: &str,
+    rule: &PerCallRule,
+    base_rule: Option<&BaseRule>,
+    location_index: &dyn LocationIndex,
+    store: &dyn ContentStore,
+    (l, r): (&Hash, &Hash),
+    local_peer_id: &str,
+) -> Result<MergeStrategy, StoreError> {
+    Ok(match (&rule.strategy, base_rule) {
+        (Some(s), _) => s.clone(),
+        (None, Some(record)) => record.strategy_for(path),
+        (None, None) => {
+            find_merge_strategy(
+                path,
+                None,
+                location_index,
+                store,
+                Some(l),
+                Some(r),
+                local_peer_id,
+            )
+            .await?
+        }
+    })
+}
+
 /// ⛔ **The kept copy's name** (H-8 item 4, KEPT §3d.3): `{stem}.keep-both-{hex8}{ext}`,
 /// where `{ext}` is the last segment's final `.`-suffix and `{stem}` the rest of
 /// the segment, so the copy keeps its extension (`notes.txt` →
@@ -860,8 +949,10 @@ pub fn keep_both_name(path: &str, hex8: &str) -> String {
 /// ⛔ **Which side keeps the path under `keep-both`** (H-8 item 3, KEPT §3p.1):
 /// with a `keep_both_order`, the side whose rank is the greater unsigned value
 /// in that field. Where either side lacks it, holds a value that is not a
-/// `primitive/uint`, or the two are equal, the deterministic order (§2.4): the
-/// smaller version hash (`local_first`). Answers `(first, second)`.
+/// `primitive/uint`, or the two are equal, `low` (`local_low`: the entity whose
+/// floor-format content hash is the smaller as unsigned bytes, FOLLOWING Am. 11
+/// §22.3; it was the smaller VERSION hash, which merges mint). Answers
+/// `(first, second)`.
 ///
 /// ⛔ **Where the rank is read** (KEPT §3r.1): with no `beside`, the colliding
 /// entity's own `data`; with one, **that side's own head** — the entity bound at
@@ -874,9 +965,9 @@ async fn keep_both_ranked<'h>(
     beside: Option<&str>,
     local: (&'h Hash, &BTreeMap<String, Hash>),
     remote: (&'h Hash, &BTreeMap<String, Hash>),
-    local_first: bool,
+    local_low: bool,
 ) -> Result<(&'h Hash, &'h Hash), StoreError> {
-    let by_hash = if local_first {
+    let by_hash = if local_low {
         (local.0, remote.0)
     } else {
         (remote.0, local.0)
@@ -893,6 +984,25 @@ async fn keep_both_ranked<'h>(
         (Some(l), Some(r)) if r > l => (remote.0, local.0),
         _ => by_hash,
     })
+}
+
+/// ⛔ **§22.3's order key at a path** (FOLLOWING Am. 11): the entity's content hash in the
+/// FLOOR format, as unsigned bytes ([`Hash::to_bytes`]), so a side homed at another format is
+/// ranked by the hash every kernel derives for it, never by its algorithm code. A non-floor
+/// entity that is not held keeps its own bytes: nothing else can be derived for it.
+async fn floor_order_key(store: &dyn ContentStore, hash: &Hash) -> Result<Vec<u8>, StoreError> {
+    if hash.format_code() == entity_hash::HASH_ALGORITHM_SHA256 {
+        return Ok(hash.to_bytes());
+    }
+    let Some(entity) = store.load(hash).await? else {
+        return Ok(hash.to_bytes());
+    };
+    Ok(Hash::compute_format(
+        &entity.entity_type,
+        &entity.data,
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .map_or_else(|_| hash.to_bytes(), |h| h.to_bytes()))
 }
 
 /// One side's rank for [`keep_both_ranked`]: `field` of the colliding entity,
@@ -1170,25 +1280,20 @@ fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionRes
 /// it supersedes) or the bind was refused (never a conflict reported stored
 /// that is not there).
 ///
-/// `caller_version` is the head of the peer that ran the operation and `other_version` the
-/// version it met; `merge_order` is the order `info`'s sides were classified in (the prefix's,
-/// for `merge` and a fast-forward's own conflicts; `"caller-perspective"` for `cherry-pick` and
-/// `revert`, which never swap). The entity records the versions in that order and names the
+/// `caller_version` is the head of the peer that ran the operation. The entity records `info`'s
+/// two versions as the merge classified the path ([`ConflictInfo::version_local`]) and names the
 /// caller's side (§2.2 `caller_side`, `[MUST]`).
-#[allow(clippy::too_many_arguments)]
 pub async fn store_conflict_async(
     store: &dyn ContentStore,
     pipeline: &dyn entity_store::WritePipeline,
     prefix_hash: &str,
     info: &ConflictInfo,
     caller_version: Hash,
-    other_version: Hash,
-    merge_order: &str,
     local_peer_id: &str,
 ) -> Result<Hash, entity_store::StoreError> {
     let conflict_path = conflict_path(local_peer_id, prefix_hash, info);
     let supersedes = pipeline.lookup(&conflict_path).await?;
-    let entity = conflict_entity(info, supersedes, caller_version, other_version, merge_order)
+    let entity = conflict_entity(info, supersedes, caller_version)
         .map_err(entity_store::StoreError::Internal)?;
     let hash = store.put(entity)?;
     let cascade = pipeline
@@ -1214,16 +1319,14 @@ fn conflict_entity(
     info: &ConflictInfo,
     supersedes: Option<Hash>,
     caller_version: Hash,
-    other_version: Hash,
-    merge_order: &str,
 ) -> Result<Entity, String> {
-    // §4.4.4: `version_local`/`version_remote` are the merge's ordered sides, as `local`/`remote`
-    // are, and `caller_side` says which of them is the caller's (H-9).
-    let swapped = sides_swapped(caller_version, other_version, merge_order);
-    let (local_version, remote_version, caller_side) = if swapped {
-        (other_version, caller_version, "remote")
+    // §4.4.4: `version_local`/`version_remote` are the path's ordered sides, as `local`/`remote`
+    // are, and `caller_side` says which of them is the caller's (H-9; Am. 11 §22.3: per path).
+    let (local_version, remote_version) = (info.version_local, info.version_remote);
+    let caller_side = if local_version == caller_version {
+        "local"
     } else {
-        (caller_version, other_version, "local")
+        "remote"
     };
     let mut fields = vec![(
         entity_ecf::text("caller_side"),
@@ -1831,37 +1934,21 @@ mod tests {
             local: Some(Hash::zero()),
             remote: Some(Hash::zero()),
             strategy: "three-way".to_string(),
+            version_local: Hash::zero(),
+            version_remote: Hash::zero(),
             handler: None,
         };
 
         let ph = crate::prefix_hash(&crate::resolve_prefix("data/", "peer1"));
-        let h1 = store_conflict_async(
-            &store,
-            pipeline.as_ref(),
-            &ph,
-            &info,
-            Hash::zero(),
-            Hash::zero(),
-            "deterministic",
-            "peer1",
-        )
-        .await
-        .unwrap();
+        let h1 = store_conflict_async(&store, pipeline.as_ref(), &ph, &info, Hash::zero(), "peer1")
+            .await
+            .unwrap();
         assert!(h1 != Hash::zero());
 
         // Store again — should supersede
-        let h2 = store_conflict_async(
-            &store,
-            pipeline.as_ref(),
-            &ph,
-            &info,
-            Hash::zero(),
-            Hash::zero(),
-            "deterministic",
-            "peer1",
-        )
-        .await
-        .unwrap();
+        let h2 = store_conflict_async(&store, pipeline.as_ref(), &ph, &info, Hash::zero(), "peer1")
+            .await
+            .unwrap();
         assert!(h2 != Hash::zero());
 
         // The second conflict should have a supersedes field pointing to h1
@@ -1964,6 +2051,7 @@ mod tests {
                 Hash::zero(),
                 Hash::zero(),
                 "test-peer",
+                "caller-perspective",
             ))
         };
 

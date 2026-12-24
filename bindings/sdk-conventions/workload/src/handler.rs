@@ -22,7 +22,7 @@ use crate::records::{
     self, decode, get, get_hash, get_text, get_uint, map, req_hash, req_text, text,
 };
 use crate::supervisor::{
-    refused, ApplyRequest, Authority, Refusal, Supervisor, CODE_CAPABILITY_DENIED,
+    refused, Admission, ApplyRequest, Authority, Refusal, Supervisor, CODE_CAPABILITY_DENIED,
     CODE_INVALID_PARAMS,
 };
 use crate::PATTERN;
@@ -87,10 +87,12 @@ fn body(supervisor: Arc<Supervisor>) -> HandlerBody {
         .and_then(|p| instance_name(&pid, &p));
         let operation = ctx.operation.clone();
         let prepared = match (operation.as_str(), &name) {
-            (OP_APPLY, Ok(name)) => Some(decode_apply(&ctx.params, name).map(|req| {
-                let authority = authority_of(ctx, &pid, &req, |h| supervisor.lookup(h));
-                (req, authority)
-            })),
+            (OP_APPLY, Ok(name)) => Some(decode_apply(&ctx.params, name, admission_of(ctx)).map(
+                |req| {
+                    let authority = authority_of(ctx, &pid, &req, |h| supervisor.lookup(h));
+                    (req, authority)
+                },
+            )),
             _ => None,
         };
         Box::pin(async move {
@@ -159,12 +161,22 @@ fn instance_name(pid: &str, path: &str) -> Result<String, HandlerResult> {
 }
 
 /// The applying authority (§4.2), read at the call site.
+///
+/// ⛔ **A peer-root dispatch is the peer's own act, whatever capability rides on it** (core §6.8
+/// row 3: *"the capability is informational"*; WORKLOAD §13.1: *"needs no grant entry"*). The
+/// same predicate admission reads ([`HandlerContext::readable_is_judged`]), never
+/// [`HandlerContext::act_authority`], which puts a presented principal first because it answers
+/// what an act is bounded by: read here, it judged the owner's own apply as a caller's grant with no
+/// `payload_kinds`, and refused it at the kind step (`403`), one step after admission let it in.
 fn authority_of(
     ctx: &HandlerContext,
     pid: &str,
     req: &ApplyRequest,
     lookup: impl Fn(&entity_hash::Hash) -> Option<Entity>,
 ) -> Result<Authority, Refusal> {
+    if !ctx.readable_is_judged() {
+        return Ok(Authority::PeerOwnAct);
+    }
     match ctx.act_authority() {
         ActAuthority::PeerOwnAct => Ok(Authority::PeerOwnAct),
         ActAuthority::Caller { hash, .. } => {
@@ -204,7 +216,23 @@ fn authority_of(
     }
 }
 
-fn decode_apply(params: &Entity, name: &str) -> Result<ApplyRequest, String> {
+/// ⛔ **What this dispatch supplied** (WORKLOAD Am. 9 17.1, core §6.8), read at the call site. A
+/// peer-root dispatch is not judged, whatever capability rides on it, so the one predicate is
+/// [`HandlerContext::readable_is_judged`], never [`HandlerContext::act_authority`]; every other
+/// dispatch admits only what `included` carries under the hash the peer computes.
+fn admission_of(ctx: &HandlerContext) -> Admission {
+    if !ctx.readable_is_judged() {
+        return Admission::NotJudged;
+    }
+    Admission::Supplied(
+        ctx.included
+            .keys()
+            .filter_map(|h| ctx.supplied(h).map(|e| (*h, e.clone())))
+            .collect(),
+    )
+}
+
+fn decode_apply(params: &Entity, name: &str, admission: Admission) -> Result<ApplyRequest, String> {
     let m = decode(params, TYPE_APPLY)?;
     let inputs = match get(&m, "bind") {
         Some(Value::Map(b)) => match get(b, "inputs") {
@@ -247,5 +275,6 @@ fn decode_apply(params: &Entity, name: &str) -> Result<ApplyRequest, String> {
         runner: get_hash(&m, "runner")?,
         idempotency_key: req_text(&m, "idempotency_key")?,
         build,
+        admission,
     })
 }

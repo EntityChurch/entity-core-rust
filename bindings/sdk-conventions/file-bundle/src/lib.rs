@@ -1,7 +1,7 @@
 //! **FILE-BUNDLE's name and checks** (`APP-CONVENTION-FILE-BUNDLE`, the stem
 //! `PROPOSAL-APP-CONVENTION-SOFTWARE-TREE`): the bundle name a set of entries has (§2.2, derivation 1) and whether
-//! they are a file bundle at all (§2.1, W3–W5). Pure: no peer, no I/O, so the page, B and a CLI compute one name for
-//! one directory. `APP-CONVENTION-REPOS` names a version's files and a build's inputs by it (§7, §13a.1).
+//! they are a file bundle at all (§2.1, W3–W5), and where a holder binds one (§2.3). Pure: no peer, no I/O, so the
+//! page, B and a CLI compute one name for one directory. `APP-CONVENTION-REPOS` names a version's files and a build's inputs by it (§7, §13a.1).
 //!
 //! Moved out of `entity-sdk-workload::bundle` (core-rust, G10), which re-exports it and keeps the I/O half: lifting a
 //! directory, holding, reading and presenting a bundle.
@@ -14,6 +14,18 @@ use std::collections::BTreeMap;
 use entity_entity::{is_safe_path_segment, Entity};
 use entity_hash::{Hash, HASH_ALGORITHM_SHA256};
 use entity_local_files::BundleEntry;
+
+/// `app/file-bundle/held/entry/{name_hex}` (§2.3), absolute under `peer_id`: where a bundle whose
+/// root is a file or a link is held.
+pub fn held_entry_path(peer_id: &str, name: &Hash) -> String {
+    format!("/{peer_id}/app/file-bundle/held/entry/{}", name.to_hex())
+}
+
+/// `app/file-bundle/held/tree/{name_hex}/` (§2.3), absolute under `peer_id`, with the slash: where a
+/// bundle rooted at a directory is held, its entries bound below.
+pub fn held_tree_prefix(peer_id: &str, name: &Hash) -> String {
+    format!("/{peer_id}/app/file-bundle/held/tree/{}/", name.to_hex())
+}
 
 /// The bundle name of `entries`, and the trie nodes that name a directory-rooted bundle (none for
 /// a one-file or one-link bundle). Refuses a set that fails W3–W5, and any hash that is not the

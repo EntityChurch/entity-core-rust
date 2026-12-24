@@ -429,8 +429,13 @@ async fn a_runs_log_keeps_the_peers_bound_and_drops_its_oldest_pages() {
         "page 0 fell below oldest and is unbound"
     );
     let kept = channel(&logged, "stdout");
+    // Pages are dropped oldest first while the total is over the bound, never the newest. An item
+    // is ONE read of the child's output (up to 16 KiB, `exec.rs` `READ_BYTES`) and an item larger
+    // than a page is a page of its own (rule 4), so a page is bounded by a read, not by
+    // `run_cut.max_bytes`: under load a read returns more than 1 KiB, and `8 KiB + 1 KiB` failed at
+    // 9,318 bytes (2026-12-16). The bound is the retained bytes or one read, whichever is larger.
     assert!(
-        kept.len() <= 8 * 1024 + 1024,
+        kept.len() <= 8 * 1024 + 16 * 1024,
         "the tree holds the bound, not the output: {} bytes",
         kept.len()
     );

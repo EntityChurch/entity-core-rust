@@ -168,6 +168,34 @@ pub(crate) fn steps(from: &BTreeMap<String, Hash>, target: &BTreeMap<String, Has
         .collect()
 }
 
+/// `checkout`'s bindings (§4.4.12): its own diff, where a path the committed
+/// head binds and the target does not is removed, as is one the target binds
+/// the marker at. Each is still CONDITIONAL on the committed head's value:
+/// `checkout` is in invariant (2)'s list of writers, so a put that lands
+/// during it stands (FOLLOWING §25.2, arch `-16-j` A-16j-2).
+pub(crate) fn checkout_steps(
+    current: &BTreeMap<String, Hash>,
+    target: &BTreeMap<String, Hash>,
+) -> Vec<Step> {
+    let marker = entity_entity::canonical_deletion_marker_hash();
+    let live = |h: Option<&Hash>| h.copied().filter(|h| *h != marker);
+    let mut steps = steps(current, target);
+    steps.extend(
+        current
+            .iter()
+            .filter(|(path, _)| !target.contains_key(*path))
+            .filter_map(|(path, was)| {
+                live(Some(was)).map(|was| Step {
+                    path: path.clone(),
+                    expected: Some(was),
+                    to: None,
+                })
+            }),
+    );
+    steps.sort_by(|a, b| a.path.cmp(&b.path));
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

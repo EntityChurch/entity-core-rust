@@ -6,6 +6,9 @@
 //! peer applying under a capability this peer signed and recorded (-K), because which entries
 //! dispatch passed is what the row has to witness. Re-taken 2026-12-14 for `-P`: the 12-13 rows
 //! asserted the withdrawn first-entry rule.
+//!
+//! Every apply here **supplies** its description and stack in `included` (WORKLOAD Am. 9 17.1): the
+//! host holds both, and that admits them for no caller (WL-32, the last row).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -100,6 +103,8 @@ struct Rig {
     ctx: Arc<PeerContext>,
     registry: Arc<MemoryTransportRegistry>,
     description: Hash,
+    /// The description and its stack, as a caller supplies them (17.1).
+    supplied: Vec<Entity>,
     dir: std::path::PathBuf,
     _installed: entity_sdk::register_handler::RegisteredHandler,
 }
@@ -132,23 +137,24 @@ async fn rig(name: &str) -> Rig {
     let sup = entity_sdk_workload::Supervisor::new(&ctx, Arc::new(Done), dir.join("runs"));
     sup.probe(Resources::default(), None).await.expect("probe");
     let installed = entity_sdk_workload::install_on(&ctx, sup).await.unwrap();
+    let stack_e = stack().to_entity().unwrap();
     let payload = ctx
         .store()
-        .put_content_async(stack().to_entity().unwrap())
+        .put_content_async(stack_e.clone())
         .await
         .unwrap();
+    let description_e = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload,
+        reserve: Resources::default(),
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
     let description = ctx
         .store()
-        .put_content_async(
-            Description {
-                payload_kind: KIND_CONTAINER_STACK.into(),
-                payload,
-                reserve: Resources::default(),
-                has_requests: false,
-            }
-            .to_entity()
-            .unwrap(),
-        )
+        .put_content_async(description_e.clone())
         .await
         .unwrap();
     let listener = MemoryListener::bind(pid.clone(), registry.clone()).unwrap();
@@ -163,6 +169,7 @@ async fn rig(name: &str) -> Rig {
         ctx,
         registry,
         description,
+        supplied: vec![description_e, stack_e],
         dir,
         _installed: installed,
     }
@@ -218,6 +225,60 @@ impl Rig {
     /// `apply` at `/{pid}/host/workload/{name}` from a second peer, under a root this peer signs
     /// and records as issued, holding `grants` in that order.
     async fn apply(&self, grants: Vec<GrantEntry>, name: &str) -> (u32, Option<String>) {
+        self.apply_with(grants, name, self.description, &self.supplied)
+            .await
+    }
+
+    /// A capability this peer signs and records as issued (-K) to `grantee`, with its signature
+    /// and the two identities a chain walk reads.
+    async fn minted(
+        &self,
+        grants: Vec<GrantEntry>,
+        grantee: &entity_crypto::IdentityKeypair,
+    ) -> (Entity, Vec<Entity>) {
+        let server_identity = self.kp.peer_entity().unwrap();
+        let grantee_identity = grantee.peer_entity().unwrap();
+        let cap = CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: Granter::Single(server_identity.content_hash),
+            grantee: grantee_identity.content_hash,
+            parent: None,
+            created_at: entity_capability::wall_clock_ms().saturating_sub(1_000),
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let shared = self.ctx.peer().shared();
+        entity_handler::record_issuance_async(
+            &self.pid,
+            &cap,
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .unwrap();
+        let signature = entity_types::SignatureData {
+            target: cap.content_hash,
+            signer: server_identity.content_hash,
+            signature: self.kp.sign(&cap.content_hash.to_bytes()),
+        }
+        .to_entity()
+        .unwrap();
+        (cap, vec![signature, server_identity, grantee_identity])
+    }
+
+    /// As [`Self::apply`], naming `description` and supplying `supplied` in `included`.
+    async fn apply_with(
+        &self,
+        grants: Vec<GrantEntry>,
+        name: &str,
+        description: Hash,
+        supplied: &[Entity],
+    ) -> (u32, Option<String>) {
         let client = kp(0x62);
         let conn = MemoryConnector::new(self.registry.clone())
             .connect(&format!("memory://{}", self.pid))
@@ -259,11 +320,14 @@ impl Rig {
         .to_entity()
         .unwrap();
         let mut included = link.auth_included.clone();
-        for e in [signature, server_identity, client_identity] {
+        for e in [signature, server_identity, client_identity]
+            .into_iter()
+            .chain(supplied.iter().cloned())
+        {
             included.insert(e.content_hash, e);
         }
         let params: Entity = apply_params(
-            &self.description,
+            &description,
             "job",
             &BTreeMap::new(),
             &format!("k-{name}"),
@@ -359,4 +423,137 @@ async fn an_entry_that_does_not_cover_the_apply_is_passed_over() {
         (202, None),
         "passed over, and the next entry names the kind"
     );
+}
+
+/// ⛔ **WORKLOAD Am. 9 17.1, over the wire** (WL-31, WL-32): the handler admits a caller's
+/// description only from what the EXECUTE carried. WL-31: one the host never held, supplied with its
+/// stack, is applied. WL-32: the one the host holds, named and not supplied, is `404
+/// entity_not_found`, the answer for a hash not held. Falsify: `admission_of` answering `NotJudged`
+/// for a caller ⇒ WL-32 reads `202`. Reading `act_authority` instead of `readable_is_judged` is seen
+/// by `the_peers_own_apply_carrying_a_capability_is_its_own_act_and_applies`: this road is never
+/// peer-root.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_applies_only_what_its_execute_supplies() {
+    let r = rig("supplies").await;
+    let fresh = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload: r.supplied[1].content_hash,
+        reserve: Resources {
+            processes: Some(1),
+            ..Resources::default()
+        },
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    assert!(r.ctx.store().get_by_hash(&fresh.content_hash).is_none());
+    assert_eq!(
+        r.apply_with(
+            vec![literal(&r.pid)],
+            "fresh",
+            fresh.content_hash,
+            &[fresh.clone(), r.supplied[1].clone()],
+        )
+        .await,
+        (202, None),
+        "WL-31: a description the host never held, supplied with its stack"
+    );
+    assert_eq!(
+        r.apply_with(vec![literal(&r.pid)], "named", r.description, &[])
+            .await,
+        (404, Some("entity_not_found".into())),
+        "WL-32: held here, named, not supplied"
+    );
+}
+
+/// ⛔ **A peer-root dispatch is the peer's own act, whatever capability rides on it** (core §6.8
+/// row 3; WORKLOAD §13.1: *"needs no grant entry"*; `HandlerContext::readable_is_judged`). The
+/// host's own in-process apply carrying a capability this peer signed names the description it
+/// holds, supplies nothing, and **applies** (`202`): admission does not judge it, and neither does
+/// the kind step. Its instance records the peer as author and no capability, as the own act does.
+///
+/// Re-taken: it pinned the kind step's `403 capability_denied` (filed in our `-16-d`), which read
+/// the owner's capability as a caller's grant with no `payload_kinds`. Falsify: `authority_of`
+/// keyed on `act_authority()` alone ⇒ `403` at the kind step; `admission_of` keyed on it ⇒ `404
+/// entity_not_found` at admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peers_own_apply_carrying_a_capability_is_its_own_act_and_applies() {
+    let r = rig("rooted").await;
+    let (cap, chain) = r.minted(vec![literal(&r.pid)], &r.kp).await;
+    // An in-process principal's chain is read from the store, as core's b466 rows hold it.
+    let shared = r.ctx.peer().shared();
+    shared.content_store.put(cap.clone()).unwrap();
+    let sig = shared.content_store.put(chain[0].clone()).unwrap();
+    shared
+        .pipeline
+        .set_async(
+            &entity_hash::invariant_signature_path(&r.pid, &cap.content_hash),
+            sig,
+            entity_store::EmitContext::default(),
+        )
+        .await;
+    let params: Entity = apply_params(
+        &r.description,
+        "job",
+        &BTreeMap::new(),
+        "k-rooted",
+        None,
+        None,
+    )
+    .unwrap();
+    let res = r
+        .ctx
+        .execute(
+            "host/workload",
+            "apply",
+            params,
+            entity_handler::ExecuteOptions {
+                capability: Some(cap),
+                resource: Some(entity_capability::ResourceTarget {
+                    targets: vec![format!("/{}/host/workload/rooted", r.pid)],
+                    exclude: Vec::new(),
+                }),
+                included: chain,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (code, message) = entity_handler::decode_error_entity(&res.result)
+        .map(|(c, m)| (c, m.unwrap_or_default()))
+        .unwrap_or_default();
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (202, None),
+        "the peer's own apply: {message}"
+    );
+    let instance = r
+        .ctx
+        .store()
+        .get(&format!("/{}/host/workload/rooted", r.pid))
+        .and_then(|e| entity_sdk_workload::records::Instance::from_entity(&e).ok())
+        .expect("the instance is written");
+    assert_eq!(
+        (instance.author.as_str(), instance.capability),
+        (r.pid.as_str(), None),
+        "recorded as the peer's own act"
+    );
+    // The run ends before the rig's scratch directory goes.
+    let runs = format!("/{}/host/workload/rooted/runs/", r.pid);
+    let mut ended = false;
+    for _ in 0..500 {
+        ended = r
+            .ctx
+            .store()
+            .list_entities(&runs)
+            .iter()
+            .filter_map(|(_, e)| entity_sdk_workload::records::Run::from_entity(e).ok())
+            .any(|run| run.ended_at.is_some());
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(ended, "the applied run ends");
 }

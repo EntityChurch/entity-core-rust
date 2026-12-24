@@ -115,24 +115,40 @@ impl TryFrom<WireEntity> for Entity {
 // ---------------------------------------------------------------------------
 // ExecuteOptions
 //
-// Lossy: `resource.{targets,exclude}` and (v18) `capability` cross the wire.
-// deliver_to, request_id, bounds and the rest are not modeled; no consumer sets
-// them across the proxy. ⚠ A field dropped here is not an error anywhere — the
-// dispatch just runs without it (v17 dropped `capability`, and every revoke on
-// the Worker arm was 403). Extend this when a consumer sets one.
+// Lossy: `resource.{targets,exclude}`, (v18) `capability`, (v20) `open_connection_only`
+// and (v22) `included` cross the wire. `deliver_to`, `request_id`, `bounds` and
+// `reactive_trigger` are not modeled. ⚠ A field dropped here is not an error
+// anywhere: the dispatch just runs without it. It happened three times (v17
+// `capability`: every revoke on the Worker arm was 403; v19 the open-only mark: a
+// timer pass dialed; v21 `included`: a page's workload apply was 404). So `From`
+// names EVERY field, and a field the kernel adds fails to compile here until it is
+// carried or listed as not carried, with the consumer that set it named.
 // ---------------------------------------------------------------------------
 
 impl From<&ExecuteOptions> for WireExecuteOptions {
     fn from(opts: &ExecuteOptions) -> Self {
-        let (resource_targets, resource_exclude) = match &opts.resource {
+        // No `..`: see the section comment.
+        let ExecuteOptions {
+            resource,
+            capability,
+            open_connection_only,
+            included,
+            // Not carried: no dispatch through the proxy sets these.
+            deliver_to: _,
+            request_id: _,
+            bounds: _,
+            reactive_trigger: _,
+        } = opts;
+        let (resource_targets, resource_exclude) = match resource {
             Some(rt) => (rt.targets.clone(), rt.exclude.clone()),
             None => (Vec::new(), Vec::new()),
         };
         WireExecuteOptions {
             resource_targets,
             resource_exclude,
-            capability: opts.capability.as_ref().map(WireEntity::from),
-            open_connection_only: opts.open_connection_only,
+            capability: capability.as_ref().map(WireEntity::from),
+            open_connection_only: *open_connection_only,
+            included: included.iter().map(WireEntity::from).collect(),
         }
     }
 }
@@ -151,10 +167,18 @@ impl TryFrom<WireExecuteOptions> for ExecuteOptions {
         // A capability that does not decode is refused, never dropped: dropping
         // it is the v17 defect (the dispatch runs as someone else).
         let capability = w.capability.map(Entity::try_from).transpose()?;
+        // Likewise an included entity: dropping one is the v21 shape (an apply runs
+        // as if nothing was supplied, and answers 404).
+        let included = w
+            .included
+            .into_iter()
+            .map(Entity::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ExecuteOptions {
             resource,
             capability,
             open_connection_only: w.open_connection_only,
+            included,
             ..Default::default()
         })
     }

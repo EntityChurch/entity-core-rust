@@ -38,6 +38,9 @@ pub struct RunSpec {
     pub given: Resources,
     /// Where the driver appends the console and its own output (§3.6's log).
     pub log_path: PathBuf,
+    /// The description's `requests.reach` was served (WORKLOAD §3; RUNNER 12.4's prepare step): the
+    /// run is given the network. `false`: it reaches nothing (RUNNER 12.3's `network: "none"`).
+    pub reach: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

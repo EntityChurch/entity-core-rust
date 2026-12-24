@@ -306,13 +306,15 @@ async fn ancestors_inclusive(
 // Common ancestor (spec §3.3)
 // ---------------------------------------------------------------------------
 
-/// ⭐ **The merge base of two versions** (REVISION DRAFT 2 R-3, §3.3; Am. 1 §11.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// ⭐ **What the merge-base walk found for two heads** (REVISION DRAFT 2 R-3, §3.3; Am. 1 §11.3;
+/// FOLLOWING Am. 11 §22.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeBase {
-    /// One version: of *M*, the common ancestors that are not an ancestor of another common
-    /// ancestor, the one whose hash is smallest compared as unsigned bytes. A function of the two
-    /// heads and the DAG, so every peer that holds the DAG computes the same one.
-    Base(Hash),
+    /// *M*: the common ancestors that are not an ancestor of another common ancestor, sorted as
+    /// unsigned bytes, never empty. One member is the merge base; more than one fold into a
+    /// virtual base (§22.4, Am. 13 §24.3), which reads every member and so no hash order among
+    /// them. A function of the two heads and the DAG, so every peer that holds the DAG finds one.
+    Members(Vec<Hash>),
     /// Every path from both heads reached a root and none met: independent histories.
     Unrelated,
     /// A walk reached a version whose parents are not all held before *M* was established, so
@@ -321,17 +323,17 @@ pub enum MergeBase {
     Shallow(Hash),
 }
 
-/// Every version reachable from `head` that this store holds, each with its parents, and those of
+/// Every version reachable from `heads` that this store holds, each with its parents, and those of
 /// them whose parents are not all held (a shallow boundary). A version that is not held, or does
 /// not decode as one, has no parents to give: the version that names it is the boundary.
 async fn ancestry(
     store: &dyn ContentStore,
-    head: Hash,
+    heads: &[Hash],
 ) -> Result<(HashMap<Hash, Vec<Hash>>, HashSet<Hash>), StoreError> {
     let mut held: HashMap<Hash, Vec<Hash>> = HashMap::new();
     let mut boundary = HashSet::new();
     let mut unheld = HashSet::new();
-    let mut queue = VecDeque::from([head]);
+    let mut queue: VecDeque<Hash> = heads.iter().copied().collect();
     while let Some(v) = queue.pop_front() {
         if held.contains_key(&v) || unheld.contains(&v) {
             continue;
@@ -356,34 +358,42 @@ async fn ancestry(
         }
     }
     // A head that is not held is its own boundary: nothing below it can be walked.
-    if unheld.contains(&head) {
-        boundary.insert(head);
-    }
+    boundary.extend(heads.iter().filter(|h| unheld.contains(*h)).copied());
     Ok((held, boundary))
 }
 
-/// ⭐ **The merge base of `a` and `b`** (R-3): *M* is the set of common ancestors that are not an
-/// ancestor of another common ancestor, and the base is its member with the smallest hash as
-/// unsigned bytes ([`Hash::to_bytes`]: `Hash`'s own order ranks the algorithm first). Any walk may
-/// be used; the answer does not depend on it.
+/// ⭐ **The merge base of `a` and `b`** (R-3): [`maximal_common`] of `{a}` and `{b}`.
+pub async fn merge_base(
+    store: &dyn ContentStore,
+    a: Hash,
+    b: Hash,
+) -> Result<MergeBase, StoreError> {
+    maximal_common(store, &[a], &[b]).await
+}
+
+/// ⭐ **§3.3's *M* for two sides, each a set of versions read as one** — a head, or a virtual
+/// version whose ancestry is its members' together (FOLLOWING Am. 11 §22.4: an inner merge's base
+/// is *"found by this same rule over the DAG"*). *C* is every held version that is an ancestor of
+/// both sides, a side's own members included; *M* is *C* less every version that is an ancestor of
+/// another member of *C*. Any walk may be used; the answer does not depend on it.
 ///
 /// **Shallow** when a boundary (a reached version whose parents are not all held) decides:
-/// - one that is **not** a common ancestor: a path from one head reached it without meeting the
+/// - one that is **not** a common ancestor: a path from one side reached it without meeting the
 ///   other's history, so *M* is not established;
 /// - ⛔ one that **is** common, when a member of the held *M* is not that boundary or a held
 ///   descendant of it. Such a member may be an ancestor of the boundary through the versions not
 ///   held, and then it is not maximal: `a → {B, P}`, `b → {B, Q}`, `B → Y1 → (not held) → z`,
-///   `P → z`, `Q → z` holds *M* = {B, z} where the whole DAG's is {B}, and a peer choosing by hash
-///   alone answers `z` where a peer holding everything answers `B` (`A-RV-6`).
+///   `P → z`, `Q → z` holds *M* = {B, z} where the whole DAG's is {B}, and a peer folding both
+///   answers a base a peer holding everything does not (`A-RV-6`).
 ///
 /// A common boundary below every member of the held *M* decides nothing: what lies under it is
 /// below the base. The version named is the smallest **deciding** boundary, so a walk that stops
 /// once *M* is known names the same one. A held common ancestor's held ancestors are common too, so
 /// *M* is *C* less every parent of a member of *C*, exactly, wherever no boundary decides.
-pub async fn merge_base(
+pub async fn maximal_common(
     store: &dyn ContentStore,
-    a: Hash,
-    b: Hash,
+    a: &[Hash],
+    b: &[Hash],
 ) -> Result<MergeBase, StoreError> {
     let (from_a, boundary_a) = ancestry(store, a).await?;
     let (from_b, boundary_b) = ancestry(store, b).await?;
@@ -396,7 +406,7 @@ pub async fn merge_base(
         .iter()
         .flat_map(|v| from_a[v].iter().copied())
         .collect();
-    let maximal: Vec<Hash> = common
+    let mut maximal: Vec<Hash> = common
         .iter()
         .filter(|v| !below.contains(*v))
         .copied()
@@ -432,24 +442,11 @@ pub async fn merge_base(
     if let Some(v) = shallow {
         return Ok(MergeBase::Shallow(*v));
     }
-    Ok(maximal
-        .iter()
-        .min_by_key(|v| v.to_bytes())
-        .map_or(MergeBase::Unrelated, |v| MergeBase::Base(*v)))
-}
-
-/// The merge base of `a` and `b` as an `Option`: [`merge_base`]'s base, `None` for unrelated
-/// histories **and for a shallow walk**. Kept for its callers outside this crate; a merge asks
-/// [`merge_base`], which tells the two `None`s apart.
-pub async fn find_common_ancestor(
-    store: &dyn ContentStore,
-    a: Hash,
-    b: Hash,
-) -> Result<Option<Hash>, StoreError> {
-    Ok(match merge_base(store, a, b).await? {
-        MergeBase::Base(h) => Some(h),
-        MergeBase::Unrelated | MergeBase::Shallow(_) => None,
-    })
+    if maximal.is_empty() {
+        return Ok(MergeBase::Unrelated);
+    }
+    maximal.sort_by_key(|v| v.to_bytes());
+    Ok(MergeBase::Members(maximal))
 }
 
 // ---------------------------------------------------------------------------
@@ -910,35 +907,35 @@ mod tests {
     }
 
     #[test]
-    fn test_find_common_ancestor_linear() {
+    fn test_merge_base_linear() {
         let store = make_store();
         let v1 = make_version(&store, vec![]);
         let v2 = make_version(&store, vec![v1]);
         let v3 = make_version(&store, vec![v2]);
 
-        let ancestor = run(find_common_ancestor(&store, v2, v3));
-        assert_eq!(ancestor, Some(v2));
+        let ancestor = run(merge_base(&store, v2, v3));
+        assert_eq!(ancestor, MergeBase::Members(vec![v2]));
     }
 
     #[test]
-    fn test_find_common_ancestor_diverged() {
+    fn test_merge_base_diverged() {
         let store = make_store();
         let root = make_version(&store, vec![]);
         let left = make_version(&store, vec![root]);
         let right = make_version(&store, vec![root]);
 
-        let ancestor = run(find_common_ancestor(&store, left, right));
-        assert_eq!(ancestor, Some(root));
+        let ancestor = run(merge_base(&store, left, right));
+        assert_eq!(ancestor, MergeBase::Members(vec![root]));
     }
 
     #[test]
-    fn test_find_common_ancestor_none() {
+    fn test_merge_base_none() {
         let store = make_store();
         let a = make_version(&store, vec![]);
         let b = make_version(&store, vec![]);
 
-        let ancestor = run(find_common_ancestor(&store, a, b));
-        assert_eq!(ancestor, None);
+        let ancestor = run(merge_base(&store, a, b));
+        assert_eq!(ancestor, MergeBase::Unrelated);
     }
 
     #[test]

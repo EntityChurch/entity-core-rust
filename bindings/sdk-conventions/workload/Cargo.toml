@@ -30,9 +30,13 @@ entity-content = { path = "../../../extensions/content" }
 entity-sdk-file-bundle = { path = "../file-bundle" }
 # `BundleEntry`: the `app/file-bundle/*` vocabulary, one definition.
 entity-local-files = { path = "../../../extensions/local-files" }
+# A run's live log (§3.6) is an append log: the one writer, and the reader's head (rule 9).
+entity-sdk-append-log = { path = "../append-log" }
 # `client`: a caller's operations over dispatch, on every arm that has a handle (a native peer, a page).
 entity-sdk-dispatch = { path = "../dispatch" }
 ciborium = "0.2"
+# `manifest`: a build file a person writes, read into the stack entity (TOML first; pure, the page links it).
+toml = { workspace = true }
 tracing = "0.1"
 async-trait = "0.1"
 

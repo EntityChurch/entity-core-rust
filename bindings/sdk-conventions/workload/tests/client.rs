@@ -20,7 +20,7 @@ use entity_sdk_dispatch::op_error::OpError;
 use entity_sdk_workload::client::{self, JobAsk};
 use entity_sdk_workload::records::{
     Description, Environment, Isolation, Mount, MountDir, Resources, RunnerRecord, Stack,
-    KIND_CONTAINER_STACK,
+    ENV_CONTAINER, KIND_CONTAINER_STACK,
 };
 use entity_sdk_workload::{
     bundle, BuildStep, Cancel, Described, Driver, EndedBy, RunEnd, RunSpec, Supervisor,
@@ -244,29 +244,6 @@ async fn rig(name: &str, seeds: (u8, u8, u8)) -> Rig {
 }
 
 impl Rig {
-    async fn describe(&self, s: &Stack) -> Hash {
-        let payload = self
-            .host
-            .store()
-            .put_content_async(s.to_entity().unwrap())
-            .await
-            .unwrap();
-        self.host
-            .store()
-            .put_content_async(
-                Description {
-                    payload_kind: KIND_CONTAINER_STACK.into(),
-                    payload,
-                    reserve: Resources::default(),
-                    has_requests: false,
-                }
-                .to_entity()
-                .unwrap(),
-            )
-            .await
-            .unwrap()
-    }
-
     /// A directory bundle held on the host, by name.
     async fn held_source(&self) -> Hash {
         let src = self.dir.join("src");
@@ -293,6 +270,22 @@ impl Rig {
     }
 }
 
+/// A description of `s` and the entities a caller supplies with it (WORKLOAD Am. 9 17.1), made on
+/// the caller's side: the host holds neither until an apply supplies them.
+fn described(s: &Stack) -> (Hash, Vec<entity_entity::Entity>) {
+    let stack = s.to_entity().unwrap();
+    let description = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload: stack.content_hash,
+        reserve: Resources::default(),
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    (description.content_hash, vec![description, stack])
+}
+
 fn answered(e: &OpError) -> (Option<u32>, Option<&str>) {
     (e.status(), e.code())
 }
@@ -308,7 +301,11 @@ fn answered(e: &OpError) -> (Option<u32>, Option<&str>) {
 async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_output() {
     let r = rig("ladder", (0x71, 0x72, 0x73)).await;
     let src = r.held_source().await;
-    let description = r.describe(&stack(true)).await;
+    let (description, supplied) = described(&stack(true));
+    assert!(
+        r.host.store().get_by_hash(&description).is_none(),
+        "WL-31: the host holds none of it"
+    );
     let ask = JobAsk {
         description,
         inputs: BTreeMap::from([("src".to_string(), src)]),
@@ -320,6 +317,7 @@ async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_outp
             format: KIND_CONTAINER_STACK.into(),
             target: None,
         }),
+        supplied,
     };
     let first = client::apply_job(&r.builder, &r.host_pid, "build", &ask)
         .await
@@ -356,6 +354,57 @@ async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_outp
     assert_eq!(records.len(), 1, "one record about the output");
     assert_eq!(records[0].statement.attested, out);
     assert_eq!(records[0].statement.kind(), Some("build-provenance"));
+    // What a review screen reads of it: the settings the run had, copied verbatim (A6-3), and one
+    // output under its key (A4-2).
+    let p = entity_sdk_workload::review::read(&records[0]).expect("the record decodes");
+    assert_eq!(
+        (
+            p.settings.instance.as_deref(),
+            p.settings.isolation.as_ref()
+        ),
+        (Some(run.instance.as_str()), Some(&run.isolation))
+    );
+    assert_eq!((p.source, p.output.as_str()), (src, "out"));
+    let keys = entity_sdk_workload::review::by_key(vec![p]);
+    assert_eq!(
+        keys[0].reading(),
+        entity_sdk_workload::review::Reading::OneOutput
+    );
+
+    // The host's instances, the probe's among them, and the runner it offers (RUNNER 15.2).
+    let mut names = client::instances(&r.builder, &r.host_pid).await.unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["build".to_string(), format!("probe-{ENV_CONTAINER}")]
+    );
+    // Every run the host keeps, the probe's with the build's, newest first: what a Builds window
+    // lists. Falsify: per instance in name order ⇒ the build's later run is not first.
+    let all = client::host_runs(&r.builder, &r.host_pid).await.unwrap();
+    assert!(all
+        .iter()
+        .any(|h| h.instance == "build" && h.run.id == run.id));
+    assert!(all
+        .iter()
+        .any(|h| h.instance == format!("probe-{ENV_CONTAINER}")));
+    assert!(
+        all.windows(2)
+            .all(|w| w[0].run.started_at >= w[1].run.started_at),
+        "newest first"
+    );
+    assert_eq!(all[0].instance, "build", "the build ran after the probe");
+    let offered = client::offered(&r.builder, &r.host_pid, ENV_CONTAINER)
+        .await
+        .unwrap()
+        .expect("the probe passed, so the runner is offered");
+    assert!(
+        offered.shown_by.is_some(),
+        "named by the run that showed it"
+    );
+    assert!(client::offered(&r.builder, &r.host_pid, "vm")
+        .await
+        .unwrap()
+        .is_none());
 
     let mut from = Vec::new();
     for _ in 0..300 {
@@ -374,6 +423,74 @@ async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_outp
     );
 }
 
+/// ⭐ **A stack the caller binds in its own tree is what it supplies** (WORKLOAD Am. 9 17.1, core-rust
+/// `-16-c` R-16c-2): `supply_stack` reads it at a path, describes it, and the apply it makes is
+/// admitted on a host that held neither. The description is the one a caller makes by hand, an
+/// unbound path is `404` and a bound entity that is not a stack is refused before anything is sent.
+///
+/// Falsify: `describe_stack` supplying the description alone ⇒ the apply is `404` (17.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stack_bound_in_the_callers_tree_is_described_supplied_and_applied() {
+    let r = rig("supply", (0x77, 0x78, 0x79)).await;
+    let src = r.held_source().await;
+    let me = pid(0x78);
+    let at = format!("/{me}/app/builds/stacks/c");
+    r.builder
+        .put(at.clone(), stack(true).to_entity().unwrap())
+        .await
+        .expect("the caller binds its stack");
+
+    let s = client::supply_stack(&r.builder, &me, &at)
+        .await
+        .expect("read and described");
+    let (by_hand, _) = described(&stack(true));
+    assert_eq!(
+        s.description, by_hand,
+        "the description a caller makes by hand"
+    );
+    assert!(
+        r.host.store().get_by_hash(&s.description).is_none(),
+        "the host holds none of it"
+    );
+    let ask = JobAsk {
+        description: s.description,
+        inputs: BTreeMap::from([("src".to_string(), src)]),
+        idempotency_key: "supplied".into(),
+        timeout_ms: None,
+        build: Some(BuildStep {
+            request: None,
+            source: "src".into(),
+            format: KIND_CONTAINER_STACK.into(),
+            target: None,
+        }),
+        supplied: s.entities,
+    };
+    let a = client::apply_job(&r.builder, &r.host_pid, "supplied", &ask)
+        .await
+        .expect("WL-31: what the stack path supplied is applied");
+    let (_, run) = r.ended("supplied", &a.run).await;
+    assert_eq!(run.exit_code, Some(0));
+
+    let e = client::supply_stack(&r.builder, &me, &format!("/{me}/app/builds/stacks/none"))
+        .await
+        .expect_err("nothing bound there");
+    assert_eq!(e.status(), Some(404), "{e}");
+    let not_a_stack = format!("/{me}/app/builds/stacks/d");
+    r.builder
+        .put(not_a_stack.clone(), by_hand_description())
+        .await
+        .unwrap();
+    let e = client::supply_stack(&r.builder, &me, &not_a_stack)
+        .await
+        .expect_err("a description is not a stack");
+    assert!(matches!(e, OpError::Invalid(_)), "{e}");
+}
+
+fn by_hand_description() -> entity_entity::Entity {
+    let (_, supplied) = described(&stack(false));
+    supplied.into_iter().next().unwrap()
+}
+
 /// **A refusal arrives typed, and *not shared* is never *nothing there*.** A `container-stack` step
 /// naming a request is the host's `400 invalid_params`, on the `OpError`'s fields. A stranger with
 /// no grant listing the instance's runs gets the host's `403`, an error, while the builder listing an
@@ -385,7 +502,7 @@ async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_outp
 async fn a_refusal_is_typed_a_stranger_is_refused_not_told_nothing_and_stop_ends_a_run() {
     let r = rig("typed", (0x74, 0x75, 0x76)).await;
     let src = r.held_source().await;
-    let description = r.describe(&stack(true)).await;
+    let (description, supplied) = described(&stack(true));
     let bad = JobAsk {
         description,
         inputs: BTreeMap::from([("src".to_string(), src)]),
@@ -397,6 +514,7 @@ async fn a_refusal_is_typed_a_stranger_is_refused_not_told_nothing_and_stop_ends
             format: KIND_CONTAINER_STACK.into(),
             target: None,
         }),
+        supplied,
     };
     let e = client::apply_job(&r.builder, &r.host_pid, "bad", &bad)
         .await
@@ -414,14 +532,20 @@ async fn a_refusal_is_typed_a_stranger_is_refused_not_told_nothing_and_stop_ends
         .await
         .expect_err("a stranger is refused, never told the instance is empty");
     assert_eq!(e.status(), Some(403), "{e}");
+    let e = client::host_runs(&r.stranger, &r.host_pid)
+        .await
+        .expect_err("nor told the host has no runs");
+    assert_eq!(e.status(), Some(403), "{e}");
 
     r.driver.hang.store(true, Ordering::SeqCst);
+    let (description, supplied) = described(&stack(false));
     let plain = JobAsk {
-        description: r.describe(&stack(false)).await,
+        description,
         inputs: BTreeMap::new(),
         idempotency_key: "svc".into(),
         timeout_ms: None,
         build: None,
+        supplied,
     };
     let applied = client::apply_job(&r.builder, &r.host_pid, "svc", &plain)
         .await
@@ -440,4 +564,86 @@ async fn a_refusal_is_typed_a_stranger_is_refused_not_told_nothing_and_stop_ends
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(stopped, "stop ended the run, by the caller");
+}
+
+/// ⭐ **A held bundle's files, read by a caller as a Builds window reads an output** (FILE-BUNDLE
+/// §2.3: *reading a held bundle is a read of that prefix*): nested directories walked, a link and an
+/// empty directory kept, the executable flag carried; a one-file bundle under `""`; a name nobody
+/// holds is `None`; a stranger is refused, never told *nothing there*; and a held prefix carrying an
+/// entry its name does not is refused, never shown as the bundle.
+///
+/// Falsify: walking only the listing's first level ⇒ `bin/tool` and `share/doc/README` missing, RED;
+/// skipping the recomputed name ⇒ the tampered prefix reads as the bundle, RED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_bundles_files_are_read_through_its_prefix_and_checked_against_its_name() {
+    use entity_local_files::BundleEntry;
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig("held", (0x81, 0x82, 0x83)).await;
+    let out = r.dir.join("out");
+    std::fs::create_dir_all(out.join("bin")).unwrap();
+    std::fs::create_dir_all(out.join("share/doc")).unwrap();
+    std::fs::create_dir_all(out.join("empty")).unwrap();
+    std::fs::write(out.join("bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(out.join("bin/tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(out.join("share/doc/README"), b"read me").unwrap();
+    std::os::unix::fs::symlink("bin/tool", out.join("tool")).unwrap();
+    let b = bundle::lift_dir(&r.host, &out).await.unwrap();
+    bundle::hold(&r.host, &b).await.unwrap();
+
+    let read = client::held_files(&r.builder, &r.host_pid, &b.name)
+        .await
+        .expect("the builder reads the held prefix")
+        .expect("held");
+    assert_eq!(read, b.entries, "every entry, at every depth, as lifted");
+    assert!(matches!(
+        read.get("bin/tool"),
+        Some(BundleEntry::File {
+            executable: true,
+            ..
+        })
+    ));
+    assert!(
+        matches!(read.get("tool"), Some(BundleEntry::Link { target }) if target == b"bin/tool")
+    );
+    assert_eq!(read.get("empty"), Some(&BundleEntry::Directory));
+
+    let one = r.dir.join("one.txt");
+    std::fs::write(&one, b"one file").unwrap();
+    let single = bundle::lift_file(&r.host, &one).await.unwrap();
+    bundle::hold(&r.host, &single).await.unwrap();
+    let read = client::held_files(&r.builder, &r.host_pid, &single.name)
+        .await
+        .unwrap()
+        .expect("held at the entry path");
+    assert_eq!(
+        read.keys().collect::<Vec<_>>(),
+        vec![""],
+        "a one-file bundle is its root"
+    );
+
+    let nobody = Hash::compute("test", b"held by nobody");
+    assert!(client::held_files(&r.builder, &r.host_pid, &nobody)
+        .await
+        .unwrap()
+        .is_none());
+
+    let refused = client::held_files(&r.stranger, &r.host_pid, &b.name)
+        .await
+        .expect_err("a stranger is not granted the held prefix");
+    assert_eq!(refused.status(), Some(403), "{refused}");
+
+    // An entry bound under the prefix that the name does not name: the prefix is refused whole.
+    let extra = BundleEntry::Directory.to_entity().unwrap();
+    r.host
+        .store()
+        .put_async(
+            &format!("{}stray", bundle::held_tree_prefix(&r.host_pid, &b.name)),
+            extra,
+        )
+        .await
+        .unwrap();
+    let wrong = client::held_files(&r.builder, &r.host_pid, &b.name)
+        .await
+        .expect_err("what is held no longer computes the name");
+    assert!(matches!(wrong, OpError::Malformed(_)), "{wrong}");
 }

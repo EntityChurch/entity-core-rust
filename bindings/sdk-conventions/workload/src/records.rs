@@ -33,6 +33,13 @@ pub const TYPE_APPLY: &str = "host/workload/apply";
 pub const TYPE_STOP: &str = "host/workload/stop";
 pub const TYPE_APPLIED: &str = "host/workload/applied";
 
+/// ⭐ **A run's live log** (§3.6): *"an append log at `host/workload/{name}/runs/{id}/log` while the
+/// run runs, watched as a process's output is"*, its head and pages under these tags (the append
+/// log's §2: the tags are the instance's). Each page item is [`log_item`], the console and driver
+/// output as it was written, in order; the ended head's `end` is [`log_end`]'s.
+pub const TYPE_LOG_HEAD: &str = "host/workload/log-head";
+pub const TYPE_LOG_PAGE: &str = "host/workload/log-page";
+
 /// RUNNER §3's payload kind for a stack on an OCI image (12.6), the one kind this supervisor runs.
 pub const KIND_CONTAINER_STACK: &str = "container-stack";
 /// The environment kind of [`KIND_CONTAINER_STACK`], and the `offered` entry's `kind`.
@@ -472,8 +479,12 @@ pub struct Description {
     pub payload_kind: String,
     pub payload: Hash,
     pub reserve: Resources,
-    /// `requests` is present: slots and reach, which this supervisor does not provide.
+    /// `requests` is present (§3: slots and reach); what a supervisor serves of it is its own
+    /// judgment, read from the entity.
     pub has_requests: bool,
+    /// `requests.reach` as `{connect: "any"}`: the run is given the network (RUNNER 12.4). Written
+    /// when `true`; read back as `true` only in that one form.
+    pub reach: bool,
 }
 
 impl Description {
@@ -484,6 +495,12 @@ impl Description {
         ];
         if !self.reserve.is_empty() {
             e.push(("resources", map(vec![("reserve", self.reserve.to_value())])));
+        }
+        if self.reach {
+            e.push((
+                "requests",
+                map(vec![("reach", map(vec![("connect", text("any"))]))]),
+            ));
         }
         entity_of(TYPE_DESCRIPTION, &map(e))
     }
@@ -503,6 +520,13 @@ impl Description {
             payload: req_hash(&m, "payload")?,
             reserve,
             has_requests: get(&m, "requests").is_some(),
+            reach: matches!(
+                get(&m, "requests"),
+                Some(Value::Map(r)) if matches!(
+                    get(r, "reach"),
+                    Some(Value::Map(k)) if matches!(get(k, "connect"), Some(Value::Text(t)) if t == "any")
+                )
+            ),
         })
     }
 }
@@ -881,4 +905,50 @@ pub fn apply_params(
         e.push(("build", map(m)));
     }
     entity_of(TYPE_APPLY, &map(e))
+}
+
+// ── the run's live log (§3.6) ─────────────────────────────────────────────────────────────────────
+
+/// One item of a live log page: `{bytes}`, what the run wrote since the item before it.
+pub fn log_item(bytes: &[u8]) -> Value {
+    map(vec![("bytes", Value::Bytes(bytes.to_vec()))])
+}
+
+/// A live log page as a reader takes it: its number and its items' bytes, joined in order.
+pub fn decode_log_page(page: &Entity) -> Result<(u64, Vec<u8>), String> {
+    let m = decode(page, TYPE_LOG_PAGE)?;
+    let n = get_uint(&m, "page")?.ok_or("`page` is required")?;
+    let mut bytes = Vec::new();
+    match get(&m, "items") {
+        None => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Value::Map(im) = item else {
+                    return Err("an item is not a map".into());
+                };
+                match get(im, "bytes") {
+                    Some(Value::Bytes(b)) => bytes.extend_from_slice(b),
+                    _ => return Err("an item's `bytes` is required".into()),
+                }
+            }
+        }
+        Some(_) => return Err("`items` is not an array".into()),
+    }
+    Ok((n, bytes))
+}
+
+/// The ended live log's `end` (append log rule 6): the run's end fields as its record states them,
+/// and the retained log's name, so a reader arriving after the end knows where the whole of it is.
+pub fn log_end(run: &Run) -> Value {
+    let mut m = vec![("state", text(&run.state))];
+    if let Some(c) = run.exit_code {
+        m.push(("exit_code", Value::from(c)));
+    }
+    if let Some(by) = &run.ended_by {
+        m.push(("ended_by", text(by)));
+    }
+    if let Some(l) = &run.log {
+        m.push(("log", hash_value(l)));
+    }
+    map(m)
 }

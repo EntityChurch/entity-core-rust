@@ -17,7 +17,7 @@ use entity_sdk_workload::records::{
     Description, Environment, Isolation, Mount, MountDir, Resources, Run, RunnerRecord, Stack,
     KIND_CONTAINER_STACK,
 };
-use entity_sdk_workload::supervisor::{Authority, Refusal};
+use entity_sdk_workload::supervisor::{Admission, Authority, Refusal};
 use entity_sdk_workload::{
     ApplyRequest, BuildStep, Cancel, Described, Driver, EndedBy, RunEnd, RunSpec, Supervisor,
 };
@@ -32,6 +32,8 @@ enum Script {
     Exit(i64),
     /// Wait for the cancel.
     Hang,
+    /// Print `first`, wait for [`Fake::release`], print `second`, exit 0.
+    Gated(&'static [u8], &'static [u8]),
 }
 
 struct Fake {
@@ -40,6 +42,10 @@ struct Fake {
     peer: Mutex<Weak<PeerContext>>,
     /// For each run: whether its run record was bound before `run` was called (WL-8).
     record_first: Mutex<Vec<bool>>,
+    /// For each run: the `reach` its spec carried.
+    reach: Mutex<Vec<bool>>,
+    /// Lets a [`Script::Gated`] run go on.
+    release: tokio::sync::Notify,
 }
 
 impl Fake {
@@ -49,6 +55,8 @@ impl Fake {
             runs: AtomicUsize::new(0),
             peer: Mutex::new(Weak::new()),
             record_first: Mutex::new(Vec::new()),
+            reach: Mutex::new(Vec::new()),
+            release: tokio::sync::Notify::new(),
         })
     }
 }
@@ -100,6 +108,7 @@ impl Driver for Fake {
 
     async fn run(&self, spec: RunSpec, cancel: Arc<Cancel>) -> RunEnd {
         self.runs.fetch_add(1, Ordering::SeqCst);
+        self.reach.lock().unwrap().push(spec.reach);
         if let Some(peer) = self.peer.lock().unwrap().upgrade() {
             let bound = peer
                 .store()
@@ -113,6 +122,24 @@ impl Driver for Fake {
         let script = self.script.lock().unwrap().clone();
         let out = spec.mounts.get("out").cloned();
         match script {
+            Script::Gated(first, second) => {
+                let append = |bytes: &[u8]| {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&spec.log_path)
+                        .unwrap();
+                    f.write_all(bytes).unwrap();
+                };
+                append(first);
+                self.release.notified().await;
+                append(second);
+                RunEnd::Ended {
+                    exit_code: Some(0),
+                    ended_by: EndedBy::Payload,
+                    reason: None,
+                }
+            }
             Script::Hang => {
                 cancel.notify.notified().await;
                 RunEnd::Ended {
@@ -253,6 +280,7 @@ async fn describe(ctx: &PeerContext, s: &Stack, reserve: Resources) -> Hash {
             payload,
             reserve,
             has_requests: false,
+            reach: false,
         }
         .to_entity()
         .unwrap(),
@@ -296,6 +324,7 @@ fn request(
         runner: None,
         idempotency_key: key.into(),
         build: None,
+        admission: Admission::NotJudged,
     }
 }
 
@@ -963,6 +992,7 @@ async fn a_stack_member_this_runner_does_not_implement_is_refused_by_name_before
                 payload,
                 reserve: Resources::default(),
                 has_requests: false,
+                reach: false,
             }
             .to_entity()
             .unwrap(),
@@ -999,6 +1029,222 @@ async fn a_stack_member_this_runner_does_not_implement_is_refused_by_name_before
         )
         .await
         .expect("control: the closed stack without the member applies");
+}
+
+/// A description of `stack(&[])` whose `requests` is `requests`, held.
+async fn describe_requesting(ctx: &PeerContext, requests: ciborium::Value) -> Hash {
+    let payload = put(ctx, stack(&[]).to_entity().unwrap()).await;
+    let e = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload,
+        reserve: Resources::default(),
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    let mut v: ciborium::Value = ciborium::from_reader(e.data.as_slice()).unwrap();
+    let ciborium::Value::Map(entries) = &mut v else {
+        panic!("a description is a map")
+    };
+    entries.push((ciborium::Value::Text("requests".into()), requests));
+    put(
+        ctx,
+        entity_entity::Entity::new(e.entity_type.as_str(), entity_ecf::to_ecf(&v)).unwrap(),
+    )
+    .await
+}
+
+/// One refusal row: label, `requests`, authority, the `(status, code)` pair, what the message names.
+type ReachCase = (
+    &'static str,
+    ciborium::Value,
+    Authority,
+    (u32, &'static str),
+    &'static str,
+);
+
+/// `{reach: {kind: value, …}}`.
+fn reach_of(kinds: Vec<(&str, ciborium::Value)>) -> ciborium::Value {
+    ciborium::Value::Map(vec![(
+        ciborium::Value::Text("reach".into()),
+        ciborium::Value::Map(
+            kinds
+                .into_iter()
+                .map(|(k, v)| (ciborium::Value::Text(k.into()), v))
+                .collect(),
+        ),
+    )])
+}
+
+/// ⛔ **`requests.reach` is served as `connect: "any"` on the peer's own apply, and refused by
+/// name otherwise** (WORKLOAD §3, §13.1; APPLICATION §7; RUNNER 12.4's prepare step; browser-rust
+/// CR-16e-2). Each refusal before any run record: a caller's apply asking reach is `403
+/// capability_denied` (no allowance names reach, so none admits it); a list of origins, which this
+/// runner cannot enforce, and a web reach kind are `400 unsupported_mode`; `slots` stays
+/// `unsupported_mode`; `requests: {}` is `400 invalid_params` (spelled absent). Served: the run's
+/// spec carries `reach`, and the same stack described with no `requests` carries none.
+///
+/// A caller is served when the entry that admits the kind admits it in `allowances.reach` (Am. 12 §20).
+///
+/// Mutation: the caller check removed → RED (a caller's reach runs); `reach` never set on the spec
+/// → RED; `allows_reach` always false → RED (the granted caller is refused).
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_is_served_as_connect_any_on_the_peers_own_apply_and_refused_by_name_otherwise() {
+    use ciborium::Value::{Array, Bool, Text};
+    let r = rig("reach", Script::Exit(0), Resources::default(), None, true).await;
+    let any = || reach_of(vec![("connect", Text("any".into()))]);
+    let cases: Vec<ReachCase> = vec![
+        (
+            "caller",
+            any(),
+            caller(&["*"], BTreeMap::new()),
+            (403, "capability_denied"),
+            "requests.reach",
+        ),
+        (
+            "origins",
+            reach_of(vec![(
+                "connect",
+                Array(vec![Text("https://index.crates.io".into())]),
+            )]),
+            Authority::PeerOwnAct,
+            (400, "unsupported_mode"),
+            "list of origins",
+        ),
+        (
+            "links",
+            reach_of(vec![("links", Bool(true))]),
+            Authority::PeerOwnAct,
+            (400, "unsupported_mode"),
+            "requests.reach.links",
+        ),
+        (
+            "slots",
+            ciborium::Value::Map(vec![(
+                Text("slots".into()),
+                Array(vec![Text("data".into())]),
+            )]),
+            Authority::PeerOwnAct,
+            (400, "unsupported_mode"),
+            "requests.slots",
+        ),
+        (
+            "empty",
+            ciborium::Value::Map(vec![]),
+            Authority::PeerOwnAct,
+            (400, "invalid_params"),
+            "spelled absent",
+        ),
+    ];
+    for (label, requests, authority, want, named) in cases {
+        let d = describe_requesting(&r.ctx, requests).await;
+        match r
+            .sup
+            .apply(request("job", d, label, BTreeMap::new()), authority)
+            .await
+        {
+            Err(Refusal {
+                status,
+                code,
+                message,
+            }) => {
+                assert_eq!((status, code), want, "{label}: {message}");
+                assert!(
+                    message.contains(named),
+                    "{label} names `{named}`: {message}"
+                );
+            }
+            Ok(a) => panic!("{label}: applied: {a:?}"),
+        }
+    }
+    assert!(runs(&r.ctx, "job").is_empty(), "before any run record");
+    let probes = r.fake.reach.lock().unwrap().len();
+
+    let d = describe_requesting(&r.ctx, any()).await;
+    let a = r
+        .sup
+        .apply(
+            request("job", d, "served", BTreeMap::new()),
+            Authority::PeerOwnAct,
+        )
+        .await
+        .expect("the peer's own apply asking `connect: \"any\"` is served");
+    ended(&r.ctx, "job", &a.run).await;
+    let plain = describe(&r.ctx, &stack(&[]), Resources::default()).await;
+    let b = r
+        .sup
+        .apply(
+            request("plain", plain, "plain", BTreeMap::new()),
+            Authority::PeerOwnAct,
+        )
+        .await
+        .unwrap();
+    ended(&r.ctx, "plain", &b.run).await;
+    // Am. 12 §20: a caller whose authorizing entry admits it in `allowances.reach` is served too.
+    let d = describe_requesting(&r.ctx, any()).await;
+    let c = r
+        .sup
+        .apply(
+            request("granted", d, "granted", BTreeMap::new()),
+            caller_with_reach(&["*"]),
+        )
+        .await
+        .expect("a caller whose entry admits `connect: \"any\"` is served");
+    ended(&r.ctx, "granted", &c.run).await;
+    // §20 refuses, never narrows: an entry naming origins does not admit `connect: "any"`.
+    let mut listed = caller_with_reach(&["*"]);
+    if let Authority::Caller { passing, .. } = &mut listed {
+        passing[0].allowances.as_mut().unwrap().insert(
+            "reach".to_string(),
+            Value::Map(vec![(
+                Value::Text("connect".into()),
+                Value::Array(vec![Value::Text("https://index.crates.io".into())]),
+            )]),
+        );
+    }
+    let d = describe_requesting(&r.ctx, any()).await;
+    match r
+        .sup
+        .apply(request("listed", d, "listed", BTreeMap::new()), listed)
+        .await
+    {
+        Err(Refusal { status, code, .. }) => {
+            assert_eq!((status, code), (403, "capability_denied"), "an origin list")
+        }
+        Ok(a) => panic!("an entry naming origins admitted `any`: {a:?}"),
+    }
+    assert_eq!(
+        r.fake.reach.lock().unwrap()[probes..],
+        [true, false, true],
+        "the served runs are given reach, and a run that asked none is not"
+    );
+}
+
+/// [`caller`], and the entry carries `allowances.reach = {connect: "any"}` (Am. 12 §20).
+fn caller_with_reach(kinds: &[&str]) -> Authority {
+    let Authority::Caller {
+        peer_id,
+        capability,
+        mut passing,
+        readable,
+    } = caller(kinds, BTreeMap::new())
+    else {
+        unreachable!()
+    };
+    passing[0].allowances.as_mut().unwrap().insert(
+        "reach".to_string(),
+        Value::Map(vec![(
+            Value::Text("connect".into()),
+            Value::Text("any".into()),
+        )]),
+    );
+    Authority::Caller {
+        peer_id,
+        capability,
+        passing,
+        readable,
+    }
 }
 
 /// RUNNER 20.4: `processes` is a ceiling like the rest — a reserve above it is `503
@@ -1517,4 +1763,235 @@ async fn a_run_succeeded_or_failed_is_found_from_every_input_it_was_handed() {
             );
         }
     }
+}
+
+/// What a caller's apply supplies, keyed as the handler keys it (the hash the peer computed).
+fn supplying(entities: &[&entity_entity::Entity]) -> Admission {
+    Admission::Supplied(
+        entities
+            .iter()
+            .map(|e| (e.content_hash, (*e).clone()))
+            .collect(),
+    )
+}
+
+fn refusal_of(
+    r: Result<entity_sdk_workload::supervisor::Applied, Refusal>,
+) -> (u32, String, String) {
+    match r {
+        Err(Refusal {
+            status,
+            code,
+            message,
+        }) => (status, code.to_string(), message),
+        Ok(a) => panic!("expected a refusal, applied {a:?}"),
+    }
+}
+
+/// WORKLOAD Am. 9 17.1. **WL-31:** a caller that supplies its description and stack applies them
+/// though the host held neither, and the host keeps what it admitted. **WL-32:** one the host holds
+/// for someone else is not this caller's by naming its hash: `404 entity_not_found`, no run record,
+/// and the very answer a hash held nowhere gets. A stack the description names is its own
+/// admission: supplied description, held stack, still `404`.
+/// Falsify: `admitted` reading the store for `Supplied` ⇒ the WL-32 apply starts a run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_applies_what_it_supplies_and_what_the_host_holds_admits_it_nothing() {
+    let r = rig(
+        "supplied",
+        Script::Exit(0),
+        Resources::default(),
+        None,
+        true,
+    )
+    .await;
+    let kinds = &[KIND_CONTAINER_STACK];
+    let stack_e = stack(&[]).to_entity().unwrap();
+    // Not the probe's: its reserve tells it apart, so the host holds it nowhere.
+    let desc_e = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload: stack_e.content_hash,
+        reserve: Resources {
+            processes: Some(2),
+            ..Resources::default()
+        },
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    let d = desc_e.content_hash;
+    assert!(
+        r.ctx.store().get_by_hash(&d).is_none(),
+        "held nowhere first"
+    );
+
+    // WL-31.
+    let mut ask = request("job", d, "k1", BTreeMap::new());
+    ask.admission = supplying(&[&desc_e, &stack_e]);
+    let ok = r
+        .sup
+        .apply(ask, caller(kinds, BTreeMap::new()))
+        .await
+        .expect("WL-31: what the caller supplied is applied");
+    let run = ended(&r.ctx, "job", &ok.run).await;
+    assert_eq!(
+        run.runner.get(&format!(
+            "{}_stack",
+            entity_sdk_workload::records::ENV_CONTAINER
+        )),
+        Some(&stack_e.content_hash),
+        "the record's container_stack is the supplied stack"
+    );
+    assert!(
+        r.ctx.store().get_by_hash(&d).is_some()
+            && r.ctx.store().get_by_hash(&stack_e.content_hash).is_some(),
+        "17.1: the supervisor stores what it admitted"
+    );
+
+    // WL-32: held here (another caller's), named and not supplied.
+    let held = describe(&r.ctx, &stack(&["src"]), Resources::default()).await;
+    let mut named = request("job2", held, "k2", BTreeMap::new());
+    named.admission = supplying(&[]);
+    let held_answer = refusal_of(r.sup.apply(named, caller(kinds, BTreeMap::new())).await);
+    assert_eq!(
+        (held_answer.0, held_answer.1.as_str()),
+        (404, "entity_not_found"),
+        "WL-32"
+    );
+    let nowhere = Hash::compute_format(
+        "test/nothing",
+        b"held nowhere",
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .unwrap();
+    let mut absent = request("job2", nowhere, "k3", BTreeMap::new());
+    absent.admission = supplying(&[]);
+    assert_eq!(
+        refusal_of(r.sup.apply(absent, caller(kinds, BTreeMap::new())).await),
+        held_answer,
+        "held for another and held nowhere are one answer (core §6.8)"
+    );
+
+    // A supplied description over a stack it did not supply, which the host holds.
+    let held_stack = stack(&["src"]).to_entity().unwrap().content_hash;
+    assert!(r.ctx.store().get_by_hash(&held_stack).is_some());
+    let over_held = Description {
+        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload: held_stack,
+        reserve: Resources {
+            processes: Some(1),
+            ..Resources::default()
+        },
+        has_requests: false,
+        reach: false,
+    }
+    .to_entity()
+    .unwrap();
+    let mut half = request("job2", over_held.content_hash, "k4", BTreeMap::new());
+    half.admission = supplying(&[&over_held]);
+    let half_answer = refusal_of(r.sup.apply(half, caller(kinds, BTreeMap::new())).await);
+    assert_eq!(
+        (half_answer.0, half_answer.1.as_str()),
+        (404, "entity_not_found")
+    );
+    assert!(half_answer.2.contains("payload stack"), "{}", half_answer.2);
+    assert!(
+        runs(&r.ctx, "job2").is_empty(),
+        "no run record for any of them"
+    );
+}
+
+/// ⭐ **WORKLOAD §3.6: a run's log is an append log at `{run}/log` while the run runs** — what it
+/// printed is readable before it ends, and the ended head names the retained log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_run_is_read_as_it_prints_and_its_ended_log_names_the_whole() {
+    use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+    use entity_sdk_workload::client;
+
+    let r = rig(
+        "live",
+        Script::Gated(b"first line\n", b"second line\n"),
+        Resources::default(),
+        None,
+        true,
+    )
+    .await;
+    let d = describe(&r.ctx, &stack(&[]), Resources::default()).await;
+    let applied = r
+        .sup
+        .apply(
+            request("live", d, "k-live", BTreeMap::new()),
+            Authority::PeerOwnAct,
+        )
+        .await
+        .expect("applied");
+    let me = r.ctx.peer_id().to_string();
+    let at = r.sup.run_path("live", &applied.run);
+    let dispatch = DispatchHandle::Direct(r.ctx.clone());
+
+    // Before it ends: what it printed so far, and the run still going.
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        if let Some(read) = client::read_live_log(&dispatch, &me, &at, 0)
+            .await
+            .expect("read")
+        {
+            assert!(!read.ended, "the run has not ended");
+            seen = read.bytes();
+            if seen.windows(10).any(|w| w == b"first line") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let text = String::from_utf8(seen).unwrap();
+    assert!(text.contains("first line"), "read while running: {text:?}");
+    assert!(!text.contains("second line"), "nothing it has not printed");
+    let going = runs(&r.ctx, "live")
+        .into_iter()
+        .find(|x| x.id == applied.run)
+        .expect("one run record");
+    assert_eq!(going.state, "running");
+
+    r.fake.release.notify_one();
+    let run = ended(&r.ctx, "live", &applied.run).await;
+    assert_eq!(
+        runs(&r.ctx, "live").len(),
+        1,
+        "the log beneath a run is not a run"
+    );
+
+    let read = client::read_live_log(&dispatch, &me, &at, 0)
+        .await
+        .expect("read")
+        .expect("the log is kept after the end");
+    assert!(read.ended, "rule 6: the head says ended");
+    assert!(!read.missed);
+    let whole = String::from_utf8(read.bytes()).unwrap();
+    assert!(
+        whole.contains("first line") && whole.contains("second line"),
+        "{whole:?}"
+    );
+    let head = r.ctx.store().get(&client::live_log(&at)).expect("the head");
+    let head =
+        entity_sdk_append_log::HeadView::decode(&head, entity_sdk_workload::records::TYPE_LOG_HEAD)
+            .unwrap();
+    let Some(Value::Map(end)) = head.end else {
+        panic!("the ended head carries the run's end");
+    };
+    let log = end
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("log"))
+        .map(|(_, v)| v.clone());
+    assert_eq!(
+        log,
+        run.log.map(|h| Value::Bytes(h.to_bytes())),
+        "the end names the retained log"
+    );
+    // A page asked for past the end reads nothing new.
+    let after = client::read_live_log(&dispatch, &me, &at, read.next_page(0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.pages.is_empty() && after.ended);
 }

@@ -1,4 +1,4 @@
-//! `repo <list|log|ls|diff|create|commit>` — a repository (`APP-CONVENTION-REPOS`), on the shell's peer.
+//! `repo <list|log|ls|diff|build|version-of|create|commit>` — a repository (`APP-CONVENTION-REPOS`), on the shell's peer.
 //!
 //! **Each sub-op calls the SAME typed op a window calls** (D2): `entity_sdk_repos::read` for the
 //! catalog, the head and the log, `live::fetch_version` for a version's files and its bundle name,
@@ -12,6 +12,10 @@
 //! repo log [peer/]<id> [page]              newest first; who made each version, when it says
 //! repo ls [peer/]<id> [version]            the files at a version (the head by default), its bundle name
 //! repo diff [peer/]<id> <from> [to]        the paths that differ between two versions (`to`: the head)
+//! repo build [peer/]<id> [version] [--key k]  build a version (the head by default) on its peer, from
+//!                                          its `.entity/build.toml`, read here and supplied (WORKLOAD §18.1)
+//! repo version-of [peer/]<id> <bundle-hex> [--look N]  which version a build was handed: the newest N
+//!                                          versions (20 by default) whose bundle name it is
 //! repo create <id> <dir> [--prefix p/] [-m message…]
 //! repo commit <id> <dir> [-m message…]     the directory's files are the new version, exactly
 //! ```
@@ -32,10 +36,22 @@ use crate::result::{DispatchChunk, ShellError, VerbOutput};
 use crate::runtime::BoxFuture;
 use crate::shell::Shell;
 
-const USAGE: &str = "repo: usage: repo <list|log|ls|diff|create|commit> [args...]";
+const USAGE: &str = "repo: usage: repo <list|log|ls|diff|build|version-of|create|commit> [args...]";
 
 /// The sub-ops, for `help` and the router.
-pub const SUB_OPS: &[&str] = &["list", "log", "ls", "diff", "create", "commit"];
+pub const SUB_OPS: &[&str] = &[
+    "list",
+    "log",
+    "ls",
+    "diff",
+    "build",
+    "version-of",
+    "create",
+    "commit",
+];
+
+/// How many versions `version-of` reads when no `--look` is given: each is one version read.
+pub const VERSION_OF_LOOK: usize = 20;
 
 /// Verb-parser (§8.1): the sub-op router.
 pub fn repo<S>(
@@ -125,6 +141,63 @@ where
             Ok(streamed(
                 format!("repo diff {}", id.as_str()),
                 Box::pin(diff(handle, publisher, id, from, to)),
+                spawn,
+            ))
+        }
+        "build" => {
+            let usage = || {
+                ShellError::usage("repo build: usage: repo build [peer/]<id> [version] [--key k]")
+            };
+            let (words, key) = match rest {
+                [words @ .., "--key", k] => (words, Some((*k).to_string())),
+                words => (words, None),
+            };
+            let ((publisher, id), version) = match words {
+                [id] => (whose(&me, "build", id)?, None),
+                [id, v] => (
+                    whose(&me, "build", id)?,
+                    Some(hash_of(v).ok_or_else(|| {
+                        ShellError::usage(format!("repo build: '{v}' is not a version hash"))
+                    })?),
+                ),
+                _ => return Err(usage()),
+            };
+            // No key: one is made, so a line typed twice is two builds; random bytes, never the clock.
+            let key = key.unwrap_or_else(|| entity_sdk_process::client::fresh_key("shell"));
+            Ok(streamed(
+                format!("repo build {}", id.as_str()),
+                Box::pin(build(handle, publisher, id, version, key)),
+                spawn,
+            ))
+        }
+        "version-of" => {
+            let usage = || {
+                ShellError::usage(
+                    "repo version-of: usage: repo version-of [peer/]<id> <bundle-hex> [--look N]",
+                )
+            };
+            let (words, look) = match rest {
+                [words @ .., "--look", n] => (
+                    words,
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(usage)?,
+                ),
+                words => (words, VERSION_OF_LOOK),
+            };
+            let [id, hex] = words else {
+                return Err(usage());
+            };
+            let (publisher, id) = whose(&me, "version-of", id)?;
+            let bundle = hash_of(hex).ok_or_else(|| {
+                ShellError::usage(format!(
+                    "repo version-of: '{hex}' is not a bundle name in hex"
+                ))
+            })?;
+            Ok(streamed(
+                format!("repo version-of {} {}", id.as_str(), bundle.to_hex()),
+                Box::pin(version_of(handle, publisher, id, bundle, look)),
                 spawn,
             ))
         }
@@ -299,18 +372,122 @@ async fn ls(
         format!("bundle  {}", files.bundle.to_hex()),
     ];
     for (rel, entry) in &files.entries {
-        lines.push(match entry {
-            entity_local_files::BundleEntry::File {
-                executable: true, ..
-            } => format!("  {rel}  (executable)"),
-            entity_local_files::BundleEntry::File { .. } => format!("  {rel}"),
-            entity_local_files::BundleEntry::Link { target } => {
-                format!("  {rel} -> {}", String::from_utf8_lossy(target))
-            }
-            entity_local_files::BundleEntry::Directory => format!("  {rel}/"),
-        });
+        lines.push(entry_line(rel, entry));
     }
     Ok(lines.join("\n"))
+}
+
+/// One entry of a file bundle, as `repo ls` and `workload files` print it: `""` is a bundle whose
+/// root is the file or link itself.
+pub fn entry_line(rel: &str, entry: &entity_local_files::BundleEntry) -> String {
+    use entity_local_files::BundleEntry;
+    let rel = if rel.is_empty() {
+        "(the bundle is this one entry)"
+    } else {
+        rel
+    };
+    match entry {
+        BundleEntry::File {
+            executable: true, ..
+        } => format!("  {rel}  (executable)"),
+        BundleEntry::File { .. } => format!("  {rel}"),
+        BundleEntry::Link { target } => {
+            format!("  {rel} -> {}", String::from_utf8_lossy(target))
+        }
+        BundleEntry::Directory => format!("  {rel}/"),
+    }
+}
+
+/// `repo version-of`: the version of the repository a build was handed, by its bundle name.
+async fn version_of(
+    handle: DispatchHandle,
+    publisher: String,
+    id: RepoId,
+    bundle: entity_hash::Hash,
+    look: usize,
+) -> Result<String, String> {
+    let src = live::source(&handle, &publisher);
+    let repo = read::repo(&src, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))?;
+    let found = entity_sdk_repos::build::version_of(&handle, &publisher, &repo, &bundle, look)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match found {
+        Some(e) => {
+            let said = match e.commit {
+                Some(CommitRead::Attributed(c)) => format!(
+                    "  {}  {}",
+                    short_peer(&c.author),
+                    c.message.unwrap_or_default()
+                ),
+                Some(CommitRead::Unattributed(c, _)) => {
+                    format!("  (unattributed)  {}", c.message.unwrap_or_default())
+                }
+                Some(CommitRead::Refused(why)) => format!("  ✗ a commit record refused: {why}"),
+                None => "  (no commit record)".to_string(),
+            };
+            format!("version {}\n{said}", e.version.to_hex())
+        }
+        None => format!(
+            "none of the newest {look} versions of {} has the bundle name {} (--look N reads more)",
+            id.as_str(),
+            bundle.to_hex()
+        ),
+    })
+}
+
+/// `repo build`: the version (the head by default) built on its peer from its build file.
+async fn build(
+    handle: DispatchHandle,
+    publisher: String,
+    id: RepoId,
+    version: Option<entity_hash::Hash>,
+    key: String,
+) -> Result<String, String> {
+    let src = live::source(&handle, &publisher);
+    let repo = read::repo(&src, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))?;
+    let version = match version {
+        Some(v) => v,
+        None => read::head(&src, &publisher, &repo)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}'s default branch has no version", id.as_str()))?,
+    };
+    let s = entity_sdk_repos::build::start(&handle, &publisher, &repo, &version, &key)
+        .await
+        .map_err(|e| e.to_string())?;
+    let said = if s.applied.repeated {
+        "already started under this key"
+    } else {
+        "started"
+    };
+    let mut out = format!(
+        "← {said}: {} (attempt {})\n  version {} · bundle {}",
+        s.run_path,
+        s.applied.attempt,
+        version.to_hex(),
+        s.bundle.to_hex()
+    );
+    if s.steps.len() > 1 {
+        for r in &s.steps {
+            let how = if r.reused { "done before" } else { "started" };
+            out.push_str(&format!("\n  step {}: {how} · {}", r.step, r.run_path));
+        }
+    }
+    for (mount, o) in &s.others {
+        out.push_str(&format!(
+            "\n  {mount}: {} version {} · bundle {}",
+            o.repo.as_str(),
+            o.version.to_hex(),
+            o.bundle.to_hex()
+        ));
+    }
+    Ok(out)
 }
 
 /// `repo diff`: each path whose entry differs from `from` to `to` (the head when none), `+` added, `-`

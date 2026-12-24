@@ -43,6 +43,14 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v22:** `WireExecuteOptions.included: Vec<WireEntity>` (`#[serde(default)]`).
+/// Until v21 a request's envelope `included` (`ExecuteOptions::included`) was dropped
+/// at the proxy, so on the Worker arm a `host/workload:apply` that supplied its
+/// description and stack reached the host with nothing supplied and was
+/// `404 entity_not_found` (WORKLOAD §17.1, WL-32), reading as *not held* rather than as
+/// a dropped field (`entity-core-rust` `-16-c` R-16c-1). Bumped, not only defaulted,
+/// because a v21 worker would ignore the field and the apply would 404.
+///
 /// **v20:** `WireExecuteOptions.open_connection_only: bool` (`#[serde(default)]`).
 /// Until v19 the mark (`ExecuteOptions::open_connection_only`, `SDK-OPERATIONS`
 /// §4.1.4, `K-82`) was dropped at the proxy, so on the Worker
@@ -286,7 +294,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -436,6 +444,10 @@ pub struct WireExecuteOptions {
     /// (`ExecuteOptions.open_connection_only`), v20. Absent = may dial, as before.
     #[serde(default)]
     pub open_connection_only: bool,
+    /// The entities the request carries in its envelope `included`
+    /// (`ExecuteOptions.included`), v22. Absent = none, as before.
+    #[serde(default)]
+    pub included: Vec<WireEntity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2079,6 +2091,74 @@ mod v20_wire_shape {
         let got: WireExecuteOptions =
             ciborium::from_reader(cbor(&sent).as_slice()).expect("decode");
         assert!(got.open_connection_only);
+    }
+}
+
+/// v22: a request's `included` crosses the proxy (WORKLOAD §17.1: an apply supplies its
+/// description and stack there). Like the modules above, wasm-only.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v22_wire_shape {
+    use super::*;
+    use ciborium::Value;
+    use wasm_bindgen_test::*;
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf).expect("encode");
+        buf
+    }
+
+    #[wasm_bindgen_test]
+    fn a_v21_execute_options_decodes_with_nothing_included() {
+        let v21 = Value::Map(vec![
+            (Value::Text("resource_targets".into()), Value::Array(vec![])),
+            (Value::Text("resource_exclude".into()), Value::Array(vec![])),
+            (Value::Text("capability".into()), Value::Null),
+            (
+                Value::Text("open_connection_only".into()),
+                Value::Bool(false),
+            ),
+        ]);
+        let got: WireExecuteOptions = ciborium::from_reader(cbor(&v21).as_slice()).expect("decode");
+        assert!(got.included.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn what_a_request_includes_survives_the_wire() {
+        let one = WireEntity {
+            entity_type: "host/workload/description".into(),
+            data: vec![0xa0],
+            content_hash: WireHash(vec![0u8; 33]),
+        };
+        let sent = WireExecuteOptions {
+            included: vec![one],
+            ..Default::default()
+        };
+        let got: WireExecuteOptions =
+            ciborium::from_reader(cbor(&sent).as_slice()).expect("decode");
+        assert_eq!(got.included.len(), 1, "the included entity crossed");
+        assert_eq!(got.included[0].entity_type, "host/workload/description");
+    }
+
+    #[cfg(feature = "conversions")]
+    #[wasm_bindgen_test]
+    fn included_round_trips_and_one_that_does_not_decode_is_refused() {
+        use entity_entity::Entity;
+        use entity_handler::ExecuteOptions;
+        let e = Entity::new("host/workload/description", vec![0xa0]).expect("entity");
+        let opts = ExecuteOptions {
+            included: vec![e.clone()],
+            ..Default::default()
+        };
+        let back = ExecuteOptions::try_from(WireExecuteOptions::from(&opts)).expect("decodes");
+        assert_eq!(back.included, vec![e]);
+
+        let mut bad = WireExecuteOptions::from(&opts);
+        bad.included[0].content_hash = WireHash(vec![]);
+        assert!(
+            ExecuteOptions::try_from(bad).is_err(),
+            "an included entity that does not decode is refused, never dropped"
+        );
     }
 }
 

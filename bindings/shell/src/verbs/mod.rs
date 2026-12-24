@@ -36,6 +36,7 @@ pub mod repo;
 pub mod rm;
 pub mod tail;
 pub mod tree;
+pub mod workload;
 
 pub use bootstrap::bootstrap;
 pub use cat::cat;
@@ -59,3 +60,4 @@ pub use repo::repo;
 pub use rm::rm;
 pub use tail::{tail, tails, untail};
 pub use tree::tree;
+pub use workload::workload;

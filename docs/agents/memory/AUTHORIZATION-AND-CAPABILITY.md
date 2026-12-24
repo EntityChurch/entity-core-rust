@@ -2611,7 +2611,10 @@ the tree's `authorize_path`). R-10n-3 read *readable* through `act_authority`, s
 capability was judged as row 1 at CONTENT and REVISION only — and its packet said *"as at the tree"*, which the tree's
 code contradicts. One predicate now: `HandlerContext::readable_is_judged`, at all four readable sites. Row:
 `a_root_content_get_presenting_a_capability_is_not_judged_by_it`. **Before reading `act_authority` for a judgement,
-ask which question it answers.**
+ask which question it answers.** **Second instance (2026-12-16):** `host/workload`'s
+`authority_of` read `act_authority` for the payload-kind judgement while `admission_of`, beside it, read
+`readable_is_judged`, so the owner's own apply passed admission and was refused `403` one step later. Row:
+`the_peers_own_apply_carrying_a_capability_is_its_own_act_and_applies`.
 
 ## ⛔ A context you BUILD for a stored capability carries its granters' identities, or row 1 refuses it (R5b, 2026-12-11)
 

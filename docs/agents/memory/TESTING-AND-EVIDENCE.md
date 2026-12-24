@@ -1751,6 +1751,17 @@ sat open two weeks. A comment that names a gap is a row waiting to be re-taken, 
 leave it green. ⚠ And the re-take's doc edit swallowed the row's `#[tokio::test]`: the filter
 then ran 2 rows instead of 3 and reported ok. **Count the rows a filter runs.**
 
+## ⛔ A row that lands its live write BEFORE the read cannot see whether the check and the write are one step (2026-12-16)
+
+`apply_steps` reads a path, skips it if a live write moved it, then binds. Our row
+`a_transcription_leaves_a_live_write_it_would_overwrite` landed the live write before the apply ran, so the
+read-and-skip alone kept it green: **with the compare-and-swap replaced by a plain write it stayed green.** Go had the
+same row and the real defect (a read then a `TreeSet`; a put landed in the 0.5 ms gap at 1 in 10–40 five-peer runs, a
+write no version ever held). Two kernels, one blind shape. **A rule of the form *"bind only if it still holds what I
+read"* needs a row whose write lands INSIDE the read-to-write window**: an index seam that writes right after the N-th
+read answers, every N tried. Gate: `rev_apply_condition_is_atomic_a_put_after_the_read_stands`. The symptom in a mesh
+is a lost write that no version in the writer's history ever held.
+
 ## A gate started before the last edit measures a tree that never existed
 
 *(2026-12-08.)* A background `make test` started while rows were still being written compiled
@@ -2216,6 +2227,18 @@ breadth-first mutation: breadth-first goes wrong on arch's history only when `A`
 order). Fix: salt until both orders are built and assert both were
 (`r18_1_a_frontier_page_never_repeats_a_version_over_merges`), plus 300 seeded random histories at the walk. **Before
 citing a row for an order rule, ask whether its fixture admits a wrong order at all.**
+
+**Fourth instance, the rule MOVED between two orders (2026-12-16, FOLLOWING Am. 11 §22.3):** every choice at a path
+went from the smaller VERSION hash to the smaller CONTENT hash. Seven rows went red and were re-taken; the eighth,
+`REV-KEEP-BOTH-ORDER-BESIDE`, **stayed green unchanged** — its fixture salted the version order only, and the content
+order happened to agree (go measured the same row passing by luck and redrew it). **A row for a rule that replaced
+another order must be drawn so the OLD and NEW orders DISAGREE** (`h8_x_second`, `k3r1_x_second`: X's content greater
+AND its version smaller), and each mutation restoring the old order must read red. ⚠ **The rule's second statement
+was not in the engine:** `entity_sdk::revision::RevisionConflict::caller_sides` re-derived *mine/theirs* from the
+version order, which no engine row can reach (*ONE RULE, EVERY STATEMENT*). It was found by grepping the workspace for
+`version hash` / `version_local >`, not by a row; its row is
+`a_conflict_names_the_callers_side_from_caller_side_not_the_version_order`. **When an order rule moves, grep every
+crate for the old comparison before calling it built.**
 
 ## ⛔ A row that leaned on a MISSING LATER STEP goes red when that step is built (2026-12-11, NET-CLOSE-1)
 

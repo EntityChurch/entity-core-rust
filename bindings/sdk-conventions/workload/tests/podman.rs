@@ -57,6 +57,7 @@ fn spec(stack: Stack, hosts: &[(&str, &str)]) -> RunSpec {
         limit_ms: 1000,
         given: Resources::default(),
         log_path: PathBuf::from("/nonexistent/log"),
+        reach: false,
     }
 }
 
@@ -239,6 +240,25 @@ fn the_create_argv_confines_the_run_and_executes_the_argv_directly() {
         r#"--entrypoint=["/bin/sh","-c","echo \"hi\" \\ there"]"#
     );
     assert_eq!(a.last().unwrap(), IMAGE);
+}
+
+/// ⛔ **A served reach gives the run podman's own network, and only then** (WORKLOAD §3
+/// `requests.reach`; RUNNER 12.3, 12.4): with `reach` the argv names no `--network`; without it,
+/// `--network=none`, in its place after `--pull=never`. Everything else is the same argv.
+#[test]
+fn the_create_argv_names_no_network_only_for_a_served_reach() {
+    let mut sp = spec(stack(&["/bin/true"], &[]), &[]);
+    let none = podman_args(&sp, IMAGE, &Resources::default()).unwrap();
+    assert_eq!(none[3], "--network=none", "{none:?}");
+    sp.reach = true;
+    let reach = podman_args(&sp, IMAGE, &Resources::default()).unwrap();
+    assert!(
+        !reach.iter().any(|x| x.starts_with("--network")),
+        "{reach:?}"
+    );
+    let mut without = none.clone();
+    without.remove(3);
+    assert_eq!(reach, without, "reach changes the network and nothing else");
 }
 
 #[test]
@@ -460,6 +480,7 @@ fn real_spec(
         limit_ms: 120_000,
         given: Resources::default(),
         log_path: dir.join("log"),
+        reach: false,
     }
 }
 

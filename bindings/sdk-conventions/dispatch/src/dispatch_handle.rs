@@ -114,8 +114,9 @@ pub enum DispatchHandle {
     /// Worker arm: the proxy plus the peer whose tree/dispatcher the calls
     /// address. Mirrors `WorkerPeerStore`'s own wire conversion — same
     /// `WireEntity`/`WireExecuteOptions` round-trip, so `included` survives
-    /// (the worker protocol carries it in both directions, which is what makes
-    /// a content pull possible on this arm at all).
+    /// in both directions: a result's always (what makes a content pull possible
+    /// on this arm at all), a request's since protocol v22 (a workload apply's
+    /// supplied description and stack, WORKLOAD §17.1).
     #[cfg(target_arch = "wasm32")]
     Worker {
         proxy: Rc<WorkerProxy<WebTransport>>,

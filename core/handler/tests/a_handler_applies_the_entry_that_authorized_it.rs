@@ -29,9 +29,11 @@ const ENTRY_SELECTORS: &[(&str, usize, &str)] = &[
     ),
     (
         "bindings/sdk-conventions/workload/src/supervisor.rs",
-        1,
+        2,
         "WORKLOAD Am. 7 §15 (`Authority::admits_kind`): `payload_kinds` from the one entry that \
-         names the kind the description asks; the kind is known here, not in the handler.",
+         names the kind the description asks; the kind is known here, not in the handler. \
+         (`Authority::admits_reach`, B-381): the same selection, and the entry must also carry \
+         `allowances.reach` admitting it (Am. 12 §20) when the description asks `requests.reach`.",
     ),
     (
         "extensions/compute/src/lib.rs",

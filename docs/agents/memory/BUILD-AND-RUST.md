@@ -161,7 +161,10 @@ wins), with a copied registry so no network is needed:
 ⚠ **Separate caches do not help with ONE tree mounted twice**: the source mount (`$(CURDIR):/work:Z`)
 is relabelled too (2026-11-18: a scratch-target `cargo test` beside a running `make test` failed
 both, every time). **One container per tree at a time**: while a gate runs in the background,
-do host-only work. ⚠ **It also presents as ``Error: file `/work/…` does not exist``** from `cargo fmt`, with
+do host-only work. ⛔ **Editing a file the gate compiles is NOT host-only work**: the gate then measures no commit
+(2026-12-16 (c): a checkout fix edited during `make test` over two landed patches; caught, the run and its container
+stopped, the fix committed first and the gate run once over the tip). Commit, then gate; write only `docs/` meanwhile.
+⚠ Stopping the gate's task does not stop its `podman run`: `podman ps`, then `podman stop` the one you started. ⚠ **It also presents as ``Error: file `/work/…` does not exist``** from `cargo fmt`, with
 every later verb exiting 2 (2026-11-22 (b): one targeted `cargo test` beside a background gate). ⚠ **A separate `CARGO_TARGET_DIR` alone is not separate caches**: the
 REGISTRY volume is relabelled too (2026-11-18 (i): a baseline build in its own worktree with its own
 target, sharing the registry, failed itself and the gate's `make lint`). Copy the registry, or wait.
@@ -530,8 +533,9 @@ revert `133ae713` → reapply `9036ea41`, 25 minutes, 12-09). The design has two
 
 | lane | writes |
 |---|---|
-| `core/*`, `extensions/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{godot,ffi}` | **core-rust** |
-| `bindings/sdk-conventions/*` except `port`; `bindings/wasm-worker-*`; `bindings/{shell,shell-port}` (the operator, 2026-12-14, browser-rust `-14-c` CR-14c-1) | **browser-rust** |
+| `core/*`, `extensions/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{godot,ffi}`; **the supervisors in `bindings/sdk-conventions/{process,workload}`** (agreed, browser-rust `-16-b` CR-16b-1) | **core-rust** |
+| `bindings/sdk-conventions/*` except `port` and those supervisors; `bindings/wasm-worker-*`; `bindings/{shell,shell-port}` (the operator, 2026-12-14, browser-rust `-14-c` CR-14c-1) | **browser-rust** |
+| a **caller-side** addition in `bindings/sdk-conventions/{process,workload}` (a client fn, `review`) | **either seat, named in a packet** |
 | **seams:** `bindings/sdk` (`entity_sdk`), `bindings/sdk-conventions/port` | **the seat that has CLAIMED it** |
 
 - **Outside your lane, send a patch; the owner lands it.** One exception: a **mechanical call-site follow-on of your own
