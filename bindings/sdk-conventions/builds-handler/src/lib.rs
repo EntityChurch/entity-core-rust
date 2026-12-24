@@ -430,8 +430,27 @@ pub async fn build(
     version: &Hash,
     key: &str,
 ) -> Result<Started, OpError> {
-    let params = record::build_params(&repository_path(whose, repo.id.as_str()), version, key)
-        .map_err(OpError::Invalid)?;
+    build_steps(dispatch, host, whose, repo, version, key, None).await
+}
+
+/// ⭐ [`build`] **of the steps `steps`** and every step they read (BUILD-FILE 17.4); `None`, every step. A
+/// name that is no step of the file is refused at the call (`400`), naming it, with nothing written.
+pub async fn build_steps(
+    dispatch: &DispatchHandle,
+    host: &str,
+    whose: &str,
+    repo: &entity_sdk_repos::records::Repo,
+    version: &Hash,
+    key: &str,
+    steps: Option<&[String]>,
+) -> Result<Started, OpError> {
+    let params = record::build_params(
+        &repository_path(whose, repo.id.as_str()),
+        version,
+        key,
+        steps,
+    )
+    .map_err(OpError::Invalid)?;
     let h = entity_sdk_repos::kept::subject_of(whose, repo);
     let r = entity_sdk_dispatch::remote_read::remote_execute(
         dispatch,

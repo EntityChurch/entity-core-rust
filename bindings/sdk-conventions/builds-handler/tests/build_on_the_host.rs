@@ -531,6 +531,9 @@ async fn a_build_walking_when_the_host_starts_is_ended_failed() {
                 why: None,
             },
         ],
+        asked: None,
+        plans: Default::default(),
+        plan_runs: Default::default(),
     };
     for (id, state) in [("walking", State::Walking), ("ended", State::Ended)] {
         let r = record(id, state);

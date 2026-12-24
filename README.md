@@ -1,7 +1,7 @@
 # Entity Core Rust
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.20. Clean rewrite
-replacing `entity-core-rs`.
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.5, at release 0.12.0
+(`CHANGELOG.md` says what changed). Clean rewrite replacing `entity-core-rs`.
 
 It is one of three independent reference implementations (alongside the
 Go oracle and the Python reference) and is the upstream the entity-browser and

@@ -42,6 +42,9 @@ async-trait = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["sync", "time", "process", "fs", "io-util", "rt", "macros"] }
+# BUILD-FILE §5: an image step's OCI layout, its index read and every blob checked by its digest.
+sha2 = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 async-trait = "0.1"

@@ -5,6 +5,8 @@
 //! anything granted the path follows it through the tree (`system/tree` `get`,
 //! `system/subscription` `subscribe`); there is no read operation. Pure, so the page links it.
 
+use std::collections::BTreeMap;
+
 use ciborium::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -82,6 +84,9 @@ pub enum StepState {
     /// A run that already succeeded with the same stack and inputs stands for it.
     Reused,
     Failed,
+    /// ⭐ Not run, because a step whose output it reads failed or was not run (BUILD-FILE 17.3): `why`
+    /// names that step.
+    NotRun,
 }
 
 /// One step of the record.
@@ -112,8 +117,14 @@ pub struct Started {
     pub state: State,
     /// Why it failed, in a sentence for a person.
     pub why: Option<String>,
-    /// Every step, in the order walked.
+    /// Every step this build runs, in the order walked.
     pub steps: Vec<Step>,
+    /// ⭐ The steps asked (BUILD-FILE 17.4), sorted, as the request: `None`, every step.
+    pub asked: Option<Vec<String>>,
+    /// ⭐ Each target's plan, by hash (D4a), bound at `app/builds/{H}/plans/`: known before any step.
+    pub plans: BTreeMap<String, Hash>,
+    /// Each target's plan run, by path, once the walk has ended.
+    pub plan_runs: BTreeMap<String, String>,
 }
 
 impl State {
@@ -136,13 +147,15 @@ impl State {
 }
 
 impl StepState {
-    fn word(self) -> &'static str {
+    /// The state as the record spells it (`ran`, `not-run`, …).
+    pub fn word(self) -> &'static str {
         match self {
             StepState::Pending => "pending",
             StepState::Running => "running",
             StepState::Ran => "ran",
             StepState::Reused => "reused",
             StepState::Failed => "failed",
+            StepState::NotRun => "not-run",
         }
     }
 
@@ -153,6 +166,7 @@ impl StepState {
             "ran" => StepState::Ran,
             "reused" => StepState::Reused,
             "failed" => StepState::Failed,
+            "not-run" => StepState::NotRun,
             _ => return None,
         })
     }
@@ -198,6 +212,34 @@ impl Started {
             e.push(("why", text(w)));
         }
         e.push(("subject", text(&self.subject)));
+        if let Some(asked) = &self.asked {
+            e.push((
+                "asked",
+                Value::Array(asked.iter().map(|s| text(s)).collect()),
+            ));
+        }
+        if !self.plans.is_empty() {
+            e.push((
+                "plans",
+                Value::Map(
+                    self.plans
+                        .iter()
+                        .map(|(t, h)| (text(t), Value::Bytes(h.to_bytes())))
+                        .collect(),
+                ),
+            ));
+        }
+        if !self.plan_runs.is_empty() {
+            e.push((
+                "plan_runs",
+                Value::Map(
+                    self.plan_runs
+                        .iter()
+                        .map(|(t, p)| (text(t), text(p)))
+                        .collect(),
+                ),
+            ));
+        }
         entity_of(TYPE_STARTED, &map(e))
     }
 
@@ -242,20 +284,55 @@ impl Started {
                 .ok_or("`state` is not one this reader knows")?,
             why: opt_text(&m, "why")?,
             steps,
+            asked: opt_names(&m, "asked")?,
+            plans: match get(&m, "plans") {
+                None => BTreeMap::new(),
+                Some(Value::Map(p)) => p
+                    .iter()
+                    .map(|(k, v)| match (k, v) {
+                        (Value::Text(t), Value::Bytes(b)) => Hash::from_bytes(b)
+                            .map(|h| (t.clone(), h))
+                            .map_err(|e| format!("`plans`: {e}")),
+                        _ => Err("`plans` is not a map of target to hash".to_string()),
+                    })
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err("`plans` is not a map".into()),
+            },
+            plan_runs: match get(&m, "plan_runs") {
+                None => BTreeMap::new(),
+                Some(Value::Map(p)) => p
+                    .iter()
+                    .map(|(k, v)| match (k, v) {
+                        (Value::Text(t), Value::Text(at)) => Ok((t.clone(), at.clone())),
+                        _ => Err("`plan_runs` is not a map of target to path".to_string()),
+                    })
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err("`plan_runs` is not a map".into()),
+            },
         })
     }
 }
 
-/// The params of `build`: `repository` the record's absolute path ([`repository_path`]).
-pub fn build_params(repository: &str, version: &Hash, key: &str) -> Result<Entity, String> {
-    entity_of(
-        TYPE_BUILD,
-        &map(vec![
-            ("repository", text(repository)),
-            ("version", Value::Bytes(version.to_bytes())),
-            ("key", text(key)),
-        ]),
-    )
+/// The params of `build`: `repository` the record's absolute path ([`repository_path`]); `steps`, when
+/// given, the steps asked (BUILD-FILE 17.4).
+pub fn build_params(
+    repository: &str,
+    version: &Hash,
+    key: &str,
+    steps: Option<&[String]>,
+) -> Result<Entity, String> {
+    let mut e = vec![
+        ("repository", text(repository)),
+        ("version", Value::Bytes(version.to_bytes())),
+        ("key", text(key)),
+    ];
+    if let Some(steps) = steps {
+        e.push((
+            "steps",
+            Value::Array(steps.iter().map(|s| text(s)).collect()),
+        ));
+    }
+    entity_of(TYPE_BUILD, &map(e))
 }
 
 /// What a `build` asks.
@@ -264,6 +341,8 @@ pub struct BuildAsk {
     pub repository: String,
     pub version: Hash,
     pub key: String,
+    /// ⭐ The steps asked, sorted and each once (compared as a set, 17.4); `None`: every step.
+    pub steps: Option<Vec<String>>,
 }
 
 /// `build`'s params read back.
@@ -277,10 +356,16 @@ pub fn decode_build_params(params: &Entity) -> Result<BuildAsk, String> {
     if key.is_empty() {
         return Err("`key` is empty".into());
     }
+    let steps = opt_names(&m, "steps")?.map(|mut s| {
+        s.sort();
+        s.dedup();
+        s
+    });
     Ok(BuildAsk {
         repository: req_text(&m, "repository")?,
         version,
         key,
+        steps,
     })
 }
 
@@ -325,6 +410,22 @@ fn opt_text(m: &[(Value, Value)], key: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// An optional list of names: `None` when absent; refused when it is not a list of text.
+fn opt_names(m: &[(Value, Value)], key: &str) -> Result<Option<Vec<String>>, String> {
+    match get(m, key) {
+        None => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| match v {
+                Value::Text(t) => Ok(t.clone()),
+                _ => Err(format!("`{key}` holds something that is not a name")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(format!("`{key}` is not a list of names")),
+    }
+}
+
 fn req_text(m: &[(Value, Value)], key: &str) -> Result<String, String> {
     opt_text(m, key)?.ok_or_else(|| format!("`{key}` is required"))
 }
@@ -354,13 +455,43 @@ mod tests {
                 },
                 Step {
                     step: "app".into(),
-                    state: StepState::Pending,
+                    state: StepState::NotRun,
                     run: None,
-                    why: None,
+                    why: Some("not run: it reads step `deps`, which did not succeed".into()),
                 },
             ],
+            asked: Some(vec!["app".into()]),
+            plans: BTreeMap::from([("app".to_string(), Hash::compute("test", b"plan"))]),
+            plan_runs: BTreeMap::from([(
+                "app".to_string(),
+                "/P/app/builds/H/plan-runs/x".to_string(),
+            )]),
         };
         assert_eq!(Started::from_entity(&r.to_entity().unwrap()).unwrap(), r);
+        let every = Started {
+            asked: None,
+            plans: BTreeMap::new(),
+            plan_runs: BTreeMap::new(),
+            ..r
+        };
+        assert_eq!(
+            Started::from_entity(&every.to_entity().unwrap()).unwrap(),
+            every
+        );
+    }
+
+    /// ⭐ `steps` (17.4) reads back as a set: sorted, each once; absent, every step.
+    #[test]
+    fn build_params_carry_the_steps_asked_as_a_set() {
+        let v = Hash::compute("test", b"v");
+        let asked = |steps: Option<&[String]>| {
+            decode_build_params(&build_params("/P/app/repos/r", &v, "k", steps).unwrap())
+                .unwrap()
+                .steps
+        };
+        assert_eq!(asked(None), None);
+        let w = ["windows".to_string(), "app".into(), "windows".into()];
+        assert_eq!(asked(Some(&w)), Some(vec!["app".into(), "windows".into()]));
     }
 
     #[test]

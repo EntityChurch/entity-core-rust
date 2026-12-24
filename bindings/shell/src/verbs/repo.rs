@@ -153,12 +153,30 @@ where
         }
         "build" => {
             let usage = || {
-                ShellError::usage("repo build: usage: repo build [peer/]<id> [version] [--key k]")
+                ShellError::usage(
+                    "repo build: usage: repo build [peer/]<id> [version] [--steps a,b] [--key k]",
+                )
             };
-            let (words, key) = match rest {
-                [words @ .., "--key", k] => (words, Some((*k).to_string())),
-                words => (words, None),
-            };
+            // `--steps` and `--key`, each once, after the words, in either order.
+            let (mut words, mut key, mut steps) = (rest, None, None);
+            loop {
+                match words {
+                    [w @ .., "--key", k] if key.is_none() => {
+                        key = Some((*k).to_string());
+                        words = w;
+                    }
+                    [w @ .., "--steps", list] if steps.is_none() => {
+                        steps = Some(
+                            list.split(',')
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>(),
+                        );
+                        words = w;
+                    }
+                    _ => break,
+                }
+            }
             let ((publisher, id), version) = match words {
                 [id] => (whose(&me, "build", id)?, None),
                 [id, v] => (
@@ -173,7 +191,7 @@ where
             let key = key.unwrap_or_else(|| entity_sdk_process::client::fresh_key("shell"));
             Ok(streamed(
                 format!("repo build {}", id.as_str()),
-                Box::pin(build(handle, publisher, id, version, key)),
+                Box::pin(build(handle, publisher, id, version, key, steps)),
                 spawn,
             ))
         }
@@ -464,17 +482,24 @@ async fn version_of(
     })
 }
 
-/// `repo build`: the version (the head by default) built on its peer from its build file.
+/// `repo build`: the version (the head by default) built on its peer from its build file. ⭐ With
+/// `--steps`, only those steps and what they read (BUILD-FILE 17.4), by the host's `build`.
 async fn build(
     handle: DispatchHandle,
     publisher: String,
     id: RepoId,
     version: Option<entity_hash::Hash>,
     key: String,
+    steps: Option<Vec<String>>,
 ) -> Result<String, String> {
     let me = handle.local_peer_id();
     if publisher != me && keeps(&handle, &me, &publisher, &id).await.is_some() {
-        return build_kept(handle, me, publisher, id, version, key).await;
+        return build_kept(handle, me.clone(), publisher, id, version, key, steps, me).await;
+    }
+    if steps.is_some() {
+        // The host walks a build of named steps: the repository's own peer, of its own repository.
+        let host = publisher.clone();
+        return build_kept(handle, host, publisher, id, version, key, steps, me).await;
     }
     let src = live::source(&handle, &publisher);
     let repo = read::repo(&src, &id)
@@ -548,37 +573,81 @@ async fn record_of(handle: &DispatchHandle, publisher: &str, id: &RepoId) -> Res
         .ok_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))
 }
 
-/// ⭐ `repo build` of a repository this peer keeps: built HERE, by this host, from the copy it holds
-/// (BUILD-FILE Am. 6 §15.2: the record by its absolute path, `B-408`), and the build's record named.
+/// ⭐ `repo build` by the host's `build`, walked on `host`: a repository this peer keeps, built HERE from
+/// the copy it holds (BUILD-FILE Am. 6 §15.2: the record by its absolute path, `B-408`), or a build of
+/// named steps on the repository's own peer (17.4); the build's record named.
+#[allow(clippy::too_many_arguments)]
 async fn build_kept(
     handle: DispatchHandle,
-    me: String,
+    host: String,
     publisher: String,
     id: RepoId,
     version: Option<entity_hash::Hash>,
     key: String,
+    steps: Option<Vec<String>>,
+    me: String,
 ) -> Result<String, String> {
-    let held = entity_sdk_repos::kept::held(&handle, &publisher);
-    let repo = read::repo(&held, &id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{publisher}/{} is kept here, but no copy is held yet: repo keep it again when {publisher} is reachable", id.as_str()))?;
-    let version = match version {
-        Some(v) => v,
-        None => read::head(&held, &publisher, &repo)
+    let kept = host == me && publisher != me;
+    let (repo, version) = if kept {
+        repo_and_version(&entity_sdk_repos::kept::held(&handle, &publisher), &publisher, &id, version)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("the copy of {} here has no head", id.as_str()))?,
+            .map_err(|e| {
+                e.unwrap_or_else(|| format!("{publisher}/{} is kept here, but no copy is held yet: repo keep it again when {publisher} is reachable", id.as_str()))
+            })?
+    } else {
+        repo_and_version(&live::source(&handle, &publisher), &publisher, &id, version)
+            .await
+            .map_err(|e| {
+                e.unwrap_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))
+            })?
     };
-    let s = entity_sdk_builds_handler::build(&handle, &me, &publisher, &repo, &version, &key)
-        .await
-        .map_err(|e| e.to_string())?;
+    let s = entity_sdk_builds_handler::build_steps(
+        &handle,
+        &host,
+        &publisher,
+        &repo,
+        &version,
+        &key,
+        steps.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let at = if kept {
+        "here".to_string()
+    } else {
+        format!("on {host}")
+    };
+    let asked = match &s.asked {
+        Some(a) => format!(" · steps {} and what they read", a.join(", ")),
+        None => String::new(),
+    };
     Ok(format!(
-        "← building {publisher}/{} here: {}\n  version {} (theirs, by hash) · follow: workload / the Builds window",
+        "← building {publisher}/{} {at}: {}\n  version {} (by hash){asked} · follow: workload / the Builds window",
         id.as_str(),
-        s.path(&me),
+        s.path(&host),
         version.to_hex()
     ))
+}
+
+/// `publisher`'s `id` read through `src`, and `version`, or its head. `Err(None)`: no such repository.
+async fn repo_and_version(
+    src: &impl read::Records,
+    publisher: &str,
+    id: &RepoId,
+    version: Option<entity_hash::Hash>,
+) -> Result<(Repo, entity_hash::Hash), Option<String>> {
+    let repo = read::repo(src, id)
+        .await
+        .map_err(|e| Some(e.to_string()))?
+        .ok_or(None)?;
+    let version = match version {
+        Some(v) => v,
+        None => read::head(src, publisher, &repo)
+            .await
+            .map_err(|e| Some(e.to_string()))?
+            .ok_or_else(|| Some(format!("{}'s default branch has no version", id.as_str())))?,
+    };
+    Ok((repo, version))
 }
 
 /// ⭐ `repo keep`: the declaration (`app/keep`, naming the repository's `{H}`), then one copy now, from

@@ -68,7 +68,7 @@ use entity_hash::Hash;
 use entity_sdk::PeerContext;
 
 use crate::driver::{Cancel, Described, Driver, EndedBy, RunEnd, RunSpec};
-use crate::images::{Images, Obtained};
+use crate::images::{Images, Loaded, Obtained};
 use crate::manifest::ImageFrom;
 use crate::records::{
     is_oci_digest, Environment, Isolation, Mount, MountDir, Resources, RunnerRecord, Stack,
@@ -344,22 +344,23 @@ async fn held_reference(
 
 /// The longest a `podman pull` may take.
 const PULL_BOUND: Duration = Duration::from_secs(60 * 60);
-/// The longest a `podman build` of a step's image may take: a toolchain image compiles for long.
-const BUILD_BOUND: Duration = Duration::from_secs(3 * 60 * 60);
-/// The repository an image built from a version's recipe is tagged under, by the recipe's content,
-/// so a held image is never untagged by another recipe's build (an untagged image has no
-/// `RepoDigests`, and so no digest a run can name it by).
-pub const BUILT_REPOSITORY: &str = "localhost/entity-build";
+/// ⭐ The repository an image loaded from a step's layout is tagged under, by the layout's name, so a
+/// held image is never untagged by another load (an untagged image has no `RepoDigests`, and so no
+/// digest a run can name it by).
+pub const LOADED_REPOSITORY: &str = "localhost/entity-build-step";
 
-/// ⭐ **The host's fetch for podman** ([`Images`], RUNNER §2): held, else pulled by digest, else built
-/// from the version's recipe. The driver it serves still never pulls. One fetch at a time: a second
-/// step on the same image waits and finds it held.
+/// ⭐ **The host's fetch for podman** ([`Images`], RUNNER §2): held, else pulled by digest; or a step's
+/// layout checked and loaded (§5). The driver it serves still never pulls. One fetch at a time: a
+/// second step on the same image waits and finds it held.
 #[derive(Debug)]
 pub struct PodmanImages {
     program: PathBuf,
-    /// Where a version is laid out as a build's context, and each build's log kept.
+    /// Where a step's layout is laid out to be checked and loaded.
     scratch: PathBuf,
     one: tokio::sync::Mutex<()>,
+    /// ⭐ Each layout checked here, by its bundle name, and the manifest digest it holds: a layout is its
+    /// bytes, so one checked once and still held by podman is not checked again for the next step on it.
+    checked: std::sync::Mutex<std::collections::BTreeMap<Hash, String>>,
 }
 
 impl PodmanImages {
@@ -368,6 +369,7 @@ impl PodmanImages {
             program: PathBuf::from("podman"),
             scratch: scratch.into(),
             one: tokio::sync::Mutex::new(()),
+            checked: Default::default(),
         }
     }
 
@@ -397,89 +399,106 @@ impl PodmanImages {
         }
     }
 
-    async fn build(
-        &self,
-        ctx: &PeerContext,
-        containerfile: &str,
-        version: &Hash,
-    ) -> Result<Obtained, String> {
-        let bundle = crate::bundle::read_held(ctx, version)
-            .await?
-            .ok_or_else(|| format!("the version's bundle {} is not held here", version.to_hex()))?;
-        let recipe = match bundle.entries.get(containerfile) {
-            Some(entity_local_files::BundleEntry::File { content, .. }) => content.to_hex(),
-            _ => return Err(format!("the version has no file `{containerfile}`")),
-        };
-        // By the recipe's content: the same recipe is the same tag, and podman's layer cache makes
-        // its second build quick.
+    /// `podman pull oci:<dir>` (uncompressed, so the manifest digest is the layout's: go measured it,
+    /// `-23-g` §2), tagged by the layout's name so it has a `RepoDigests` entry a run can name.
+    async fn load(&self, dir: &Path, layout: &Hash, digest: &str) -> Result<(), String> {
+        let hex = layout.to_hex();
         let tag = format!(
-            "{BUILT_REPOSITORY}:{}",
-            &recipe[recipe.len().saturating_sub(16)..]
+            "{LOADED_REPOSITORY}:{}",
+            &hex[hex.len().saturating_sub(16)..]
         );
-        let dir = self.scratch.join("images");
-        let context = dir.join(format!("context-{}", std::process::id()));
-        let log_at = dir.join(format!(
-            "{}.log",
-            &recipe[recipe.len().saturating_sub(16)..]
-        ));
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        remove_laid_out(&context).await?;
-        let not_presented = crate::bundle::materialize(ctx, &bundle, &context).await?;
-        if !not_presented.is_empty() {
-            tracing::warn!(
-                "images: {} entries of the version not laid out for the build: {}",
-                not_presented.len(),
-                not_presented.join("; ")
-            );
-        }
-        tracing::info!(
-            "images: building {tag} from `{containerfile}` (log: {})",
-            log_at.display()
-        );
-        let file = context.join(containerfile);
-        let args: Vec<&std::ffi::OsStr> = vec![
-            "build".as_ref(),
-            "--pull=missing".as_ref(),
-            "-f".as_ref(),
-            file.as_os_str(),
-            "-t".as_ref(),
-            tag.as_ref(),
-            context.as_os_str(),
-        ];
-        let built = podman_bounded(&self.program, &args, BUILD_BOUND).await;
-        let _ = remove_laid_out(&context).await;
-        let out = built?;
-        let mut log = out.stdout.clone();
-        log.extend_from_slice(&out.stderr);
-        let _ = tokio::fs::write(&log_at, &log).await;
+        let source = format!("oci:{}", dir.display());
+        tracing::info!("images: loading {digest} from the layout {hex} as {tag}");
+        let out = podman_bounded(&self.program, &["pull", "--quiet", &source], PULL_BOUND).await?;
         if !out.status.success() {
-            let text = String::from_utf8_lossy(&log);
-            let tail: Vec<&str> = text.lines().rev().take(12).collect();
             return Err(format!(
-                "building the image from `{containerfile}` failed ({}); the whole log is {}:\n{}",
+                "`podman pull {source}` failed ({}): {}",
                 out.status,
-                log_at.display(),
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let digest = podman_text(
-            &self.program,
-            &["image", "inspect", "--format", "{{.Digest}}", &tag],
-        )
-        .await?;
-        if !is_oci_digest(&digest) {
-            return Err(format!(
-                "the image built as {tag} has no manifest digest (`{digest}`)"
-            ));
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        podman_text(&self.program, &["tag", &id, &tag]).await?;
+        match held_reference(&self.program, digest, Some(LOADED_REPOSITORY)).await? {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "the layout was loaded as {id}, and podman does not hold it as {digest}, the digest the \
+                 layout names: the load moved it (BUILD-FILE D3e, *a runner that cannot load it without \
+                 the digest moving refuses the step*)"
+            )),
         }
-        tracing::info!("images: built {tag} = {digest}");
-        Ok(Obtained::Built {
-            containerfile: containerfile.to_string(),
-            digest,
-        })
     }
+}
+
+/// ⭐ **BUILD-FILE §5 items 1–3, on a layout laid out at `dir`**: `oci-layout` and `index.json`; the index
+/// lists one manifest, an image manifest; its blob and every blob it names (config and layers) present
+/// under `blobs/sha256/` and hashing to its digest. Answers the manifest digest.
+pub fn check_layout(dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let read_json = |p: &Path| -> Result<serde_json::Value, String> {
+        let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: not JSON: {e}", p.display()))
+    };
+    if !dir.join("oci-layout").is_file() {
+        return Err(
+            "the output is not an OCI image layout: it has no `oci-layout` (BUILD-FILE §5 item 1)"
+                .into(),
+        );
+    }
+    let index = read_json(&dir.join("index.json"))?;
+    let manifests = index
+        .get("manifests")
+        .and_then(|m| m.as_array())
+        .ok_or("`index.json` lists no `manifests`")?;
+    let [one] = manifests.as_slice() else {
+        return Err(format!(
+            "`index.json` lists {} manifests, and an image step's layout holds one (BUILD-FILE §5 item 2)",
+            manifests.len()
+        ));
+    };
+    let digest_of = |d: &serde_json::Value, what: &str| -> Result<String, String> {
+        d.get("digest")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_oci_digest(s))
+            .map(str::to_string)
+            .ok_or_else(|| format!("{what} has no `sha256:` digest"))
+    };
+    let check = |digest: &str, what: &str| -> Result<std::path::PathBuf, String> {
+        let hex = digest.strip_prefix("sha256:").expect("checked");
+        let path = dir.join("blobs").join("sha256").join(hex);
+        let mut f = File::open(&path)
+            .map_err(|e| format!("{what} {digest}: the blob is not in the layout: {e}"))?;
+        let mut h = Sha256::new();
+        std::io::copy(&mut f, &mut h).map_err(|e| format!("{what} {digest}: {e}"))?;
+        let got = format!("{:x}", h.finalize());
+        if got != hex {
+            return Err(format!(
+                "{what} {digest}: the blob hashes to sha256:{got} (BUILD-FILE §5 item 3)"
+            ));
+        }
+        Ok(path)
+    };
+    let manifest_digest = digest_of(one, "the index's manifest")?;
+    let media = one.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
+    if media.contains("index") || media.contains("manifest.list") {
+        return Err(format!(
+            "the index's one entry is `{media}`, not an image manifest"
+        ));
+    }
+    let manifest = read_json(&check(&manifest_digest, "the manifest")?)?;
+    let config = manifest
+        .get("config")
+        .ok_or("the manifest names no `config`")?;
+    check(&digest_of(config, "the config")?, "the config")?;
+    let layers = manifest
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .ok_or("the manifest names no `layers`")?;
+    for (i, layer) in layers.iter().enumerate() {
+        let what = format!("layer {i}");
+        check(&digest_of(layer, &what)?, &what)?;
+    }
+    Ok(manifest_digest)
 }
 
 /// Remove a context [`crate::bundle::materialize`] laid out, whose directories it left read-only.
@@ -515,38 +534,90 @@ impl Images for PodmanImages {
 
     async fn ensure(
         &self,
-        ctx: &PeerContext,
+        _ctx: &PeerContext,
         digest: &str,
         from: &ImageFrom,
-        version: &Hash,
     ) -> Result<Obtained, String> {
         let _one = self.one.lock().await;
         if held_reference(&self.program, digest, None).await?.is_some() {
             return Ok(Obtained::Held);
         }
-        let mut tried = Vec::new();
-        if let Some(repository) = &from.pull {
-            match self.pull(repository, digest).await {
-                Ok(o) => return Ok(o),
-                Err(why) => tried.push(why),
-            }
-        }
-        if let Some(containerfile) = &from.containerfile {
-            match self.build(ctx, containerfile, version).await {
-                Ok(o) => return Ok(o),
-                Err(why) => tried.push(why),
-            }
-        }
-        if tried.is_empty() {
+        let Some(repository) = &from.pull else {
             return Err(format!(
                 "the image {digest} is not held here, and the build file names nowhere to get it \
-                 (`[image]` with `pull = \"<repository>\"` or `containerfile = \"<path>\"`)"
+                 (`[image]` with `pull = \"<repository>\"`; an image the build makes is a step, \
+                 BUILD-FILE §5)"
             ));
+        };
+        self.pull(repository, digest).await.map_err(|why| {
+            format!("the image {digest} is not held here, and could not be got: {why}")
+        })
+    }
+
+    async fn load_layout(&self, ctx: &PeerContext, layout: &Hash) -> Result<Loaded, String> {
+        let _one = self.one.lock().await;
+        let known = self
+            .checked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(layout)
+            .cloned();
+        if let Some(digest) = known {
+            if held_reference(&self.program, &digest, None)
+                .await?
+                .is_some()
+            {
+                return Ok(Loaded {
+                    digest,
+                    was_held: true,
+                });
+            }
         }
-        Err(format!(
-            "the image {digest} is not held here, and could not be got: {}",
-            tried.join("; then ")
-        ))
+        let bundle = crate::bundle::read_held(ctx, layout)
+            .await?
+            .ok_or_else(|| format!("the layout {} is not held here", layout.to_hex()))?;
+        let hex = layout.to_hex();
+        let dir = self
+            .scratch
+            .join("images")
+            .join(format!("layout-{}", &hex[hex.len().saturating_sub(16)..]));
+        remove_laid_out(&dir).await?;
+        let not_presented = crate::bundle::materialize(ctx, &bundle, &dir).await?;
+        let loaded = async {
+            if !not_presented.is_empty() {
+                return Err(format!(
+                    "the layout could not be laid out whole: {}",
+                    not_presented.join("; ")
+                ));
+            }
+            let at = dir.clone();
+            let digest = tokio::task::spawn_blocking(move || check_layout(&at))
+                .await
+                .map_err(|e| format!("the layout check failed: {e}"))??;
+            if held_reference(&self.program, &digest, None)
+                .await?
+                .is_some()
+            {
+                return Ok(Loaded {
+                    digest,
+                    was_held: true,
+                });
+            }
+            self.load(&dir, layout, &digest).await?;
+            Ok(Loaded {
+                digest,
+                was_held: false,
+            })
+        }
+        .await;
+        let _ = remove_laid_out(&dir).await;
+        if let Ok(l) = &loaded {
+            self.checked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(*layout, l.digest.clone());
+        }
+        loaded
     }
 }
 
@@ -736,11 +807,19 @@ fn admit_stack(stack: &Stack) -> Result<(), String> {
                 "the container environment `{d}` is not an OCI manifest digest (RUNNER 12.6)"
             ))
         }
-        Environment::Other(kind) => {
+        Environment::ContainerStep { step, output } => {
+            return Err(format!(
+                "the container environment names step `{step}`'s output `{output}`, which a press \
+                 resolves to its image's digest before it dispatches (BUILD-FILE §5); a runner is \
+                 handed the digest"
+            ))
+        }
+        other @ (Environment::Native(_) | Environment::Other(_)) => {
             return Err(format!(
                 "this runner runs a `{ENV_CONTAINER}` environment named by OCI manifest digest \
                  (`{{container: {{oci: \"sha256:…\"}}}}`, RUNNER 12.6); the stack's environment \
-                 is `{kind}`"
+                 is `{}`",
+                other.kind()
             ))
         }
     }
@@ -1219,7 +1298,7 @@ impl Driver for PodmanDriver {
     fn probe_stack_on(&self, environment: &Environment) -> Option<Stack> {
         match environment {
             Environment::ContainerOci(digest) => Some(self.noop_on(digest)),
-            Environment::Other(_) => None,
+            _ => None,
         }
     }
 }

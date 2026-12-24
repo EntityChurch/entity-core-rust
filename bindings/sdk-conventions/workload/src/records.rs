@@ -40,10 +40,16 @@ pub const TYPE_APPLIED: &str = "host/workload/applied";
 pub const TYPE_LOG_HEAD: &str = "host/workload/log-head";
 pub const TYPE_LOG_PAGE: &str = "host/workload/log-page";
 
-/// RUNNER §3's payload kind for a stack on an OCI image (12.6), the one kind this supervisor runs.
+/// RUNNER §3's payload kind for a stack on an OCI image (12.6).
 pub const KIND_CONTAINER_STACK: &str = "container-stack";
 /// The environment kind of [`KIND_CONTAINER_STACK`], and the `offered` entry's `kind`.
 pub const ENV_CONTAINER: &str = "container";
+/// ⭐ RUNNER §3's payload kind for a stack the host runs as itself: `command[0]` a program on the host,
+/// no sandbox and never hermetic. A build's image step runs here (BUILD-FILE D3e: the host's own
+/// container engine builds the image).
+pub const KIND_NATIVE_STACK: &str = "native-stack";
+/// The environment kind of [`KIND_NATIVE_STACK`].
+pub const ENV_NATIVE: &str = "native";
 
 // ── encoding helpers ──────────────────────────────────────────────────────────────────────────────
 
@@ -271,6 +277,13 @@ pub struct Mount {
 pub enum Environment {
     /// 12.6: `{ container: { oci: "sha256:<hex>" } }`.
     ContainerOci(String),
+    /// ⭐ BUILD-FILE §5: `{ container: { step, output } }`, the image another step of the build made, as
+    /// an OCI image layout in its output `output`. **A plan's form only**: a press resolves it to the
+    /// layout's manifest digest before it dispatches, so a runner is never handed it (it refuses it).
+    /// The file never writes the digest of an image the build makes (D3e).
+    ContainerStep { step: String, output: String },
+    /// ⭐ RUNNER §3: `{ native: "<target>" }`, the host itself (PACKAGE §2's target spelling).
+    Native(String),
     /// Any other environment, kept by kind so admission can name what is missing.
     Other(String),
 }
@@ -278,10 +291,22 @@ pub enum Environment {
 impl Environment {
     pub fn kind(&self) -> &str {
         match self {
-            Environment::ContainerOci(_) => ENV_CONTAINER,
+            Environment::ContainerOci(_) | Environment::ContainerStep { .. } => ENV_CONTAINER,
+            Environment::Native(_) => ENV_NATIVE,
             Environment::Other(k) => k,
         }
     }
+
+    /// The payload kind a stack on this environment is run as (RUNNER §3: `{kind}-stack`).
+    pub fn payload_kind(&self) -> String {
+        format!("{}-stack", self.kind())
+    }
+}
+
+/// ⭐ **The platform this host is, as RUNNER spells it** (`x86_64-linux`, its §3 and §24 examples, and
+/// the podman runner's `host_platform`): what a `native` environment must name for this host to run it.
+pub fn host_target() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// Why a stack is refused before any run is written.
@@ -359,6 +384,11 @@ impl Stack {
     pub fn to_entity(&self) -> Result<Entity, String> {
         let environment = match &self.environment {
             Environment::ContainerOci(d) => map(vec![(ENV_CONTAINER, map(vec![("oci", text(d))]))]),
+            Environment::ContainerStep { step, output } => map(vec![(
+                ENV_CONTAINER,
+                map(vec![("output", text(output)), ("step", text(step))]),
+            )]),
+            Environment::Native(target) => map(vec![(ENV_NATIVE, text(target))]),
             Environment::Other(k) => {
                 return Err(format!("a `{k}` environment is not one this crate writes"))
             }
@@ -414,20 +444,61 @@ impl Stack {
                 let kind = k.as_text().ok_or("`environment`'s key is not text")?;
                 match (kind, v) {
                     (ENV_CONTAINER, Value::Map(c)) => {
-                        closed(c, &["oci"], "environment.container")?;
-                        match get_text(c, "oci")? {
-                            Some(d) if is_oci_digest(&d) => Environment::ContainerOci(d),
-                            Some(d) => {
+                        closed(c, &["oci", "step", "output"], "environment.container")?;
+                        match (
+                            get_text(c, "oci")?,
+                            get_text(c, "step")?,
+                            get_text(c, "output")?,
+                        ) {
+                            // ⛔ D3e: the file never writes the digest of an image the build makes;
+                            // beside `step` it would refuse every host whose rebuild differs.
+                            (Some(_), Some(_), _) => {
+                                return Err(
+                                    "`environment.container.oci` beside `step`: the digest of \
+                                     an image the build makes is never written (BUILD-FILE D3e)"
+                                        .into(),
+                                )
+                            }
+                            (Some(d), None, None) if is_oci_digest(&d) => {
+                                Environment::ContainerOci(d)
+                            }
+                            (Some(d), None, None) => {
                                 return Err(format!(
                                     "`environment.container.oci` is not an OCI manifest digest: {d}"
                                 )
                                 .into())
                             }
+                            (None, Some(step), Some(output))
+                                if is_io_name(&step) && is_io_name(&output) =>
+                            {
+                                Environment::ContainerStep { step, output }
+                            }
+                            (None, Some(_), None) => {
+                                return Err("`environment.container.step` needs its `output` \
+                                     (BUILD-FILE §5)"
+                                    .into())
+                            }
+                            (None, Some(_), Some(_)) => {
+                                return Err("`environment.container`: `step` and `output` are \
+                                     io-names"
+                                    .into())
+                            }
+                            (_, None, Some(_)) => {
+                                return Err("`environment.container.output`: no `step` (§5)".into())
+                            }
                             // `{ container: hash }` (§5) waits on the image document and the bridge.
-                            None => Environment::Other("container (by bundle name)".into()),
+                            (None, None, None) => {
+                                Environment::Other("container (by bundle name)".into())
+                            }
                         }
                     }
                     (ENV_CONTAINER, _) => Environment::Other("container (by bundle name)".into()),
+                    (ENV_NATIVE, Value::Text(t)) if !t.is_empty() => Environment::Native(t.clone()),
+                    (ENV_NATIVE, _) => {
+                        return Err("`environment.native` is a platform, as `x86_64-linux` \
+                             (RUNNER §3)"
+                            .into())
+                    }
                     (other, _) => Environment::Other(other.to_string()),
                 }
             }
@@ -466,7 +537,17 @@ impl Stack {
                         d => return Err(format!("mount `{name}`: `dir` is `{d}`").into()),
                     };
                     let at = req_text(mm, "at")?;
-                    if !at.starts_with('/') {
+                    // RUNNER §3: a native mount is a directory under the run's fresh working
+                    // directory, so its `at` is relative there and never leaves it.
+                    let native = matches!(environment, Environment::Native(_));
+                    if native {
+                        if !at.split('/').all(entity_entity::is_safe_path_segment) {
+                            return Err(format!(
+                                "mount `{name}`: a native `at` is a path inside the run's directory"
+                            )
+                            .into());
+                        }
+                    } else if !at.starts_with('/') {
                         return Err(format!("mount `{name}`: `at` is not absolute").into());
                     }
                     let is_file = match get_text(mm, "is")?.as_deref() {

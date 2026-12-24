@@ -37,6 +37,7 @@ pub mod kept;
 pub mod live;
 pub mod log;
 pub mod offer;
+pub mod plan;
 pub mod publish;
 pub mod read;
 pub mod records;

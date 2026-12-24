@@ -131,6 +131,8 @@ pub(crate) struct Kept {
 struct WalkWith {
     authority: Option<StepAuthority>,
     images: Option<Arc<dyn Images>>,
+    /// Each target's plan, computed at the door (D4).
+    plans: std::collections::BTreeMap<String, entity_sdk_repos::plan::Plan>,
 }
 
 /// What each step is checked against again: the kept capability, read as the door read it.
@@ -153,6 +155,7 @@ pub(crate) async fn serve(
         repository,
         version,
         key,
+        steps: asked,
     } = ask;
     // ⭐ Whose: the peer the record's path names, the host's own or one whose repository it keeps (Am. 6
     // §15.2). Either is read from this host's store, where it is held.
@@ -216,11 +219,14 @@ pub(crate) async fn serve(
     match peer.store().load(&at).await {
         Ok(Some(e)) => {
             return match Started::from_entity(&e) {
-                Ok(r) if r.repository == repository && r.version == version => HandlerResult::ok(e),
+                Ok(r) if r.repository == repository && r.version == version && r.asked == asked => {
+                    HandlerResult::ok(e)
+                }
                 Ok(_) => refuse(
                     409,
                     "conflict",
-                    "this key started another build; a new build takes a new key",
+                    "this key started another build (another version or other steps); a new build \
+                     takes a new key",
                 ),
                 Err(why) => refuse(500, "storage_error", &why),
             };
@@ -235,7 +241,16 @@ pub(crate) async fn serve(
             return refuse(403, "capability_denied", &why);
         }
     }
-    let prepared = match build::prepare_of(&dispatch, &local_pid, &whose, &repo, &version).await {
+    let prepared = match build::prepare_steps_of(
+        &dispatch,
+        &local_pid,
+        &whose,
+        &repo,
+        &version,
+        asked.as_deref(),
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => return refused_by(&e),
     };
@@ -248,6 +263,31 @@ pub(crate) async fn serve(
         if let Err(why) = hold_version(&peer, &dispatch, &version).await {
             return refuse(500, "storage_error", &why);
         }
+    }
+    // ⭐ Every further input is held as the tree its pin hands (BUILD-FILE §3, `B-480` P1): a `paths`
+    // input hands a tree no version is, so nothing else holds it. Idempotent.
+    for (mount, source) in prepared.others() {
+        if let Err(why) = hold_source(&peer, &dispatch, source).await {
+            return refuse(500, "storage_error", &format!("input `{mount}`: {why}"));
+        }
+    }
+    // ⭐ The plans (D4, D4a): computed from the file and the resolved pins with no step run, bound by hash
+    // before the walk, and named in the record.
+    let plans = match prepared.plans() {
+        Ok(p) => p,
+        Err(why) => return refuse(500, "internal_error", &format!("the plan: {why}")),
+    };
+    let mut plan_hashes = std::collections::BTreeMap::new();
+    for (target, plan) in &plans {
+        let entity = match plan.to_entity() {
+            Ok(e) => e,
+            Err(why) => return refuse(500, "internal_error", &why),
+        };
+        let at = entity_sdk_repos::plan::plan_path(&local_pid, &h, &entity.content_hash);
+        if let Err(e) = peer.store().put_async(&at, entity.clone()).await {
+            return refuse(500, "storage_error", &e.to_string());
+        }
+        plan_hashes.insert(target.clone(), entity.content_hash);
     }
     // Every step is checked again on the capability that admitted this; one that cannot be kept
     // cannot be checked, and the build is refused before anything is written.
@@ -294,6 +334,9 @@ pub(crate) async fn serve(
                 why: None,
             })
             .collect(),
+        asked: prepared.asked().map(<[String]>::to_vec),
+        plans: plan_hashes,
+        plan_runs: Default::default(),
     };
     let entity = match record.to_entity() {
         Ok(e) => e,
@@ -302,7 +345,11 @@ pub(crate) async fn serve(
     if let Err(e) = peer.store().put_async(&at, entity.clone()).await {
         return refuse(500, "storage_error", &e.to_string());
     }
-    let with = WalkWith { authority, images };
+    let with = WalkWith {
+        authority,
+        images,
+        plans,
+    };
     tokio::spawn(walk(peer, local_pid, at, record, prepared, key, with));
     HandlerResult::error(STATUS_ACCEPTED, entity)
 }
@@ -380,16 +427,15 @@ fn passing(
     Ok(passing)
 }
 
-/// ⭐ **Before a step, its image held here** ([`Images::ensure`]): fetched or built as the build
-/// file's `[image]` says, when the host does not hold it. **Getting it uses the network**, so a
-/// caller's entries must give a build the network, as a step asking for it is judged
-/// ([`door_step`]). An image built under another digest is the one the step runs on
-/// ([`Prepared::run_on`]), and its run records it.
+/// ⭐ **Before a step, its image held here** ([`Images::ensure`]): an image the build does not make,
+/// pulled by its digest as the build file's `[image]` says, when the host does not hold it. **Getting
+/// it uses the network**, so a caller's entries must give a build the network, as a step asking for it
+/// is judged ([`door_step`]). An image the build makes is [`load_image`]'s.
 async fn fetch_image(
     peer: &PeerContext,
     local_pid: &str,
     images: &dyn Images,
-    prepared: &mut Prepared,
+    prepared: &Prepared,
     step: &PlannedStep,
     authority: Option<&StepAuthority>,
 ) -> Result<(), String> {
@@ -410,18 +456,53 @@ async fn fetch_image(
             ));
         }
     }
-    let obtained = images
-        .ensure(peer, &digest, &from, &prepared.bundle())
-        .await?;
+    let obtained = images.ensure(peer, &digest, &from).await?;
     tracing::info!(
         "build: step `{}`: {}",
         step.step,
         obtained.describe(&digest)
     );
-    let on = obtained.digest(&digest).to_string();
-    if on != digest {
-        prepared.run_on(&step.step, &on);
-    }
+    Ok(())
+}
+
+/// ⭐⭐ **Before a step on a step-built environment, the image its image step made** (BUILD-FILE §5, D3e):
+/// that step's output, an OCI layout, checked and loaded here ([`Images::load_layout`]), and the step
+/// runs on its manifest digest ([`Prepared::run_on`]). **Whatever digest this host's image step made**:
+/// nothing written is compared, and the run records the digest it ran on (`runner.container`).
+async fn load_image(
+    peer: &PeerContext,
+    images: Option<&dyn Images>,
+    prepared: &mut Prepared,
+    outputs: &build::Outputs,
+    name: &str,
+) -> Result<(), String> {
+    let Some((from, output)) = prepared.image_step(name) else {
+        return Ok(());
+    };
+    let Some(images) = images else {
+        return Err(format!(
+            "step `{name}` runs on the image step `{from}` made, and this host loads no images"
+        ));
+    };
+    let layout = outputs
+        .get(&from)
+        .and_then(|o| o.get(&output))
+        .copied()
+        .ok_or_else(|| format!("step `{name}`: step `{from}` has no output `{output}`"))?;
+    let loaded = images.load_layout(peer, &layout).await.map_err(|why| {
+        format!("step `{name}`: the image in step `{from}`'s output `{output}`: {why}")
+    })?;
+    tracing::info!(
+        "build: step `{name}` runs on {} from step `{from}`'s layout {}{}",
+        loaded.digest,
+        layout.to_hex(),
+        if loaded.was_held {
+            " (held here)"
+        } else {
+            " (loaded)"
+        }
+    );
+    prepared.run_on(name, &loaded.digest);
     Ok(())
 }
 
@@ -508,8 +589,10 @@ fn refused_by(e: &BuildError) -> HandlerResult {
 }
 
 /// ⭐ **The walk**: each step in order, the caller's kept capability checked again before it
-/// ([`recheck`]), the record written as each starts and ends; the first that does not succeed ends
-/// the build `failed`, naming it. Applied as the host's own act (the module doc's *Interim*).
+/// ([`recheck`]), the record written as each starts and ends. ⭐ **A failure stops only the steps that
+/// read its output** (BUILD-FILE 17.3, Bazel's `--keep_going`): they are `not-run`, naming the step
+/// they read from, and every other step runs. The build ends `failed`, naming each step that failed,
+/// when any did. Applied as the host's own act (the module doc's *Interim*).
 async fn walk(
     peer: Arc<PeerContext>,
     local_pid: String,
@@ -519,64 +602,210 @@ async fn walk(
     key: String,
     with: WalkWith,
 ) {
-    let WalkWith { authority, images } = with;
+    let WalkWith {
+        authority,
+        images,
+        plans,
+    } = with;
     let dispatch = DispatchHandle::Direct(peer.clone());
     let mut outputs = Outputs::new();
     let planned = prepared.steps();
+    // Every step that failed or was not run: what stops a step that reads from it.
+    let mut stopped: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for name in prepared.order() {
-        let Some(step) = planned.iter().find(|s| s.step == name) else {
-            let why = format!("step `{name}` is not in the plan");
-            return fail(&peer, &at, &mut record, &name, None, why).await;
-        };
-        if let Some(authority) = &authority {
-            if let Err(why) = recheck(&peer, &local_pid, authority, step).await {
-                return fail(&peer, &at, &mut record, &name, None, why).await;
-            }
+        if let Some(from) = prepared
+            .reads_from(&name)
+            .into_iter()
+            .find(|f| stopped.contains(f))
+        {
+            not_run(&peer, &at, &mut record, &name, &from).await;
+            stopped.push(name);
+            continue;
         }
-        if let Some(images) = &images {
-            let fetched = fetch_image(
-                &peer,
-                &local_pid,
-                images.as_ref(),
-                &mut prepared,
-                step,
-                authority.as_ref(),
-            )
-            .await;
-            if let Err(why) = fetched {
-                return fail(&peer, &at, &mut record, &name, None, why).await;
-            }
-        }
-        let stepped = match build::step(&dispatch, &prepared, &outputs, &name, &key).await {
-            Ok(s) => s,
-            Err(e) => return fail(&peer, &at, &mut record, &name, None, e.to_string()).await,
-        };
-        let run = Some(stepped.run.run_path.clone());
-        if let Some(s) = record.step_mut(&name) {
-            s.state = if stepped.run.reused {
-                StepState::Reused
-            } else {
-                StepState::Running
-            };
-            s.run = run.clone();
-        }
-        put(&peer, &at, &record).await;
-        match build::settle(&dispatch, &prepared, &mut outputs, &stepped).await {
-            Ok(_) => {
-                if let Some(s) = record.step_mut(&name) {
-                    if s.state == StepState::Running {
-                        s.state = StepState::Ran;
-                    }
-                }
-                put(&peer, &at, &record).await;
-            }
-            Err(e) => return fail(&peer, &at, &mut record, &name, run, e.to_string()).await,
+        let ran = walk_step(
+            &peer,
+            &local_pid,
+            &at,
+            &mut record,
+            &mut prepared,
+            &planned,
+            &mut outputs,
+            &name,
+            &key,
+            (&authority, &images),
+            &dispatch,
+        )
+        .await;
+        if let Err((run, why)) = ran {
+            fail(&peer, &at, &mut record, &name, run, why).await;
+            stopped.push(name.clone());
+            failed.push(name);
         }
     }
-    record.state = State::Ended;
+    if failed.is_empty() {
+        record.state = State::Ended;
+    } else {
+        record.state = State::Failed;
+        let whys: Vec<String> = failed
+            .iter()
+            .map(|n| {
+                let why = record
+                    .steps
+                    .iter()
+                    .find(|s| &s.step == n)
+                    .and_then(|s| s.why.clone())
+                    .unwrap_or_default();
+                format!("step `{n}`: {why}")
+            })
+            .collect();
+        record.why = Some(whys.join("; "));
+    }
+    // ⭐ One plan run per target (D4): each step's state, run and outputs, and what each pin resolved to.
+    for (target, plan) in &plans {
+        match plan_run(&peer, &local_pid, &at, &record, &prepared, &outputs, plan).await {
+            Ok(path) => {
+                record.plan_runs.insert(target.clone(), path);
+            }
+            Err(why) => tracing::warn!(%target, %why, "build: the plan run was not written"),
+        }
+    }
     put(&peer, &at, &record).await;
 }
 
+/// Write the run of `plan` for this build, at `app/builds/{H}/plan-runs/`, and answer its path.
+async fn plan_run(
+    peer: &PeerContext,
+    local_pid: &str,
+    at: &str,
+    record: &Started,
+    prepared: &Prepared,
+    outputs: &Outputs,
+    plan: &entity_sdk_repos::plan::Plan,
+) -> Result<String, String> {
+    use entity_sdk_repos::plan::{plan_run_path, PlanRun, PlanRunStep};
+    let steps = plan
+        .steps
+        .iter()
+        .map(|p| {
+            let s = record.steps.iter().find(|s| s.step == p.id);
+            PlanRunStep {
+                id: p.id.clone(),
+                state: s.map(|s| s.state.word()).unwrap_or("pending").to_string(),
+                run: s.and_then(|s| s.run.clone()),
+                outputs: outputs.get(&p.id).cloned().unwrap_or_default(),
+                why: s.and_then(|s| s.why.clone()),
+            }
+        })
+        .collect();
+    let deliverable = plan.deliver.as_ref().and_then(|d| {
+        let made = outputs.get(&d.step)?;
+        (made.len() == 1).then(|| *made.values().next().expect("one"))
+    });
+    let run = PlanRun {
+        plan: plan.hash()?,
+        target: plan.target.clone(),
+        asked: record.asked.clone(),
+        steps,
+        resolved: plan
+            .steps
+            .iter()
+            .flat_map(|s| prepared.resolved_for(&s.id))
+            .collect(),
+        build: at.to_string(),
+        deliverable,
+    };
+    let entity = run.to_entity()?;
+    let path = plan_run_path(local_pid, &record.subject, &entity.content_hash);
+    peer.store()
+        .put_async(&path, entity)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// One step of [`walk`]: re-checked, its image fetched, applied or found done, and settled. `Err`: the
+/// run it got to, if any, and why it did not succeed.
+#[allow(clippy::too_many_arguments)]
+async fn walk_step(
+    peer: &Arc<PeerContext>,
+    local_pid: &str,
+    at: &str,
+    record: &mut Started,
+    prepared: &mut Prepared,
+    planned: &[PlannedStep],
+    outputs: &mut Outputs,
+    name: &str,
+    key: &str,
+    (authority, images): (&Option<StepAuthority>, &Option<Arc<dyn Images>>),
+    dispatch: &DispatchHandle,
+) -> Result<(), (Option<String>, String)> {
+    let Some(step) = planned.iter().find(|s| s.step == name) else {
+        return Err((None, format!("step `{name}` is not in the plan")));
+    };
+    if let Some(authority) = authority {
+        recheck(peer, local_pid, authority, step)
+            .await
+            .map_err(|why| (None, why))?;
+    }
+    if let Some(images) = images {
+        fetch_image(
+            peer,
+            local_pid,
+            images.as_ref(),
+            prepared,
+            step,
+            authority.as_ref(),
+        )
+        .await
+        .map_err(|why| (None, why))?;
+    }
+    load_image(
+        peer,
+        images.as_ref().map(|i| i.as_ref() as &dyn Images),
+        prepared,
+        outputs,
+        name,
+    )
+    .await
+    .map_err(|why| (None, why))?;
+    let stepped = build::step(dispatch, prepared, outputs, name, key)
+        .await
+        .map_err(|e| (None, e.to_string()))?;
+    let run = Some(stepped.run.run_path.clone());
+    if let Some(s) = record.step_mut(name) {
+        s.state = if stepped.run.reused {
+            StepState::Reused
+        } else {
+            StepState::Running
+        };
+        s.run = run.clone();
+    }
+    put(peer, at, record).await;
+    build::settle(dispatch, prepared, outputs, &stepped)
+        .await
+        .map_err(|e| (run, e.to_string()))?;
+    if let Some(s) = record.step_mut(name) {
+        if s.state == StepState::Running {
+            s.state = StepState::Ran;
+        }
+    }
+    put(peer, at, record).await;
+    Ok(())
+}
+
+/// Step `step` is not run: `from`, a step whose output it reads, failed or was not run (17.3).
+async fn not_run(peer: &PeerContext, at: &str, record: &mut Started, step: &str, from: &str) {
+    if let Some(s) = record.step_mut(step) {
+        s.state = StepState::NotRun;
+        s.why = Some(format!(
+            "not run: it reads step `{from}`, which did not succeed"
+        ));
+    }
+    put(peer, at, record).await;
+}
+
+/// Step `step` did not succeed: its state and why. The build goes on with the steps that do not read it.
 async fn fail(
     peer: &PeerContext,
     at: &str,
@@ -588,10 +817,8 @@ async fn fail(
     if let Some(s) = record.step_mut(step) {
         s.state = StepState::Failed;
         s.run = run.or(s.run.take());
-        s.why = Some(why.clone());
+        s.why = Some(why);
     }
-    record.state = State::Failed;
-    record.why = Some(why);
     put(peer, at, record).await;
 }
 
@@ -647,6 +874,27 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Hold what `source` hands its step as a bundle on this host (FILE-BUNDLE §2.3), read back from this
+/// store, narrowed to its paths, and named by the read, never on trust.
+async fn hold_source(
+    peer: &PeerContext,
+    dispatch: &DispatchHandle,
+    source: &build::Source,
+) -> Result<(), String> {
+    let entries = build::source_files(dispatch, source)
+        .await
+        .map_err(|e| format!("version {}: {e}", source.version.to_hex()))?;
+    entity_sdk_workload::bundle::hold(
+        peer,
+        &entity_sdk_workload::bundle::Bundle {
+            name: source.bundle,
+            entries,
+            report: Vec::new(),
+        },
+    )
+    .await
 }
 
 /// Hold `version`'s files as a bundle on this host (FILE-BUNDLE §2.3), read back from this store and

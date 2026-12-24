@@ -267,11 +267,14 @@ struct OfferedRunner {
 pub struct Supervisor {
     peer: Weak<PeerContext>,
     peer_id: String,
-    driver: Arc<dyn Driver>,
+    /// ⭐ One driver per environment kind (RUNNER §3: `container`, `native`); the first is the one
+    /// [`Self::probe`] and [`Self::probe_on_first_apply`] are for.
+    drivers: Vec<Arc<dyn Driver>>,
     scratch: PathBuf,
     /// The host's ceiling when the runner states none (12.1: a job with no limit runs under it).
     default_limit_ms: u64,
-    offered: Mutex<Option<OfferedRunner>>,
+    /// By environment kind: each runner that has passed its no-op run.
+    offered: Mutex<BTreeMap<String, OfferedRunner>>,
     /// Set by [`Supervisor::probe_on_first_apply`]: the ceilings a probe on a first apply's image
     /// states. One such probe at a time ([`Self::probing`]).
     first_apply: std::sync::Mutex<Option<(Resources, Option<u64>)>>,
@@ -288,13 +291,29 @@ impl Supervisor {
         driver: Arc<dyn Driver>,
         scratch: impl Into<PathBuf>,
     ) -> Arc<Self> {
+        Self::with_drivers(peer, vec![driver], scratch)
+    }
+
+    /// ⭐ **A supervisor over several runners, one per environment kind** (RUNNER §3), the first the
+    /// one [`Self::probe`] probes. A stack runs on the driver of its environment's kind, once that
+    /// driver has passed its no-op: each driver beyond the first runs its own no-op on the first apply
+    /// that asks for its kind ([`Self::apply`]).
+    pub fn with_drivers(
+        peer: &Arc<PeerContext>,
+        drivers: Vec<Arc<dyn Driver>>,
+        scratch: impl Into<PathBuf>,
+    ) -> Arc<Self> {
+        assert!(
+            !drivers.is_empty(),
+            "a supervisor runs on at least one driver"
+        );
         Arc::new(Self {
             peer: Arc::downgrade(peer),
             peer_id: peer.peer_id().to_string(),
-            driver,
+            drivers,
             scratch: scratch.into(),
             default_limit_ms: 60 * 60 * 1000,
-            offered: Mutex::new(None),
+            offered: Mutex::new(BTreeMap::new()),
             first_apply: std::sync::Mutex::new(None),
             probing: Mutex::new(()),
             admission: Mutex::new(()),
@@ -304,6 +323,16 @@ impl Supervisor {
 
     pub fn peer_id(&self) -> &str {
         &self.peer_id
+    }
+
+    /// The first driver: the one [`Self::probe`] and a first apply's no-op are for.
+    fn driver(&self) -> &Arc<dyn Driver> {
+        &self.drivers[0]
+    }
+
+    /// The driver that runs an environment of `kind`, if this supervisor has one.
+    fn driver_for(&self, kind: &str) -> Option<&Arc<dyn Driver>> {
+        self.drivers.iter().find(|d| d.environment_kind() == kind)
     }
 
     /// An entity by its hash from this peer's content store (an identity the envelope did not carry).
@@ -343,7 +372,8 @@ impl Supervisor {
         ceilings: Resources,
         time_ms: Option<u64>,
     ) -> Result<Offered, String> {
-        self.probe_with(ceilings, time_ms, self.driver.probe_stack())
+        let driver = self.driver().clone();
+        self.probe_with(&driver, ceilings, time_ms, driver.probe_stack())
             .await
     }
 
@@ -359,17 +389,18 @@ impl Supervisor {
 
     async fn probe_with(
         self: &Arc<Self>,
+        driver: &Arc<dyn Driver>,
         ceilings: Resources,
         time_ms: Option<u64>,
         stack: Option<Stack>,
     ) -> Result<Offered, String> {
         let peer = self.peer().map_err(|r| r.message)?;
-        let kind = self.driver.environment_kind();
+        let kind = driver.environment_kind();
         let withdraw = || async {
             let _ = peer.store().remove_async(&self.offered_path(kind)).await;
-            *self.offered.lock().await = None;
+            self.offered.lock().await.remove(kind);
         };
-        let described = match self.driver.describe().await {
+        let described = match driver.describe().await {
             Ok(d) => d,
             Err(e) => {
                 withdraw().await;
@@ -396,7 +427,7 @@ impl Supervisor {
         let stack_entity = stack.to_entity()?;
         let stack_hash = put_content(&peer, stack_entity).await?;
         let description = Description {
-            payload_kind: KIND_CONTAINER_STACK.to_string(),
+            payload_kind: stack.environment.payload_kind(),
             payload: stack_hash,
             reserve: Resources::default(),
             has_requests: false,
@@ -446,7 +477,7 @@ impl Supervisor {
             .await
             .map_err(|e| format!("probe: the offered entry was not kept: {e}"))?;
         let entry = offered.offered.clone();
-        *self.offered.lock().await = Some(offered);
+        self.offered.lock().await.insert(kind.to_string(), offered);
         Ok(entry)
     }
 
@@ -458,8 +489,8 @@ impl Supervisor {
         authority: Authority,
     ) -> Result<Applied, Refusal> {
         let peer = self.peer()?;
-        let mut offered = self.offered.lock().await.clone();
-        if offered.is_none() {
+        let first = self.driver().environment_kind();
+        if !self.offered.lock().await.contains_key(first) {
             if let Some((ceilings, time_ms, noop, kind)) =
                 self.first_apply_noop(&peer, &request, &authority).await
             {
@@ -471,10 +502,11 @@ impl Supervisor {
                 let this = self.clone();
                 let probed = tokio::spawn(async move {
                     let _one = this.probing.lock().await;
-                    if this.offered.lock().await.is_some() {
+                    if this.offered.lock().await.contains_key(first) {
                         return Ok(());
                     }
-                    this.probe_with(ceilings, time_ms, Some(noop))
+                    let driver = this.driver().clone();
+                    this.probe_with(&driver, ceilings, time_ms, Some(noop))
                         .await
                         .map(|_| ())
                 })
@@ -493,12 +525,73 @@ impl Supervisor {
                     "host/workload: the runner passed its no-op run on the first apply's image"
                 );
             }
-            offered = self.offered.lock().await.clone();
+        }
+        // ⭐ Every other driver (RUNNER §3: `native`) is probed on its own no-op the first time an apply
+        // asks for its kind, by a caller admitted it: nothing is offered before a no-op passed (R-11e-2).
+        if let Some(driver) = self.other_to_probe(&peer, &request, &authority).await {
+            let kind = driver.environment_kind();
+            let time_ms = self
+                .first_apply
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|(_, t)| *t);
+            let this = self.clone();
+            let probed = tokio::spawn(async move {
+                let _one = this.probing.lock().await;
+                if this.offered.lock().await.contains_key(kind) {
+                    return Ok(());
+                }
+                let stack = driver.probe_stack();
+                this.probe_with(&driver, Resources::default(), time_ms, stack)
+                    .await
+                    .map(|_| ())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("the no-op's task failed: {e}")));
+            if let Err(why) = probed {
+                return Err(refused(
+                    503,
+                    CODE_NO_RUNNER_OFFERED,
+                    format!(
+                        "no `{kind}` runner is offered here: its no-op run did not pass: {why}"
+                    ),
+                ));
+            }
+            tracing::info!("host/workload: the `{kind}` runner passed its no-op run");
         }
         let (applied, _handle) = self
-            .admit_and_start(&peer, request, authority, offered.as_ref())
+            .admit_and_start(&peer, request, authority, None)
             .await?;
         Ok(applied)
+    }
+
+    /// The driver beyond the first that `request` asks for, when it has not passed its no-op and the
+    /// caller is admitted its kind: what [`Self::apply`] probes first. Reads only.
+    async fn other_to_probe(
+        &self,
+        peer: &Arc<PeerContext>,
+        request: &ApplyRequest,
+        authority: &Authority,
+    ) -> Option<Arc<dyn Driver>> {
+        let description = admitted(
+            peer,
+            &request.admission,
+            &request.description,
+            "description",
+        )
+        .await
+        .ok()?;
+        let kind = Description::from_entity(&description).ok()?.payload_kind;
+        if !authority.admits_kind(&kind) {
+            return None;
+        }
+        let driver = self.driver_for(kind.strip_suffix("-stack")?)?;
+        let env = driver.environment_kind();
+        if env == self.driver().environment_kind() || self.offered.lock().await.contains_key(env) {
+            return None;
+        }
+        Some(driver.clone())
     }
 
     /// [`Self::probe_on_first_apply`]'s no-op, on `request`'s own image, and the ceilings it states:
@@ -536,7 +629,7 @@ impl Supervisor {
         .await
         .ok()?;
         let stack = Stack::from_entity(&stack).ok()?;
-        let noop = self.driver.probe_stack_on(&stack.environment)?;
+        let noop = self.driver().probe_stack_on(&stack.environment)?;
         Some((
             ceilings,
             time_ms,
@@ -563,7 +656,7 @@ impl Supervisor {
         peer: &Arc<PeerContext>,
         request: ApplyRequest,
         authority: Authority,
-        offered: Option<&OfferedRunner>,
+        provisional: Option<&OfferedRunner>,
     ) -> Result<(Applied, tokio::task::JoinHandle<Option<(Run, Hash)>>), Refusal> {
         records::instance_name_parts(&request.name)
             .map_err(|why| refused(400, CODE_INVALID_PARAMS, why))?;
@@ -606,16 +699,27 @@ impl Supervisor {
                 ),
             ));
         }
-        if description.payload_kind != KIND_CONTAINER_STACK {
+        let Some(driver) = description
+            .payload_kind
+            .strip_suffix("-stack")
+            .and_then(|k| self.driver_for(k))
+            .cloned()
+        else {
+            let runs: Vec<String> = self
+                .drivers
+                .iter()
+                .map(|d| format!("`{}-stack`", d.environment_kind()))
+                .collect();
             return Err(refused(
                 400,
                 CODE_UNSUPPORTED_MODE,
                 format!(
-                    "payload kind `{}`: this host runs `{KIND_CONTAINER_STACK}` only",
-                    description.payload_kind
+                    "payload kind `{}`: this host runs {}",
+                    description.payload_kind,
+                    runs.join(", ")
                 ),
             ));
-        }
+        };
         let reach = requested_reach(&description_entity)?;
         // WORKLOAD Am. 12 §20: an entry admits reach by `allowances.reach` (`connect: "any"` here);
         // absent admits none. The peer's own act needs no grant entry (§13.1).
@@ -684,7 +788,13 @@ impl Supervisor {
         }
 
         // WL-2: a runner this host offers for the environment, by identity.
-        let Some(offered) = offered else {
+        let looked = self
+            .offered
+            .lock()
+            .await
+            .get(stack.environment.kind())
+            .cloned();
+        let Some(offered) = provisional.or(looked.as_ref()) else {
             return Err(refused(
                 503,
                 CODE_NO_RUNNER_OFFERED,
@@ -710,7 +820,7 @@ impl Supervisor {
                 ));
             }
         }
-        self.driver
+        driver
             .admit(&stack)
             .map_err(|e| refused(400, CODE_INVALID_PARAMS, format!("runner admit: {e}")))?;
 
@@ -806,25 +916,28 @@ impl Supervisor {
 
         // The run's identity and its records, written before the attempt (§3.6, WL-8).
         let id = hex(&entity_crypto::random_bytes::<16>());
-        let oci = match &stack.environment {
-            Environment::ContainerOci(d) => d.clone(),
-            Environment::Other(k) => {
-                return Err(refused(
-                    400,
-                    CODE_UNSUPPORTED_MODE,
-                    format!("environment `{k}`"),
-                ))
-            }
-        };
-        let image_hash = put_content(peer, oci_image_entity(&oci).map_err(storage)?)
-            .await
-            .map_err(storage)?;
         let kind = stack.environment.kind().to_string();
-        let runner = BTreeMap::from([
-            (kind.clone(), image_hash),
+        let mut runner = BTreeMap::from([
             (format!("{kind}_runner"), offered.offered.runner),
             (format!("{kind}_stack"), description.payload),
         ]);
+        match &stack.environment {
+            Environment::ContainerOci(d) => {
+                let image_hash = put_content(peer, oci_image_entity(d).map_err(storage)?)
+                    .await
+                    .map_err(storage)?;
+                runner.insert(kind.clone(), image_hash);
+            }
+            // RUNNER §3: a native run names no environment hash; the host is the environment.
+            Environment::Native(_) => {}
+            other => {
+                return Err(refused(
+                    400,
+                    CODE_UNSUPPORTED_MODE,
+                    format!("environment `{}`", other.kind()),
+                ))
+            }
+        }
         let run = Run {
             id: id.clone(),
             description: request.description,
@@ -836,7 +949,7 @@ impl Supervisor {
             sandbox: false,
             // 12.6 / 18.4: the image is named by its layers, not the files the command reads.
             hermetic: false,
-            isolation: self.driver.isolation(&stack),
+            isolation: driver.isolation(&stack),
             instance: "fresh".into(),
             presented: 1,
             inputs: request.inputs.clone(),
@@ -887,7 +1000,7 @@ impl Supervisor {
         let handle = tokio::spawn(async move {
             let ended = this
                 .attempt(
-                    &peer, &name, stack, reach, run, instance, inputs, build, cancel,
+                    &peer, &driver, &name, stack, reach, run, instance, inputs, build, cancel,
                 )
                 .await;
             this.running
@@ -986,6 +1099,7 @@ impl Supervisor {
     async fn attempt(
         &self,
         peer: &Arc<PeerContext>,
+        driver: &Arc<dyn Driver>,
         name: &str,
         stack: Stack,
         reach: bool,
@@ -1022,7 +1136,7 @@ impl Supervisor {
                     reach,
                 };
                 let log_path = spec.log_path.clone();
-                let running = self.driver.run(spec, cancel);
+                let running = driver.run(spec, cancel);
                 tokio::pin!(running);
                 let end = loop {
                     tokio::select! {

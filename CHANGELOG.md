@@ -13,6 +13,35 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+- **A build input is pinned by its contents** (`APP-CONVENTION-BUILD-FILE` §3). A repository input in a build file
+  takes `tree`, the bundle name of the files it hands, and `paths`, which hands only those paths as a tree of their
+  own, beside `version`. A version and a tree that disagree are refused naming both; a tree with no version is
+  answered by the newest version on the host that hands it, and a host that holds none refuses naming the tree. A
+  step handed `paths` is reused when its repository changes elsewhere. `build` holds each input as the tree it hands.
+- **A failure stops only the steps that read it, and a build may name its steps** (`APP-CONVENTION-BUILD-FILE` 17.3,
+  17.4). The host's walk goes on past a failed step: a step that reads a failed one is recorded `not-run`, naming it,
+  every other step runs, and the build ends `failed` naming each step that failed. `build` takes `steps`, a set of
+  step names (`build_steps`; `repo build --steps a,b`): it runs those and every step they read, resolves only their
+  inputs, and records the steps asked. A name that is no step is refused naming it, with nothing written; one key
+  with other steps is refused `409`.
+- **A build has a plan, one per target, and delivers by name** (`APP-CONVENTION-BUILD-FILE` DRAFT 3 D4, D4a, D4b,
+  D7, D9). A build file may name its deliverables (`[deliver.<name>] step = …`, `file` optional). `build` computes,
+  before any step runs, one plan per target (each step asked, else each deliverable; a file naming neither is one
+  plan over every step): each step's stack by hash, each input as the tree its pin resolved to or another step's
+  output, its reach and its `source_date_epoch`. The plan is an `app/builds/plan` entity bound by its hash at
+  `app/builds/{H}/plans/`, named in the build record, and two hosts that read one file at one set of pins compute
+  one hash. When the walk ends, one plan run per target is written at `app/builds/{H}/plan-runs/`: each step's state,
+  run and outputs, and the version each pin resolved from. Every step now runs with `SOURCE_DATE_EPOCH` set (`0`,
+  unless the file sets it), so each step runs once more before it is reused again.
+- **The plan's bytes are `APP-CONVENTION-BUILD-FILE` D4c's.** A plan is `{format_version, steps, deliver?}`: each step
+  holds its stack inline as lowered, its inputs (the source as `{tree}`, a pin with the labels the file wrote) and its
+  reach as `{connect: "any"}`; `deliver` names the target alone. The epoch's one home is the lowered stack's `env`:
+  `source_date_epoch` is written at the root of a build file or on a step (the step's wins), defaults to
+  `315619200` (1980-01-02), and a file whose `env` sets `SOURCE_DATE_EPOCH` or a `MATRIX_` variable is refused.
+  `paths` keep the order the file wrote. ⚠ **An image built from a step's `containerfile` under another digest than
+  its stack names now refuses the step, naming both**, instead of running it on the image built (D3e): get the image
+  by digest from a host that holds it.
+
 ## [0.12.0] — 2026-12-21
 
 This section is the change from `0.11.0` to `0.12.0`. The protocol text this release implements is

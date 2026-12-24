@@ -26,8 +26,8 @@ use entity_sdk_dispatch::remote_read::{
 
 use crate::records::{
     apply_params, decode, decode_log_page, entity_of, get_uint, map, req_text, text, BuildStep,
-    Description, Offered, Resources, Run, KIND_CONTAINER_STACK, OP_APPLY, OP_STOP, TYPE_APPLIED,
-    TYPE_LOG_HEAD, TYPE_STACK, TYPE_STOP,
+    Description, Offered, Resources, Run, Stack, KIND_CONTAINER_STACK, OP_APPLY, OP_STOP,
+    TYPE_APPLIED, TYPE_LOG_HEAD, TYPE_STACK, TYPE_STOP,
 };
 use crate::PATTERN;
 
@@ -266,8 +266,13 @@ pub fn describe_step(stack: Entity, reach: bool) -> Result<Supplied, OpError> {
             stack.entity_type
         )));
     }
+    // RUNNER §3: the payload kind is the stack's environment's (`container-stack`, `native-stack`).
+    let payload_kind = match Stack::from_entity(&stack) {
+        Ok(s) => s.environment.payload_kind(),
+        Err(_) => KIND_CONTAINER_STACK.into(),
+    };
     let description = Description {
-        payload_kind: KIND_CONTAINER_STACK.into(),
+        payload_kind,
         payload: stack.content_hash,
         reserve: Resources::default(),
         has_requests: reach,
