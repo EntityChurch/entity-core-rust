@@ -11,3 +11,5 @@ pub mod app_paths;
 pub mod chat;
 /// The feed subtree a share over *my feed* names.
 pub mod feed;
+/// A peer's description of itself: where it names itself (`B-441`).
+pub mod peer;

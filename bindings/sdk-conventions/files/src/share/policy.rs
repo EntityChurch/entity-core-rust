@@ -182,9 +182,9 @@ pub(super) fn union_request_baseline(
 }
 
 /// ⭐ **The standing floor: what every peer this one admits may read, share or no share** — today one
-/// grant, `system/tree` `get` on the owner's feed profile (`/{owner}/app/feed/profile`, arch's FEED
-/// F-6 draft §2.1: *a peer that wants its name seen by the peers it admits grants them read on this
-/// path*). One path, `get` only: not a listing, not the feed, not the picture.
+/// grant, `system/tree` `get` on the owner's alias for itself (`/{owner}/system/peer/self/alias`, core
+/// `PROPOSAL-POST-0.8.5-A` §1: *who may read it is the peer's grant*). One path, `get` only: not the
+/// alias table, not a listing, not the feed.
 ///
 /// **Composed into EVERY key the reconcile writes** ([`policy_entries`], [`policy_writes_for`]),
 /// `default` included when it is written, because an entry of a peer's own suppresses `default`
@@ -195,7 +195,7 @@ pub fn standing_grants(owner: &str) -> Vec<GrantEntry> {
     vec![GrantEntry {
         readable: true,
         handlers: PathScope::new(vec!["system/tree".to_string()]),
-        resources: PathScope::new(vec![entity_sdk_convention::feed::profile_path(owner)]),
+        resources: PathScope::new(vec![entity_sdk_convention::peer::self_alias_path(owner)]),
         operations: IdScope::new(vec!["get".to_string()]),
         peers: None,
         constraints: None,
@@ -392,7 +392,7 @@ mod standing_floor_tests {
         assert_eq!(g.len(), 1);
         assert_eq!(
             g[0].resources.include,
-            vec!["/OWNER/app/feed/profile".to_string()]
+            vec!["/OWNER/system/peer/self/alias".to_string()]
         );
         assert_eq!(g[0].operations, IdScope::new(vec!["get".to_string()]));
     }

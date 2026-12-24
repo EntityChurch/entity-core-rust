@@ -13,14 +13,6 @@ pub fn feed_prefix(peer_id: &str) -> String {
     format!("/{peer_id}/app/feed/")
 }
 
-/// ⭐ **Where a peer names itself — `/{peer}/app/feed/profile`** (arch's FEED F-6 draft, §2.1): an
-/// `app/feed/collection` whose `title` is the peer's self-name. Here, beside [`feed_prefix`], because
-/// two crates meet on it: the feed's reader and writer (`entity_sdk_feed::profile`), and the share
-/// policy that grants every admitted peer `get` on it (`entity_sdk_files::share::policy`).
-pub fn profile_path(peer_id: &str) -> String {
-    format!("/{peer_id}/app/feed/profile") // = entity_sdk_feed::profile::PROFILE_REL
-}
-
 /// The type tag of a reader's follow record, `{prefix}{subject}` under
 /// [`crate::app_paths::feed_follows_prefix`]. Here so a host with no window can
 /// tell a follow from anything else under that prefix (`B-323`); the codec stays
