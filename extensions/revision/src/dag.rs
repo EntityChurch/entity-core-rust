@@ -227,18 +227,29 @@ pub async fn fetch_walk(
     since: &[Hash],
     limit: usize,
 ) -> Result<FetchWalk, StoreError> {
-    let mut behind = HashSet::new();
-    for s in since {
-        if !behind.contains(s) {
-            behind.extend(ancestors_inclusive(store, *s).await?);
-        }
-    }
+    fetch_walk_with(store, &Generations::default(), starts, listed, since, limit).await
+}
+
+/// [`fetch_walk`], placing each version against `since` by its generation (go `-17-k`, A5): what
+/// is behind `since` is expanded only down to the generation of the version asked about, so a
+/// fetch one version behind reads a handful of versions, where reading every ancestor of `since`
+/// read the whole history. `gens` is the one [`Generations`] the caller keeps for `store`; the
+/// answer is [`fetch_walk`]'s exactly.
+pub async fn fetch_walk_with(
+    store: &dyn ContentStore,
+    gens: &Generations,
+    starts: &[Hash],
+    listed: bool,
+    since: &[Hash],
+    limit: usize,
+) -> Result<FetchWalk, StoreError> {
+    let mut behind = Behind::new(store, gens, since).await?;
     // The walked set, in breadth-first discovery order (the tie-break among the ready).
     let mut walked: Vec<(Hash, Vec<Hash>)> = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut queue: VecDeque<Hash> = VecDeque::new();
     for s in starts {
-        if !s.is_zero() && (listed || !behind.contains(s)) && seen.insert(*s) {
+        if !s.is_zero() && (listed || !behind.contains(s).await?) && seen.insert(*s) {
             queue.push_back(*s);
         }
     }
@@ -251,7 +262,7 @@ pub async fn fetch_walk(
             continue;
         };
         for p in &entry.parents {
-            if !behind.contains(p) && seen.insert(*p) {
+            if !seen.contains(p) && !behind.contains(p).await? && seen.insert(*p) {
                 queue.push_back(*p);
             }
         }
@@ -295,29 +306,166 @@ pub async fn fetch_walk(
     })
 }
 
-/// `version` and every version reachable from it through held entries (§3g.1's *"behind"*);
-/// empty when `version` is not a held version (H-15).
-async fn ancestors_inclusive(
-    store: &dyn ContentStore,
-    version: Hash,
-) -> Result<HashSet<Hash>, StoreError> {
-    let mut out = HashSet::new();
-    let mut queue = VecDeque::from([version]);
-    while let Some(current) = queue.pop_front() {
-        if out.contains(&current) {
-            continue;
-        }
+/// ⭐ **Each held version's generation** (go `-17-k`, A5): 0 for a version this store does not
+/// hold, else one more than its highest parent's, so a version is always above every held parent
+/// and so above every held ancestor. Computed by walking to the roots once, and **kept only when
+/// that walk held every ancestor** (a complete read): one that met a version not held would rise
+/// when a deeper history arrives, so it is computed again each time.
+///
+/// ⛔ **One per store** (go's trap, `-17-k`: completeness is per store, not per hash). A version
+/// held only by another store is never answered from here: [`Self::of`] asks the store first.
+#[derive(Debug, Default)]
+pub struct Generations {
+    kept: std::sync::Mutex<HashMap<Hash, u64>>,
+}
+
+impl Generations {
+    fn kept(&self, v: &Hash) -> Option<u64> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(v)
+            .copied()
+    }
+
+    /// `v`'s generation in `store`, and whether it is held there. ⛔ A held version this store
+    /// cannot read is `Err` (K-41).
+    pub async fn of(&self, store: &dyn ContentStore, v: Hash) -> Result<(u64, bool), StoreError> {
         let Some(entry) = store
-            .load(&current)
+            .load(&v)
             .await?
             .and_then(|e| decode_revision_entry(&e))
         else {
-            continue;
+            return Ok((0, false));
         };
-        out.insert(current);
-        queue.extend(entry.parents.into_iter().filter(|p| !out.contains(p)));
+        if let Some(g) = self.kept(&v) {
+            return Ok((g, true));
+        }
+        let mut gens: HashMap<Hash, u64> = HashMap::new();
+        let mut complete: HashSet<Hash> = HashSet::new();
+        let mut parents_of: HashMap<Hash, Vec<Hash>> = HashMap::from([(v, entry.parents)]);
+        let mut stack = vec![(v, false)];
+        while let Some((x, expanded)) = stack.pop() {
+            if gens.contains_key(&x) {
+                continue;
+            }
+            if let Some(g) = self.kept(&x) {
+                gens.insert(x, g);
+                complete.insert(x);
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = parents_of.entry(x) {
+                match store
+                    .load(&x)
+                    .await?
+                    .and_then(|e| decode_revision_entry(&e))
+                {
+                    Some(e) => {
+                        slot.insert(e.parents);
+                    }
+                    None => {
+                        gens.insert(x, 0);
+                        continue;
+                    }
+                }
+            }
+            let parents = &parents_of[&x];
+            if expanded {
+                let g = parents
+                    .iter()
+                    .map(|p| gens.get(p).copied().unwrap_or(0))
+                    .max()
+                    .map_or(1, |m| m + 1);
+                gens.insert(x, g);
+                if parents.iter().all(|p| complete.contains(p)) {
+                    complete.insert(x);
+                }
+            } else {
+                stack.push((x, true));
+                for p in parents.clone() {
+                    if !gens.contains_key(&p) {
+                        stack.push((p, false));
+                    }
+                }
+            }
+        }
+        let g = gens[&v];
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend(complete.iter().map(|x| (*x, gens[x])));
+        Ok((g, true))
     }
-    Ok(out)
+}
+
+/// ⛔ **Behind `since`: every member this store holds and every version reachable from one by
+/// parent links through held entries** (§3g.1, H-15, `REV-SINCE-BEHIND`), decided one version
+/// at a time. Every path from a member down to `v` passes only through versions above `v`'s
+/// generation, so expanding `since` down to that generation decides `v` exactly. Expanded
+/// highest first, and remembered between questions.
+struct Behind<'a> {
+    store: &'a dyn ContentStore,
+    gens: &'a Generations,
+    frontier: std::collections::BinaryHeap<(u64, Hash)>,
+    queued: HashSet<Hash>,
+    expanded: HashSet<Hash>,
+}
+
+impl<'a> Behind<'a> {
+    async fn new(
+        store: &'a dyn ContentStore,
+        gens: &'a Generations,
+        since: &[Hash],
+    ) -> Result<Behind<'a>, StoreError> {
+        let mut b = Behind {
+            store,
+            gens,
+            frontier: Default::default(),
+            queued: HashSet::new(),
+            expanded: HashSet::new(),
+        };
+        for s in since {
+            b.queue(*s).await?;
+        }
+        Ok(b)
+    }
+
+    /// Onto the frontier, if held (a member or a parent not held is behind nothing, H-15).
+    async fn queue(&mut self, v: Hash) -> Result<(), StoreError> {
+        if self.queued.insert(v) {
+            let (g, held) = self.gens.of(self.store, v).await?;
+            if held {
+                self.frontier.push((g, v));
+            }
+        }
+        Ok(())
+    }
+
+    async fn contains(&mut self, v: &Hash) -> Result<bool, StoreError> {
+        if self.expanded.contains(v) {
+            return Ok(true);
+        }
+        let (g, held) = self.gens.of(self.store, *v).await?;
+        if !held {
+            return Ok(false);
+        }
+        while self.frontier.peek().is_some_and(|(top, _)| *top >= g) {
+            let Some((_, x)) = self.frontier.pop() else {
+                break;
+            };
+            let Some(entry) = self
+                .store
+                .load(&x)
+                .await?
+                .and_then(|e| decode_revision_entry(&e))
+            else {
+                continue;
+            };
+            self.expanded.insert(x);
+            for p in entry.parents {
+                self.queue(p).await?;
+            }
+        }
+        Ok(self.expanded.contains(v))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +997,107 @@ mod tests {
         bindings.insert(format!("__unique_{}", n), Hash::zero());
         let root = trie::build_trie(store, &bindings).unwrap();
         make_revision_entry(store, root, parents)
+    }
+
+    /// `version` and every version reachable from it through held entries (§3g.1's *"behind"*);
+    /// empty when `version` is not a held version (H-15). The whole walk [`Behind`] replaced, kept as
+    /// the oracle its equivalence row reads.
+    async fn ancestors_inclusive(
+        store: &dyn ContentStore,
+        version: Hash,
+    ) -> Result<HashSet<Hash>, StoreError> {
+        let mut out = HashSet::new();
+        let mut queue = VecDeque::from([version]);
+        while let Some(current) = queue.pop_front() {
+            if out.contains(&current) {
+                continue;
+            }
+            let Some(entry) = store
+                .load(&current)
+                .await?
+                .and_then(|e| decode_revision_entry(&e))
+            else {
+                continue;
+            };
+            out.insert(current);
+            queue.extend(entry.parents.into_iter().filter(|p| !out.contains(p)));
+        }
+        Ok(out)
+    }
+
+    /// ⭐ **A5: behind `since`, decided by generation, is every ancestor of `since` exactly**,
+    /// over random merge histories, with one [`Generations`] kept across every question on a
+    /// store, and versions dropped and held again between questions (a shallow store deepening,
+    /// so a generation computed short of the roots must not be kept). Each version, and a hash
+    /// held nowhere, is asked in a random order against the whole walk ([`ancestors_inclusive`]).
+    ///
+    /// Mutations (2026-12-19): the expansion stopping above the asked generation (`>` for `>=`)
+    /// → RED; every generation kept, complete or not → RED.
+    #[test]
+    fn a5_behind_since_by_generation_is_every_ancestor_over_random_histories() {
+        let mut seed: u64 = 0xa5_bea1;
+        let mut next = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let stray = Hash::compute("test", b"held by nobody");
+        let mut asked = 0usize;
+        for _ in 0..200 {
+            let store = make_store();
+            let gens = Generations::default();
+            let mut versions = vec![make_version(&store, vec![])];
+            for _ in 0..(4 + next(14)) {
+                let one = versions[next(versions.len() as u64) as usize];
+                let mut parents = vec![one];
+                if next(3) == 0 {
+                    let two = versions[next(versions.len() as u64) as usize];
+                    if two != one {
+                        parents.push(two);
+                    }
+                }
+                versions.push(make_version(&store, parents));
+            }
+            let mut dropped: Vec<(Hash, Entity)> = Vec::new();
+            for _ in 0..6 {
+                // Drop one, or hold again what was dropped: the store's depth moves between asks.
+                if next(2) == 0 {
+                    let v = versions[next(versions.len() as u64) as usize];
+                    if let Some(e) = run(store.load(&v)) {
+                        store.remove(&v);
+                        dropped.push((v, e));
+                    }
+                } else if let Some((_, e)) = dropped.pop() {
+                    store.put(e).unwrap();
+                }
+                let mut since: Vec<Hash> = (0..next(4))
+                    .map(|_| versions[next(versions.len() as u64) as usize])
+                    .collect();
+                if next(4) == 0 {
+                    since.push(stray);
+                }
+                let mut whole = HashSet::new();
+                for s in &since {
+                    whole.extend(run(ancestors_inclusive(&store, *s)));
+                }
+                let mut behind = run(Behind::new(&store, &gens, &since));
+                let mut order = versions.clone();
+                order.push(stray);
+                for i in (1..order.len()).rev() {
+                    order.swap(i, next(i as u64 + 1) as usize);
+                }
+                for v in order {
+                    assert_eq!(
+                        run(behind.contains(&v)),
+                        whole.contains(&v),
+                        "behind {since:?}: {v:?}"
+                    );
+                    asked += 1;
+                }
+            }
+        }
+        assert!(asked > 10_000, "{asked} questions");
     }
 
     /// ⛔ **R18-1 over random merge histories** (FOLLOWING Am. 8 `[MUST]`): a follower paging

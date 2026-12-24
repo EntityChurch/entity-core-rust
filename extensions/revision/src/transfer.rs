@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::*;
-use admit::LocallyReadable;
+use admit::{History, LocallyReadable};
 
 /// What one transfer is asked to do.
 pub(crate) struct TransferParams<'a> {
@@ -335,7 +335,7 @@ impl RevisionHandler {
         let ph = prefix_hash(p.local_prefix);
         // The history as it stood before anything was received: what a page need not ask for,
         // and what the admission walk need not admit again.
-        let history = self.history_set(p.local_prefix).await?;
+        let mut history = self.history(p.local_prefix).await?;
         let mut received = Supplied::new();
         let mut versions: Vec<Hash> = Vec::new();
 
@@ -371,7 +371,7 @@ impl RevisionHandler {
         if p.all_pages {
             while has_more {
                 let frontier = self
-                    .page_frontier(&versions, &received, &history, &p.since)
+                    .page_frontier(&versions, &received, &mut history, &p.since)
                     .await?;
                 let Some((&want, declared_by)) = frontier.first().map(|f| (&f.0, f.1)) else {
                     // Every parent the received versions name is received or already here.
@@ -434,7 +434,7 @@ impl RevisionHandler {
 
         // 2. ⛔ The trie of every version the pointer makes reachable is admitted.
         let to_admit = self
-            .versions_to_admit_staged(&staged, head, &versions, &history)
+            .versions_to_admit_staged(&staged, head, &versions, &mut history)
             .await?;
         // ⛔ Per-file §12.4 site 1: a derived version's tree is computed from its
         // parents, never fetched; the writing versions' trees are admitted first.
@@ -645,7 +645,7 @@ impl RevisionHandler {
         &self,
         versions: &[Hash],
         received: &Supplied,
-        history: &HashSet<Hash>,
+        history: &mut History,
         since: &[Hash],
     ) -> Result<Vec<(Hash, Hash)>, RevError> {
         let mut out: HashMap<Hash, Hash> = HashMap::new();
@@ -658,7 +658,7 @@ impl RevisionHandler {
                     .get(&parent)
                     .and_then(decode_revision_entry)
                     .is_some();
-                if !have && !history.contains(&parent) && !since.contains(&parent) {
+                if !have && !since.contains(&parent) && !history.contains(&parent).await? {
                     out.entry(parent).or_insert(*v);
                 }
             }
@@ -678,7 +678,7 @@ impl RevisionHandler {
         staged: &Staged<'_>,
         head: Hash,
         received_versions: &[Hash],
-        history: &HashSet<Hash>,
+        history: &mut History,
     ) -> Result<Vec<(Hash, Hash)>, RevError> {
         let mut out = Vec::new();
         let mut seen: HashSet<Hash> = HashSet::new();
@@ -689,7 +689,7 @@ impl RevisionHandler {
             }
         }
         while let Some(cur) = queue.pop_front() {
-            if history.contains(&cur) {
+            if history.contains(&cur).await? {
                 continue;
             }
             let Some(entry) = staged

@@ -30,7 +30,7 @@ use entity_tree::trie::{self, IncompleteWalk};
 use super::sync::PfMerge;
 use super::{PfResult, PfStop, PfWalk, CONFLICTS_DIR};
 use crate::dag::{build_revision_entry, RevisionEntryData};
-use crate::merge::{BaseRule, MergeStrategy, PerCallRule, MERGE_RULE_PATH};
+use crate::merge::{BaseRule, MergeStrategy, PerCallRule};
 
 /// What a merge a person asked for computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +57,7 @@ impl PfWalk<'_> {
         let heads: Vec<Hash> = local.into_iter().chain([remote]).collect();
         let merged = self.sync_merge(&heads)?;
         let marker = canonical_deletion_marker_hash();
-        let rule = match self.at_declared(merged.root, MERGE_RULE_PATH)? {
-            Some((h, node)) if h != marker => BaseRule::from_entity(&self.entity(h, node)?),
-            _ => None,
-        };
+        let rule = self.rule_in(merged.root)?;
         let state = self.bindings(merged.root)?;
         let mut map = (*state).clone();
         let (mut decided, mut open) = (Vec::new(), Vec::new());

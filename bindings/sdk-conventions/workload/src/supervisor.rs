@@ -24,7 +24,8 @@
 //!   the caller's is recorded;
 //! - every kept run is also bound at `app/builds/inputs/{input_hex}/{run_hex}` for each input it
 //!   was handed (Am. 8 16.2, PACKAGE A6-2), and a record copies the run's `isolation` and
-//!   `instance` (A6-3);
+//!   `instance` (A6-3). **A grouped instance's (`{group}/{name}`, Am. 15 23.1) are filed under
+//!   `app/builds/{group}/`** (23.4), and an ungrouped one's stay flat until 23.4's refusal lands;
 //! - `environment.engine` is `{name: command[0], digest: the image entity}` (20.2);
 //! - no runner offered is `503 no_runner_offered`, a limit or reserve over a ceiling `503
 //!   insufficient_capacity` (13.4, WL-27); a stack member the runner does not implement is `400
@@ -48,8 +49,8 @@ use crate::bundle::{self, Bundle};
 use crate::driver::{Cancel, Driver, EndedBy, RunEnd, RunSpec};
 use crate::live_log::{self, LiveLog};
 use crate::records::{
-    self, is_io_name, map, oci_image_entity, text, Description, Environment, Instance, MountDir,
-    Offered, Resources, Run, Stack, StackRefusal, KIND_CONTAINER_STACK,
+    self, map, oci_image_entity, text, Description, Environment, Instance, MountDir, Offered,
+    Resources, Run, Stack, StackRefusal, KIND_CONTAINER_STACK,
 };
 
 // Every code this supervisor emits, each defined in a specification (§3.3's force).
@@ -564,13 +565,8 @@ impl Supervisor {
         authority: Authority,
         offered: Option<&OfferedRunner>,
     ) -> Result<(Applied, tokio::task::JoinHandle<Option<(Run, Hash)>>), Refusal> {
-        if !is_io_name(&request.name) {
-            return Err(refused(
-                400,
-                CODE_INVALID_PARAMS,
-                "`name` is not an io-name",
-            ));
-        }
+        records::instance_name_parts(&request.name)
+            .map_err(|why| refused(400, CODE_INVALID_PARAMS, why))?;
         if request.idempotency_key.is_empty() {
             return Err(refused(
                 400,
@@ -658,6 +654,7 @@ impl Supervisor {
         }
 
         let _admission = self.admission.lock().await;
+        self.name_is_free(peer, &request.name).await?;
 
         // WL-3: a repeated key starts nothing and answers what it caused.
         if let Some(prior) = self
@@ -910,6 +907,47 @@ impl Supervisor {
         ))
     }
 
+    /// ⛔ **A group is never also an ungrouped instance's name** (Am. 15 23.1), in either order:
+    /// `{g}/{n}` while an instance is bound at `{g}`, or `{g}` while something other than its own
+    /// runs is bound below it. Read under the admission lock, so two applies cannot both pass it.
+    async fn name_is_free(&self, peer: &PeerContext, name: &str) -> Result<(), Refusal> {
+        let load = |at: String| async move {
+            peer.store()
+                .load(&at)
+                .await
+                .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{at}: {e}")))
+        };
+        let clash = match records::instance_name_parts(name)
+            .map_err(|why| refused(400, CODE_INVALID_PARAMS, why))?
+        {
+            (Some(group), _) => load(self.instance_path(group)).await?.is_some(),
+            // An instance bound here is one already: nothing below it is a group's.
+            (None, _) if load(self.instance_path(name)).await?.is_some() => false,
+            (None, _) => {
+                let prefix = format!("{}/", self.instance_path(name));
+                peer.store()
+                    .list_entities_async(&prefix)
+                    .await
+                    .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{prefix}: {e}")))?
+                    .iter()
+                    .any(|(p, _)| {
+                        let below = &p[prefix.len()..];
+                        !records::INSTANCE_RESERVED.contains(&below.split('/').next().unwrap_or(""))
+                    })
+            }
+        };
+        if clash {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!(
+                    "`{name}`: a group is never also an ungrouped instance's name (WORKLOAD 23.1)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// The run with `key` under instance `name`, if any (every run is kept, so this is the record).
     ///
     /// ⛔ **Loaded, never listed from the snapshot**: a synchronous listing answers a cold body as
@@ -1050,7 +1088,9 @@ impl Supervisor {
             let _ = peer.store().put_async(&self.instance_path(name), e).await;
         }
         // PACKAGE A3-3: the ended run, named by the hash of its bytes. Every run, failed ones too.
-        let kept_at = crate::client::kept_run_path(&self.peer_id, &run_entity.content_hash);
+        // Am. 15 23.4: a grouped instance's runs are filed in its group, and found only there.
+        let group = name.split_once('/').map(|(g, _)| g);
+        let kept_at = crate::client::kept_run_path(&self.peer_id, group, &run_entity.content_hash);
         if let Err(e) = peer.store().put_async(&kept_at, run_entity.clone()).await {
             tracing::warn!(run = %run.id, "host/workload: the ended run was not kept at {kept_at}: {e}");
         }
@@ -1062,7 +1102,7 @@ impl Supervisor {
         for input in handed {
             let at = format!(
                 "{}{}",
-                crate::client::inputs_prefix(&self.peer_id, input),
+                crate::client::inputs_prefix(&self.peer_id, group, input),
                 run_entity.content_hash.to_hex()
             );
             if let Err(e) = peer.store().put_async(&at, run_entity.clone()).await {

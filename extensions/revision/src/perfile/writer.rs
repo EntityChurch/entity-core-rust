@@ -32,7 +32,7 @@ pub(super) fn unit_of(
         let Some(h) = base.get(&rp).copied().filter(|h| *h != marker) else {
             continue;
         };
-        let Some(rec) = get(&h).as_ref().map(Record::from_entity) else {
+        let Some(rec) = get(&h).as_ref().map(|e| Record::from_entity(e).ok()) else {
             return Err(h);
         };
         let Some(rec) = rec else { continue };

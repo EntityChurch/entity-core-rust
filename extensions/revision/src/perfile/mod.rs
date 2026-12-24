@@ -42,6 +42,7 @@ use entity_hash::Hash;
 use entity_tree::trie::{self, IncompleteWalk, SnapshotNodeData, TrieStep};
 
 use crate::dag::{decode_revision_entry, TYPE_REVISION_ENTRY};
+use crate::merge::{BaseRule, MERGE_RULE_PATH};
 
 /// The directory of conflict records, at the prefix's top level (§4, §9.5 item 1).
 pub const CONFLICTS_DIR: &str = ".conflicts/";
@@ -159,8 +160,10 @@ pub type PfResult<T> = Result<T, PfStop>;
 // ---------------------------------------------------------------------------
 
 /// ⛔ **Kept by hash, only from a complete read** (§13.1): each version's
-/// write set, each multi-parent writing version's base-state root, and each
-/// derived version checked. A walk seeds from it and [`PfWalk::keep`] adds to
+/// write set, each multi-parent writing version's base-state root, each
+/// derived version checked, and each generation computed over a history
+/// held to its roots (A5: a pull one version behind walked every ancestor to
+/// order one version). A walk seeds from it and [`PfWalk::keep`] adds to
 /// it only when the walk did not stop: a hash-keyed store keeps a wrong
 /// answer forever.
 #[derive(Debug, Default)]
@@ -173,6 +176,7 @@ struct KeptInner {
     writes: HashMap<Hash, Arc<BTreeSet<String>>>,
     bases: HashMap<Hash, Option<Hash>>,
     checked: HashSet<Hash>,
+    gens: HashMap<Hash, u64>,
 }
 
 impl PfKept {
@@ -191,6 +195,7 @@ impl PfKept {
         inner.writes.extend(k.writes);
         inner.bases.extend(k.bases);
         inner.checked.extend(k.checked);
+        inner.gens.extend(k.gens);
     }
 
     /// How many write sets are kept: for rows that assert a stopped walk
@@ -206,6 +211,7 @@ pub struct Keepable {
     writes: Vec<(Hash, Arc<BTreeSet<String>>)>,
     bases: Vec<(Hash, Option<Hash>)>,
     checked: Vec<Hash>,
+    gens: Vec<(Hash, u64)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +227,10 @@ pub struct PfWalk<'r> {
     pub made: HashMap<Hash, Entity>,
     entries: HashMap<Hash, Arc<PfEntry>>,
     gens: HashMap<Hash, u64>,
+    /// The generations in `gens` computed over every ancestor held, to the roots: the only ones
+    /// a later walk may take ([`PfKept`]). One that met a version not held is 0 there, and a
+    /// deeper history would raise it.
+    complete: HashSet<Hash>,
     /// The version that declares each root read, for a root's cut point.
     root_of: HashMap<Hash, Hash>,
     writes: HashMap<Hash, Arc<BTreeSet<String>>>,
@@ -242,6 +252,7 @@ impl<'r> PfWalk<'r> {
             made: HashMap::new(),
             entries: HashMap::new(),
             gens: HashMap::new(),
+            complete: HashSet::new(),
             root_of: HashMap::new(),
             writes: HashMap::new(),
             bases: HashMap::new(),
@@ -277,6 +288,11 @@ impl<'r> PfWalk<'r> {
                 .filter_map(|v| self.bases.get(v).map(|b| (*v, *b)))
                 .collect(),
             checked: self.checked.clone(),
+            gens: self
+                .complete
+                .iter()
+                .filter_map(|v| self.gens.get(v).map(|g| (*v, *g)))
+                .collect(),
         }
     }
 
@@ -337,6 +353,11 @@ impl<'r> PfWalk<'r> {
             if self.gens.contains_key(&x) {
                 continue;
             }
+            if let Some(g) = self.kept.and_then(|k| k.lock().gens.get(&x).copied()) {
+                self.gens.insert(x, g);
+                self.complete.insert(x);
+                continue;
+            }
             let Ok(e) = self.entry(x) else {
                 self.gens.insert(x, 0);
                 continue;
@@ -349,6 +370,9 @@ impl<'r> PfWalk<'r> {
                     .max()
                     .map_or(1, |m| m + 1);
                 self.gens.insert(x, g);
+                if e.parents.iter().all(|p| self.complete.contains(p)) {
+                    self.complete.insert(x);
+                }
             } else {
                 stack.push((x, true));
                 for p in &e.parents {
@@ -682,7 +706,26 @@ impl<'r> PfWalk<'r> {
         if h == canonical_deletion_marker_hash() {
             return Ok(None);
         }
-        Ok(decide::Record::from_entity(&self.entity(h, node)?))
+        Ok(decide::Record::from_entity(&self.entity(h, node)?).ok())
+    }
+
+    /// ⛔ **The rule record the state at `root` gives** (4.0 §2.3a): the
+    /// record bound at `.merge-rule`, validated as it is read, or `None` —
+    /// nothing bound, the marker, another type, or **a conflict open there**,
+    /// which leaves no rule record until it is resolved. Every reader of a
+    /// state's rule reads it here (`merge_rule_reader_sites.rs`); only the
+    /// sync merge decides the path itself, under the default rule. A record
+    /// not held is `Incomplete` (§13.1), never the default.
+    pub fn rule_in(&self, root: Option<Hash>) -> PfResult<Option<BaseRule>> {
+        if self.record(root, MERGE_RULE_PATH)?.is_some() {
+            return Ok(None);
+        }
+        match self.at_declared(root, MERGE_RULE_PATH)? {
+            Some((h, node)) if h != canonical_deletion_marker_hash() => {
+                Ok(BaseRule::from_entity(&self.entity(h, node)?))
+            }
+            _ => Ok(None),
+        }
     }
 
     // -----------------------------------------------------------------------

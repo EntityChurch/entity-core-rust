@@ -2324,6 +2324,23 @@ verdict pass returns the record it anchored on (`lifecycle::agent_config`), and 
 pre-read that remains is narrowed to `Result<(), StoreError>`, so no caller can decide on it, and **the type is the
 enforcement point**. AGENTS.md's *one value, every consumer*.
 
+## ⚠ A value that starts to TRAVEL changes what every reader of its path sees, not only the site the ruling names (2026-12-19, A-19h-3)
+
+**Symptom.** A routed fix names one site, and it is built and rowed there. Another reader of the same path now decides
+under a value the fix made it unable to tell apart.
+
+**Mechanism.** Arch's A-19h-3 named the sync merge: `.merge-rule` is decided by the default rule, and when it is open
+its record is bound at `.conflicts/.merge-rule`. Before that, no record travelled, so every reader could take
+whatever `.merge-rule` bound as the rule. After it, an open `.merge-rule` still binds the entity it *shows*. The
+asked merge (`perfile/asked.rs`) and own resolution (`perfile/own.rs`) each looked the path up directly, so both
+would have decided open paths under one side's rule. §2.3a's sentence (*"a conflict at `.merge-rule` itself leaves
+no rule record"*) binds them too. Found by grepping every consumer of `MERGE_RULE_PATH`, not by any row.
+
+**Do.** When a ruling makes a value travel, or appear where it never was, grep every reader of its path, and route
+them through one function (`PfWalk::rule_in`). Row the reader the ruling did not name. **Enforcement:**
+`extensions/revision/tests/merge_rule_reader_sites.rs` (a closed list; red with own resolution put back on a direct
+lookup). AGENTS.md's *one value, every consumer* and *a routed pointer is a starting point*.
+
 ## ⚠ A check added AHEAD of a reader's other checks empties every row that measured a later one (2026-12-11, SUBSCRIPTION's `rearm`)
 
 **Symptom.** After a new first check (here: is the record armed?), rows about later checks (narrowing, a foreign
@@ -2600,3 +2617,25 @@ two-entity gate refused it first, so the guard under test was redundant there an
 **Enforcement:** both rows as rebuilt (`perfile_rev_own_handler_request` asserts the head is a write and the path
 closed; `perfile_own_builtin_entry_decides_as_the_rule_would`'s fourth arm is `{edit, edit, delete}`). Their docs
 name the mutation and the arm it reddens.
+
+## ⚠ An ad-hoc `--lib` run skips the source scanners, which live in `tests/` (2026-12-19, A5)
+
+**Symptom you arrive with:** every row you touched is green under `cargo test -p <crate> --lib`, and `make test` goes
+red twenty minutes later at a scanner: `parent_reader_sites` (a new function reads `entry.parents`; it caught both
+A5 halves in one session) or `the_production_part_ends_at_the_first_cfg_test` (a `#[cfg(test)]` item placed above
+production code). Both are integration tests, so `--lib` never builds them, and `cargo test` stops at the first
+failing binary, so the run's count is partial too.
+**Do:** before the full gate, run `cargo test --release -p <crate> --tests` for every crate you changed, and put a
+test-only helper inside the file's `mod tests`, never beside production code. **Enforcement:** the scanners
+themselves (the gate is right); this note only saves the gate cycle.
+
+## A compile-time gate's mutation reads "DID NOT COMPILE", which `mutate.sh` calls *measuring the edit* (2026-12-19 (d))
+
+**Symptom:** a row that holds by the type system (`fn one_type(r: decide::Record) -> entity_types::RevisionConflictRecord { r }`)
+cannot go RED: any mutation that breaks it fails to compile, and `scripts/mutate.sh` reports exit 3, *"this measures
+the edit, not the row"*. That is right for a runtime row and does not answer the question for this one.
+**Do:** write a mutant that keeps **production** compiling (here, a local `Record` delegating to the shared codec),
+then run it twice: a production-only build (`--doc no_such_doctest_filter`, which compiles the lib without
+`cfg(test)`) must **SURVIVE**, and the row's run must fail to compile, with errors only at the gate's own lines. Both
+together show the gate, and nothing else, sees the mutation. **And a red alone does not say which case fired** in a
+row that loops over cases: `mutate.sh` now prints the `panicked at` lines.

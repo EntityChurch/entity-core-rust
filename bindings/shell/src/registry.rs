@@ -219,6 +219,7 @@ pub enum Section {
     Compute,
     Processes,
     Repositories,
+    Chat,
     Builds,
     Session,
     /// A host's own commands.
@@ -239,6 +240,7 @@ impl Section {
             Section::Compute => "Compute:",
             Section::Processes => "Processes (host/process, on the peer the path names):",
             Section::Repositories => "Repositories (on this peer):",
+            Section::Chat => "Chat (on this peer):",
             Section::Builds => "Builds and jobs (host/workload, on the peer the path names):",
             Section::Session => "Windows + session:",
             Section::Host => "This host's commands:",
@@ -790,6 +792,17 @@ pub const SHELL_COMMANDS: &[Command] = &[
         ],
         ..Command::new("repo", Extension, S::Repositories, Act, "Repositories on this peer: list, read, commit, keep, build.", &[], Needs::Peer)
     },
+    // Chat
+    Command {
+        subcommands: &[
+            sub("rooms", Navigate, "The rooms this peer holds: id, title, members.", &[]),
+            sub("group", Act, "Start a room with these peers; each finds it with chat shared.", &[Param::req("peer", Peer), Param::rest("peer", Peer), Param::flag("-t", Text)]),
+            sub("shared", Navigate, "The rooms a peer shared with this one.", &[Param::req("peer", Peer)]),
+            sub("join", Act, "Hold a room a peer shared: our side shared with its members, theirs kept.", &[Param::req("peer/id", Text)]),
+            sub("send", Act, "Write a message into a conversation, a room or a 1:1.", &[Param::req("id", Text), Param::rest("text", Text)]),
+        ],
+        ..Command::new("chat", Extension, S::Chat, Act, "Group conversations on this peer: start, find, join, send.", &[], Needs::Peer)
+    },
     // Builds and jobs
     Command {
         subcommands: &[
@@ -913,6 +926,7 @@ mod tests {
             ("bootstrap", include_str!("verbs/bootstrap.rs")),
             ("process", include_str!("verbs/process.rs")),
             ("repo", include_str!("verbs/repo.rs")),
+            ("chat", include_str!("verbs/chat.rs")),
             ("workload", include_str!("verbs/workload.rs")),
             ("peer", include_str!("verbs/peer.rs")),
         ];

@@ -188,7 +188,7 @@ fn open_record(
     else {
         return Ok(None);
     };
-    get(&h).map(|e| Record::from_entity(&e)).ok_or(h)
+    get(&h).map(|e| Record::from_entity(&e).ok()).ok_or(h)
 }
 
 impl RevisionHandler {

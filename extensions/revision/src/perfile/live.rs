@@ -63,3 +63,36 @@ pub(crate) fn transcription_steps(
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
+
+/// ⛔ **A commit keeps the live tree in step** (§11.2, `commit (records)`):
+/// the steps that make the live tree's `.conflicts/` (`live_records`,
+/// relative keys) bind exactly the records `version` binds there. A record
+/// the version does not bind (a written unit's marker, a record the base
+/// never bound) is unbound; one it binds with other bytes is replaced (§12.3's
+/// writer's trap). Each step expects what the live tree holds, so a write
+/// landing after the read stands. A record the version binds is always one the
+/// live tree holds: one it lacks is the accept, which the version binds as the
+/// marker (§13.2), and a marker binds nothing in the live tree.
+pub(crate) fn commit_record_steps(
+    version: &BTreeMap<String, Hash>,
+    live_records: &BTreeMap<String, Hash>,
+) -> Vec<Step> {
+    let marker = canonical_deletion_marker_hash();
+    let records: BTreeMap<&String, Hash> = version
+        .iter()
+        .filter(|(k, h)| k.starts_with(CONFLICTS_DIR) && **h != marker)
+        .map(|(k, h)| (k, *h))
+        .collect();
+    let mut out: Vec<Step> = Vec::new();
+    for (k, live) in live_records {
+        match records.get(k) {
+            Some(r) if r == live => {}
+            to => out.push(Step {
+                path: k.clone(),
+                expected: Some(*live),
+                to: to.copied(),
+            }),
+        }
+    }
+    out
+}

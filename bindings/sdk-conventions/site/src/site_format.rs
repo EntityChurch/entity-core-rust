@@ -170,6 +170,13 @@ pub struct SiteManifest {
     /// Open string-keyed attribute bag (spec `params`). v1 carries
     /// `root` (the landing page slug). Sorted for byte-stable output.
     pub params: BTreeMap<String, String>,
+    /// The site's look (`APP-CONVENTION-THEME` DRAFT 1 §6.1): a link to an `app/theme` **inside
+    /// this site** (§6.2), the one place a site names its theme. `None` — the renderer's own look,
+    /// which is a valid site. A legacy manifest names a registered palette in `params.theme`
+    /// instead; that is a host's reading, not this field's.
+    pub theme: Option<String>,
+    /// The site's block definitions (§2.4): what a block name holds and which name it extends.
+    pub blocks: BTreeMap<String, crate::blocks::BlockDef>,
 }
 
 impl SiteManifest {
@@ -187,6 +194,8 @@ impl SiteManifest {
             title: title.into(),
             nav,
             params,
+            theme: None,
+            blocks: BTreeMap::new(),
         }
     }
 
@@ -226,6 +235,10 @@ impl SiteManifest {
                     }
                 }
                 Some("params") => out.params = decode_string_map(v),
+                Some("theme") => {
+                    out.theme = v.as_text().filter(|t| !t.is_empty()).map(str::to_string)
+                }
+                Some("blocks") => out.blocks = decode_block_defs(v),
                 _ => {}
             }
         }
@@ -252,6 +265,16 @@ impl SiteManifest {
             pairs.push((
                 entity_ecf::Value::Text("params".into()),
                 encode_string_map(&self.params),
+            ));
+        }
+        // Both absent when unset, so a manifest without a theme keeps the bytes it always had.
+        if let Some(t) = &self.theme {
+            pairs.push((entity_ecf::Value::Text("theme".into()), entity_ecf::text(t)));
+        }
+        if !self.blocks.is_empty() {
+            pairs.push((
+                entity_ecf::Value::Text("blocks".into()),
+                encode_block_defs(&self.blocks),
             ));
         }
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(pairs));
@@ -751,8 +774,67 @@ pub fn media_type_for_path(name: &str) -> &'static str {
         "avif" => "image/avif",
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",
+        // A theme's sheets and its record travel as site assets (`APP-CONVENTION-THEME` §4, §6.2);
+        // a sheet is applied only as `text/css`, so the type is what lets a renderer find one.
+        "css" => crate::theme::CSS_MEDIA_TYPE,
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         _ => "application/octet-stream",
     }
+}
+
+/// A manifest's `blocks` (§2.4 `block-def`): only block names, each with its optional `summary`
+/// and `extends`.
+fn encode_block_defs(m: &BTreeMap<String, crate::blocks::BlockDef>) -> entity_ecf::Value {
+    let pairs = m
+        .iter()
+        .map(|(name, d)| {
+            let mut f = Vec::new();
+            if let Some(s) = &d.summary {
+                f.push((
+                    entity_ecf::Value::Text("summary".into()),
+                    entity_ecf::text(s),
+                ));
+            }
+            if let Some(e) = &d.extends {
+                f.push((
+                    entity_ecf::Value::Text("extends".into()),
+                    entity_ecf::text(e),
+                ));
+            }
+            (
+                entity_ecf::Value::Text(name.clone()),
+                entity_ecf::Value::Map(f),
+            )
+        })
+        .collect();
+    entity_ecf::Value::Map(pairs)
+}
+
+fn decode_block_defs(v: &ciborium::Value) -> BTreeMap<String, crate::blocks::BlockDef> {
+    let mut out = BTreeMap::new();
+    for (k, d) in v.as_map().into_iter().flatten() {
+        let Some(name) = k.as_text().filter(|n| crate::blocks::is_block_name(n)) else {
+            continue;
+        };
+        let field = |key: &str| {
+            d.as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some(key)))
+                .and_then(|(_, v)| v.as_text())
+                .map(str::to_string)
+        };
+        out.insert(
+            name.to_string(),
+            crate::blocks::BlockDef {
+                summary: field("summary"),
+                extends: field("extends"),
+            },
+        );
+    }
+    out
 }
 
 /// Encode a sorted string→string map to a CBOR map value (encode side).
@@ -976,5 +1058,6 @@ mod tests {
         assert_eq!(media_type_for_path("a/b/c.SVG"), "image/svg+xml");
         assert_eq!(media_type_for_path("photo.jpeg"), "image/jpeg");
         assert_eq!(media_type_for_path("noext"), "application/octet-stream");
+        assert_eq!(media_type_for_path("theme/rubric/theme.css"), "text/css");
     }
 }

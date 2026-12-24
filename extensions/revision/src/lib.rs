@@ -295,6 +295,9 @@ pub struct RevisionHandler {
     /// The frame budget a `fetch-entities` response is built under (the
     /// `deferred` proposal DRAFT 2, D-1).
     fetch_frame_budget: u64,
+    /// A5: each version's generation in `content_store`, kept from a complete read, which
+    /// `fetch` places a version against `since` by ([`dag::fetch_walk_with`]).
+    generations: dag::Generations,
     /// Per-file §12.1: write sets, base roots and checked versions, kept by
     /// hash only from a complete read (§13.1).
     #[cfg(feature = "perfile")]
@@ -318,6 +321,7 @@ impl RevisionHandler {
             local_peer_id,
             qualified_pattern,
             fetch_frame_budget: entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET,
+            generations: dag::Generations::default(),
             #[cfg(feature = "perfile")]
             pf_kept: perfile::PfKept::default(),
         }
@@ -635,15 +639,47 @@ impl RevisionHandler {
         // ⛔ A head writer (invariant (2)): its read of head and its head bind
         // run in the peer's head section (R18-2). The bind is a plain `set`,
         // so outside it an emit's version landed between the two was orphaned.
-        let (version_hash, root_hash, _parent): (Hash, Hash, Option<Hash>) = self
+        let may_put = |full_path: &str| {
+            ctx.peer_root
+                || ctx
+                    .check_caller_path("put", full_path, "system/tree", &self.local_peer_id)
+                    .is_ok()
+        };
+        let committed = self
             .transcribing
-            .head_section(commit_logic::perform_commit(
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &prefix,
-                &self.local_peer_id,
-            ))
+            .head_section(async {
+                #[allow(unused_mut)]
+                let mut committed = match commit_logic::perform_commit(
+                    self.content_store.as_ref(),
+                    self.location_index.as_ref(),
+                    &prefix,
+                    &self.local_peer_id,
+                    &may_put,
+                )
+                .await?
+                {
+                    Ok(c) => c,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                // ⛔ Per-file §11.2: the head moved, so the live tree's records
+                // follow it, as the caller's writes (checked above). Held, so
+                // these writes mint no version for the prefix. The version
+                // stands whatever this binds: a record left behind is no write
+                // (§11.2's first bullet), and the next head move transcribes it.
+                #[cfg(feature = "perfile")]
+                {
+                    let tree_prefix = self.qualify_tree_prefix(&prefix);
+                    let _held = self.transcribing.hold(&tree_prefix);
+                    let steps = std::mem::take(&mut committed.records);
+                    let _ = self.bind_steps(ctx, &tree_prefix, steps, false).await?;
+                }
+                Ok::<_, RevError>(Ok(committed))
+            })
             .await?;
+        let (version_hash, root_hash) = match committed {
+            Ok(c) => (c.version, c.root),
+            Err(refused) => return refused.into_answer("commit"),
+        };
 
         // EXTENSION-REVISION §4.3.1 commit-result (authoritative handler wire
         // spec, line 699):
@@ -3718,8 +3754,9 @@ impl RevisionHandler {
                 return Ok(HandlerResult::ok(envelope));
             }
         };
-        let walk = dag::fetch_walk(
+        let walk = dag::fetch_walk_with(
             self.content_store.as_ref(),
+            &self.generations,
             &starts,
             !fp.frontier.is_empty(),
             &fp.since,
@@ -5456,6 +5493,18 @@ pub(crate) async fn perfile_writer_records(
 pub(crate) mod commit_logic {
     use super::*;
 
+    /// What [`perform_commit`] made: the version (head's, on dedup) and its root.
+    pub(crate) struct Committed {
+        pub version: Hash,
+        pub root: Hash,
+        /// ⛔ Per-file §11.2 (`commit (records)`): the steps that bring the
+        /// live tree's `.conflicts/` to the records this version binds,
+        /// checked against the caller before any write; the caller binds them
+        /// once the head has moved.
+        #[cfg(feature = "perfile")]
+        pub records: Vec<transcribe::Step>,
+    }
+
     /// Core commit logic shared by handler and engine.
     ///
     /// Snapshots the tree at `prefix`, builds a trie, creates a revision entry,
@@ -5464,10 +5513,8 @@ pub(crate) mod commit_logic {
     /// `prefix` is the bare prefix for version entity storage (interop).
     /// Tree data is looked up at `{local_peer_id}/{prefix}` (peer-qualified).
     ///
-    /// Returns `(version_hash, root_hash, parent)`. `parent` is the prior
-    /// HEAD of the returned version entry — `None` for first commit and
-    /// for dedup short-circuits when the existing HEAD entry has no
-    /// parents.
+    /// Returns the [`Committed`] version: head's own when head already
+    /// records this root (§6.2 dedup).
     ///
     /// ⛔ **Every read is `load`, and a failed one is `RevError::Store`**
     /// (PLAN-2026-11-18-a step 3, K-41) — each was a decision: an unreadable
@@ -5475,12 +5522,19 @@ pub(crate) mod commit_logic {
     /// its deletion markers, an unreadable head wrote a duplicate version, and
     /// an unreadable active-branch pointer left the branch behind. The branch
     /// pointer is read before anything is written, so a refusal writes nothing.
-    pub(crate) async fn perform_commit(
+    ///
+    /// `may_put`: whether the caller may `put` a qualified live-tree path
+    /// (§9.5 row 1; always `true` for the peer's own act). Under per-file, a
+    /// record step it denies is `Err(Denied)` before any write.
+    pub(crate) async fn perform_commit<F: Fn(&str) -> bool>(
         content_store: &dyn ContentStore,
         location_index: &dyn entity_store::WritePipeline,
         prefix: &str,
         local_peer_id: &str,
-    ) -> Result<(Hash, Hash, Option<Hash>), RevError> {
+        may_put: &F,
+    ) -> Result<Result<Committed, ApplyRefusal>, RevError> {
+        #[cfg(not(feature = "perfile"))]
+        let _ = may_put;
         let abs_prefix = crate::resolve_prefix(prefix, local_peer_id);
         let ph = crate::prefix_hash(&abs_prefix);
 
@@ -5574,6 +5628,32 @@ pub(crate) mod commit_logic {
             bindings
         };
 
+        // ⛔ Per-file §11.2, §9.5 `commit (records)`: the live tree's records
+        // move with the head, under the caller's capability, and a path it may
+        // not `put` refuses the commit before its first write.
+        #[cfg(feature = "perfile")]
+        let records = {
+            let tree_prefix = crate::qualify_tree_prefix(prefix, local_peer_id);
+            let dir = format!("{tree_prefix}{}", perfile::CONFLICTS_DIR);
+            let live: BTreeMap<String, Hash> = entity_store::scan_all(location_index, &dir)
+                .await?
+                .into_iter()
+                .filter_map(|e| {
+                    e.path
+                        .strip_prefix(&tree_prefix)
+                        .map(|k| (k.to_string(), e.hash))
+                })
+                .collect();
+            let steps = perfile::live::commit_record_steps(&bindings, &live);
+            for s in &steps {
+                let full_path = format!("{tree_prefix}{}", s.path);
+                if !may_put(&full_path) {
+                    return Ok(Err(ApplyRefusal::Denied(full_path)));
+                }
+            }
+            steps
+        };
+
         // Build trie from bindings (replaces flat snapshot)
         let root_hash =
             trie::build_trie(content_store, &bindings).map_err(HandlerError::Internal)?;
@@ -5587,12 +5667,12 @@ pub(crate) mod commit_logic {
                 .and_then(|e| decode_revision_entry(&e))
             {
                 if head_entry.root == root_hash {
-                    // `parent` field of CommitResult = the parent of the
-                    // returned version entry. In the dedup path we're
-                    // returning the existing HEAD, so its parent is the
-                    // first entry in its `parents` list (or None).
-                    let parent = head_entry.parents.first().copied();
-                    return Ok((head_hash, root_hash, parent));
+                    return Ok(Ok(Committed {
+                        version: head_hash,
+                        root: root_hash,
+                        #[cfg(feature = "perfile")]
+                        records,
+                    }));
                 }
             }
         }
@@ -5639,7 +5719,12 @@ pub(crate) mod commit_logic {
             committed(&cascade, "system/revision:commit: the branch")?;
         }
 
-        Ok((version_hash, root_hash, current_head))
+        Ok(Ok(Committed {
+            version: version_hash,
+            root: root_hash,
+            #[cfg(feature = "perfile")]
+            records,
+        }))
     }
 }
 
@@ -16628,7 +16713,7 @@ mod tests {
 
         /// ⛔ **A remote pointer is an anchor at every consumer** (A-67 §15.3 `[MUST]`):
         /// `admit_version` (a principal's `merge`), `admit_snapshot_root` (`fetch-entities`),
-        /// `in_history` (a `frontier`), and `history_set` + `locally_readable` (a second follow
+        /// `in_history` (a `frontier`), and `history` + `locally_readable` (a second follow
         /// asks for no trie it already took). Each arm is taken with the pointer unbound first,
         /// where each answers as not held — so the row sees the anchor, not the store.
         ///
@@ -16700,7 +16785,7 @@ mod tests {
                     assert_eq!(again.status, STATUS_OK);
                     assert_eq!(
                         tries_asked, 0,
-                        "history_set / locally_readable: nothing re-fetched"
+                        "history / locally_readable: nothing re-fetched"
                     );
                 } else {
                     assert_eq!(
@@ -16744,6 +16829,130 @@ mod tests {
                 (STATUS_NOT_FOUND, Some("version_not_found".into())),
                 "control: held and unanchored is not admitted"
             );
+        }
+
+        /// ⭐ **A pull one version behind reads a handful of its own versions, not its whole
+        /// history** (go `-17-m` §2, A5). Local holds `N` versions, pulled; the remote commits one
+        /// more and local pulls again. Every body local reads in that second pull is counted. The
+        /// history is asked about the old head and the new one, and answers both without walking.
+        /// The control is the same pull on the same store with the history walked whole first.
+        ///
+        /// Under `perfile` the same pull also orders the version it checks by generation (§13.1),
+        /// which walked every ancestor again on each walk; a generation computed over a history
+        /// held to its roots is now kept ([`perfile::PfKept`]). The name carries `perfile` so the
+        /// per-file lane runs it too.
+        ///
+        /// Mutations (2026-12-19): `History::contains` walking the whole queue before it answers
+        /// (the eager set) → RED in both lanes (211, 212 reads); the kept generation not read →
+        /// RED under `perfile` only (212).
+        #[tokio::test]
+        async fn a5_a_pull_one_version_behind_reads_its_history_lazily_perfile_too() {
+            const N: usize = 200;
+            let (rs, rl) = make_stores();
+            let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
+            let mut vs = Vec::new();
+            for i in 0..N {
+                put_entity(rs.as_ref(), rl.as_ref(), "data/a", &format!("a{i}"));
+                vs.push(commit(&remote).await);
+            }
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let ll = Arc::new(MemoryLocationIndex::new());
+            let local = cold_handler(store.clone(), ll.clone());
+            let pull = || {
+                let mut ctx = owner_ctx("pull", follow(vec![]));
+                ctx.execute_fn = Some(route(remote.clone(), Log::default()));
+                ctx
+            };
+            assert_eq!(local.handle(&pull()).await.unwrap().status, STATUS_OK);
+            store.make_all_cold();
+
+            put_entity(rs.as_ref(), rl.as_ref(), "data/a", "one more");
+            let newest = commit(&remote).await;
+            let before = store.loads();
+            assert_eq!(local.handle(&pull()).await.unwrap().status, STATUS_OK);
+            let read = store.loads() - before;
+            assert_eq!(head(&ll), Some(newest), "control: the pull went in");
+
+            // The control: asking about the oldest version walks the whole history, one read a
+            // version at least, which is what every pull paid before.
+            let mut whole = local.history("data/").await.unwrap();
+            let before = store.loads();
+            assert!(whole.contains(&vs[0]).await.unwrap(), "the oldest is in it");
+            let walked = store.loads() - before;
+            assert!(
+                walked >= N,
+                "control: the whole walk read {walked} on {N} versions"
+            );
+            assert!(
+                read < N / 4,
+                "a pull one version behind read {read} of its own bodies on {N} versions \
+                 (the whole walk reads {walked})"
+            );
+            eprintln!("A5: a pull one behind read {read}; the whole walk {walked}");
+        }
+
+        /// ⭐ **A fetch one version behind reads a handful of the responder's versions** (go
+        /// `-17-k`, A5's responder half). The remote holds `N` versions and local has pulled them;
+        /// the remote commits one more and local pulls again. Every body the REMOTE reads in that
+        /// second pull is counted. `since` is placed by generation, kept from the first pull. The
+        /// control is a second handler over the same store with nothing kept, which is what a
+        /// restart costs: it reads the whole history once.
+        ///
+        /// Mutation (2026-12-19): `fetch` calling `fetch_walk` (a fresh `Generations` per call)
+        /// → RED.
+        #[tokio::test]
+        async fn a5_a_fetch_one_version_behind_reads_a_handful_of_the_responders_versions() {
+            const N: usize = 200;
+            let rs = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let rl = Arc::new(MemoryLocationIndex::new());
+            let remote = Arc::new(cold_handler(rs.clone(), rl.clone()));
+            for i in 0..N {
+                put_entity(rs.as_ref(), rl.as_ref(), "data/a", &format!("a{i}"));
+                commit(&remote).await;
+            }
+            let (ls, ll) = make_stores();
+            let local = make_handler(ls.clone(), ll.clone());
+            let pull = |remote: &Arc<RevisionHandler>| {
+                let mut ctx = owner_ctx("pull", follow(vec![]));
+                ctx.execute_fn = Some(route(remote.clone(), Log::default()));
+                ctx
+            };
+            assert_eq!(
+                local.handle(&pull(&remote)).await.unwrap().status,
+                STATUS_OK
+            );
+            rs.make_all_cold();
+
+            put_entity(rs.as_ref(), rl.as_ref(), "data/a", "one more");
+            let newest = commit(&remote).await;
+            let before = rs.loads();
+            assert_eq!(
+                local.handle(&pull(&remote)).await.unwrap().status,
+                STATUS_OK
+            );
+            let read = rs.loads() - before;
+            assert_eq!(head(&ll), Some(newest), "control: the pull went in");
+
+            put_entity(rs.as_ref(), rl.as_ref(), "data/a", "and one more");
+            let restarted = Arc::new(cold_handler(rs.clone(), rl.clone()));
+            let newest = commit(&restarted).await;
+            let before = rs.loads();
+            assert_eq!(
+                local.handle(&pull(&restarted)).await.unwrap().status,
+                STATUS_OK
+            );
+            let cold = rs.loads() - before;
+            assert_eq!(head(&ll), Some(newest));
+            assert!(
+                cold >= N,
+                "control: with nothing kept the responder read {cold} on {N}"
+            );
+            assert!(
+                read < N / 4,
+                "the responder read {read} of its bodies for a fetch one behind on {N} versions \
+                 (with nothing kept, {cold})"
+            );
+            eprintln!("A5 responder: one behind read {read}; with nothing kept {cold}");
         }
 
         /// ⛔ **Client-mode `fetch` is authorized as `pull`, before any outbound act** (A-67
@@ -18171,6 +18380,11 @@ mod tests {
             fn remove(&self, rel: &str) {
                 self.l.remove(&live_path(rel));
             }
+            fn put_e(&self, rel: &str, e: Entity) -> Hash {
+                let h = self.s.put(e).unwrap();
+                self.l.set(&live_path(rel), h);
+                h
+            }
             async fn commit(&self) -> Hash {
                 let r = self
                     .h
@@ -18603,6 +18817,49 @@ mod tests {
             assert_eq!(b.live("p"), Some(shown));
         }
 
+        /// ⛔ **An open `.merge-rule` travels as a record, through `pull`, and the
+        /// default rule decides the rest** (4.0 §2.3a, §3.6 step 2; arch
+        /// A-19h-3). The rule says `deletion-wins`; A and B change its
+        /// `keep_both_fields` two ways, and concurrently A deletes `doc` while B
+        /// edits it. After both pull: one head, `.conflicts/.merge-rule` in both
+        /// live trees, and `doc` shows B's edit with no record, which is
+        /// `preserve-on-conflict`, the default (the rule would have deleted it).
+        /// **Mutation:** the record of `.merge-rule` skipped → RED.
+        #[tokio::test]
+        async fn perfile_an_open_merge_rule_travels_as_a_record_and_the_default_decides() {
+            let rule = |field: &str| {
+                r3_rule(
+                    &[&[
+                        ("pattern", "*"),
+                        ("strategy", "three-way"),
+                        ("deletion_resolution", "deletion-wins"),
+                    ]],
+                    Some(&[field]),
+                )
+            };
+            let (a, b) = (side(), side());
+            a.put_e(crate::merge::MERGE_RULE_PATH, rule("f0"));
+            a.put("doc", "o");
+            a.commit().await;
+            b.pull_ok(&a).await;
+            a.put_e(crate::merge::MERGE_RULE_PATH, rule("f1"));
+            a.remove("doc");
+            a.commit().await;
+            b.put_e(crate::merge::MERGE_RULE_PATH, rule("f2"));
+            let edit = b.put("doc", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            b.pull_ok(&a).await;
+            assert_eq!(a.head(), b.head());
+            let record = format!("{CONFLICTS_DIR}{}", crate::merge::MERGE_RULE_PATH);
+            assert!(a.live(&record).is_some(), "the record is in A's live tree");
+            assert!(b.live(&record).is_some(), "and in B's: it travels");
+            for s in [&a, &b] {
+                assert_eq!(s.live("doc"), Some(edit), "the default shows the edit");
+                assert_eq!(s.live(&format!("{CONFLICTS_DIR}doc")), None);
+            }
+        }
+
         /// ⛔ **`REV-DISPLAY-ENDED-UNBOUND`, the record's half (§11.3)**: B holds
         /// the open record and commits elsewhere (carrying it, §12.3); A's
         /// person accepts. B's pull is a sync merge whose root binds no record
@@ -18681,6 +18938,142 @@ mod tests {
             assert!(a.entry(d).is_derived());
         }
 
+        /// A side holding an open record at `p` from a sync merge, and the
+        /// record's path.
+        async fn open_at_p() -> (Side, Side, String) {
+            let (a, b) = two_sides_from_one_base("p").await;
+            a.put("p", "x");
+            a.commit().await;
+            b.put("p", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let record = format!("{CONFLICTS_DIR}p");
+            assert!(a.live(&record).is_some(), "setup: p is open at A");
+            (a, b, record)
+        }
+
+        /// ⛔ **`commit (records)`** (§11.2; landed §9.5's row): *"An operation
+        /// that moves the head binds the head's records under `.conflicts/` and
+        /// unbinds any other there"*, `commit` among them. Each arm leaves the
+        /// live tree's `.conflicts/` as the new head binds it:
+        /// - a commit that writes `p` binds the marker there, so the live record
+        ///   is unbound;
+        /// - a live record with other bytes, in a commit elsewhere, is the
+        ///   base's again in the version (§12.3), and in the live tree;
+        /// - a record the base never bound is in no version, nor left live;
+        /// - under `keep-both`, an edit of the kept copy writes the unit
+        ///   (§15.2): the record leaves and the edited copy stands (go
+        ///   `-19-a` §2's case; go and rust left the record live).
+        ///
+        /// **Mutation:** `handle_commit` not binding `Committed::records` → RED
+        /// at every arm; `commit_record_steps` keeping a record with other
+        /// bytes → RED at the second.
+        #[tokio::test]
+        async fn perfile_a_commit_moves_the_live_records_with_its_head() {
+            let (a, _b, record) = open_at_p().await;
+            a.put("p", "z");
+            let v = a.commit().await;
+            assert_eq!(a.head(), Some(v));
+            assert_eq!(
+                a.live(&record),
+                None,
+                "the written unit's record left the live tree"
+            );
+
+            let (a, _b, record) = open_at_p().await;
+            let base_record = a.live(&record).unwrap();
+            a.put(&record, "not the record");
+            a.put("q", "q");
+            a.commit().await;
+            assert_eq!(
+                a.live(&record),
+                Some(base_record),
+                "the live tree binds the head's record, not the bytes it held"
+            );
+
+            let (a, _b, _) = open_at_p().await;
+            let stray = format!("{CONFLICTS_DIR}q");
+            a.put(&stray, "a record nobody computed");
+            a.commit().await;
+            assert_eq!(
+                a.live(&stray),
+                None,
+                "a record in no version is not left live"
+            );
+
+            let (a, b) = (side(), side());
+            a.put_rule("keep-both", None);
+            a.put("doc", "o");
+            a.commit().await;
+            b.pull_ok(&a).await;
+            let x = a.put("doc", "x");
+            a.commit().await;
+            let y = b.put("doc", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let shown = a.live("doc").unwrap();
+            let other = if shown == x { y } else { x };
+            let copy = crate::perfile::keep_both_copy("doc", &other);
+            let record = format!("{CONFLICTS_DIR}doc");
+            assert!(a.live(&record).is_some(), "setup: doc is open");
+            assert_eq!(a.live(&copy), Some(other), "setup: the kept copy");
+            let edited = a.put(&copy, "the person's edit of the copy");
+            let v = a.commit().await;
+            let read = |h: &Hash| a.get(h);
+            let tree = trie::collect_all_bindings_with(&read, a.entry(v).root);
+            assert_eq!(
+                tree.get(&record),
+                Some(&entity_entity::canonical_deletion_marker_hash()),
+                "setup: the version writes the unit (§15.2)"
+            );
+            assert_eq!(a.live(&record), None, "the record left with the head");
+            assert_eq!(a.live(&copy), Some(edited), "the edited copy stands");
+        }
+
+        /// ⛔ **`commit (records)` is the caller's write** (§11.2; landed §9.5:
+        /// *"If any path is denied, the entire operation MUST fail — no partial
+        /// writes"*). A caller who may `put` only under `other/` commits a
+        /// write of `p` with its record open: `403 capability_denied`, and
+        /// nothing moves: not the head, not the live record. Controls: the
+        /// same caller commits where no record moves; a caller covering the
+        /// record commits, and the record leaves.
+        /// **Mutation:** `may_put` admitting every path → RED.
+        #[tokio::test]
+        async fn perfile_a_commit_whose_caller_may_not_put_the_record_writes_nothing() {
+            let commit_as = |side: &Side, cap: entity_capability::CapabilityToken| {
+                let h = side.h.clone();
+                async move {
+                    let mut ctx = owner_ctx("commit", make_params("data/", vec![]));
+                    arm_row1(&mut ctx, cap);
+                    h.handle(&ctx).await.unwrap()
+                }
+            };
+            let (a, _b) = two_sides_from_one_base("p").await;
+            a.put("p", "x");
+            let r = commit_as(&a, put_denied_cap()).await;
+            assert_eq!(
+                r.status,
+                STATUS_OK,
+                "control: no record to move: {:?}",
+                status_and_code(&r)
+            );
+
+            let (a, _b, record) = open_at_p().await;
+            let head = a.head();
+            let held = a.live(&record);
+            a.put("p", "z");
+            let r = commit_as(&a, put_denied_cap()).await;
+            assert_capability_denied(&r, "a commit moving a record its caller may not put");
+            assert_eq!(a.head(), head, "the head moved");
+            assert_eq!(a.live(&record), held, "the live record moved");
+
+            let (a, _b, record) = open_at_p().await;
+            a.put("p", "z");
+            let r = commit_as(&a, row1_cap(&["/*/*"])).await;
+            assert_eq!(r.status, STATUS_OK, "control: {:?}", status_and_code(&r));
+            assert_eq!(a.live(&record), None, "control: the record left");
+        }
+
         impl Side {
             fn put_rule(&self, strategy: &str, deletion: Option<&str>) {
                 let mut m = vec![
@@ -18707,6 +19100,7 @@ mod tests {
                 let tree = trie::collect_all_bindings_with(&read, self.entry(self.head()?).root);
                 let rec = self.get(tree.get(&format!("{CONFLICTS_DIR}{p}"))?)?;
                 crate::perfile::decide::Record::from_entity(&rec)
+                    .ok()
                     .map(|r| r.frontier.into_iter().map(|(v, _)| v).collect())
             }
         }

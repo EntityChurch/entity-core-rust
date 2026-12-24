@@ -118,6 +118,14 @@ fn rows(me: &str, srv: &str, addr: &str, src: &str) -> Vec<Row> {
             format!("workload files /{me} {NAMED_BY_NOBODY}"),
             format!("{me} holds no bundle named {NAMED_BY_NOBODY}"),
         ),
+        // A closed room held on this peer, as the Chat window's *New group* holds it, then listed.
+        row("chat", "chat rooms", "this peer holds no rooms"),
+        row(
+            "chat",
+            format!("chat group {srv} -t Weekend plans"),
+            "← room ",
+        ),
+        row("chat", "chat rooms", "Weekend plans"),
         row("peer", "peer list", "local (1)"),
         row("peers", "peers", "local (1)"),
         row(

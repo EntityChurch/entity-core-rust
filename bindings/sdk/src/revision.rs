@@ -106,8 +106,19 @@ pub struct RevisionLog {
     pub has_more: bool,
 }
 
-/// A decoded `system/revision/conflict` entity (`EXTENSION-REVISION` §2.2),
+/// ⛔ **REVISION 4.0's conflict record**, read from the prefix's own tree at
+/// `{prefix}.conflicts/{path}`: the writes at `path` (`frontier`) and the one
+/// it shows. The merge writes it through this same type.
+///
+/// It names no caller's side, so there is no `caller_sides`: an entry is
+/// *theirs* when the reader's own previous head does not reach its version.
+pub use entity_types::RevisionConflictRecord;
+
+/// A decoded **3.21** `system/revision/conflict` entity (`EXTENSION-REVISION` §2.2),
 /// read from `system/revision/{H}/conflicts/{path}`.
+///
+/// ⚠ **REVISION 4.0 retires this shape and the peer-local store it is read from**;
+/// port to [`RevisionConflictRecord`]. Removed when per-file becomes the only merge.
 ///
 /// ⚠ **`local` / `remote` are the MERGE's sides, not the caller's.** §2.2
 /// defines `local` as *what is visible at the path*, and under the default

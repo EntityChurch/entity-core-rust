@@ -148,14 +148,17 @@ fn body(supervisor: Arc<Supervisor>) -> HandlerBody {
     })
 }
 
-/// `/{pid}/host/workload/{name}` → `name`, an io-name and nothing below it.
+/// `/{pid}/host/workload/{name}` → `name`: an io-name or `{group}/{name}` (Am. 15 23.1), and
+/// nothing below it.
 #[allow(clippy::result_large_err)]
 fn instance_name(pid: &str, path: &str) -> Result<String, HandlerResult> {
     let prefix = format!("/{pid}/{PATTERN}/");
     match path.strip_prefix(&prefix) {
-        Some(n) if records::is_io_name(n) => Ok(n.to_string()),
-        _ => Err(bad(format!(
-            "the resource must be {prefix}{{name}}, a name of [a-z0-9]+(-[a-z0-9]+)*"
+        Some(n) => records::instance_name_parts(n)
+            .map(|_| n.to_string())
+            .map_err(bad),
+        None => Err(bad(format!(
+            "the resource must be {prefix}{{name}} or {prefix}{{group}}/{{name}}"
         ))),
     }
 }

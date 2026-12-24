@@ -155,6 +155,40 @@ fn decode_hash_map(v: &Value, what: &str) -> Result<BTreeMap<String, Hash>, Stri
         .collect()
 }
 
+/// WORKLOAD Am. 15 23.1: what an instance's own segment is never (its runs, its ports, and the
+/// runners at `host/workload/offered/`).
+pub const INSTANCE_RESERVED: [&str; 3] = ["runs", "ports", "offered"];
+
+/// What a group is never: `offered` (23.1), and **a name `app/builds/` binds beside its groups**
+/// (Am. 16 §24): `provenance` (PACKAGE §2), since a group is also a segment of `app/builds/{group}/`
+/// and a grant over `app/builds/provenance/*` would read its runs. ⚠ **`runs` and `inputs` only while
+/// this host writes the ungrouped index** (§24's relay): drop them with 23.4's ungrouped refusal.
+pub const GROUP_RESERVED: [&str; 4] = ["offered", "runs", "inputs", "provenance"];
+
+/// ⭐ **An instance's `name`** (WORKLOAD §3.5, Am. 15 23.1): one io-name, or `{group}/{name}`, one
+/// level only. Answers the group, if any, and the instance's own segment, or why the name is not
+/// one (`400 invalid_params` at every caller).
+pub fn instance_name_parts(name: &str) -> Result<(Option<&str>, &str), String> {
+    let (group, own) = match name.split_once('/') {
+        Some((g, n)) => (Some(g), n),
+        None => (None, name),
+    };
+    if !is_io_name(own) || group.is_some_and(|g| !is_io_name(g)) {
+        return Err(format!(
+            "`{name}` is not an instance name: one segment of [a-z0-9]+(-[a-z0-9]+)*, or {{group}}/{{name}}"
+        ));
+    }
+    if INSTANCE_RESERVED.contains(&own) {
+        return Err(format!(
+            "`{own}` is never an instance's own segment (WORKLOAD 23.1)"
+        ));
+    }
+    if let Some(g) = group.filter(|g| GROUP_RESERVED.contains(g)) {
+        return Err(format!("`{g}` is never a group (WORKLOAD 23.1, 23.4)"));
+    }
+    Ok((group, own))
+}
+
 /// WORKLOAD §3.1's `io-name`: `[a-z0-9]+(-[a-z0-9]+)*`.
 pub fn is_io_name(s: &str) -> bool {
     !s.is_empty()

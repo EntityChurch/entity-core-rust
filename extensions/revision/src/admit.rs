@@ -281,7 +281,7 @@ impl RevisionHandler {
     /// Every reference the history at `ph` keeps that anchors admission:
     /// head, `branches/*`, `tags/*` and `remotes/*` (the module note). Its five
     /// consumers — [`Self::admit_version`], [`Self::admit_snapshot_root`],
-    /// [`Self::in_history`], [`Self::history_set`], [`Self::locally_readable`] —
+    /// [`Self::in_history`], [`Self::history`], [`Self::locally_readable`] —
     /// read one list.
     pub(crate) async fn version_anchors(&self, ph: &str) -> Result<Vec<Hash>, RevError> {
         let pid = &self.local_peer_id;
@@ -433,41 +433,24 @@ impl RevisionHandler {
         Ok(self.reach(&anchors, |h, _| *h == version).await?.is_some())
     }
 
-    /// Every version reachable from `prefix`'s references, as a set (bounded
-    /// like [`Self::reach`]; past the bound a version is not in it, which fails
-    /// closed: its trie is admitted again).
-    pub(crate) async fn history_set(&self, prefix: &str) -> Result<HashSet<Hash>, RevError> {
+    /// ⭐ **`prefix`'s history as it stands, asked one version at a time** ([`History`]): what a
+    /// pull's pages need not ask for and its admission walk need not admit again.
+    pub(crate) async fn history(&self, prefix: &str) -> Result<History, RevError> {
         let ph = prefix_hash(&resolve_prefix(prefix, &self.local_peer_id));
         let anchors = self.version_anchors(&ph).await?;
         let mut seen: HashSet<Hash> = HashSet::new();
-        let mut queue: std::collections::VecDeque<Hash> = anchors
+        let queue = anchors
             .into_iter()
             .filter(|a| !a.is_zero())
             .filter(|a| seen.insert(*a))
             .collect();
-        let mut out = HashSet::new();
-        let mut loaded = 0usize;
-        while let Some(cur) = queue.pop_front() {
-            if loaded >= ADMIT_WALK_LIMIT {
-                break;
-            }
-            loaded += 1;
-            let Some(entry) = self
-                .content_store
-                .load(&cur)
-                .await?
-                .and_then(|e| decode_revision_entry(&e))
-            else {
-                continue;
-            };
-            out.insert(cur);
-            for p in &entry.parents {
-                if seen.insert(*p) {
-                    queue.push_back(*p);
-                }
-            }
-        }
-        Ok(out)
+        Ok(History {
+            store: self.content_store.clone(),
+            seen,
+            queue,
+            members: HashSet::new(),
+            loaded: 0,
+        })
     }
 
     /// [`Servable`] over every trie in `roots`, for the principal of `ctx`
@@ -648,5 +631,67 @@ impl LocallyReadable {
             LocallyReadable::All => true,
             LocallyReadable::Set(s) => s.contains(h),
         }
+    }
+}
+
+/// ⭐ **Every version reachable from a prefix's references, answered lazily** (go `-17-m` §2, A5).
+/// One breadth-first walk from the anchors read when it was made, expanded only as far as a
+/// question needs and remembered between questions: the same members, in the same order, and the
+/// same [`ADMIT_WALK_LIMIT`] bound as walking it whole, so past the bound a version is not in it,
+/// which fails closed (its trie is admitted again). A pull one version behind asks about its old
+/// head, the first anchor, and reads a handful of versions where the whole walk read them all.
+///
+/// ⛔ **"Held" is asked of THIS store** (go's trap, `-17-m` §2): a version this store does not
+/// hold is not in the history and costs no walk, and a held version this store cannot read is
+/// `Err` (K-41), never *not in it*. The staging overlay is never consulted.
+pub(crate) struct History {
+    store: Arc<dyn ContentStore>,
+    seen: HashSet<Hash>,
+    queue: std::collections::VecDeque<Hash>,
+    members: HashSet<Hash>,
+    loaded: usize,
+}
+
+impl History {
+    /// Whether `version` is in the history.
+    pub(crate) async fn contains(&mut self, version: &Hash) -> Result<bool, RevError> {
+        if self.members.contains(version) {
+            return Ok(true);
+        }
+        if version.is_zero()
+            || self
+                .store
+                .load(version)
+                .await?
+                .and_then(|e| decode_revision_entry(&e))
+                .is_none()
+        {
+            return Ok(false);
+        }
+        while let Some(cur) = self.queue.pop_front() {
+            if self.loaded >= ADMIT_WALK_LIMIT {
+                self.queue.clear();
+                break;
+            }
+            self.loaded += 1;
+            let Some(entry) = self
+                .store
+                .load(&cur)
+                .await?
+                .and_then(|e| decode_revision_entry(&e))
+            else {
+                continue;
+            };
+            self.members.insert(cur);
+            for p in &entry.parents {
+                if self.seen.insert(*p) {
+                    self.queue.push_back(*p);
+                }
+            }
+            if cur == *version {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

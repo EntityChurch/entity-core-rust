@@ -130,42 +130,45 @@ impl PfWalk<'_> {
             }
         }
 
-        // The rule is the state at `.merge-rule` (§2.3, §9.3), decided first
-        // and by the default: an open conflict there shows the default rule.
-        let rule_at = if paths.contains(MERGE_RULE_PATH) {
+        // ⛔ The rule is the state at `.merge-rule`, decided first and by the
+        // default rule, and THAT state is `.merge-rule`'s (4.0 §2.3a, §3.6
+        // step 2; arch A-19h-3): never decided again under the rule it gave,
+        // and where it is open it is displayed like any open path, its record
+        // at `.conflicts/.merge-rule`, while the default decides the rest.
+        let mut rule_state = None;
+        let rule = if paths.contains(MERGE_RULE_PATH) {
             let f = self.frontier_of(MERGE_RULE_PATH, &cover)?;
             let st = self.state_at(MERGE_RULE_PATH, &f, &cover, &roots, None)?;
-            match (st.record, st.bind) {
-                (None, Some(h)) => {
+            let rule = match (&st.record, st.bind) {
+                (None, Some(h)) if h != canonical_deletion_marker_hash() => {
+                    // ⛔ A rule record not held is no answer, never the
+                    // default rule (§13.1).
                     let declarer = self.declarer_among(&f, MERGE_RULE_PATH, h)?;
-                    Some((h, declarer))
+                    BaseRule::from_entity(&self.entity(h, declarer)?)
                 }
                 _ => None,
-            }
+            };
+            rule_state = Some(st);
+            rule
         } else {
-            self.at_declared(Some(roots[0]), MERGE_RULE_PATH)?
-        };
-        let rule = match rule_at {
-            Some((h, node)) if h != canonical_deletion_marker_hash() => {
-                // ⛔ A rule record not held is no answer, never the default
-                // rule (§13.1).
-                BaseRule::from_entity(&self.entity(h, node)?)
-            }
-            _ => None,
+            // Every member binds one thing there and none a record.
+            self.rule_in(Some(roots[0]))?
         };
 
         let mut set: BTreeMap<String, (Option<Hash>, bool)> = BTreeMap::new();
         let mut display: BTreeMap<String, Hash> = BTreeMap::new();
         let mut open = Vec::new();
         for p in &paths {
-            let f = self.frontier_of(p, &cover)?;
-            let st = self.state_at(p, &f, &cover, &roots, rule.as_ref())?;
+            let st = match rule_state.take_if(|_| p == MERGE_RULE_PATH) {
+                Some(st) => st,
+                None => {
+                    let f = self.frontier_of(p, &cover)?;
+                    self.state_at(p, &f, &cover, &roots, rule.as_ref())?
+                }
+            };
             set.insert(p.clone(), (st.bind, st.del));
-            if p == MERGE_RULE_PATH {
-                continue;
-            }
             if let Some(rec) = &st.record {
-                let e = rec.to_entity();
+                let e = rec.to_entity().expect("a conflict record constructs");
                 display.insert(format!("{CONFLICTS_DIR}{p}"), e.content_hash);
                 self.made.insert(e.content_hash, e);
                 open.push(p.clone());

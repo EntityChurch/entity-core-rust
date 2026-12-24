@@ -28,6 +28,8 @@ entity-sdk-process = { path = "../sdk-conventions/process" }
 entity-sdk-repos = { path = "../sdk-conventions/repos" }
 # `repo keep` / `repo drop`: the one keep declaration (K-6, `B-408`).
 entity-sdk-keep = { path = "../sdk-conventions/keep" }
+# `chat`: the room ops the Chat window calls (APP-CONVENTION-CHAT §6, `B-415`).
+entity-sdk-chat = { path = "../sdk-conventions/chat" }
 # `workload`: the build and job ops a Builds window calls (WORKLOAD §4.1, PACKAGE §2, A6-2).
 entity-sdk-workload = { path = "../sdk-conventions/workload" }
 # `workload log` / `workload cat`: a build's bytes, read through its run.

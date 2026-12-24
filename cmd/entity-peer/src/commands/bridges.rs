@@ -5,7 +5,7 @@
 //! the one the conformance gate measures.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use entity_core::capability::{GrantEntry, IdScope, PathScope};
@@ -41,11 +41,21 @@ pub struct HostBridges {
     /// `--serve-builds`: build-file's `app/builds` over `host/workload` (`--workload-runner`), each
     /// step's image held, pulled or built under the peer's own directory.
     pub serve_builds: bool,
+    /// `--repo-dir <REPO_ID>=<DIR>`: keep this peer's repository in step with a directory on its
+    /// host at every start (`entity_sdk_repos::dir::sync_dir`): created when absent, a version when
+    /// the files moved, nothing when they did not. Each is the host's own commit (REPOS §13c.1), so
+    /// its bytes are admitted for `app/repos` (Am. 9 13f.2). No `app/repos` operation commits a
+    /// host's directory, and `entity shell` runs on a peer of its own (go `-19-b` G-19b-1).
+    pub repo_dirs: Vec<RepoDir>,
 }
 
 impl HostBridges {
     pub fn any(&self) -> bool {
-        self.host_process || self.workload_runner.is_some() || self.serve_repos || self.serve_builds
+        self.host_process
+            || self.workload_runner.is_some()
+            || self.serve_repos
+            || self.serve_builds
+            || !self.repo_dirs.is_empty()
     }
 
     /// A grant over a bridge that is not installed admits nothing anyone can reach: refused rather
@@ -276,6 +286,32 @@ impl WorkloadGrant {
             grantee: grantee.to_string(),
             kinds,
         })
+    }
+}
+
+/// One `--repo-dir`: a repository id and the host directory it is kept in step with.
+#[derive(Debug, Clone)]
+pub struct RepoDir {
+    pub id: entity_sdk_repos::records::RepoId,
+    /// Absolute: resolved against the working directory when the flag is read.
+    pub dir: PathBuf,
+}
+
+impl RepoDir {
+    pub fn parse(spec: &str) -> anyhow::Result<Self> {
+        let usage = "expected <REPO_ID>=<DIR>, a REPO_ID of [a-z0-9]+(-[a-z0-9]+)*";
+        let (id, dir) = spec
+            .split_once('=')
+            .filter(|(i, d)| !i.is_empty() && !d.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--repo-dir {spec:?}: {usage}"))?;
+        let id = entity_sdk_repos::records::RepoId::parse(id)
+            .map_err(|e| anyhow::anyhow!("--repo-dir {spec:?}: {e}"))?;
+        let dir = std::fs::canonicalize(dir)
+            .map_err(|e| anyhow::anyhow!("--repo-dir {spec:?}: {dir}: {e}"))?;
+        if !dir.is_dir() {
+            anyhow::bail!("--repo-dir {spec:?}: {} is not a directory", dir.display());
+        }
+        Ok(Self { id, dir })
     }
 }
 
@@ -532,6 +568,41 @@ pub async fn install(
         None
     };
 
+    // G-19b-1: the host's own commit of each `--repo-dir`, once the peer is up. A directory that
+    // cannot be synced stops the start: the flag asked for a repository this peer would not hold.
+    for r in &asked.repo_dirs {
+        let repo = entity_sdk_repos::records::Repo {
+            name: r.id.as_str().to_string(),
+            // The shell's `repo create --dir` default, so both roads make one record.
+            prefix: format!(
+                "{}{}/",
+                entity_shell::verbs::repo::DEFAULT_PREFIX,
+                r.id.as_str()
+            ),
+            id: r.id.clone(),
+            description: None,
+            default_branch: entity_sdk_repos::records::BranchName::parse("main")
+                .map_err(|e| anyhow::anyhow!("--repo-dir: {e}"))?,
+            readme: None,
+            license: None,
+            upstream: None,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let synced = entity_sdk_repos::dir::sync_dir(ctx, &repo, &r.dir, None, now)
+            .await
+            .map_err(|e| anyhow::anyhow!("--repo-dir {}: {e}", r.id.as_str()))?;
+        use entity_sdk_repos::dir::Synced;
+        let said = match &synced {
+            Synced::Created(d) => format!("created, version {}", d.committed.version.to_hex()),
+            Synced::Committed(d) => format!("version {}", d.committed.version.to_hex()),
+            Synced::Unchanged { version, .. } => format!("unchanged, version {}", version.to_hex()),
+        };
+        println!("  repo {} from {}: {said}", r.id.as_str(), r.dir.display());
+    }
+
     Ok(Installed {
         process,
         _workload: workload,
@@ -670,6 +741,7 @@ mod tests {
             .unwrap()],
             serve_repos: false,
             serve_builds: false,
+            repo_dirs: vec![],
         };
         let seeded = asked.seed_entries("me");
         assert_eq!(seeded.len(), 1, "one key, or the second is never written");
@@ -703,6 +775,7 @@ mod tests {
             filesystem_grants: vec![FilesystemGrant::parse(&format!("{p}=shared")).unwrap()],
             serve_repos: false,
             serve_builds: false,
+            repo_dirs: vec![],
         };
         let entries: Vec<GrantEntry> = asked
             .seed_entries("me")

@@ -49,4 +49,6 @@ if grep -qE '^error(\[E[0-9]+\])?:.*|could not compile' <<<"$out" && ! grep -q '
     exit 3
 fi
 grep -E '^test .*FAILED|^test result' <<<"$out" || true
+# Which assertion fired: a row looping over cases is red at ONE of them, and the verdict alone cannot say which.
+grep -A3 "panicked at" <<<"$out" | head -12 || true
 if grep -q '^test result: FAILED' <<<"$out"; then echo "RED"; else echo "SURVIVED: the row did not see this mutation"; fi

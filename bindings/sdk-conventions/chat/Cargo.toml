@@ -28,3 +28,7 @@ entity-sdk = { path = "../../../bindings/sdk", default-features = false }
 tracing = "0.1"
 # `records::now_ms`: a message's send time on both targets.
 web-time = { workspace = true }
+
+[dev-dependencies]
+# `room`'s gates hold a room on a real peer, awaited.
+tokio = { version = "1", features = ["rt", "macros"] }

@@ -38,7 +38,7 @@ use entity_tree::trie::{self, IncompleteWalk};
 use super::sync::PfMerge;
 use super::{PfResult, PfStop, PfWalk, CONFLICTS_DIR};
 use crate::dag::{build_revision_entry, RevisionEntryData};
-use crate::merge::{BaseRule, DeletionResolution, MergeStrategy, PerCallRule, MERGE_RULE_PATH};
+use crate::merge::{BaseRule, DeletionResolution, MergeStrategy, PerCallRule};
 
 /// An open path this peer's configuration may resolve: no member of its
 /// frontier is a resolution (§10.1).
@@ -183,10 +183,7 @@ impl PfWalk<'_> {
     ) -> PfResult<Option<OwnResolved>> {
         let marker = canonical_deletion_marker_hash();
         let root = self.entry(derived)?.root;
-        let rule = match self.at_declared(Some(root), MERGE_RULE_PATH)? {
-            Some((h, node)) if h != marker => BaseRule::from_entity(&self.entity(h, node)?),
-            _ => None,
-        };
+        let rule = self.rule_in(Some(root))?;
         let state = self.bindings(Some(root))?;
         let mut map = (*state).clone();
         let mut decided = Vec::new();

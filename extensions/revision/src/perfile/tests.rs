@@ -129,7 +129,7 @@ impl Hist {
 
     fn record(&self, v: Hash, p: &str) -> Option<decide::Record> {
         let h = self.at(v, &format!("{CONFLICTS_DIR}{p}"))?;
-        decide::Record::from_entity(&self.read()(&h).unwrap())
+        decide::Record::from_entity(&self.read()(&h).unwrap()).ok()
     }
 }
 
@@ -756,6 +756,168 @@ fn rev_missing_read_is_no_answer() {
     );
 }
 
+/// A `.merge-rule` record: `rules` one entry for every path, then the
+/// `keep_both_*` members given, in ECF key order.
+fn rule_with(strategy: &str, members: &[(&str, ciborium::Value)]) -> Entity {
+    let mut m = vec![(
+        entity_ecf::text("rules"),
+        ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+            (entity_ecf::text("pattern"), entity_ecf::text("*")),
+            (entity_ecf::text("strategy"), entity_ecf::text(strategy)),
+        ])]),
+    )];
+    m.extend(
+        members
+            .iter()
+            .map(|(k, v)| (entity_ecf::text(*k), v.clone())),
+    );
+    m.sort_by(|(a, _), (b, _)| {
+        let (a, b) = (a.as_text().unwrap(), b.as_text().unwrap());
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    });
+    Entity::new(
+        entity_types::TYPE_REVISION_MERGE_RULE,
+        entity_ecf::to_ecf(&ciborium::Value::Map(m)),
+    )
+    .unwrap()
+}
+
+/// ⛔ **`.merge-rule`'s state is its default-rule decision, and it is recorded
+/// when open** (4.0 §2.3a, §3.6 step 2; arch A-19h-3, the row its §3 asks for).
+///
+/// - **One record.** The rule says `manual` for every path. Two peers each
+///   change a different member of it: the default rule field-merges them, and
+///   the version binds that one record, with no conflict record. The rule it
+///   gives decides the rest (`r`, changed two ways, is open under `manual`).
+/// - **Then open.** Both change one member two ways: the default leaves
+///   `.merge-rule` open, so `.conflicts/.merge-rule` binds a record naming both
+///   writes, the merge's answer names it, the derived version recomputes, and
+///   the **default** decides every other path (`s` field-merges, no record).
+/// - **Every reader.** While it is open the state gives no rule: a merge a
+///   person asks for with no per-call value leaves `q` open under the default,
+///   where either side's `keep-both` (a field list naming no field in
+///   conflict) would have decided it.
+///
+/// **Mutations:** `.merge-rule` decided again under the rule it gave → RED
+/// (step 1: `manual` opens it); its record skipped → RED (step 2); the asked
+/// merge reading the shown rule past the record (`at_declared`) → RED (step 3).
+#[test]
+fn rev_merge_rule_takes_the_default_rules_state_and_is_recorded_when_open() {
+    let hs = Hist::new();
+    let rule_path = crate::merge::MERGE_RULE_PATH;
+    let order = |t: &str| ("keep_both_order", entity_ecf::text(t));
+    let fields = |f: &str| {
+        (
+            "keep_both_fields",
+            ciborium::Value::Array(vec![entity_ecf::text(f)]),
+        )
+    };
+    let base = hs.commit(
+        None,
+        vec![
+            (rule_path, Ch::Put(rule_with("manual", &[]))),
+            ("r", Ch::Put(rec(&[("a", 0), ("b", 0)]))),
+        ],
+    );
+    let x = hs.commit(
+        Some(base),
+        vec![
+            (rule_path, Ch::Put(rule_with("manual", &[order("t")]))),
+            ("r", Ch::Put(rec(&[("a", 1), ("b", 0)]))),
+        ],
+    );
+    let y = hs.commit(
+        Some(base),
+        vec![
+            (rule_path, Ch::Put(rule_with("manual", &[fields("a")]))),
+            ("r", Ch::Put(rec(&[("a", 0), ("b", 2)]))),
+        ],
+    );
+    let d = hs.go_in(&[x, y]);
+    let merged = rule_with("manual", &[order("t"), fields("a")]);
+    assert_eq!(
+        hs.at(d, rule_path),
+        Some(h(&merged)),
+        "the default rule field-merges the two members into one record"
+    );
+    assert!(hs.record(d, rule_path).is_none(), "and records nothing");
+    assert!(
+        hs.record(d, "r").is_some(),
+        "control: the rule it gives (`manual`) decides `r`, which the default would field-merge"
+    );
+
+    // Both change one member two ways, on top of `d`; `s` changes per member.
+    let kb = |t: &str| rule_with("keep-both", &[order(t), fields("zzz")]);
+    let s0 = hs.commit(
+        Some(d),
+        vec![
+            (rule_path, Ch::Put(kb("t0"))),
+            ("s", Ch::Put(rec(&[("a", 0), ("b", 0)]))),
+            ("q", Ch::Put(rec(&[("a", 0)]))),
+        ],
+    );
+    let x2 = hs.commit(
+        Some(s0),
+        vec![
+            (rule_path, Ch::Put(kb("t1"))),
+            ("s", Ch::Put(rec(&[("a", 1), ("b", 0)]))),
+            ("q", Ch::Put(rec(&[("a", 1)]))),
+        ],
+    );
+    let y2 = hs.commit(
+        Some(s0),
+        vec![
+            (rule_path, Ch::Put(kb("t2"))),
+            ("s", Ch::Put(rec(&[("a", 0), ("b", 1)]))),
+            ("q", Ch::Put(rec(&[("a", 2)]))),
+        ],
+    );
+    let read = hs.read();
+    let mut w = PfWalk::new(&read, Some(&hs.kept));
+    let m = w.sync_merge(&[x2, y2]).unwrap();
+    assert!(
+        m.open.iter().any(|p| p == rule_path),
+        "the merge's answer names `.merge-rule` open: {:?}",
+        m.open
+    );
+    let d2 = hs.go_in(&[x2, y2]);
+    let rec_at = hs
+        .record(d2, rule_path)
+        .expect("`.conflicts/.merge-rule` binds a record");
+    let mut want = vec![x2, y2];
+    trie::sorted_parents(&mut want);
+    assert_eq!(
+        rec_at.frontier.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        want,
+        "the record names both writes"
+    );
+    assert_eq!(
+        hs.at(d2, "s"),
+        Some(h(&rec(&[("a", 1), ("b", 1)]))),
+        "the default rule decides every other path"
+    );
+    assert!(hs.record(d2, "s").is_none());
+    assert!(hs.record(d2, "q").is_some(), "control: `q` is open");
+    let mut fresh = PfWalk::new(&read, None);
+    assert_eq!(
+        fresh.check_derived(d2).map_err(|e| format!("{e:?}")),
+        Ok(None),
+        "it recomputes"
+    );
+
+    // A merge a person asks for, carrying no per-call value: no rule, `q`
+    // stays open, nothing decided.
+    let mut w = PfWalk::new(&read, Some(&hs.kept));
+    let asked = w
+        .asked_merge(Some(x2), y2, &crate::merge::PerCallRule::default())
+        .unwrap();
+    assert_eq!(
+        asked.version, None,
+        "an open `.merge-rule` gives no rule to decide by"
+    );
+    assert!(asked.open.iter().any(|p| p == "q"), "{:?}", asked.open);
+}
+
 impl Hist {
     fn tree_root(&self, v: Hash) -> Hash {
         let read = self.read();
@@ -973,4 +1135,54 @@ fn the_records_directory_is_the_one_the_files_projection_reserves() {
         entity_types::CONFLICTS_RESERVED.map(|d| format!("{d}/")),
         Some(CONFLICTS_DIR.to_string())
     );
+}
+
+/// ⛔ **One statement of the record's members**: the record this merge writes
+/// and reads is the type every reader outside it decodes with
+/// (`entity_types::RevisionConflictRecord`, `entity_sdk` re-exports it).
+/// Compiles only while they are one type: a local struct here again would be
+/// a second decoder that drifts from the one a files convention ports to.
+#[test]
+fn the_record_this_merge_writes_is_the_type_its_readers_decode() {
+    fn one_type(r: decide::Record) -> entity_types::RevisionConflictRecord {
+        r
+    }
+    let v = Hash::compute("test", b"v");
+    let r = decide::Record {
+        path: "a".into(),
+        frontier: vec![(v, None)],
+        shown: None,
+    };
+    assert_eq!(one_type(r.clone()), r);
+}
+
+/// A5: **a generation is kept only when it was computed over a history held to its roots**, so
+/// a deeper history never meets a kept one it would raise (§13.1's order: a child above its
+/// parents). `v0 ← v1 ← v2` with `v1` not held: `v2` is 1, kept nothing. `v1` held again: `v2`
+/// is 3, and kept. `v0` then dropped: `v2` is still 3, read from what was kept.
+///
+/// Mutation (2026-12-19): every generation kept, complete or not → RED (`v2` read as 1 once `v1`
+/// is held).
+#[test]
+fn perfile_a_kept_generation_is_one_a_deeper_history_cannot_raise() {
+    let h = Hist::new();
+    let v0 = h.commit(None, vec![("a", Ch::Put(doc("0")))]);
+    let v1 = h.commit(Some(v0), vec![("a", Ch::Put(doc("1")))]);
+    let v2 = h.commit(Some(v1), vec![("a", Ch::Put(doc("2")))]);
+    let gen = |v: Hash| {
+        let (read, kept) = h.walk();
+        let mut w = PfWalk::new(&read, Some(kept));
+        let g = w.generation(v);
+        w.keep();
+        g
+    };
+    let e1 = h.read()(&v1).unwrap();
+    h.store.remove(&v1);
+    assert_eq!(gen(v2), 1, "shallow: v1 not held is 0, so v2 is 1");
+    h.put(&e1);
+    assert_eq!(gen(v2), 3, "held to its root: v0 1, v1 2, v2 3");
+    let e0 = h.read()(&v0).unwrap();
+    h.store.remove(&v0);
+    assert_eq!(gen(v2), 3, "kept: v0 dropped since, and v2 is still 3");
+    h.put(&e0);
 }

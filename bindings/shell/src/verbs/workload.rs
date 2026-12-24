@@ -662,7 +662,7 @@ fn as_text(bytes: Vec<u8>) -> String {
 }
 
 async fn from(handle: DispatchHandle, host: String, input: Hash) -> Result<String, String> {
-    let runs = client::runs_from(&handle, &host, &input).await?;
+    let runs = client::runs_from(&handle, &host, None, &input).await?;
     Ok(if runs.is_empty() {
         format!("no run on {host} was handed {}", input.to_hex())
     } else {

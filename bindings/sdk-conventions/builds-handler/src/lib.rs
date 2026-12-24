@@ -368,7 +368,7 @@ fn names(entry: &BundleEntry, blob: &Hash) -> bool {
 
 /// Where `host` keeps `run` once it ended (PACKAGE A3-3): the path every read of its bytes names.
 pub fn kept_at(host: &str, run: &Run) -> Result<String, String> {
-    Ok(kept_run_path(host, &run.to_entity()?.content_hash))
+    Ok(kept_run_path(host, None, &run.to_entity()?.content_hash))
 }
 
 /// ⭐ **The bytes of `blob`, which `run` on `host` printed or made**: its log, or a file in one of

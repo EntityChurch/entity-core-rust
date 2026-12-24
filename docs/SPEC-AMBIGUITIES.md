@@ -9147,3 +9147,29 @@ the second, we built the first at `d2e3673e`; go's wire score showed the split o
 same test, through the same function. Our SDK already documents the split (`bindings/sdk/src/revision.rs`, the merge
 result's `status`), and a 3.21 client reads `status` to decide whether to show a conflict. Recommended to arch with go
 (G-17h-1). Row `perfile_a_merge_that_leaves_a_conflict_open_says_so`.
+
+## `WL-GROUP-BUILDS-SIBLINGS` — `host/workload` Amendment 15 §23.1 with §23.4: a group named like a flat `app/builds/` member
+
+**Closed 2026-12-19 by Amendment 16 (§24):** *"A group is never a name `app/builds/` binds beside its groups"*, today
+`provenance`. `runs` and `inputs` are not reserved, because the design writes no ungrouped index. This host refuses them
+only while it still writes one, and drops them when 23.4's refusal of an ungrouped build lands.
+
+**Passage.** 23.1: *"An instance's own segment is never `runs`, `ports` or `offered`. A group is never also an
+ungrouped instance's name, and never `offered`."* 23.4: *"The ended run is bound at `app/builds/{group}/runs/{run_hex}`
+and at `app/builds/{group}/inputs/{input_hex}/{run_hex}` … one group's runs are never in another's index."*
+
+**Ambiguity.** 23.1's reservations protect `host/workload/`, but 23.4 makes the group a segment of `app/builds/` too,
+where flat members live beside it: PACKAGE §2's `app/builds/provenance/{output_hex}/`, which 23.4 leaves flat, and,
+until every host refuses an ungrouped build, 16.2's `app/builds/runs/` and `app/builds/inputs/`. A group named
+`provenance` files its runs at `app/builds/provenance/runs/…`, inside the provenance namespace, so a grant over
+`app/builds/provenance/*` reads that group's runs and its index: the cross-group read 23.4 exists to prevent. `runs` and
+`inputs` do the same against the flat index while it is still written. No collision on a binding is possible (each
+flat member's next segment is a 66-character hex), so the defect is one of authority, not of storage.
+
+**Interim (built, `records::GROUP_RESERVED`).** A group named `runs`, `inputs` or `provenance` is refused `400
+invalid_params` with 23.1's other names. BUILD-FILE's groups are `{H}`, a hex hash, so no build it describes is refused.
+Rows `a_name_23_1_reserves_and_a_group_that_is_an_instance_are_refused`.
+
+*Recommendation:* 23.1's list gains every member `app/builds/` has flat: *"a group is never `offered`, nor a name
+`app/builds/` binds beside its groups (`provenance`, and `runs` and `inputs` while 16.2's flat index is written)."* The
+alternative, `provenance` moving under the group too, also closes it, but it moves a published path PACKAGE §2 names.

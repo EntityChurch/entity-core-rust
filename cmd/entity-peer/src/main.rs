@@ -400,6 +400,12 @@ enum PeerAction {
         /// default.
         #[arg(long)]
         serve_builds: bool,
+        /// Keep this peer's repository in step with a directory on this
+        /// host, at every start: created from it when absent, a new version
+        /// when its files changed, nothing when they did not. Each is the
+        /// host's own commit, so `--serve-repos` serves its files. Repeatable.
+        #[arg(long = "repo-dir", value_name = "REPO_ID=DIR")]
+        repo_dirs: Vec<String>,
         /// Grant one peer EXTENSION-HOST-FILESYSTEM over the named roots:
         /// every operation over each root and beneath it, and `watch` (§4.5).
         /// Any grant covering a root reaches it, as at any handler (§7.1);
@@ -563,6 +569,7 @@ async fn main() -> anyhow::Result<()> {
                     workload_reaches,
                     serve_repos,
                     serve_builds,
+                    repo_dirs,
                     host_filesystem_grants,
                 } => {
                     commands::peer::start(
@@ -624,6 +631,10 @@ async fn main() -> anyhow::Result<()> {
                                 .collect::<anyhow::Result<_>>()?,
                             serve_repos,
                             serve_builds,
+                            repo_dirs: repo_dirs
+                                .iter()
+                                .map(|r| commands::bridges::RepoDir::parse(r))
+                                .collect::<anyhow::Result<_>>()?,
                         },
                     )
                     .await?

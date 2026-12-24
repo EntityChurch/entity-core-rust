@@ -51,7 +51,7 @@ impl RevisionHandler {
                 .load(&h)
                 .await?
                 .as_ref()
-                .and_then(Record::from_entity),
+                .and_then(|e| Record::from_entity(e).ok()),
             None => None,
         };
         let Some(record) = record else {

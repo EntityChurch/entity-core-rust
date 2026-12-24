@@ -895,7 +895,8 @@ async fn the_handler_answers_202_on_the_peers_own_apply_and_refuses_a_resource_t
             "host/workload",
             "apply",
             params,
-            at(&format!("/{}/host/workload/a/b", r.ctx.peer_id())),
+            // Am. 15 23.1 made `a/b` an instance (`{group}/{name}`); one level only.
+            at(&format!("/{}/host/workload/a/b/c", r.ctx.peer_id())),
         )
         .await
         .unwrap();

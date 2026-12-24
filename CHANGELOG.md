@@ -64,7 +64,9 @@ The host filesystem moved from `local/files` to `host/filesystem` (below), so it
 configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed. A `system/connection` record is
 now stored per session, at `system/connection/{peer}/{session}`, as `ENTITY-CORE-PROTOCOL` §3.13 keys it, where it was
 one record per remote peer; `entity_peer::connection_state::ConnectionData::relative_path` is replaced by
-`peer_prefix` and `session_path`, and `new_session` names a session.
+`peer_prefix` and `session_path`, and `new_session` names a session. `entity_sdk_workload::client::kept_run_path`,
+`inputs_prefix` and `runs_from` take an instance's group, and `host/workload` refuses an instance named `runs`, `ports`
+or `offered`, which it served.
 
 **The host filesystem is `EXTENSION-HOST-FILESYSTEM` 0.4 at `host/filesystem`, which supersedes `local/files`.** Its
 handler, its types (`host/filesystem/file`, `…/directory`, `…/root-config` and the rest) and its paths move with it.
@@ -153,6 +155,14 @@ that builds one with a struct literal; `entity_handler::authorizing_entry` state
   (`started_prefix`, `started_path`; `STARTED` is gone, `BUILDS` is the root) and the call's resource is that record;
   `Started` gains `subject` (`{H}`); `build_grants` takes an optional `{H}`. A step's instance is `{H}` or
   `{H}-{step}` (`entity_sdk_repos::build::instance_of`), never the `repo_id`.
+- **`entity-sdk-site`: a site carries its look** (browser-rust `B-413`; arch's `APP-CONVENTION-THEME` DRAFT 1 and
+  Amendment 1). `blocks`: the `:::` container directive read from a page body, the floor reading that drops fences, and a
+  block's `extends` walk (§2). `theme`: the `app/theme` record — core values, schemes, per-block values, ranked sheets,
+  contrast — and its web projection (§3, §11). `web`: a themed page as its own document; `compile_sheet` confines a sheet
+  to the site's own assets (an `@import` inlined, a `url()` made `data:`, anything else `data:,`), the values layer, and
+  the policy the document carries (§4.2, §4.3, §11.3); `site_look` reads a site's theme and compiled sheet through a
+  caller's reader. `SiteManifest` gains `theme` (a site-relative link, or a registered name as before) and `blocks`;
+  absent, a manifest's bytes are unchanged. A sheet, a theme record and a font are typed by extension like an image.
 - **`entity-sdk-notices`: a folder shared with me is a kind, and a notice can open a window at an address**
   (browser-rust's toolset model §6c, `B-392`). `records::KIND_SHARED_WITH_ME` (`"shared-with-me"`, default count) joins
   `KINDS`; `records::Opens::WindowAt { window, at }` (wire form `window-at:{window}|{at}`, `at` an entity reference's
@@ -197,6 +207,17 @@ that builds one with a struct literal; `entity_handler::authorizing_entry` state
   that admits its payload kind also admits the reach in `allowances.reach` (`{connect: "any"}`; the draft's Amendment
   12), and refused `403 capability_denied` otherwise: an entry with no `allowances.reach`, or one naming origins, admits
   none. `entity_sdk_workload::driver::RunSpec` gains `reach`.
+- **A `host/workload` instance may be grouped, and a grouped build's records are filed in its group** (the
+  `host/workload` draft, Amendment 15 §23.1 and §23.4). An `apply` may name `host/workload/{group}/{name}`, one level
+  deep, so a grant over `host/workload/{group}/*` covers every instance in the group and nothing else. An instance's own
+  segment is never `runs`, `ports` or `offered`, a group is never `offered`, and a group is never also an ungrouped
+  instance's name, in either order: each is refused `400 invalid_params` before anything is written. An ungrouped
+  instance named `runs`, `ports` or `offered` was served and is now refused. This host also refuses a group named
+  `runs`, `inputs` or `provenance`, the flat names beside it under `app/builds/`. A grouped instance's ended run is
+  kept at `app/builds/{group}/runs/{run_hex}` and found from its inputs at `app/builds/{group}/inputs/{input_hex}/`, so
+  one group's runs are never in another's index. An ungrouped instance's stay where they were.
+  `entity_sdk_workload::client::kept_run_path`, `inputs_prefix` and `runs_from` take the group (`Option<&str>`), and
+  `client::instances` lists a group's instances as `{group}/{name}`.
 - **A process is started under a prefix its caller's grant names, and its output is a subtree of its own** (the
   `host/process` draft, Amendments 7, 8 and 9). `run` and `spawn` name `host/process/` or a path beneath it ending in
   `/`, and the record is written at `host/process/{prefix}{id}`, so a grant over `host/process/bob/*` starts and drives
@@ -251,6 +272,13 @@ every namespace: `system/tree/root` and under, `system/history/` and under, `sys
 signature over a published-root entity (`entity_tree::root_tracker::summary_excludes`). A history write made by
 another handler is now left out, and a tracking-config write is now summarized on the incremental road as the full
 build always did, so **the root a peer tracking `system/` publishes changes once**.
+
+**A revision 4.0 conflict record can be read without the merge** (`EXTENSION-REVISION` 4.0 §4). Added:
+`entity_types::RevisionConflictRecord`, re-exported as `entity_sdk::RevisionConflictRecord`: the
+`system/revision/conflict` a per-file merge leaves at `{prefix}.conflicts/{path}`, decoded and encoded. It holds the
+path, the frontier writes as `(version, entity)` pairs (`entity` absent for a delete) and the entity `shown`, and it
+names no caller's side. It is the type the merge itself writes the record with. `entity_sdk::RevisionConflict` is
+3.21's shape and is read from the peer-local store that 4.0 retires.
 
 **A revision conflict names the caller's side** (`EXTENSION-REVISION` 3.18 §2.2, §4.4.4). `system/revision/conflict`
 gains the required `caller_side` (`"local"` or `"remote"`; its descriptor gains the member), and its `version_local`
@@ -976,6 +1004,27 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **A closed group conversation can be held, found, joined and used from the shell** (`entity-sdk-chat`, `room`;
+  `APP-CONVENTION-CHAT` §2, §6 `closed`). `room::hold` holds a room on a member's peer: the genesis at
+  `/{member}/app/chat/{conversation_id}/genesis/{conversation_id}`, a share of it naming every other member, and the
+  conversation's default for each of them (our messages shared, theirs kept). `rooms_shared_with` finds the rooms a
+  person shared with us by listing their share records, as a shared folder is found, and verifies each genesis (it
+  hashes to its id, is `closed`, names the reader and the holder); `join` is the two together. `keep::apply_default_to`
+  applies a conversation's default to several members under one claim: called once per member, `apply_default`
+  stopped at the first. `Conversation::titled` sets a room's title. `chat rooms | group | shared | join | send` is the
+  shell verb over the same ops. CHAT §2 does not say where a genesis lives or how a member finds it; this is one answer,
+  asked of the convention's authors.
+
+- **`entity peer start --repo-dir <REPO_ID>=<DIR>`: a repository kept in step with a host directory at every
+  start.** Created from the directory when this peer holds no repository by that id, a new version when its files
+  changed, nothing when they did not (`entity_sdk_repos::dir::sync_dir`). Each version is the host's own commit, so
+  `--serve-repos` serves its files. Repeatable; a value that names no directory refuses the start.
+
+- **Per-file (`--features perfile`): a `commit` brings the live tree's `.conflicts/` records to its head's.** A
+  record the new version does not bind is unbound, one it binds with other bytes is replaced, each as the caller's
+  write. A caller who may not `put` one of those paths is refused `403 capability_denied` before anything is
+  written. Auto-version leaves them as they are.
+
 - **`entity-sdk-notices`: a person's notifications as records in their tree, and the ops every face uses on them**
   (browser-rust's toolset model §6b, `B-392`). A record lives at `/{peer}/app/entity-browser/notices/{kind}/{key}`
   (type `app/entity-browser/notice`); `ops::raise` is the one call a producer makes, and raising the same address
@@ -1489,6 +1538,18 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+**A pull one version behind no longer reads the puller's whole history.** Before any page, `pull` and client-mode
+`fetch` built the set of every version the prefix's references reach, which on a long history read every version this
+peer holds. That set is now answered one question at a time: a version this store does not hold costs one read and
+no walk, and one it holds is found by walking from the references only as far as needed. Answers and the walk's bound
+are unchanged. On a 200-version history, a pull one version behind reads 12 of its own bodies, where it read 211.
+Under per-file, the generation a pull orders a derived version by is kept once computed over a history held to its
+roots, where every walk recomputed it from every ancestor: 13 reads, where it was 212. **The responder's half too:**
+`fetch` read every ancestor of the caller's `since` before it walked. It now places each version against `since` by
+its generation, which the handler keeps once computed over a history held to its roots, so a fetch one version behind
+reads 11 of the responder's bodies, where it read 210. The first fetch after a start computes the generations once.
+Added: `entity_revision::dag::fetch_walk_with` and `entity_revision::dag::Generations`; `fetch_walk` answers as before.
 
 **A build started from an AppImage-installed host now starts podman.** The workload driver started `podman` with this
 process's environment as it was, and under an AppImage that environment leads with the bundle's libraries: podman then

@@ -1002,3 +1002,15 @@ responder withholds it, and the caller's next page, which asks AT it, is behind 
 listed. **Built:** ancestry for `since` (go's reading), the definition elsewhere; row
 `rev_since_serves_a_set_node_the_caller_lacks` is the only one that separates them (`rev_since_is_under` is green under
 both). Routed R-17a-1. Bit once: a candidate, not a rule.
+
+## ⚠ A reserved-name list guards the namespace it was written for; a name reused as a segment of ANOTHER namespace owes that one's reservations too (candidate, 2026-12-19)
+
+**Symptom you arrive with:** a draft lets a caller choose a segment (a group, a step, an id) and reserves some names
+against collisions under one prefix, and a later bullet files things under a second prefix by the same segment.
+WORKLOAD 23.1 reserves `offered` etc. under `host/workload/`. 23.4 makes the group a segment of `app/builds/`, which
+has flat siblings (`provenance/`, and `runs/`, `inputs/` while flat). A group named `provenance` puts its runs under
+every grant over `app/builds/provenance/*`. That is an authority leak with no binding collision, so no storage test
+sees it (`WL-GROUP-BUILDS-SIBLINGS`, R-19c-2).
+**Check:** for each prefix the chosen segment appears in, list that prefix's fixed children, and refuse them as the
+segment (interim, logged) or route the gap. **Built:** `records::GROUP_RESERVED`, row
+`a_name_23_1_reserves_and_a_group_that_is_an_instance_are_refused`. Bit once: a candidate, not a rule.

@@ -126,6 +126,15 @@ impl Conversation {
         }
     }
 
+    /// The same genesis with a human title (§2 `? title`). The title is part of the hash: two rooms that
+    /// differ only in it are two conversations.
+    pub fn titled(mut self, title: impl Into<String>) -> Self {
+        let title = title.into();
+        let title = title.trim();
+        self.title = (!title.is_empty()).then(|| title.to_string());
+        self
+    }
+
     /// Encode as an `app/chat/conversation` entity. The entity's content hash is
     /// the `conversation_id`. Keys are written in a fixed order (the same
     /// insertion-order discipline `ChatMessage::to_entity` uses), so encoding is

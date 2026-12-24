@@ -1335,6 +1335,114 @@ impl PublishedRootData {
     }
 }
 
+/// ⛔ **A conflict record** (`EXTENSION-REVISION` 4.0 §4): the
+/// `system/revision/conflict` a merge leaves in a prefix's own tree, at
+/// `{prefix}.conflicts/{path}` ([`CONFLICTS_RESERVED`]), while the writes at
+/// `path` are undecided. It travels in the version like any other write.
+///
+/// The one statement of the record's members: the merge that writes it and
+/// every reader decode through this type.
+///
+/// ⚠ **It names no caller's side.** `frontier` is the writes, each a
+/// `(version, entity)` pair, `entity` `None` for a delete, sorted by version as
+/// bytes; `shown` is the entity the path binds (`None`: a delete is shown).
+/// Which entry is *mine* is the reader's question, answered from its own
+/// history, not from this record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionConflictRecord {
+    /// The conflicted path, relative to the prefix.
+    pub path: String,
+    /// `(version, entity)` per frontier write; never empty.
+    pub frontier: Vec<(Hash, Option<Hash>)>,
+    pub shown: Option<Hash>,
+}
+
+impl RevisionConflictRecord {
+    /// Decode from a `system/revision/conflict` entity. Unknown members are
+    /// MUST-ignore. 3.21's peer-local shape (no `frontier`) and an empty
+    /// `frontier` are not records.
+    pub fn from_entity(entity: &Entity) -> Result<Self, TypesError> {
+        if entity.entity_type != TYPE_REVISION_CONFLICT {
+            return Err(TypesError::WrongType {
+                expected: TYPE_REVISION_CONFLICT.into(),
+                actual: entity.entity_type.clone(),
+            });
+        }
+        let bad = |m: &str| TypesError::DecodeError(format!("conflict record: {m}"));
+        let value: ciborium::Value =
+            ciborium::from_reader(entity.data.as_slice()).map_err(|e| bad(&e.to_string()))?;
+        let member = |m: &[(ciborium::Value, ciborium::Value)], k: &str| {
+            m.iter()
+                .find(|(key, _)| key.as_text() == Some(k))
+                .map(|(_, v)| v.clone())
+        };
+        // An absent member is `None`; a present one is a `system/hash` bstr.
+        let hash = |v: Option<ciborium::Value>, k: &str| match v {
+            None => Ok(None),
+            Some(ciborium::Value::Bytes(b)) => Hash::from_bytes(&b)
+                .map(Some)
+                .map_err(|_| bad(&format!("`{k}` is not a system/hash"))),
+            Some(_) => Err(bad(&format!("`{k}` is not a system/hash"))),
+        };
+        let map = value.as_map().ok_or_else(|| bad("not a map"))?;
+        let path = member(map, "path")
+            .and_then(|v| v.as_text().map(str::to_string))
+            .ok_or_else(|| bad("missing `path`"))?;
+        let shown = hash(member(map, "shown"), "shown")?;
+        let items = member(map, "frontier").ok_or_else(|| bad("missing `frontier`"))?;
+        let mut frontier = Vec::new();
+        for item in items
+            .as_array()
+            .ok_or_else(|| bad("`frontier` not an array"))?
+        {
+            let m = item
+                .as_map()
+                .ok_or_else(|| bad("a frontier entry not a map"))?;
+            let version =
+                hash(member(m, "version"), "version")?.ok_or_else(|| bad("missing `version`"))?;
+            frontier.push((version, hash(member(m, "entity"), "entity")?));
+        }
+        if frontier.is_empty() {
+            return Err(bad("empty `frontier`"));
+        }
+        Ok(Self {
+            path,
+            frontier,
+            shown,
+        })
+    }
+
+    /// Encode to an entity. An entry's `entity` and the record's `shown` are
+    /// omitted (key absent) when `None`.
+    pub fn to_entity(&self) -> Result<Entity, TypesError> {
+        let bytes = |h: &Hash| entity_ecf::Value::Bytes(h.to_bytes().to_vec());
+        let frontier = self
+            .frontier
+            .iter()
+            .map(|(v, e)| {
+                let mut m = vec![(entity_ecf::text("version"), bytes(v))];
+                if let Some(e) = e {
+                    m.push((entity_ecf::text("entity"), bytes(e)));
+                }
+                entity_ecf::Value::Map(m)
+            })
+            .collect();
+        let mut m = vec![
+            (entity_ecf::text("path"), entity_ecf::text(&self.path)),
+            (
+                entity_ecf::text("frontier"),
+                entity_ecf::Value::Array(frontier),
+            ),
+        ];
+        if let Some(s) = &self.shown {
+            m.push((entity_ecf::text("shown"), bytes(s)));
+        }
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(m));
+        Entity::new(TYPE_REVISION_CONFLICT, data)
+            .map_err(|e| TypesError::EntityError(e.to_string()))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TypeRegistry
 // ---------------------------------------------------------------------------
@@ -1708,6 +1816,132 @@ mod tests {
         let entity = Entity::new("wrong/type", data).unwrap();
         assert!(matches!(
             PublishedRootData::from_entity(&entity),
+            Err(TypesError::WrongType { .. })
+        ));
+    }
+
+    fn conflict_hash(s: &str) -> Hash {
+        Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text(s)))
+    }
+
+    /// The record's bytes, written out by hand in ECF order (`path`, `shown`,
+    /// `frontier`; in an entry `entity`, `version`), a delete's `entity` and an
+    /// absent `shown` with no key. The merge mints these bytes and go mints the
+    /// same record, so a moved key is a different content hash on the wire.
+    #[test]
+    fn a_conflict_record_encodes_in_ecf_order_with_absent_members_omitted() {
+        let (v1, v2, e1) = (
+            conflict_hash("v1"),
+            conflict_hash("v2"),
+            conflict_hash("e1"),
+        );
+        let b = |h: &Hash| ciborium::Value::Bytes(h.to_bytes().to_vec());
+        let t = |s: &str| ciborium::Value::Text(s.into());
+        let expect = |shown: Option<&Hash>| {
+            let mut m = vec![(t("path"), t("notes/a.md"))];
+            if let Some(s) = shown {
+                m.push((t("shown"), b(s)));
+            }
+            m.push((
+                t("frontier"),
+                ciborium::Value::Array(vec![
+                    ciborium::Value::Map(vec![(t("entity"), b(&e1)), (t("version"), b(&v1))]),
+                    ciborium::Value::Map(vec![(t("version"), b(&v2))]),
+                ]),
+            ));
+            let mut out = Vec::new();
+            ciborium::into_writer(&ciborium::Value::Map(m), &mut out).unwrap();
+            out
+        };
+        for shown in [Some(e1), None] {
+            let rec = RevisionConflictRecord {
+                path: "notes/a.md".into(),
+                frontier: vec![(v1, Some(e1)), (v2, None)],
+                shown,
+            };
+            let entity = rec.to_entity().unwrap();
+            assert_eq!(entity.entity_type, TYPE_REVISION_CONFLICT);
+            assert_eq!(entity.data, expect(shown.as_ref()), "shown: {shown:?}");
+            assert_eq!(RevisionConflictRecord::from_entity(&entity).unwrap(), rec);
+        }
+    }
+
+    /// 3.21's peer-local shape carries no `frontier`: it is not a record, and
+    /// neither is an empty frontier or one whose `version` is not a hash.
+    #[test]
+    fn a_conflict_record_refuses_3_21s_shape_and_an_empty_or_malformed_frontier() {
+        let h = conflict_hash("x");
+        let b = || entity_ecf::Value::Bytes(h.to_bytes().to_vec());
+        let entity = |m: Vec<(entity_ecf::Value, entity_ecf::Value)>| {
+            Entity::new(
+                TYPE_REVISION_CONFLICT,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(m)),
+            )
+            .unwrap()
+        };
+        let path = || (entity_ecf::text("path"), entity_ecf::text("a"));
+        let frontier = |items: Vec<entity_ecf::Value>| {
+            (
+                entity_ecf::text("frontier"),
+                entity_ecf::Value::Array(items),
+            )
+        };
+        let cases = [
+            (
+                "3.21",
+                entity(vec![
+                    path(),
+                    (entity_ecf::text("local"), b()),
+                    (entity_ecf::text("version_local"), b()),
+                    (entity_ecf::text("version_remote"), b()),
+                ]),
+            ),
+            ("empty frontier", entity(vec![path(), frontier(vec![])])),
+            (
+                "version not a hash",
+                entity(vec![
+                    path(),
+                    frontier(vec![entity_ecf::Value::Map(vec![(
+                        entity_ecf::text("version"),
+                        entity_ecf::text("v1"),
+                    )])]),
+                ]),
+            ),
+            (
+                "entry with no version",
+                entity(vec![
+                    path(),
+                    frontier(vec![entity_ecf::Value::Map(vec![(
+                        entity_ecf::text("entity"),
+                        b(),
+                    )])]),
+                ]),
+            ),
+        ];
+        for (name, e) in cases {
+            assert!(
+                matches!(
+                    RevisionConflictRecord::from_entity(&e),
+                    Err(TypesError::DecodeError(_))
+                ),
+                "{name} decoded as a record"
+            );
+        }
+        // The positive control: the same builder, one well-formed entry, decodes.
+        let ok = entity(vec![
+            path(),
+            frontier(vec![entity_ecf::Value::Map(vec![(
+                entity_ecf::text("version"),
+                b(),
+            )])]),
+        ]);
+        assert_eq!(
+            RevisionConflictRecord::from_entity(&ok).unwrap().frontier,
+            vec![(h, None)]
+        );
+        let wrong = Entity::new("system/revision/entry", ok.data.clone()).unwrap();
+        assert!(matches!(
+            RevisionConflictRecord::from_entity(&wrong),
             Err(TypesError::WrongType { .. })
         ));
     }

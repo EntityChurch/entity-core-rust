@@ -17,6 +17,7 @@
 pub mod bootstrap;
 pub mod cat;
 pub mod cd;
+pub mod chat;
 pub mod compute;
 pub mod connect;
 pub mod count;
@@ -41,6 +42,7 @@ pub mod workload;
 pub use bootstrap::bootstrap;
 pub use cat::cat;
 pub use cd::cd;
+pub use chat::chat;
 pub use compute::compute;
 pub use connect::connect;
 pub use count::count;

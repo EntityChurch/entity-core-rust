@@ -17,91 +17,13 @@ use crate::merge::{fields, BaseRule, DeletionResolution, MergeStrategy};
 // ---------------------------------------------------------------------------
 
 /// ⛔ **The conflict record** (§4): a `system/revision/conflict` at
-/// `.conflicts/{p}`, naming each frontier write's version and entity (absent
-/// for a delete), sorted by version, and the entity shown at `p`.
+/// `.conflicts/{p}`. One statement of its members, shared with every reader
+/// (`entity_sdk` re-exports it): [`entity_types::RevisionConflictRecord`].
 ///
 /// ⚠ **The members' names are not in the draft's text** (`PF-RECORD-SHAPE`):
 /// `{path, frontier: [{version, entity?}], shown?}` is go's spike's, taken so
 /// the two kernels mint one record, and routed for the text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
-    pub path: String,
-    /// `(version, entity)`, `None` for a delete; sorted by version as bytes.
-    pub frontier: Vec<(Hash, Option<Hash>)>,
-    pub shown: Option<Hash>,
-}
-
-impl Record {
-    /// The record `entity` is, or `None` for anything that is not one (another
-    /// type; 3.21's peer-local shape; no frontier).
-    pub fn from_entity(entity: &Entity) -> Option<Record> {
-        if entity.entity_type != entity_types::TYPE_REVISION_CONFLICT {
-            return None;
-        }
-        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-        let member = |m: &[(ciborium::Value, ciborium::Value)], k: &str| {
-            m.iter()
-                .find(|(key, _)| key.as_text() == Some(k))
-                .map(|(_, v)| v.clone())
-        };
-        let hash = |v: Option<ciborium::Value>| -> Option<Option<Hash>> {
-            match v {
-                None => Some(None),
-                Some(ciborium::Value::Bytes(b)) => Hash::from_bytes(&b).ok().map(Some),
-                Some(_) => None,
-            }
-        };
-        let map = value.as_map()?;
-        let path = member(map, "path")?.as_text()?.to_string();
-        let shown = hash(member(map, "shown"))?;
-        let mut frontier = Vec::new();
-        for item in member(map, "frontier")?.as_array()? {
-            let m = item.as_map()?;
-            let version = hash(member(m, "version"))??;
-            let entity = hash(member(m, "entity"))?;
-            frontier.push((version, entity));
-        }
-        if frontier.is_empty() {
-            return None;
-        }
-        Some(Record {
-            path,
-            frontier,
-            shown,
-        })
-    }
-
-    /// The record as an entity, in ECF order.
-    pub fn to_entity(&self) -> Entity {
-        let bytes = |h: &Hash| ciborium::Value::Bytes(h.to_bytes().to_vec());
-        let frontier = self
-            .frontier
-            .iter()
-            .map(|(v, e)| {
-                let mut m = vec![(entity_ecf::text("version"), bytes(v))];
-                if let Some(e) = e {
-                    m.push((entity_ecf::text("entity"), bytes(e)));
-                }
-                ecf_map(m)
-            })
-            .collect();
-        let mut m = vec![
-            (entity_ecf::text("path"), entity_ecf::text(&self.path)),
-            (
-                entity_ecf::text("frontier"),
-                ciborium::Value::Array(frontier),
-            ),
-        ];
-        if let Some(s) = &self.shown {
-            m.push((entity_ecf::text("shown"), bytes(s)));
-        }
-        Entity::new(
-            entity_types::TYPE_REVISION_CONFLICT,
-            entity_ecf::to_ecf(&ecf_map(m)),
-        )
-        .expect("a conflict record constructs")
-    }
-}
+pub use entity_types::RevisionConflictRecord as Record;
 
 /// A map in ECF key order: length first, then bytes.
 fn ecf_map(mut m: Vec<(ciborium::Value, ciborium::Value)>) -> ciborium::Value {

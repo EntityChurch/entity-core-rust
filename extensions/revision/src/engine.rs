@@ -2761,14 +2761,17 @@ mod tests {
         // The parity claim itself: the same live state and config through the
         // explicit `commit` path must produce the same root, because a version
         // entry's identity is its root.
-        let (_, commit_root, _) = crate::commit_logic::perform_commit(
+        let commit_root = crate::commit_logic::perform_commit(
             store.as_ref(),
             entity_store::Unhooked::over(li.clone()).as_ref(),
             "project/",
             &peer_id,
+            &|_| true,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the peer's own commit is refused nothing"))
+        .root;
         assert_eq!(
             emitted, commit_root,
             "auto-version and commit must agree on the root over identical state"
@@ -2887,14 +2890,17 @@ mod tests {
             "auto-version: excluded by type, cold or not"
         );
 
-        let (_, commit_root, _) = crate::commit_logic::perform_commit(
+        let commit_root = crate::commit_logic::perform_commit(
             store.as_ref(),
             entity_store::Unhooked::over(li.clone()).as_ref(),
             "project/",
             &peer_id,
+            &|_| true,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the peer's own commit is refused nothing"))
+        .root;
         let committed = trie::collect_all_bindings_async(store.as_ref(), commit_root)
             .await
             .unwrap();

@@ -157,6 +157,31 @@ fn builder_grants(host: &str) -> Vec<GrantEntry> {
     vec![apply, reads]
 }
 
+/// [`builder_grants`] over one group (WORKLOAD Am. 15 23.1, BUILD-FILE 13.3's *build R*): `apply`
+/// and `get` in `host/workload/{group}/*` and `app/builds/{group}/*`, and the held prefix its
+/// inputs are still read at until 23.2.
+fn group_grants(host: &str, group: &str) -> Vec<GrantEntry> {
+    let mut apply = entry(
+        "host/workload",
+        &["apply", "stop"],
+        vec![format!("/{host}/host/workload/{group}/*")],
+    );
+    apply.allowances = Some(BTreeMap::from([(
+        "payload_kinds".to_string(),
+        Value::Array(vec![Value::Text(KIND_CONTAINER_STACK.into())]),
+    )]));
+    let reads = entry(
+        "system/tree",
+        &["get"],
+        vec![
+            format!("/{host}/host/workload/{group}/*"),
+            format!("/{host}/app/builds/{group}/*"),
+            format!("/{host}/app/file-bundle/held/*"),
+        ],
+    );
+    vec![apply, reads]
+}
+
 struct Rig {
     host: Arc<PeerContext>,
     host_pid: String,
@@ -195,16 +220,24 @@ fn peer(
 }
 
 async fn rig(name: &str, seeds: (u8, u8, u8)) -> Rig {
+    rig_granting(name, seeds, |host| {
+        vec![(pid(seeds.1), builder_grants(host))]
+    })
+    .await
+}
+
+/// [`rig`], the host's policy written by `policy` from its peer id.
+async fn rig_granting(
+    name: &str,
+    seeds: (u8, u8, u8),
+    policy: impl FnOnce(&str) -> Vec<(String, Vec<GrantEntry>)>,
+) -> Rig {
     let (to_host, back) = (
         MemoryTransportRegistry::new(),
         MemoryTransportRegistry::new(),
     );
     let host_pid = pid(seeds.0);
-    let host = peer(
-        seeds.0,
-        &back,
-        vec![(pid(seeds.1), builder_grants(&host_pid))],
-    );
+    let host = peer(seeds.0, &back, policy(&host_pid));
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap())
         .join(".cache/scratch/wl-client")
         .join(format!("{name}-{}", std::process::id()));
@@ -408,7 +441,7 @@ async fn a_build_applied_through_the_client_is_found_from_its_input_and_its_outp
 
     let mut from = Vec::new();
     for _ in 0..300 {
-        from = client::runs_from(&r.builder, &r.host_pid, &src)
+        from = client::runs_from(&r.builder, &r.host_pid, None, &src)
             .await
             .unwrap();
         if !from.is_empty() {
@@ -646,4 +679,226 @@ async fn a_held_bundles_files_are_read_through_its_prefix_and_checked_against_it
         .await
         .expect_err("what is held no longer computes the name");
     assert!(matches!(wrong, OpError::Malformed(_)), "{wrong}");
+}
+
+/// A build step's ask over the held `src`, under `key`.
+fn build_ask(src: Hash, key: &str) -> JobAsk {
+    let (description, supplied) = described(&stack(true));
+    JobAsk {
+        description,
+        inputs: BTreeMap::from([("src".to_string(), src)]),
+        idempotency_key: key.into(),
+        timeout_ms: None,
+        build: Some(BuildStep {
+            request: None,
+            source: "src".into(),
+            format: KIND_CONTAINER_STACK.into(),
+            target: None,
+        }),
+        supplied,
+    }
+}
+
+/// Polls [`client::runs_from`] until it lists `want` runs, or answers what it last read.
+async fn runs_found(
+    caller: &DispatchHandle,
+    host: &str,
+    group: Option<&str>,
+    input: &Hash,
+    want: usize,
+) -> Result<Vec<String>, OpError> {
+    let mut ids = Vec::new();
+    for _ in 0..300 {
+        ids = client::runs_from(caller, host, group, input)
+            .await?
+            .into_iter()
+            .map(|(_, r)| r.id)
+            .collect();
+        if ids.len() >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(ids)
+}
+
+/// ⭐ **WL-37's index half: a group's runs are filed in the group and found only there**
+/// (WORKLOAD Am. 15 23.1, 23.4). Two callers, each granted `apply` and `get` in its own group,
+/// apply one description over one input. Each finds only its own run from the input, a read of
+/// the other group's index is refused (never *nothing there*), an apply into the other group is
+/// refused, and nothing is filed in the flat index. A grouped run is kept at
+/// `app/builds/{group}/runs/{run_hex}`, and its instance is listed as `{group}/{name}`.
+///
+/// Mutations (2026-12-19): the supervisor's kept paths given `None` for the group → RED (each
+/// group's index is empty; both runs are in the flat one); `instances` not descending into a
+/// group → RED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grouped_run_is_filed_in_its_group_and_found_from_its_input_only_there() {
+    let r = rig_granting("groups", (0x81, 0x82, 0x83), |host| {
+        vec![
+            (pid(0x82), group_grants(host, "ga")),
+            (pid(0x83), group_grants(host, "gb")),
+        ]
+    })
+    .await;
+    let src = r.held_source().await;
+    let a = client::apply_job(&r.builder, &r.host_pid, "ga/build", &build_ask(src, "ka"))
+        .await
+        .expect("ga's caller applies in ga");
+    let b = client::apply_job(&r.stranger, &r.host_pid, "gb/build", &build_ask(src, "kb"))
+        .await
+        .expect("gb's caller applies in gb");
+    let (_, run_a) = r.ended("ga/build", &a.run).await;
+
+    assert_eq!(
+        runs_found(&r.builder, &r.host_pid, Some("ga"), &src, 1)
+            .await
+            .unwrap(),
+        vec![a.run.clone()],
+        "23.4: ga's caller finds ga's run from the input, and only it"
+    );
+    assert_eq!(
+        runs_found(&r.stranger, &r.host_pid, Some("gb"), &src, 1)
+            .await
+            .unwrap(),
+        vec![b.run.clone()],
+        "23.4: gb's caller finds gb's run, and only it"
+    );
+    for (caller, other) in [(&r.builder, "gb"), (&r.stranger, "ga")] {
+        let e = client::runs_from(caller, &r.host_pid, Some(other), &src)
+            .await
+            .expect_err("another group's index is not shared");
+        assert_eq!(e.status(), Some(403), "refused, never read as nothing: {e}");
+    }
+    let e = client::apply_job(&r.builder, &r.host_pid, "gb/build", &build_ask(src, "kx"))
+        .await
+        .expect_err("ga's caller holds no apply in gb");
+    assert_eq!(answered(&e), (Some(403), Some("capability_denied")), "{e}");
+
+    // On the host: kept in the group, and nothing in the flat index.
+    let kept = r
+        .host
+        .store()
+        .list_entities(&format!("/{}/app/builds/ga/runs/", r.host_pid));
+    assert!(
+        kept.iter()
+            .any(|(_, e)| entity_sdk_workload::records::Run::from_entity(e)
+                .is_ok_and(|k| k.id == run_a.id)),
+        "the ended run is kept at app/builds/ga/runs/"
+    );
+    assert!(
+        r.host
+            .store()
+            .list_entities(&format!("/{}/app/builds/inputs/", r.host_pid))
+            .is_empty(),
+        "no grouped run is in the flat index"
+    );
+    assert!(r
+        .host
+        .store()
+        .list_entities(&format!("/{}/{}", r.host_pid, client::KEPT_RUNS))
+        .iter()
+        .all(|(_, e)| entity_sdk_workload::records::Run::from_entity(e)
+            .is_ok_and(|k| k.id != run_a.id && k.id != b.run)));
+
+    // What a Builds window lists, read by a caller who reads the whole namespace.
+    let wide = rig("groups-wide", (0x84, 0x85, 0x86)).await;
+    let src = wide.held_source().await;
+    let g = client::apply_job(
+        &wide.builder,
+        &wide.host_pid,
+        "ga/build",
+        &build_ask(src, "kg"),
+    )
+    .await
+    .expect("applied in ga");
+    wide.ended("ga/build", &g.run).await;
+    let mut names = client::instances(&wide.builder, &wide.host_pid)
+        .await
+        .unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["ga/build".to_string(), format!("probe-{ENV_CONTAINER}")],
+        "23.1: a grouped instance is listed as {{group}}/{{name}}, the group itself is not one"
+    );
+    assert!(client::host_runs(&wide.builder, &wide.host_pid)
+        .await
+        .unwrap()
+        .iter()
+        .any(|h| h.instance == "ga/build" && h.run.id == g.run));
+}
+
+/// ⭐ **WORKLOAD Am. 15 23.1's names, refused `400 invalid_params` with nothing written.** An
+/// instance's own segment is never `runs`, `ports` or `offered`; a group is never `offered` (and
+/// here, interim, never `runs`, `inputs` or `provenance`: `app/builds/` has those flat); one
+/// level only; and **a group is never also an ungrouped instance's name, in either order**.
+///
+/// Mutation (2026-12-19): `name_is_free` answering `Ok(())` → RED at both collision arms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_23_1_reserves_and_a_group_that_is_an_instance_are_refused() {
+    let r = rig("names", (0x87, 0x88, 0x89)).await;
+    let src = r.held_source().await;
+    for name in [
+        "ga/runs",
+        "ga/ports",
+        "ga/offered",
+        "runs",
+        "ports",
+        "offered",
+        "offered/x",
+        "runs/x",
+        "inputs/x",
+        "provenance/x",
+        "a/b/c",
+        "Ga/x",
+    ] {
+        let e = client::apply_job(&r.builder, &r.host_pid, name, &build_ask(src, name))
+            .await
+            .expect_err(name);
+        assert_eq!(
+            answered(&e),
+            (Some(400), Some("invalid_params")),
+            "`{name}`: {e}"
+        );
+    }
+
+    let solo = client::apply_job(&r.builder, &r.host_pid, "solo", &build_ask(src, "s"))
+        .await
+        .expect("an ungrouped instance");
+    r.ended("solo", &solo.run).await;
+    let grouped = client::apply_job(&r.builder, &r.host_pid, "grp/one", &build_ask(src, "g"))
+        .await
+        .expect("a grouped instance");
+    r.ended("grp/one", &grouped.run).await;
+    for (name, why) in [
+        (
+            "solo/x",
+            "`solo` is an ungrouped instance, so never a group",
+        ),
+        ("grp", "`grp` is a group, so never an ungrouped instance"),
+    ] {
+        let e = client::apply_job(&r.builder, &r.host_pid, name, &build_ask(src, name))
+            .await
+            .expect_err(why);
+        assert_eq!(
+            answered(&e),
+            (Some(400), Some("invalid_params")),
+            "{why}: {e}"
+        );
+        assert!(
+            r.host
+                .store()
+                .get(&client::instance_path(&r.host_pid, name))
+                .is_none(),
+            "{why}: no instance written"
+        );
+    }
+    // Control: the same two names, applied again where they are, still apply.
+    client::apply_job(&r.builder, &r.host_pid, "solo", &build_ask(src, "s2"))
+        .await
+        .expect("an instance applied again");
+    client::apply_job(&r.builder, &r.host_pid, "grp/two", &build_ask(src, "g2"))
+        .await
+        .expect("a second instance in the group");
 }

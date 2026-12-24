@@ -43,6 +43,20 @@ pub async fn apply_default(
     other: String,
     now: u64,
 ) -> bool {
+    apply_default_to(writer, owner, conversation_id, vec![other], now).await
+}
+
+/// [`apply_default`] for a conversation with several other members (a room, `B-415`): ONE claim for
+/// the conversation, then the share and the keep for each member. Called once per member instead, the
+/// second call finds the claim and stops, so every member after the first is neither shared with nor
+/// kept.
+pub async fn apply_default_to(
+    writer: DispatchHandle,
+    owner: String,
+    conversation_id: String,
+    others: Vec<String>,
+    now: u64,
+) -> bool {
     let Ok(marker) = marker_entity() else {
         tracing::warn!("conversation share: the marker would not encode");
         return false;
@@ -54,16 +68,26 @@ pub async fn apply_default(
     .await
     {
         Rewrite::Wrote | Rewrite::Sent => {
-            let shared = publish(
-                writer.clone(),
-                owner.clone(),
-                conversation_id.clone(),
-                other.clone(),
-                now,
-            )
-            .await;
-            let kept = keep(writer, owner, conversation_id, other).await;
-            shared && kept
+            let mut all = true;
+            for other in others {
+                let shared = publish(
+                    writer.clone(),
+                    owner.clone(),
+                    conversation_id.clone(),
+                    other.clone(),
+                    now,
+                )
+                .await;
+                let kept = keep(
+                    writer.clone(),
+                    owner.clone(),
+                    conversation_id.clone(),
+                    other,
+                )
+                .await;
+                all &= shared && kept;
+            }
+            all
         }
         // Applied before: the share set is the person's answer now.
         Rewrite::Left => true,

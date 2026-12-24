@@ -16,6 +16,7 @@ entity-entity = { path = "../../../core/entity" }
 entity-hash = { path = "../../../core/hash" }
 entity-sdk-files = { path = "../files" }
 entity-sdk-records = { path = "../records" }
+serde_json = "1"
 
 [features]
 # `Location::site_root` and `site_format::INLINE_PAYLOAD_MAX`, which app-crate tests name.

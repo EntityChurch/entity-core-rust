@@ -592,7 +592,7 @@ driver. It names every container `wl-*` and removes it; `podman ps -a --filter n
 `=> return Err(refused(…))`, and `cargo fmt --check` then asked for the block form. Each run flips it. **Fix the input:**
 shorten the literal, or bind it to a `let` first, so one form fits. Do not run `make fmt` twice and hope.
 
-## ⚠ A gate in a second worktree needs a second target key, and below 60 GB free the build refuses to make one (2026-12-17)
+## ⚠ Below 60 GB free the build refuses to make a target key: a second worktree needs one, and so does a key you deleted (2026-12-17; second shape 2026-12-19)
 
 **Symptom:** `make test` in a fresh worktree exits 2 at once: *"reclaim: 21 GB free, below the 60 GB floor: not
 creating …cargo-target-entity-core-rust-<key>"*. Every `make` verb exits the same way, which can read as four red
@@ -602,3 +602,12 @@ run the gate in the main checkout and hold source edits until it ends, since `ma
 lane, the stack row) and `lint` recompile what changed mid-run. Draft edits as patch scripts in
 `~/.cache/scratch/entity-core-rust-*` and apply them after. Read `make reclaim` for what is ours before assuming
 there is room.
+
+**Second shape (2026-12-19): deleting the LIVE key to make room.** At 1.3 GB free, the session removed its own
+14 GB key to fit a one-off measurement build. That freed ~6 GB (the rest of the disk was other seats'), and every
+`make` verb then refused: the floor refuses *creating* a key, and a deleted key is a new one. A build **reusing** the
+key had been running fine below the floor. **Do:** below the floor, never remove the live key. It is the one cache
+the floor still lets you build in. Narrow the extra build instead (`-p` the packages it needs), or hand the operator
+the disk picture (`make reclaim` and `du -sh ~/.cache/*`, with what is ours named). *Candidate, bit twice in two
+shapes, so it is ratifiable once it has a check:* reclaim refusing a key it **saw live** at its last run reads the
+same as the guard working, so the check would have to say so in its message.

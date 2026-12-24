@@ -31,7 +31,8 @@ use crate::records::{
 };
 use crate::PATTERN;
 
-/// `/{host}/host/workload/{name}`: the instance, and the resource `apply` and `stop` name.
+/// `/{host}/host/workload/{name}`: the instance, and the resource `apply` and `stop` name. `name`
+/// is one segment or `{group}/{name}` (WORKLOAD Am. 15 23.1).
 pub fn instance_path(host: &str, name: &str) -> String {
     format!("/{host}/{PATTERN}/{name}")
 }
@@ -51,17 +52,28 @@ pub fn provenance_prefix(host: &str, output: &Hash) -> String {
     format!("/{host}/app/builds/provenance/{}/", output.to_hex())
 }
 
-/// `app/builds/runs/`: where a host keeps every ended run, by the hash of its bytes (PACKAGE A3-3).
+/// `app/builds/runs/`: where a host keeps every ended run of an ungrouped instance, by the hash
+/// of its bytes (PACKAGE A3-3).
 pub const KEPT_RUNS: &str = "app/builds/runs/";
 
-/// `/{host}/app/builds/runs/{run_hex}`: the ended run `host` keeps as `run` (PACKAGE A3-3).
-pub fn kept_run_path(host: &str, run: &Hash) -> String {
-    format!("/{host}/{KEPT_RUNS}{}", run.to_hex())
+/// `/{host}/app/builds/` and, for a grouped instance's, `{group}/` (WORKLOAD Am. 15 23.4).
+fn builds_in(host: &str, group: Option<&str>) -> String {
+    match group {
+        Some(g) => format!("/{host}/app/builds/{g}/"),
+        None => format!("/{host}/app/builds/"),
+    }
 }
 
-/// `/{host}/app/builds/inputs/{input_hex}/`: every run handed `input` (PACKAGE A6-2).
-pub fn inputs_prefix(host: &str, input: &Hash) -> String {
-    format!("/{host}/app/builds/inputs/{}/", input.to_hex())
+/// `/{host}/app/builds/[{group}/]runs/{run_hex}`: the ended run `host` keeps as `run` (PACKAGE
+/// A3-3), in the group of the instance it is a run of (WORKLOAD 23.4).
+pub fn kept_run_path(host: &str, group: Option<&str>, run: &Hash) -> String {
+    format!("{}runs/{}", builds_in(host, group), run.to_hex())
+}
+
+/// `/{host}/app/builds/[{group}/]inputs/{input_hex}/`: every run handed `input` (PACKAGE A6-2) in
+/// one group (WORKLOAD 23.4): one group's runs are never in another's index.
+pub fn inputs_prefix(host: &str, group: Option<&str>, input: &Hash) -> String {
+    format!("{}inputs/{}/", builds_in(host, group), input.to_hex())
 }
 
 /// What a job asks (WORKLOAD §4.1). `build` makes it a build step (13.3, 16.1).
@@ -284,18 +296,39 @@ pub async fn offered(
 }
 
 /// ⭐ **The instances `host` keeps runs for**: every name under `/{host}/host/workload/` with
-/// something below it, but the `offered` entries. A host with none answers `[]`.
+/// something below it, but the `offered` entries, and **each group's as `{group}/{name}`**
+/// (WORKLOAD Am. 15 23.1). An instance is bound at its name; a group is not, and has instances
+/// below it. A host with none answers `[]`; a group the caller may not read stays a refusal.
 pub async fn instances(dispatch: &DispatchHandle, host: &str) -> Result<Vec<String>, OpError> {
+    let children = |listing: &Entity, prefix: &str| {
+        listing_children(listing, prefix).map_err(|e| OpError::Malformed(e.to_string()))
+    };
     let prefix = format!("/{host}/{PATTERN}/");
     let Some(listing) = tree_get(dispatch, host, &prefix).await? else {
         return Ok(Vec::new());
     };
-    Ok(listing_children(&listing, &prefix)
-        .map_err(|e| OpError::Malformed(e.to_string()))?
-        .into_iter()
-        .filter(|c| c.has_children && c.name != "offered")
-        .map(|c| c.name)
-        .collect())
+    let mut out = Vec::new();
+    for c in children(&listing, &prefix)? {
+        if !c.has_children || c.name == "offered" {
+            continue;
+        }
+        if c.bound {
+            out.push(c.name);
+            continue;
+        }
+        let group = format!("{prefix}{}/", c.name);
+        // Emptied between the two reads: no instances, not an error.
+        let Some(listing) = tree_get(dispatch, host, &group).await? else {
+            continue;
+        };
+        out.extend(
+            children(&listing, &group)?
+                .into_iter()
+                .filter(|i| i.bound && i.has_children)
+                .map(|i| format!("{}/{}", c.name, i.name)),
+        );
+    }
+    Ok(out)
 }
 
 /// Every run of the instance `name`, each with the path it is bound at.
@@ -449,13 +482,15 @@ pub async fn records_about(
 }
 
 /// ⭐ **Every run handed `input`**, failed ones included (PACKAGE A6-2): from a repository version's
-/// bundle name to what was built from it.
+/// bundle name to what was built from it. **In one group** (WORKLOAD Am. 15 23.4), `None` the
+/// ungrouped instances': another group's runs are never found here.
 pub async fn runs_from(
     dispatch: &DispatchHandle,
     host: &str,
+    group: Option<&str>,
     input: &Hash,
 ) -> Result<Vec<(String, Run)>, OpError> {
-    runs_under(dispatch, host, &inputs_prefix(host, input)).await
+    runs_under(dispatch, host, &inputs_prefix(host, group, input)).await
 }
 
 /// ⭐ **The files of the bundle `host` holds as `name`** — a run's output, or an input it was handed:

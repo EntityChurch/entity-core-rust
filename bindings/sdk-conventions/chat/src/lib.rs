@@ -16,3 +16,5 @@ pub mod kept;
 /// ⭐ The records (message, conversation genesis, membership op, the roster fold) and the one write a
 /// client makes: [`records::send`].
 pub mod records;
+/// ⭐ A group conversation: held, shared, found and joined (`B-415`).
+pub mod room;
