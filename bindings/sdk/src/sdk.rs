@@ -3646,6 +3646,14 @@ impl PeerContext {
         crate::clock::ClockOps::new(self)
     }
 
+    /// Typed accessor for `system/network`'s kept links (`maintain-peer`,
+    /// `release-peer`). See [`crate::network::NetworkOps`]. Available only
+    /// when the `network` feature is enabled.
+    #[cfg(feature = "network")]
+    pub fn network(&self) -> crate::network::NetworkOps<'_> {
+        crate::network::NetworkOps::new(self)
+    }
+
     /// Typed accessor for `system/continuation` operations
     /// (install/advance/resume/abandon). See
     /// [`crate::continuation::ContinuationOps`]. Available only when

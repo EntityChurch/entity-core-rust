@@ -794,6 +794,7 @@ mod tests {
         )
         .unwrap();
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -816,6 +817,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

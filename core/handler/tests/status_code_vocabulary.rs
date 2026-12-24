@@ -311,6 +311,10 @@ const FROZEN: &[&str] = &[
     "no_head",
     "no_inbox_relay",
     "no_local_state",
+    // Core `-I` I2 (DRAFT 1, `PROPOSAL-POST-0.8.4-I`): §6.12's caller-side
+    // row and §3.3's 503 row. A marked dispatch found no open session. Held
+    // as proposed text until `-I` folds, as go holds it.
+    "no_open_connection",
     "no_parent",
     "no_parent_cap",
     "no_route",

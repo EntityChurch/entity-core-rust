@@ -1608,6 +1608,17 @@ struct ConnectExecute {
 
 /// Parse an EXECUTE entity's data for a connect operation.
 ///
+/// ⛔ **The capability an `authenticate` grants its responder** — the hash its
+/// `grant.token` names (§3.8; §4.4 *Both ends grant by one rule*), or `None`
+/// when the frame carries no grant or is not a well-formed `authenticate`. The
+/// token entity itself travels in the envelope's `included`; this names which
+/// one, so no reader picks a token by type from a map anyone on the path can
+/// write.
+pub fn authenticate_grant_token(envelope: &Envelope) -> Option<Hash> {
+    let exec = parse_connect_execute(&envelope.root).ok()?;
+    AuthenticateData::from_entity(&exec.params).ok()?.grant
+}
+
 /// Validates the entity type is system/protocol/execute, then extracts
 /// request_id, uri, operation, and params (decoded as an Entity).
 fn parse_connect_execute(execute: &Entity) -> Result<ConnectExecute, ProtocolError> {

@@ -74,6 +74,17 @@ pub mod identity_bootstrap;
 #[cfg(feature = "identity")]
 pub mod identity_bundle;
 
+/// ⭐ **Make this copy current** — DX §6.0's one entry point: an ordered
+/// source walk, blind to the data model (§19), whose report carries every
+/// attempt. Pure; no feature (`entity-browser-rust` `B-321`).
+pub mod exchange;
+
+/// Typed wrapper for `system/network`'s kept links (`maintain-peer`,
+/// `release-peer`, `EXTENSION-NETWORK` §4.1–§4.2). Reached via
+/// `PeerContext::network()`.
+#[cfg(feature = "network")]
+pub mod network;
+
 /// Typed wrapper for `system/quorum` extension ops. Per
 /// `EXTENSION-QUORUM.md §6` and `SDK-IDENTITY-INFRASTRUCTURE.md
 /// §5.2` — K-of-N node primitive substrate. Reached via

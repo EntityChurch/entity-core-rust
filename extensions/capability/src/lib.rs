@@ -586,15 +586,23 @@ impl CapabilityHandler {
         );
     }
 
-    /// The policy entry at `path`: `Ok(None)` when none is bound or held; a
-    /// DEAD entry when what is bound does not decode as one (-F F12); `Err`
-    /// when a read failed.
+    /// The policy entry at `path`: `Ok(None)` when none is bound; a DEAD
+    /// entry when what is bound does not decode as one (-F F12) or is not
+    /// held here (-F F15); `Err` when a read failed.
     async fn read_policy_entry(&self, path: &str) -> Result<Option<PolicyEntry>, StoreError> {
         let Some(h) = self.location_index.lookup(path).await? else {
             return Ok(None);
         };
         let Some(entity) = self.content_store.load(&h).await? else {
-            return Ok(None);
+            // ⛔ -F Am. 5 F15: bound and not held matches and grants nothing,
+            // as the handshake's reader (`decode_policy_grants_at`) reads it.
+            // As no entry, losing an entry's bytes widened to `default`.
+            return Ok(Some(PolicyEntry {
+                grants: Vec::new(),
+                ttl_ms: None,
+                expires_at: None,
+                live: false,
+            }));
         };
         self.decode_policy_entry(path, &entity).await
     }

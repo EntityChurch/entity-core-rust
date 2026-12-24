@@ -1496,6 +1496,9 @@ impl ContinuationHandler {
             // The continuation's own onward chain dispatch is never a reactive
             // delivery trigger — the marker tags only the deliverer's advance.
             reactive_trigger: false,
+            // Core `-I` I1 is the dispatcher's to carry: an advance made under
+            // a marked dispatch sends under it, and `false` here clears nothing.
+            open_connection_only: false,
         };
 
         tracing::debug!(
@@ -1949,6 +1952,9 @@ impl ContinuationHandler {
                 bounds: dispatch_bounds(chain_err),
                 included: Vec::new(),
                 reactive_trigger: false,
+                // As the forward dispatch above: the dispatcher carries core
+                // `-I`'s mark, and `false` clears nothing.
+                open_connection_only: false,
             };
 
             let join_before_reset = JoinData {
@@ -5124,6 +5130,7 @@ mod tests {
     async fn test_unknown_operation() {
         let h = make_handler();
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -5146,6 +5153,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -5170,6 +5178,7 @@ mod tests {
     async fn test_abandon_not_found() {
         let h = make_handler();
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -5195,6 +5204,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -5221,6 +5231,7 @@ mod tests {
         h.location_index.set(&cont_path, hash);
 
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -5246,6 +5257,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -6609,6 +6621,7 @@ mod tests {
         included: HashMap<Hash, Entity>,
     ) -> HandlerContext {
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -6634,6 +6647,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -6929,6 +6943,54 @@ mod tests {
 
         // Entity must NOT be persisted on rejection.
         assert!(h.location_index.get(&path).is_none());
+    }
+
+    /// ⛔ **core `-H` Am. 2 row H-5, at `install`**: the embedded capability's
+    /// parent is an entity of another type that carries the writer as
+    /// `granter` — `403 embedded_cap_unauthorized`, nothing persisted. Exact
+    /// (Am. 1): `system/capability/token/receipt` is refused as `app/` is.
+    /// CONTROL: the same parent as a `system/capability/token` → installed.
+    #[tokio::test]
+    async fn h5_a_parent_of_another_type_is_no_chain_at_install() {
+        let writer = Hash::compute("test", b"h5-writer");
+        let holder = Hash::compute("test", b"h5-holder");
+        let token_parent = make_cap_entity_for_install(writer, holder, None);
+        let path = format!("/{}/system/continuation/suspended/h5", test_peer_id());
+        let install = |parent: Entity| {
+            let child = make_cap_entity_for_install(holder, holder, Some(parent.content_hash));
+            let included: HashMap<Hash, Entity> = [
+                (parent.content_hash, parent),
+                (child.content_hash, child.clone()),
+            ]
+            .into();
+            let params =
+                make_install_params("app/handler", "process", child.content_hash, None, None);
+            make_install_ctx(writer, &path, params, included)
+        };
+        for other in ["app/receipt", "system/capability/token/receipt"] {
+            let h = make_handler();
+            let parent = Entity::new(other, token_parent.data.clone()).unwrap();
+            let result = h.handle(&install(parent)).await.unwrap();
+            assert_eq!(
+                (
+                    result.status,
+                    entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c)
+                ),
+                (
+                    STATUS_FORBIDDEN,
+                    Some("embedded_cap_unauthorized".to_string())
+                ),
+                "{other}: a parent of another type is no chain"
+            );
+            assert!(
+                h.location_index.get(&path).is_none(),
+                "{other}: nothing persisted"
+            );
+        }
+        let h = make_handler();
+        let result = h.handle(&install(token_parent)).await.unwrap();
+        assert_eq!(result.status, STATUS_OK, "CONTROL: a token parent installs");
+        assert!(h.location_index.get(&path).is_some());
     }
 
     #[tokio::test]

@@ -66,20 +66,55 @@ pub async fn verify_content_async(
     blob_hash: &Hash,
 ) -> Result<(), VerifyError> {
     let (declared, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
-    let mut actual: u64 = 0;
+    let mut verdict = Completeness::of(declared);
     for ch in &chunk_hashes {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload_len = chunk_payload_len(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
-        if payload_len == 0 {
-            return Err(VerifyError::EmptyChunk(*ch));
+        verdict.chunk(ch, payload_len)?;
+    }
+    verdict.end()
+}
+
+/// ⛔ **§3.3's completeness verdict, stated once** (`EXTENSION-CONTENT` §3.7:
+/// a Conformance row, *"Implementations MUST agree on whether a blob is
+/// complete (all chunks present, non-empty, total size matches)"*). Every walk
+/// over a blob's chunks runs it: [`verify_content_async`] and both
+/// reassemblers. The reassemblers did not, so a blob whose `total_size`
+/// disagreed with its chunks, or one with an empty chunk, was materialized
+/// here while a peer that verifies refused it (arch `-08-k` §4, a reading).
+struct Completeness {
+    declared: u64,
+    actual: u64,
+}
+
+impl Completeness {
+    fn of(declared: u64) -> Self {
+        Self {
+            declared,
+            actual: 0,
         }
-        actual = actual.saturating_add(payload_len as u64);
     }
-    if actual != declared {
-        return Err(VerifyError::SizeMismatch { declared, actual });
+
+    /// One chunk's payload, in order: an empty one is not complete.
+    fn chunk(&mut self, hash: &Hash, payload_len: usize) -> Result<(), VerifyError> {
+        if payload_len == 0 {
+            return Err(VerifyError::EmptyChunk(*hash));
+        }
+        self.actual = self.actual.saturating_add(payload_len as u64);
+        Ok(())
     }
-    Ok(())
+
+    /// After the last chunk: the sum is the declared `total_size`.
+    fn end(self) -> Result<(), VerifyError> {
+        if self.actual != self.declared {
+            return Err(VerifyError::SizeMismatch {
+                declared: self.declared,
+                actual: self.actual,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Reassemble a blob's content as a contiguous `Vec<u8>` by walking
@@ -104,13 +139,16 @@ pub async fn reassemble_async(
     blob_hash: &Hash,
 ) -> Result<Vec<u8>, VerifyError> {
     let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
+    let mut verdict = Completeness::of(total_size);
     let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
     for ch in &chunk_hashes {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
+        verdict.chunk(ch, payload.len())?;
         out.extend_from_slice(&payload);
     }
+    verdict.end()?;
     Ok(out)
 }
 
@@ -131,17 +169,22 @@ pub async fn reassemble_stream_async<W: std::io::Write>(
     blob_hash: &Hash,
     mut writer: W,
 ) -> Result<u64, VerifyError> {
-    let (_total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
+    let (total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
+    let mut verdict = Completeness::of(total_size);
     let mut written: u64 = 0;
     for ch in &chunk_hashes {
         let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
+        verdict.chunk(ch, payload.len())?;
         writer
             .write_all(&payload)
             .map_err(|e| VerifyError::BadBlob(format!("write: {e}")))?;
         written += payload.len() as u64;
     }
+    // After the bytes: the writer is the caller's atomic temp file (see
+    // above), so an `Err` here is a write that is never committed.
+    verdict.end()?;
     Ok(written)
 }
 
@@ -331,6 +374,86 @@ mod tests {
         s.remove(&first_chunk_hash);
         let err = verify_content_async(&s, &h).await.unwrap_err();
         matches!(err, VerifyError::ChunkMissing(_));
+    }
+
+    /// ⛔ **§3.3's completeness verdict is one verdict across every walk**
+    /// (`EXTENSION-CONTENT` §3.7, Conformance; arch `-08-k` §4). A blob whose
+    /// declared `total_size` disagrees with its chunks, and one carrying an
+    /// empty chunk, are refused alike by `verify_content_async`,
+    /// `reassemble_async` and `reassemble_stream_async`. The two reassemblers
+    /// returned the bytes, so a blob another peer calls incomplete was
+    /// materialized here. **Control:** the honest blob passes all three.
+    #[tokio::test]
+    async fn every_walk_over_a_blob_reaches_one_completeness_verdict() {
+        let s = store();
+        let raw = vec![0xABu8; 8192];
+        let honest = create_blob_fixed(&s, &raw, 4096).unwrap();
+        let blob = s.load(&honest).await.unwrap().unwrap();
+        type Fields = Vec<(Value, Value)>;
+        let rewrite = |f: &dyn Fn(&mut Fields)| {
+            let Value::Map(mut fields) = ciborium::from_reader(blob.data.as_slice()).unwrap()
+            else {
+                unreachable!("a blob's data is a map")
+            };
+            f(&mut fields);
+            s.put(Entity::new(&blob.entity_type, entity_ecf::to_ecf(&Value::Map(fields))).unwrap())
+                .unwrap()
+        };
+        let set = |fields: &mut Fields, key: &str, value: Value| {
+            for (k, v) in fields.iter_mut() {
+                if k.as_text() == Some(key) {
+                    *v = value.clone();
+                }
+            }
+        };
+        let lying = rewrite(&|f| set(f, "total_size", Value::Integer(8191.into())));
+        let (_, chunks) = blob_chunk_hashes_async(&s, &honest).await.unwrap();
+        let chunk = s.load(&chunks[0]).await.unwrap().unwrap();
+        let Value::Map(mut cf) = ciborium::from_reader(chunk.data.as_slice()).unwrap() else {
+            unreachable!("a chunk's data is a map")
+        };
+        set(&mut cf, "payload", Value::Bytes(Vec::new()));
+        let empty = s
+            .put(Entity::new(&chunk.entity_type, entity_ecf::to_ecf(&Value::Map(cf))).unwrap())
+            .unwrap();
+        let with_empty = rewrite(&|f| {
+            set(
+                f,
+                "chunks",
+                Value::Array(vec![
+                    Value::Bytes(empty.to_bytes().to_vec()),
+                    Value::Bytes(chunks[1].to_bytes().to_vec()),
+                ]),
+            );
+            set(f, "total_size", Value::Integer(4096.into()));
+        });
+
+        for h in [honest, lying, with_empty] {
+            let verified = verify_content_async(&s, &h).await;
+            let whole = reassemble_async(&s, &h).await;
+            let mut sink = Vec::new();
+            let streamed = reassemble_stream_async(&s, &h, &mut sink).await;
+            if h == honest {
+                assert!(verified.is_ok(), "CONTROL: {verified:?}");
+                assert_eq!(whole.unwrap(), raw);
+                assert_eq!(streamed.unwrap(), raw.len() as u64);
+                continue;
+            }
+            let expect = |r: &Result<(), VerifyError>| match r {
+                Err(VerifyError::SizeMismatch { .. }) => h == lying,
+                Err(VerifyError::EmptyChunk(c)) => h == with_empty && *c == empty,
+                _ => false,
+            };
+            assert!(expect(&verified), "verify: {verified:?}");
+            assert!(
+                expect(&whole.map(|_| ())),
+                "⛔ reassemble_async returned the bytes of an incomplete blob"
+            );
+            assert!(
+                expect(&streamed.map(|_| ())),
+                "⛔ reassemble_stream_async wrote an incomplete blob and reported success"
+            );
+        }
     }
 
     /// ⛔ K-41 for the waiting form: a chunk that is held and cannot be read is

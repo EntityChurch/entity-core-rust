@@ -146,6 +146,18 @@ impl PeerLink for PeerNetworkLink {
         self.shared.remote.get(peer_id).is_some()
     }
 
+    /// Both directions, through the one statement of *open*
+    /// ([`remote::RemoteState::open_session`]).
+    fn open_session(&self, peer_id: &str) -> Option<ConnectedPeer> {
+        self.shared
+            .remote
+            .open_session(peer_id)
+            .map(|endpoint| ConnectedPeer {
+                peer_id: peer_id.to_string(),
+                identity_hash: endpoint.remote_identity_hash(),
+            })
+    }
+
     fn identity_hash_of(&self, peer_id: &str) -> Option<Hash> {
         self.shared
             .remote

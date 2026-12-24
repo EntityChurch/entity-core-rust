@@ -222,9 +222,28 @@ async fn fetch_and_store(
 
     // Store every entity riding in `included`. Each key is the entity's
     // content hash; the put preserves byte fidelity.
-    for (_h, entity) in result.included.into_iter() {
-        // Validate the put matches the expected key — the local store
-        // recomputes the hash on put.
+    //
+    // ⛔ **Kept only if its bytes recompute to its key** (V7 §1.2 host-bytes
+    // distrust; browser-rust K-83). The store does NOT recompute on put — the
+    // in-memory stores file an entity under its carried `content_hash`, and a
+    // persistent one finds a bad body only on read, after which a put of the
+    // honest body for that hash returns early as already held. The wire
+    // decoder binds every received key to its bytes; this covers a response
+    // that never crossed it (an in-process dispatcher). Refused as `Decode`,
+    // the variant the same body gets when the decoder refuses it on the wire.
+    let mut kept = Vec::with_capacity(result.included.len());
+    for (h, entity) in result.included.into_iter() {
+        let binds = entity.content_hash == h
+            && Hash::compute_format(&entity.entity_type, &entity.data, h.format_code())
+                .is_ok_and(|r| r == h);
+        if !binds {
+            return Err(EnsureClosureError::Decode(format!(
+                "included entry under {h} does not hash to its key"
+            )));
+        }
+        kept.push(entity);
+    }
+    for entity in kept {
         store
             .put(entity)
             .map_err(|e| EnsureClosureError::Store(e.to_string()))?;

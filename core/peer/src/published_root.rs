@@ -726,9 +726,45 @@ impl VerifyingFetch<'_> {
     }
 }
 
+/// A publisher's signed root, **verified** against the pinned key: its
+/// published-root entity's hash and its data (`seq`, `root_hash`, …). Only
+/// [`PublishedRootClient::fetch_verified_root`] makes one, so a root handed to
+/// [`PublishedRootClient::resolve_in`] is one whose signature was checked.
+///
+/// It carries **no verdict about freshness**: whether its `seq` is older than
+/// what the caller has seen is the caller's to judge (browser-rust `A-08g-2`:
+/// the reader's model orders it `Older`, and owns the floor).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedRoot {
+    hash: Hash,
+    data: PublishedRootData,
+}
+
+impl VerifiedRoot {
+    /// The published-root entity's content hash (what the publisher signed).
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+    /// The verified data: `seq`, the trie `root_hash`, `peer_id`, …
+    pub fn data(&self) -> &PublishedRootData {
+        &self.data
+    }
+    /// The publisher's sequence number for this root.
+    pub fn seq(&self) -> u64 {
+        self.data.seq
+    }
+}
+
 /// Pins a publisher key + dials it over a [`ContentFetcher`]; verifies the
 /// signed root, enforces `seq` monotonicity, and resolves paths by walking from
 /// the signed root.
+///
+/// ⭐ **Two halves, each callable alone** (browser-rust `A-08g-2`): the proof
+/// ([`Self::fetch_verified_root`], no floor) and the walk ([`Self::resolve_in`],
+/// over a root already proved). [`Self::fetch_root`] and [`Self::resolve`] are
+/// those two with the client's own floor between them. A caller that keeps the
+/// floor in its own durable state seeds it with [`Self::with_floor`] and reads it
+/// back with [`Self::floor`], so a floor outlives the client that enforced it.
 pub struct PublishedRootClient<F: ContentFetcher> {
     fetcher: F,
     pinned_pubkey: Vec<u8>,
@@ -753,9 +789,25 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
         }
     }
 
-    /// Fetch + verify the publisher's current signed root, enforcing `seq`
-    /// monotonicity against the highest `seq` seen this session.
-    pub fn fetch_root(&self) -> Result<PublishedRootData, PublishedRootError> {
+    /// Seed the floor [`Self::fetch_root`] and [`Self::resolve`] enforce with a
+    /// `seq` the caller already holds (a reader's persisted floor). A root
+    /// below it is then [`PublishedRootError::SeqRollback`] from the first
+    /// fetch, not only after this client has seen a higher one.
+    pub fn with_floor(self, seq: u64) -> Self {
+        *self.cached_seq.lock().unwrap() = Some(seq);
+        self
+    }
+
+    /// The highest `seq` this client has accepted, or the floor it was seeded
+    /// with; `None` before either. What a caller persists.
+    pub fn floor(&self) -> Option<u64> {
+        *self.cached_seq.lock().unwrap()
+    }
+
+    /// Fetch and verify the publisher's current signed root, **applying no
+    /// floor**: the signature against the pinned key, the entity's own hash,
+    /// the expected peer id. Neither reads nor moves [`Self::floor`].
+    pub fn fetch_verified_root(&self) -> Result<VerifiedRoot, PublishedRootError> {
         let manifest = self.fetcher.manifest().map_err(PublishedRootError::Fetch)?;
         // Decode once to learn the root hash so we can fetch the signature.
         let probe = entity_wire::decode_entity(&manifest)
@@ -764,30 +816,47 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
             .fetcher
             .signature_for(&probe.content_hash)
             .map_err(PublishedRootError::Fetch)?;
-        let (_, data) = verify_signed_root(
+        let (hash, data) = verify_signed_root(
             &manifest,
             sig.as_deref(),
             &self.pinned_pubkey,
             self.pinned_key_type,
             self.expected_peer_id.as_deref(),
         )?;
+        Ok(VerifiedRoot { hash, data })
+    }
 
+    /// Fetch + verify the publisher's current signed root, enforcing `seq`
+    /// monotonicity against [`Self::floor`] (the highest `seq` seen, or the
+    /// floor seeded).
+    pub fn fetch_root(&self) -> Result<PublishedRootData, PublishedRootError> {
+        let root = self.fetch_verified_root()?;
         let mut cached = self.cached_seq.lock().unwrap();
         if let Some(prev) = *cached {
-            if data.seq < prev {
+            if root.data.seq < prev {
                 return Err(PublishedRootError::SeqRollback {
                     cached: prev,
-                    received: data.seq,
+                    received: root.data.seq,
                 });
             }
         }
-        *cached = Some(data.seq);
-        Ok(data)
+        *cached = Some(root.data.seq);
+        Ok(root.data)
     }
 
     /// Resolve `relative_key` by walking the HAMT from the verified signed root.
     /// Returns the hash-verified leaf entity, or `None` if the key is not in the
     /// signed tree (host-fabricated bindings cannot appear here — §1.1).
+    ///
+    /// [`Self::fetch_root`] (the floor enforced), then [`Self::resolve_in`].
+    pub fn resolve(&self, relative_key: &str) -> Result<Option<Entity>, PublishedRootError> {
+        let root = self.fetch_root()?;
+        self.walk(root.root_hash, relative_key)
+    }
+
+    /// Resolve `relative_key` under `root`, a root this client already proved
+    /// ([`Self::fetch_verified_root`]); fetches no manifest and applies no
+    /// floor, so the caller decides which root to walk.
     ///
     /// **`None` means absent, never "the origin served something that did not
     /// verify."** A node whose body fails its hash check cannot say so through
@@ -795,13 +864,25 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
     /// indistinguishable from a genuine miss; the mismatch is latched and
     /// checked here, and a forgery leaves as
     /// [`PublishedRootError::ContentHashMismatch`].
-    pub fn resolve(&self, relative_key: &str) -> Result<Option<Entity>, PublishedRootError> {
-        let root = self.fetch_root()?;
+    pub fn resolve_in(
+        &self,
+        root: &VerifiedRoot,
+        relative_key: &str,
+    ) -> Result<Option<Entity>, PublishedRootError> {
+        self.walk(root.data.root_hash, relative_key)
+    }
+
+    /// The one walk under both resolves.
+    fn walk(
+        &self,
+        trie_root: Hash,
+        relative_key: &str,
+    ) -> Result<Option<Entity>, PublishedRootError> {
         let reader = VerifyingFetch {
             fetcher: &self.fetcher,
             mismatch: std::cell::Cell::new(false),
         };
-        let leaf = match trie_get_with(&|h| reader.read(h), root.root_hash, relative_key) {
+        let leaf = match trie_get_with(&|h| reader.read(h), trie_root, relative_key) {
             Some(h) => h,
             // Checked BEFORE reporting an absence, not after: the walk stops at
             // the unverifiable node, so "not found" is exactly what a tampered
@@ -1523,6 +1604,100 @@ mod tests {
                 received: 0,
             }) => {}
             other => panic!("expected SeqRollback, got {:?}", other),
+        }
+    }
+
+    /// ⭐ **browser-rust `A-08g-2`: a floor the caller holds is the client's
+    /// floor from its first fetch.** seq 0 and seq 1 published; a fresh client
+    /// served seq 0 accepts it (CONTROL), and one seeded `with_floor(1)` refuses
+    /// it `SeqRollback { cached: 1, received: 0 }` without having seen seq 1.
+    /// `floor()` reads back what a caller persists.
+    #[tokio::test]
+    async fn a_seeded_floor_refuses_an_older_root_from_the_first_fetch() {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let keypair = kp();
+        let peer_id = keypair.peer_id().as_str().to_string();
+        let engine = PublishRootEngine::new(
+            store.clone(),
+            li.clone(),
+            keypair.clone_identity(),
+            peer_id.clone(),
+            dummy_identity_hash(),
+            format!("/{}/", peer_id),
+        );
+        let h0 = engine
+            .publish_async(Hash::compute("t", b"r0"))
+            .await
+            .unwrap();
+        engine
+            .publish_async(Hash::compute("t", b"r1"))
+            .await
+            .unwrap();
+
+        let fresh = client_for(store.clone(), li.clone(), &keypair, &peer_id, h0);
+        assert_eq!(fresh.floor(), None);
+        assert_eq!(
+            fresh.fetch_root().unwrap().seq,
+            0,
+            "CONTROL: no floor, seq 0 accepted"
+        );
+        assert_eq!(
+            fresh.floor(),
+            Some(0),
+            "the accepted seq is the floor read back"
+        );
+
+        let seeded = client_for(store, li, &keypair, &peer_id, h0).with_floor(1);
+        assert_eq!(seeded.floor(), Some(1));
+        match seeded.fetch_root() {
+            Err(PublishedRootError::SeqRollback {
+                cached: 1,
+                received: 0,
+            }) => {}
+            other => panic!("a seeded floor must refuse an older root: {other:?}"),
+        }
+    }
+
+    /// ⭐ **browser-rust `A-08g-2`: the proof and the walk are separable, and
+    /// neither applies the floor.** A client seeded `with_floor(5)` and served a
+    /// signed seq 0: `fetch_verified_root` verifies it and reports `seq` 0, the
+    /// floor unmoved; `resolve_in` walks THAT root and returns the signed leaf.
+    /// **Control:** the composite `resolve` refuses the same root
+    /// `SeqRollback`, so the floor is the composite's alone.
+    #[tokio::test]
+    async fn the_proof_applies_no_floor_and_the_walk_runs_under_the_root_the_caller_chose() {
+        let real = leaf_entity("real");
+        let mut bindings = BTreeMap::new();
+        bindings.insert("system/a".to_string(), real.content_hash);
+        let (store, li, keypair, peer_id, head) = build_published(bindings).await;
+        store.put(real.clone()).unwrap();
+        let client = client_for(store, li, &keypair, &peer_id, head).with_floor(5);
+
+        let root = client
+            .fetch_verified_root()
+            .expect("the signature verifies");
+        assert_eq!(root.seq(), 0);
+        assert_eq!(root.hash(), head);
+        assert_eq!(client.floor(), Some(5), "the proof moved the floor");
+        assert_eq!(
+            client
+                .resolve_in(&root, "system/a")
+                .unwrap()
+                .map(|e| e.content_hash),
+            Some(real.content_hash),
+            "the walk runs under the root the caller chose"
+        );
+        assert!(client.resolve_in(&root, "system/absent").unwrap().is_none());
+
+        match client.resolve("system/a") {
+            Err(PublishedRootError::SeqRollback {
+                cached: 5,
+                received: 0,
+            }) => {}
+            other => panic!("CONTROL: the composite applies the floor: {other:?}"),
         }
     }
 

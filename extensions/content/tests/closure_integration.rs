@@ -668,3 +668,72 @@ async fn ensure_closure_says_too_large_and_does_not_ask_again() {
         "the too-large chunk was asked for again: {asks:?}"
     );
 }
+
+/// A holder that answers the manifest honestly and every chunk with other
+/// bytes under the chunk's own hash — the label right, the body forged.
+struct ForgingDispatcher {
+    honest: RemoteStoreDispatcher,
+    blob: Hash,
+}
+
+#[async_trait]
+impl Dispatcher for ForgingDispatcher {
+    async fn execute(
+        &self,
+        handler: &str,
+        operation: &str,
+        params: Entity,
+        opts: ExecuteOptions,
+    ) -> Result<HandlerResult, HandlerError> {
+        let mut result = self
+            .honest
+            .execute(handler, operation, params, opts)
+            .await?;
+        for (h, entity) in result.included.iter_mut() {
+            if *h != self.blob {
+                entity.data = entity_ecf::to_ecf(&Value::Bytes(b"not the chunk".to_vec()));
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// ⛔ **K-83: a body fetched by hash is kept only if it rehashes to its key.**
+/// The store does not recompute on put, so before the check a forged chunk was
+/// filed under the hash asked for; and the honest fetch after it is the row's
+/// second half — a forged body must leave its hash MISSING, not poisoned.
+#[tokio::test]
+async fn ensure_closure_keeps_a_body_only_if_it_rehashes_to_its_key() {
+    let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let local: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let payload = vec![0x5Au8; 200 * 1024];
+    let blob_hash = build_remote_blob_and_return_hash(&remote, &payload);
+
+    let forging = ForgingDispatcher {
+        honest: RemoteStoreDispatcher::new(remote.clone()),
+        blob: blob_hash,
+    };
+    let err = ensure_closure(&forging, &local, blob_hash, NAMESPACE)
+        .await
+        .expect_err("a forged chunk body under its own hash was kept");
+    assert!(
+        matches!(&err, EnsureClosureError::Decode(m) if m.contains("does not hash to its key")),
+        "expected the rehash refusal, got: {err:?}"
+    );
+    let (_, chunks) = entity_content::blob_chunk_hashes_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    assert!(
+        chunks.iter().all(|c| !local.has(c)),
+        "a forged chunk reached the local store"
+    );
+
+    let honest = RemoteStoreDispatcher::new(remote.clone());
+    ensure_closure(&honest, &local, blob_hash, NAMESPACE)
+        .await
+        .expect("the honest body after a refused forgery completes the closure");
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .unwrap();
+    assert_eq!(bytes, payload);
+}

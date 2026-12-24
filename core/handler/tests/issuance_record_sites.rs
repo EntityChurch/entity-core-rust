@@ -154,8 +154,9 @@ fn the_record_step_is_discharged_at_a_closed_set_of_sites_after_revocation() {
     // read-ahead).
     want.insert("core/peer/src/connection.rs".to_string(), 1usize);
     // `stored_capability_verifies`: a stored capability (a continuation's
-    // standing principal, a subscription re-armed at boot), after its
-    // revocation pass, in its own read-ahead. ONE statement for both roads.
+    // standing principal, a subscription re-armed at boot or checked at
+    // delivery, a compute installation before each re-evaluation), after its
+    // revocation pass, in its own read-ahead. ONE statement for every road.
     want.insert("core/protocol/src/standing.rs".to_string(), 1usize);
     // `verify_request_with_ctx`: validity, revocation, then the record.
     want.insert("core/protocol/src/verify.rs".to_string(), 1usize);

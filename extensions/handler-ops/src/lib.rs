@@ -363,24 +363,56 @@ impl HandlersHandler {
         // in-process sub-dispatch too — which would exempt any deputy a caller
         // steered here. It is the same `RZ-2` shape the tree handler's
         // `authorize_path` records: `peer_root`, never `!is_external`.
-        let presented = match ctx.principal_capability.as_ref() {
-            Some(p) => Some(p),
+        //
+        // ⛔ **-F Amendment 5 F17: `presented` is THE AUTHORITY THIS ACCESS
+        // RUNS UNDER (§6.8), never a null read as the peer's own act.** The
+        // principal's capability when it serves a caller's request; the
+        // DISPATCHING handler's own grant when a handler registers on its own
+        // behalf — the grant the sub-dispatch's handler-level check ran
+        // against, which the dispatcher hands over as `dispatching_grant`
+        // (this handler's `handler_grant` is `system/handler`'s, and
+        // `caller_capability` is attribution). That access is bounded by that
+        // grant (rule 1) and minted under it (rule 3), so authority to install
+        // a handler at a pattern is not authority to grant it anything. Here
+        // it was refused outright, `403 capability_denied`.
+        let own_behalf = ctx.principal_capability.is_none() && !ctx.peer_root;
+        let (presented, presented_hash) = match ctx.principal_capability.as_ref() {
+            Some(p) => (Some(p), ctx.capability_hash),
             // The peer registering its own handler: the grant is what the
             // handler declares, with no `parent` and no inherited expiry.
-            None if ctx.peer_root => None,
-            None => {
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    error_entity(
-                        "capability_denied",
-                        "S-15: a `register` at a caller's request mints a grant bounded by \
-                         the caller's presented capability, and this dispatch carries no \
-                         principal and is not the peer's own act — an absent authority has \
-                         no grants (§6.3, 0.8.3.17)",
-                    ),
-                ));
-            }
+            None if ctx.peer_root => (None, None),
+            None => match ctx.dispatching_grant.as_ref() {
+                Some((grant, hash)) => (Some(grant), Some(*hash)),
+                None => {
+                    return Ok(HandlerResult::error(
+                        STATUS_FORBIDDEN,
+                        error_entity(
+                            "capability_denied",
+                            "S-15: a `register` at a caller's request mints a grant bounded \
+                             by the authority its access runs under, and this dispatch \
+                             carries no principal, names no dispatching handler's grant and \
+                             is not the peer's own act — an absent authority has no grants \
+                             (§6.3, 0.8.3.17; -F F17)",
+                        ),
+                    ));
+                }
+            },
         };
+        // ⛔ A mint at anyone's request rests on the authority that requested
+        // it (rule 3), and only the peer's own act carries no `minted_under`.
+        // An in-process principal handed over without its hash cannot be
+        // named, so it mints nothing — never a grant recorded as the peer's
+        // own root (the -K arm below), which would outlive the principal.
+        if presented.is_some() && presented_hash.is_none() {
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity(
+                    "capability_denied",
+                    "S-15 rule 3: a `register` at a caller's request is minted under the \
+                     capability it rests on, and this dispatch does not name it (-F F17)",
+                ),
+            ));
+        }
 
         // **Rule 1 — scope.** What it grants ⊆ what the presented capability
         // covers. ⚠ The probe carries rule 2's `expires_at` already, because
@@ -424,11 +456,7 @@ impl HandlersHandler {
             // is at every link of a presented chain
             // (`verify_capability_chain_structure`).
             parent: None,
-            minted_under: if presented.is_some() {
-                ctx.capability_hash
-            } else {
-                None
-            },
+            minted_under: presented_hash,
             created_at: now_ms,
             expires_at: grant_expires_at,
             not_before: None,
@@ -498,7 +526,10 @@ impl HandlersHandler {
         let mut presented_chain: Vec<Entity> = Vec::new();
         {
             let mut to_persist: Vec<Entity> = Vec::new();
-            if let Some(h) = ctx.capability_hash {
+            // ⚠ A handler registering on its own behalf rests on its own grant,
+            // which is already stored authority bound at its home and held by
+            // that binding: there is no presented chain to persist or retain.
+            if let Some(h) = ctx.capability_hash.filter(|_| !own_behalf) {
                 // The leaf: prefer the request's view, fall back to anything
                 // already durable (a re-register under the same token).
                 //
@@ -525,7 +556,7 @@ impl HandlersHandler {
             // Each ancestor link, plus every `system/peer` and signature the
             // request carried for them. The chain walk is over `included`
             // because that is where a presented chain lives.
-            let mut cursor = presented.and_then(|p| p.parent);
+            let mut cursor = presented.filter(|_| !own_behalf).and_then(|p| p.parent);
             let mut depth = 0usize;
             while let Some(h) = cursor {
                 depth += 1;
@@ -545,7 +576,7 @@ impl HandlersHandler {
                 to_persist.push(link);
                 cursor = next;
             }
-            if presented.is_some() {
+            if presented.is_some() && !own_behalf {
                 presented_chain = to_persist.clone();
             }
             // ⚠ **Signatures and identities are taken by TYPE, not by name.** A
@@ -1353,6 +1384,7 @@ mod tests {
         };
         let presented_hash = presented.to_entity().unwrap().content_hash;
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: Some(presented.clone()),
             // §6.8 row 1's authority is the PRINCIPAL; `caller_capability` is
@@ -1399,6 +1431,7 @@ mod tests {
             // S-15 rule 3: `parent` on the minted grant is THIS value.
             capability_hash: Some(presented_hash),
             handler_grant_hash: Some(Hash::compute("test", b"hgrant")),
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.10, replacing `entity-core-rs`. It
 **implements** the spec. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -209,7 +209,7 @@ POSTURE** — `--debug-grants --history '*'`, and `-identity framework-admin` fo
 - ⚠ **Never run `kill`; stop what you start** — `peer-manager stop <name>`, or start the peer
   as a background task and `TaskStop` it. ⛔ **What you cannot stop, hand the operator `kill
   <pid>` per process**, the PID found yourself (`ss -ltnp`) and one line on what it is — never a
-  port (operator, 2026-11-25). Scratch builds go under `~/.cache/scratch/`: `/tmp` is RAM here.
+  port (operator, 2026-11-25).
 - ⚠ **A green run is not a green cohort.** It is go's check set; a member no vector covers is
   invisible to it — how `hello.timestamp` went missing. `CONFORMANCE-GATES.md`.
 
@@ -379,21 +379,20 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler (`once` gone, `0.8.3.40`). Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, seven shapes, all rows on the
-wired road.)* Member types: dispatch, not `authenticate` (D-1). §6.3: invoke, not merge or local
-create. Ingestion: lazy, not `connect_to` (K-27). `-L`: `write`, not the reverse write. §6.8's
-absent-grant exception: wire, not local. **Name every road in — invoked, local, merge, handshake, each dial, boot, a later
-consumer — and row each.** `TESTING-AND-EVIDENCE.md`.
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, ten shapes, rows all on the
+wired road.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
+Ingestion: lazy, not `connect_to`. `-L`: `write`, not the reverse write. §6.8's absent-grant
+exception: wire, not local. H1: the chain verifier, not the creator check. Revocation: dispatch,
+not compute's reactive road. §4.4's grant: held dialing, not accepting. **Name every road in — invoked, local, merge, handshake, each dial,
+boot, a later consumer, a reactive re-run — and row each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.
 ⛔ **RE-TAKE A MOVED OR WITHDRAWN CHECK'S ROWS; DO NOT PORT THEM.** *(Ratified.)* Moving a check
-does not move its coverage. ⚠ **Worst shape: a row whose failure MESSAGE asserts the old
-diagnosis**, or one that observes an **ABSENCE** — which holds under either rule and cannot catch
-its own citation going stale. When a rule makes a response unobservable to a caller, move the
-instrument below the rule. ⚠ **And a RETIREMENT that outlives its reason reads exactly
-like a correct one** — a retired code is an absence no scan can re-check
-(`signature_path_conflict`; `TESTING-AND-EVIDENCE.md`).
+does not move its coverage. ⚠ **Worst: a row whose failure MESSAGE asserts the old diagnosis**, or
+one observing an **ABSENCE**, which holds under either rule. When a rule makes a response
+unobservable, move the instrument below it. ⚠ **A RETIREMENT that outlives its reason reads like
+a correct one**: no scan re-checks an absence (`signature_path_conflict`; `TESTING-AND-EVIDENCE.md`).
 ⛔ **THE SESSION'S RULES:** the proof **names its binding and covers its declarations**
 (K-1/K-2, **required on every binding since the switch**); **every response is signed**, through
 **one** function (§3a); a response-typed frame that fails the boundary is **discarded and

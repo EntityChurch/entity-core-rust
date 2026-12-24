@@ -7942,6 +7942,13 @@ whatever its bytes; any other entity, when its `data` is a map with a top-level 
 gate `stored_minted_under_homes.rs` is retired with the list it guarded; the row that replaces it is
 `f11_the_naming_reads_minted_under_wherever_it_is_stored` (`core/peer/src/connection.rs`).
 
+**Re-ruled 2026-12-07 by `-F` Amendment 5 F14** (arch `-07-i`, relayed in go `-07-j`), on our `-07-c` §4 item 2
+among others: the subject is *the authority this peer stores* — an entry a reader here honours by its
+`minted_under` — so the naming reads the homes again (handler grants, policy entries, `peer_config`), by field at
+those homes, and an entry it cannot judge makes it incomplete rather than failing it. Built 2026-12-08; F11's row is
+re-taken as `f14_the_naming_reads_stored_authority_and_names_what_it_can`. The closed-set gate is not restored: the
+homes are the readers', named beside `stored_authority_roots_async`.
+
 ## `A-G4-1` — which entry bounds a reactive re-evaluation's budget, which has no dispatch of its own
 
 **Spec:** post-0.8.4 `-G` Amendment 1 §10.2 G4: *"A handler that applies a grant's `allowances` or `constraints` to
@@ -7976,3 +7983,89 @@ install matched is looser than a constraint some other entry carries: py and go 
 limit, and rust applies the matched entry's. The tightest reading never widens, but it decides by reading every
 entry's fields, which G4's second sentence rules out. Rust's reading decides through `check_permission_with_grant`.
 **For arch to rule.** Rust converges on whichever reading the fold states.
+
+**Resolved 2026-12-07 by `-G` Amendment 3** (§12, G-07i-A2): the entry install matched, which is this tree's
+reading; go and py move. Row G-7 as stated (split by resource): `g7_a_reactive_budget_is_the_authorizing_entrys_not_the_tightest`.
+
+## `A-F13-1` — the code F-13's row expects for a revoked root, against §5.2a's pinned order
+
+**Resolved 2026-12-08 by the 0.8.4.10 fold** (arch `-08-i` §1 row 2): `403 capability_revoked`, as §5.2's order emits;
+control `capability_revoked` while the marker stays, `capability_denied` once neither is held. This tree's reading.
+
+**Spec:** post-0.8.4 `-F` Amendment 4 §13.1, row F-13: *"expected **`403 capability_denied`** (revoked). Control:
+T1's record dropped and no stored entry resting on T1 → refused at root trust, `403 capability_denied`, whether or
+not the marker stays."* §5.2a / -K DRAFT 3's pinned order: *"… → revocation of every link (`403
+capability_revoked`) → the issuance record (`403 capability_denied`) → …"*.
+**Status:** found 2026-12-08 building F-13 at rust; routed through go as a reading.
+
+**Ambiguity.** A revoked root answers `capability_revoked` under the pinned order, and a revoked root whose record
+was also dropped still does, because revocation runs first. The row's code reads as the record step's. go's F-13 asserts
+neither code (it asserts the marker and `IsRevoked`), so the row is consistent at go either way.
+
+**Interim choice.** The pinned order: `capability_revoked` with the marker held, `capability_denied` with neither the
+marker nor the record. Row: `core/peer/tests/f13_a_marker_outlives_its_tokens_expiry.rs`. **Recommended:** the row
+reads *"refused, revoked (`403 capability_revoked`)"*, and its control *"refused (`capability_revoked` while the marker
+stays, `capability_denied` at root trust once neither is held)"*.
+
+## `A-I-1` — what *open* reads at a responder, under core `-I` and NETWORK §10.4
+
+**Spec:** arch `PROPOSAL-EXTENSION-NETWORK-A-DISPATCH-MARKED-OPEN-CONNECTION-ONLY-TAKES-RUNG-ONE-AND-NEVER-DIALS` DRAFT 1
+N2: *"An open session is one established with the target, in either direction, whose record (§3.13) is `active`."*
+Core §3.13 makes the record's `address` required; NETWORK §6.7.1 MUST #2 forbids persisting the observed address, the
+only one a responder holds. **Status:** raised by `entity-browser-rust` `-08-c` (`A-08c-1`, to arch); built here
+2026-12-08.
+
+**Ambiguity.** This tree writes `system/connection/{peer}` dialer-side only, so under N2 read as a tree read an accepted
+session is never open, and §10.4's own *"a full-duplex session the target opened to us MUST be used"* could not be met.
+
+**Interim choice.** Reading (a): *open* is this peer's own session state, one function
+(`RemoteState::open_session`: the pooled session this peer dialed, else the accepted full-duplex one). A binding whose
+transport ended is still the binding, so a send over it fails at once and the transport-error seam demotes as for an
+unmarked dispatch. Rows: `core/peer/tests/a_dispatch_that_may_not_dial_dials_nothing.rs`.
+
+## `A-I-2` — the transport-error seam's redispatch under the mark
+
+**Spec:** NETWORK proposal §10.4: *"The seam's redispatch is the same dispatch and carries the mark: it reaches step 1a
+and fails `no_open_connection`."* **Status:** a difference of this tree, recorded 2026-12-08.
+
+**Ambiguity.** None in the text. This tree's seam (`demote_peer_on_transport_error`) demotes and does not redispatch, on
+either road. **Interim choice:** a marked send that fails demotes exactly as an unmarked one and then answers `503
+no_open_connection`, which is what the redispatch would have answered unless another session (an accepted one) were
+open. That one case, a dead dialed session beside a live accepted one, answers `503` here where the redispatch would
+have carried the request. NET-OPEN-ONLY-2's unmarked control (*"B counts a dial from A (the seam's redispatch)"*) does
+not hold here for the same reason, independent of `-I`.
+
+## `A-I-3` — whether a marked dispatch's own `deliver_to` delivery is its sub-request
+
+**Spec:** core `-I` I1: *"Every internal sub-request a handler dispatches under the context inherits the field … A
+dispatch that is not a sub-request of the marked one — a continuation or a subscription firing later — starts its own
+context."* **Status:** interim, 2026-12-08.
+
+**Ambiguity.** The delivery of a dispatch's own result to the `deliver_to` it named is spawned, not awaited, and is
+neither a handler's sub-request nor a standing declaration firing later.
+
+**Interim choice.** Inherited: the delivery is caused by the marked dispatch alone and has no withdrawal of its own, and
+the mark only narrows. A remote delivery with no open session is not made (logged). A standing continuation or a
+subscription the pass's writes fire is not marked.
+
+
+## `A-I-4` — a dial-by-address acceptor and the dialer's `authenticate.grant` (our `R-25a-1`)
+
+**Spec:** core §4.4 (A-25i-3, 2026-11-25): *"`authenticate` MAY carry `grant` (§3.8), the initiator's capability for the
+responder … A serving peer that dials sends `grant` with at least its floor."* `EXTENSION-SIGNALING` §6.5 (b): *"Trigger
+(a) is an asymmetric dial: the §6.6 handshake mints one-directionally (acceptor → dialer) and that is the whole
+authority"*, and its 2026-08-05 vector: a dial-by-address acceptor MUST NOT gain reciprocal originating authority.
+**Status:** asked of arch 2026-11-25 (`R-25a-1`, open); decided here 2026-12-08 while building core `-I`.
+
+**Ambiguity.** Read together, the dialer sends the responder a capability for it, and the responder may not wield it.
+This tree satisfied both by accident: the responder decoded `grant` and held nothing. Core `-I`'s 4(b) (*a session the
+target opened MUST carry a marked dispatch*) made the gap observable; go reports its own 4(b) reaching B and refused there
+on authority (go `-08-c` §6 item 1), the same gap.
+
+**Choice.** Core §4.4 governs: the responder holds the serving dialer's grant as the accepted session's authority
+(`accept_authenticate_grant`, after the checks a §6.5 reciprocal grant passes). SIGNALING's discriminator still governs
+its own reciprocal mint, which a dial-by-address does not make; its *"that is the whole authority"* predates A-25i-3.
+A dialer that serves nothing sends no `grant`, and its acceptor holds nothing. Rows:
+`test_s65_a_dial_by_address_gives_the_acceptor_the_dialers_grant_and_nothing_more`,
+`net_4b_a_session_the_target_opened_carries_a_marked_dispatch`. **Recommended to arch:** strike SIGNALING's sentence
+and retire the 08-05 vector in favour of core §4.4's.

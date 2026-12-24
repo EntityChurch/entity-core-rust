@@ -278,6 +278,8 @@ async fn named_for(server: &Server, kp: &IdentityKeypair) -> Vec<Hash> {
         server.shared.location_index.as_ref(),
     )
     .await
+    .expect("every listing read")
+    .into_complete()
     .expect("every record judged");
     roots.sort_by_key(|h| h.to_hex());
     roots
@@ -471,7 +473,7 @@ async fn f5_a_withdrawal_names_every_root_and_each_revoke_lands() {
 /// revoked one and another identity's are not. A record whose root is not
 /// stored is `Err` — it may name R — never a short list.
 #[tokio::test]
-async fn f3_naming_reads_the_records_by_grantee_and_fails_closed() {
+async fn f3_naming_reads_the_records_by_grantee_and_reports_what_it_cannot_judge() {
     let server = start(0xc7).await;
     let kp = client(0xc8);
     let (t1, _) = token_of(&connect(&server, &kp).await);
@@ -543,17 +545,32 @@ async fn f3_naming_reads_the_records_by_grantee_and_fails_closed() {
         &entity_hash::issuance_record_path(&server.pid, &unstored.content_hash),
         unstored.content_hash,
     );
-    let err = entity_handler::issued_roots_for_async(
+    // -F Am. 5 F14: it names every root it CAN judge, and reports itself
+    // incomplete, naming the record it could not.
+    let named = entity_handler::issued_roots_for_async(
         &server.pid,
         &identity_of(&kp),
         server.shared.content_store.as_ref(),
         server.shared.location_index.as_ref(),
     )
     .await
-    .expect_err("an unjudged record fails the naming, never a short list");
+    .expect("every listing read");
+    assert_eq!(
+        sorted(named.roots().to_vec()),
+        sorted(vec![
+            t1.content_hash,
+            requested.content_hash,
+            expired.content_hash
+        ]),
+        "an unjudged record withholds none of the roots that were judged"
+    );
     assert!(
-        err.to_string().contains(&unstored.content_hash.to_string()),
-        "the error names the record it could not judge: {err}"
+        !named.is_complete()
+            && named
+                .unjudged()
+                .iter()
+                .any(|u| u.contains(&unstored.content_hash.to_string())),
+        "an unjudged record makes the naming incomplete, and is named: {named:?}"
     );
     server.task.abort();
 }
@@ -634,10 +651,34 @@ async fn f11_the_naming_counts_an_expired_root() {
 /// The grants of the token R receives at a handshake while `entry` is bound
 /// at R's own policy path (`None`: nothing bound there).
 async fn handshake_grants_under(seed: u8, entry: Option<Entity>) -> Vec<GrantEntry> {
+    let at_r = match entry {
+        Some(entry) => AtR::Held(entry),
+        None => AtR::Unbound,
+    };
+    handshake_token_under(seed, at_r).await.grants
+}
+
+/// What R's policy path is bound to.
+enum AtR {
+    Unbound,
+    Held(Entity),
+    /// Bound to a hash whose entity this peer does not hold (-F F15).
+    NotHeld,
+}
+
+/// The token R's handshake delivers with its policy path as `at_r` says.
+async fn handshake_token_under(seed: u8, at_r: AtR) -> entity_capability::CapabilityToken {
     let server = start(seed).await;
     let kp = client(seed.wrapping_add(1));
-    if let Some(entry) = entry {
-        let h = server.shared.content_store.put(entry).unwrap();
+    let bound = match at_r {
+        AtR::Unbound => None,
+        AtR::Held(entry) => Some(server.shared.content_store.put(entry).unwrap()),
+        AtR::NotHeld => Some(Hash::compute(
+            entity_types::TYPE_CAP_POLICY_ENTRY,
+            b"an entry this peer does not hold",
+        )),
+    };
+    if let Some(h) = bound {
         server.shared.location_index.set(
             &format!(
                 "/{}/system/capability/policy/{}",
@@ -649,9 +690,70 @@ async fn handshake_grants_under(seed: u8, entry: Option<Entity>) -> Vec<GrantEnt
     }
     let (token, _) = token_of(&connect(&server, &kp).await);
     server.task.abort();
-    entity_capability::CapabilityToken::from_entity(&token)
-        .unwrap()
-        .grants
+    entity_capability::CapabilityToken::from_entity(&token).unwrap()
+}
+
+/// ⛔ **-F Am. 5 row F-15: a policy path bound to an entity this peer does
+/// not hold is DEAD, in process, through the real handshake.** `default`
+/// grants above the floor; R's path is bound to a hash not held. R receives
+/// the **floor only**. **Control:** the binding removed → `default`'s grants.
+/// Before: `decode_policy_grants_at` read the miss as no entry, so `default`
+/// applied — losing an entry's bytes widened what R held (§1.12 P-12).
+///
+/// **Mutation, measured:** the miss read as `Ok(None)` again → R receives
+/// `default`'s grants.
+#[tokio::test]
+async fn f15_a_policy_entry_bound_and_not_held_is_dead() {
+    let floor = handshake_grants_under(0x60, Some(r_entry(&[], vec![]))).await;
+    let control = handshake_token_under(0x62, AtR::Unbound).await.grants;
+    assert!(
+        control.contains(&wide()[0]) && !floor.contains(&wide()[0]),
+        "CONTROL: no binding → `default`, which grants above the floor"
+    );
+    assert_eq!(
+        handshake_token_under(0x64, AtR::NotHeld).await.grants,
+        floor,
+        "F15: bound and not held matches and grants the floor alone"
+    );
+}
+
+/// ⛔ **-F Am. 5 row F-16: a dead entry's `ttl_ms` that does not decode is
+/// ABSENT, in process.** R's entry is stored with `ttl_ms` a text string: R
+/// receives the floor only, its token with **no `expires_at`**. **Control**
+/// (go's finding: check it, not only the row): `ttl_ms` `60000` beside
+/// `grants` that are not an array → the floor, and `expires_at` =
+/// `created_at` + 60000 — a field of a dead entry that still reads is kept
+/// (§4.4), by member, never dropped with the entry.
+#[tokio::test]
+async fn f16_a_dead_entrys_ttl_ms_that_does_not_decode_is_absent() {
+    let floor = handshake_grants_under(0x66, Some(r_entry(&[], vec![]))).await;
+    let text_ttl = r_entry(
+        &narrow(),
+        vec![(entity_ecf::text("ttl_ms"), entity_ecf::text("60000"))],
+    );
+    let token = handshake_token_under(0x68, AtR::Held(text_ttl)).await;
+    assert_eq!(
+        (token.grants, token.expires_at),
+        (floor.clone(), None),
+        "F16: the floor, and no lifetime from a `ttl_ms` that does not decode"
+    );
+    let grants_not_an_array = Entity::new(
+        entity_types::TYPE_CAP_POLICY_ENTRY,
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("grants"), entity_ecf::text("not an array")),
+            (
+                entity_ecf::text("ttl_ms"),
+                entity_ecf::Value::Integer(60_000.into()),
+            ),
+        ])),
+    )
+    .unwrap();
+    let token = handshake_token_under(0x6a, AtR::Held(grants_not_an_array)).await;
+    assert_eq!(
+        (token.grants, token.expires_at),
+        (floor, Some(token.created_at + 60_000)),
+        "CONTROL: a dead entry's `ttl_ms` that reads still sets the lifetime"
+    );
 }
 
 /// A policy entry for R carrying `grants` and the extra `fields`.
@@ -1035,6 +1137,65 @@ async fn a_mint_that_fails_leaves_the_state_before_it() {
             issued(&server),
             records_before,
             "{label}: no fresh issuance record stays bound"
+        );
+        server.task.abort();
+    }
+}
+
+/// ⛔ **-F row F-14 (d): an entity at an authority home whose `data` is not a
+/// map is UNJUDGED, so the naming is incomplete** (`-F` §15.3, ruled at the
+/// fold of 0.8.4.10, arch `-08-i` §1 row 4: *"does not decode is your
+/// decoder's verdict, and a withdrawal's completeness does not rest on the
+/// decoder being right"*). R holds T1 from the handshake, recorded; an entity
+/// whose `data` is a CBOR text string is bound at a policy path. The naming
+/// for R **includes T1 and reports itself incomplete**, naming the path —
+/// whatever the entity's type: a policy entry's, and one of a type that
+/// declares no `minted_under`, which this tree read as naming no root.
+/// **Control:** before the bind, the naming is complete.
+///
+/// **Mutation:** in `stored_minted_under`, read a non-map entity of an
+/// undeclaring type as carrying no link (`Ok(None)`); the second arm goes red.
+#[tokio::test]
+async fn f14_d_an_entity_at_a_home_that_is_not_a_map_leaves_the_naming_incomplete() {
+    for (seed, entity_type) in [
+        (0xd1u8, entity_types::TYPE_CAP_POLICY_ENTRY),
+        (0xd3u8, "app/note"),
+    ] {
+        let server = start(seed).await;
+        let kp = client(seed + 1);
+        let (t1, _) = token_of(&connect(&server, &kp).await);
+        assert_eq!(
+            named_for(&server, &kp).await,
+            vec![t1.content_hash],
+            "control ({entity_type}): before the bind the naming is complete and names T1"
+        );
+
+        let junk = Entity::new(
+            entity_type,
+            entity_ecf::to_ecf(&entity_ecf::text("not a map")),
+        )
+        .unwrap();
+        let hash = server.shared.content_store.put(junk).unwrap();
+        let path = format!("/{}/system/capability/policy/junk", server.pid);
+        server.shared.location_index.set(&path, hash);
+
+        let named = entity_handler::issued_roots_for_async(
+            &server.pid,
+            &identity_of(&kp),
+            server.shared.content_store.as_ref(),
+            server.shared.location_index.as_ref(),
+        )
+        .await
+        .expect("every listing read");
+        assert_eq!(
+            named.roots(),
+            [t1.content_hash],
+            "({entity_type}) the entry it cannot judge withholds no root it judged"
+        );
+        assert!(
+            !named.is_complete() && named.unjudged().iter().any(|u| u.contains(&path)),
+            "⛔ ({entity_type}) an entity at an authority home whose data is not a map is \
+             unjudged, and the naming says so: {named:?}"
         );
         server.task.abort();
     }

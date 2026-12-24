@@ -894,6 +894,14 @@ pub async fn handle_connection(
                 );
                 let endpoint: Arc<dyn crate::remote::RemoteEndpoint> = concrete.clone();
                 reentry_concrete = Some(concrete);
+                // Core §4.4: what the dialer granted us in `authenticate` is
+                // this session's authority back to it.
+                accept_authenticate_grant(
+                    &auth_envelope,
+                    remote_peer_id.as_str(),
+                    remote_identity_hash,
+                    &endpoint,
+                );
                 shared
                     .remote
                     .register_inbound(remote_peer_id.as_str(), endpoint.clone());
@@ -1924,12 +1932,75 @@ fn accept_reentry_grant(
             return;
         }
     };
+    hold_dialers_grant(
+        envelope,
+        cap,
+        remote_peer_id,
+        remote_identity_hash,
+        endpoint,
+        "§6.5 reentry-grant",
+    );
+}
+
+/// ⛔ **Core §4.4 *Both ends grant by one rule*, at the responder: the
+/// capability a serving dialer sent in `authenticate.grant` is this session's
+/// originating authority back to it.** Located by the hash the grant names
+/// ([`entity_protocol::authenticate_grant_token`]) in the `authenticate`'s
+/// `included`, and held exactly as a §6.5 reentry grant is
+/// ([`hold_dialers_grant`]). Absent grant, absent token: nothing held, as
+/// before.
+///
+/// ⚠ **This was decoded and never read**, so a session the counterpart opened
+/// carried no request of ours: every dispatch over it was refused here
+/// *"no originating authority"* before a byte left. A road that dials anyway
+/// (§6.11(b)'s fallback fires only on a resolution miss) never noticed; core
+/// `-I`'s 4(b), where the accepted session is the only one a marked dispatch
+/// may use, is what measured it.
+fn accept_authenticate_grant(
+    auth_envelope: &Envelope,
+    remote_peer_id: &str,
+    remote_identity_hash: entity_hash::Hash,
+    endpoint: &Arc<dyn crate::remote::RemoteEndpoint>,
+) {
+    let Some(token) = entity_protocol::authenticate_grant_token(auth_envelope) else {
+        return;
+    };
+    let Some(cap) = auth_envelope.included.get(&token).cloned() else {
+        tracing::warn!(
+            remote_peer = %remote_peer_id,
+            "core §4.4 authenticate.grant: the token it names is not carried — nothing held"
+        );
+        return;
+    };
+    hold_dialers_grant(
+        auth_envelope,
+        cap,
+        remote_peer_id,
+        remote_identity_hash,
+        endpoint,
+        "core §4.4 authenticate.grant",
+    );
+}
+
+/// The one acceptance of a capability the connected peer granted us over a
+/// session it opened, whichever frame carried it (`what` names it for the
+/// log): the hash recomputes, the granter is the authenticated peer, its
+/// signature verifies, and the cap is held **with** its verifying proof on
+/// `endpoint`. Anything else is logged and dropped; the session stands.
+fn hold_dialers_grant(
+    envelope: &Envelope,
+    cap: entity_entity::Entity,
+    remote_peer_id: &str,
+    remote_identity_hash: entity_hash::Hash,
+    endpoint: &Arc<dyn crate::remote::RemoteEndpoint>,
+    what: &str,
+) {
     // Structural integrity: the claimed content hash must recompute (a
     // substituted entity would otherwise index under the wrong hash).
     if cap.validate().is_err() {
         tracing::warn!(
             remote_peer = %remote_peer_id,
-            "§6.5 reentry-grant: capability failed hash validation — dropped"
+            what, "capability failed hash validation — dropped"
         );
         return;
     }
@@ -1943,7 +2014,7 @@ fn accept_reentry_grant(
             _ => {
                 tracing::warn!(
                     remote_peer = %remote_peer_id,
-                    "§6.5 reentry-grant: granter is not the connected peer — dropped"
+                    what, "granter is not the connected peer — dropped"
                 );
                 return;
             }
@@ -1952,7 +2023,7 @@ fn accept_reentry_grant(
             tracing::warn!(
                 remote_peer = %remote_peer_id,
                 error = %e,
-                "§6.5 reentry-grant: capability decode failed — dropped"
+                what, "capability decode failed — dropped"
             );
             return;
         }
@@ -1970,7 +2041,7 @@ fn accept_reentry_grant(
         tracing::warn!(
             remote_peer = %remote_peer_id,
             reason = %reason,
-            "§6.5 reentry-grant: granter signature did not verify — dropped"
+            what, "granter signature did not verify — dropped"
         );
         return;
     }
@@ -2000,7 +2071,7 @@ fn accept_reentry_grant(
     endpoint.set_originating_capability(cap, proof);
     tracing::info!(
         remote_peer = %remote_peer_id,
-        "§6.5: accepted reciprocal reentry grant — this acceptor may now originate"
+        what, "accepted the connected peer's grant — this acceptor may now originate"
     );
 }
 
@@ -4908,7 +4979,7 @@ async fn dispatch_request_unsaved(
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
-    let execute_fn = make_execute_fn(
+    let execute_fn = make_execute_fn_under(
         shared.clone(),
         Some(verified.author_hash),
         included.clone(),
@@ -4917,6 +4988,7 @@ async fn dispatch_request_unsaved(
         // attribution context for any sub-dispatches the handler performs.
         Some(verified.capability.clone()),
         DispatchCeiling::Handler(handler_grant.clone().map(Box::new)),
+        handler_grant_hash,
     );
 
     // The `deliver_to` branch below builds a second `execute_fn` for the
@@ -5383,6 +5455,7 @@ async fn process_async_delivery(
         request_id: Some(ctx.request_id.clone()),
         ..Default::default()
     };
+    let open_connection_only = ctx.open_connection_only;
     let result = execute_fn(handler_path, operation, params, opts).await;
 
     let (status, result_entity) = match result {
@@ -5414,6 +5487,7 @@ async fn process_async_delivery(
         original_request_id,
         shared,
         delivery_auth,
+        open_connection_only,
     )
     .await;
 }
@@ -5440,6 +5514,9 @@ async fn deliver_result(
         entity_entity::Entity,
         HashMap<entity_hash::Hash, entity_entity::Entity>,
     )>,
+    // Core `-I` I1: the dispatch whose result this is was marked, so a remote
+    // delivery is carried by an open session or not made.
+    open_connection_only: bool,
 ) {
     // Build InboxDeliveryData entity (INBOX spec §2.1)
     // The result field carries the handler's result as a full inline entity
@@ -5569,8 +5646,17 @@ async fn deliver_result(
             ),
         }
 
-        let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> =
-            match crate::remote::get_or_connect(
+        // ⛔ Core `-I` I1: a marked dispatch's delivery dials nothing.
+        let reached = if open_connection_only {
+            shared.remote.open_session(&remote_peer_id).ok_or_else(|| {
+                PeerError::ConnectionError(format!(
+                    "{}: no session is open with {} (core -I)",
+                    entity_handler::CODE_NO_OPEN_CONNECTION,
+                    remote_peer_id
+                ))
+            })
+        } else {
+            crate::remote::get_or_connect(
                 &shared.remote,
                 &remote_peer_id,
                 &shared.keypair,
@@ -5582,18 +5668,19 @@ async fn deliver_result(
                 Some(shared.clone()),
             )
             .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(
-                        request_id = %original_request_id,
-                        remote_peer = %remote_peer_id,
-                        error = %e,
-                        "async delivery: remote connection failed"
-                    );
-                    return;
-                }
-            };
+        };
+        let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> = match reached {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    request_id = %original_request_id,
+                    remote_peer = %remote_peer_id,
+                    error = %e,
+                    "async delivery: remote connection failed"
+                );
+                return;
+            }
+        };
 
         // Class G / F-WB28: connection is multiplexed; concurrent dispatches
         // proceed without serializing on per-connection state. No outer lock.
@@ -5916,6 +6003,8 @@ pub(crate) fn deliver_carried_refusal(
             &request_id,
             shared,
             delivery_auth,
+            // A carried request's refusal answers a wire arrival: unmarked.
+            false,
         )
         .await;
     });
@@ -7073,6 +7162,11 @@ async fn presented_credential_relaxes_peers(
 /// `ceiling` bounds §5.2's resource dimension for sub-dispatches made through
 /// the returned `execute_fn` — see [`DispatchCeiling`] and the check on the
 /// local branch below.
+///
+/// [`make_execute_fn_under`] with no hash for the ceiling's grant: a callee
+/// is then never told which grant the check ran against, and an access it
+/// makes on the dispatcher's own behalf that needs that grant (`register`'s
+/// mint, -F F17) is refused.
 pub fn make_execute_fn(
     shared: Arc<PeerShared>,
     author: Option<entity_hash::Hash>,
@@ -7081,11 +7175,70 @@ pub fn make_execute_fn(
     parent_caller_capability: Option<entity_capability::CapabilityToken>,
     ceiling: DispatchCeiling,
 ) -> ExecuteFn {
+    make_execute_fn_under(
+        shared,
+        author,
+        included,
+        parent_bounds,
+        parent_caller_capability,
+        ceiling,
+        None,
+    )
+}
+
+/// [`make_execute_fn`], with `ceiling_grant_hash` the content hash of the
+/// grant a `DispatchCeiling::Handler` carries — the dispatching handler's own
+/// grant, as it was loaded. A local callee receives both as
+/// [`entity_handler::HandlerContext::dispatching_grant`]: §6.8 row 2's
+/// authority for an access the dispatching handler makes on its own behalf
+/// (-F Amendment 5 F17).
+pub fn make_execute_fn_under(
+    shared: Arc<PeerShared>,
+    author: Option<entity_hash::Hash>,
+    included: HashMap<entity_hash::Hash, entity_entity::Entity>,
+    parent_bounds: Option<entity_handler::Bounds>,
+    parent_caller_capability: Option<entity_capability::CapabilityToken>,
+    ceiling: DispatchCeiling,
+    ceiling_grant_hash: Option<entity_hash::Hash>,
+) -> ExecuteFn {
+    make_execute_fn_marked(
+        shared,
+        author,
+        included,
+        parent_bounds,
+        parent_caller_capability,
+        ceiling,
+        ceiling_grant_hash,
+        false,
+    )
+}
+
+/// [`make_execute_fn_under`], for a context whose own dispatch carried core
+/// `-I` I1's mark: `inherited_open_connection_only` is that mark, and every
+/// dispatch through the returned `execute_fn` runs under it **whatever options
+/// the handler passes** — the closure ORs it with
+/// [`ExecuteOptions::open_connection_only`], so a sub-request may add the mark
+/// and none may drop it. A root (`make_execute_fn`, `make_execute_fn_under`)
+/// inherits nothing: its mark is the one its caller sets in the options.
+#[allow(clippy::too_many_arguments)]
+fn make_execute_fn_marked(
+    shared: Arc<PeerShared>,
+    author: Option<entity_hash::Hash>,
+    included: HashMap<entity_hash::Hash, entity_entity::Entity>,
+    parent_bounds: Option<entity_handler::Bounds>,
+    parent_caller_capability: Option<entity_capability::CapabilityToken>,
+    ceiling: DispatchCeiling,
+    ceiling_grant_hash: Option<entity_hash::Hash>,
+    inherited_open_connection_only: bool,
+) -> ExecuteFn {
     Arc::new(
         move |handler_path: String,
               operation: String,
               params: entity_entity::Entity,
               opts: ExecuteOptions| {
+            // ⛔ Core `-I` I1: inherited, never cleared — see
+            // `make_execute_fn_marked`.
+            let open_connection_only = inherited_open_connection_only || opts.open_connection_only;
             let shared = shared.clone();
             let author = author;
             let mut included = included.clone();
@@ -7332,7 +7485,26 @@ pub fn make_execute_fn(
                         ));
                     }
 
+                    // ⛔ **Core `-I` I1 / `EXTENSION-NETWORK` §10.4: a marked
+                    // dispatch takes rung 1 and never dials.** The session
+                    // open in either direction carries it, or it is `503
+                    // no_open_connection`: no dial, no traversal, no wait on
+                    // another caller's establishment, and **no status write**
+                    // (N3: nothing about the target was observed). After the
+                    // PD-2 gate above, as an unmarked dispatch's dial is: the
+                    // mark decides how the target is reached, not whether this
+                    // peer may ask it.
                     let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> =
+                        if open_connection_only {
+                            match shared.remote.open_session(&remote_peer_id) {
+                                Some(open) => open,
+                                None => {
+                                    return Ok(entity_handler::no_open_connection_result(
+                                        &remote_peer_id,
+                                    ))
+                                }
+                            }
+                        } else {
                         crate::remote::get_or_connect(
                             &shared.remote,
                             &remote_peer_id,
@@ -7353,7 +7525,8 @@ pub fn make_execute_fn(
                                 "remote connection to {}: {}",
                                 remote_peer_id, e
                             ))
-                        })?;
+                        })?
+                        };
 
                     // Class G / F-WB28: multiplexed connection — no per-conn lock.
                     // Concurrent dispatches proceed via per-request oneshot demux.
@@ -7505,6 +7678,18 @@ pub fn make_execute_fn(
                                 &e.to_string(),
                             )
                             .await;
+                            // ⛔ §10.4: under the mark the demotion above is
+                            // still owed (the session was believed open and it
+                            // failed), and what follows it is the refusal — the
+                            // seam's redispatch carries the mark, so it would
+                            // reach step 1a, not a dial. This tree's seam does
+                            // not redispatch on either road; the marked one
+                            // answers what that redispatch would have.
+                            if open_connection_only {
+                                return Ok(entity_handler::no_open_connection_result(
+                                    &remote_peer_id,
+                                ));
+                            }
                             return Err(HandlerError::Internal(format!(
                                 "remote execute to {}: {}",
                                 remote_peer_id, e
@@ -7946,13 +8131,17 @@ pub fn make_execute_fn(
                 let delivery_ceiling_grant = child_handler_grant.clone();
 
                 // Build child context — params entity passed directly (already parsed)
-                let child_execute_fn = make_execute_fn(
+                // ⛔ Core `-I` I1: the child's own sub-dispatches run under
+                // this dispatch's mark, whatever options the child passes.
+                let child_execute_fn = make_execute_fn_marked(
                     shared.clone(),
                     author,
                     included.clone(),
                     child_bounds.clone(),
                     parent_caller_capability.clone(),
                     DispatchCeiling::Handler(child_handler_grant.clone().map(Box::new)),
+                    child_grant_hash,
+                    open_connection_only,
                 );
 
                 let log_name = resolved_handler_name(&resolved).to_string();
@@ -8124,6 +8313,13 @@ pub fn make_execute_fn(
                 // place that distinguishes it from a handler's sub-dispatch, so
                 // the bit is read from there rather than re-derived.
                 builder = builder.peer_root(matches!(ceiling, DispatchCeiling::PeerRoot));
+                // -F Am. 5 F17: the grant the check above ran against, for an
+                // access the callee makes on the dispatcher's own behalf.
+                if let (DispatchCeiling::Handler(Some(grant)), Some(h)) =
+                    (&ceiling, ceiling_grant_hash)
+                {
+                    builder = builder.dispatching_grant((**grant).clone(), h);
+                }
                 if let Some(rt) = resource_target {
                     builder = builder.resource_target(rt);
                 }
@@ -8142,6 +8338,9 @@ pub fn make_execute_fn(
                 // the parent, mirroring `is_external`. A bare internal dispatch
                 // leaves it false.
                 builder = builder.reactive_trigger(opts.reactive_trigger);
+                // Core `-I` I1, for a road the child reaches a session by other
+                // than its `execute_fn` (a seam, a fresh root it starts).
+                builder = builder.open_connection_only(open_connection_only);
                 let ctx = builder.build();
 
                 // EXTENSION-INBOX §4.3 (v5.6, PROPOSAL-CONTENT-INGEST-PASS-THROUGH
@@ -8171,7 +8370,10 @@ pub fn make_execute_fn(
                     // process_async_delivery re-dispatches via it. The ctx already
                     // owns its own execute_fn for any sub-dispatch the handler
                     // initiates; this one is for the delivery routing.
-                    let delivery_execute_fn = make_execute_fn(
+                    // ⛔ Core `-I` I1: the delivery of this dispatch's own
+                    // result is this dispatch's sub-request, so it keeps the
+                    // mark (a standing continuation firing later would not).
+                    let delivery_execute_fn = make_execute_fn_marked(
                         shared.clone(),
                         author,
                         included.clone(),
@@ -8179,6 +8381,8 @@ pub fn make_execute_fn(
                         parent_caller_capability.clone(),
                         // Same deputy, so the same §5.2 ceiling (D1).
                         DispatchCeiling::Handler(delivery_ceiling_grant.map(Box::new)),
+                        child_grant_hash,
+                        open_connection_only,
                     );
 
                     tracing::debug!(
@@ -8995,9 +9199,9 @@ async fn lookup_capability_policy(
 /// call site overrides it, so a new lookup form cannot silently inherit the
 /// named-key privileges by forgetting to set the flag.
 ///
-/// `Ok(None)` is *no entry here* (unbound, or bound and not held); an entry
-/// that does not decode is a DEAD entry (-F F12), never `None`; `Err` is an
-/// entry that could not be READ.
+/// `Ok(None)` is *no entry here* (unbound); an entry that does not decode, or
+/// whose bound entity this peer does not hold, is a DEAD entry (-F F12, F15),
+/// never `None`; `Err` is an entry that could not be READ.
 async fn decode_policy_grants_at(
     shared: &Arc<PeerShared>,
     path: &str,
@@ -9006,7 +9210,25 @@ async fn decode_policy_grants_at(
         return Ok(None);
     };
     let Some(entity) = shared.content_store.load(&h).await? else {
-        return Ok(None);
+        // ⛔ **-F Am. 5 F15: BOUND AND NOT HELD IS DEAD, never no entry.**
+        // Resolution finds an entry by its path, and the binding is there, so
+        // it matches; what it holds cannot be read, so it grants the floor
+        // alone and suppresses `default`. Read as no entry, losing the bytes
+        // of an entry that RESTRICTED an identity fell back to `default`,
+        // which may grant more (§1.12 P-12). The bytes can return by sync or a
+        // fetch by hash, and the entry is then read as written.
+        tracing::debug!(
+            path = %path,
+            "handshake: a policy path is bound to an entity this peer does not hold — it \
+             still MATCHES and grants nothing (-F F15)"
+        );
+        return Ok(Some(MatchedPolicy {
+            grants: Vec::new(),
+            ttl_ms: None,
+            expires_at: None,
+            exact: true,
+            live: false,
+        }));
     };
     decode_policy_entry(shared, path, &entity).await
 }
@@ -10096,10 +10318,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
     }
 
     impl Setup {
-        async fn named_for(
-            &self,
-            grantee: entity_hash::Hash,
-        ) -> Result<Vec<entity_hash::Hash>, entity_store::StoreError> {
+        async fn named_for(&self, grantee: entity_hash::Hash) -> entity_handler::IssuedRoots {
             entity_handler::issued_roots_for_async(
                 &self.pid,
                 &grantee,
@@ -10107,6 +10326,15 @@ mod withdrawal_names_what_a_dropped_record_leaves {
                 self.shared.location_index.as_ref(),
             )
             .await
+            .expect("every listing read")
+        }
+
+        /// The naming, which must be complete.
+        async fn complete_for(&self, grantee: entity_hash::Hash) -> Vec<entity_hash::Hash> {
+            self.named_for(grantee)
+                .await
+                .into_complete()
+                .expect("every entry judged")
         }
 
         async fn revoke(&self, h: &entity_hash::Hash) {
@@ -10159,7 +10387,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             None,
             "F-7: a dropped record ends nothing"
         );
-        let named = s.named_for(r_identity()).await.expect("every entry judged");
+        let named = s.complete_for(r_identity()).await;
         assert_eq!(
             named,
             vec![s.root.content_hash],
@@ -10170,7 +10398,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
         }
         assert_eq!(s.dispatch().await, Some("permission_denied"));
         assert!(
-            s.named_for(r_identity()).await.unwrap().is_empty(),
+            s.complete_for(r_identity()).await.is_empty(),
             "a revoked root is not named again"
         );
     }
@@ -10184,7 +10412,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
     async fn f10_the_naming_counts_an_entry_whose_link_is_revoked() {
         let s = setup(0xfa, r_identity()).await;
         assert_eq!(
-            s.named_for(r_identity()).await.unwrap(),
+            s.complete_for(r_identity()).await,
             vec![s.root.content_hash],
             "CONTROL: named before the revoke"
         );
@@ -10195,7 +10423,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             "the premise: the entry's readers refuse it"
         );
         assert_eq!(
-            s.named_for(r_identity()).await.unwrap(),
+            s.complete_for(r_identity()).await,
             vec![s.root.content_hash],
             "F9: a refused entry still names its root"
         );
@@ -10226,8 +10454,9 @@ mod withdrawal_names_what_a_dropped_record_leaves {
 
     /// ⛔ **-F Am. 3 F11 and F12 at a stored `system/capability/token`: a
     /// `minted_under` that is present, not `null` and not a `system/hash` is a
-    /// grant that DOES NOT DECODE** — the naming fails closed on it, naming
-    /// its path (§11.3), and dispatch refuses it `403 permission_denied`
+    /// grant that DOES NOT DECODE** — the naming reports itself incomplete on
+    /// it, naming its path (-F Am. 5 F14, which replaced §11.3's fail-closed),
+    /// and dispatch refuses it `403 permission_denied`
     /// (never live: F12's reading, `-K`'s *losing state never widens
     /// authority*). `CapabilityToken::from_entity` read any non-bytes value as
     /// no `minted_under`, so the naming passed over this grant (`Ok`, nothing
@@ -10244,14 +10473,14 @@ mod withdrawal_names_what_a_dropped_record_leaves {
         let control = setup(0xd1, r_identity()).await;
         assert_eq!(control.dispatch().await, None, "CONTROL: a hash, live");
         assert_eq!(
-            control.named_for(r_identity()).await.unwrap(),
+            control.complete_for(r_identity()).await,
             vec![control.root.content_hash],
             "CONTROL: a hash names its root"
         );
         let null = setup_with_grant_minted_under(0xd2, r_identity(), entity_ecf::Value::Null).await;
         assert_eq!(null.dispatch().await, None, "`null` is absent (§1.3)");
         assert!(
-            null.named_for(r_identity()).await.unwrap().is_empty(),
+            null.complete_for(r_identity()).await.is_empty(),
             "`null` is absent: the grant rests on no link, so names nothing"
         );
         for (seed, label, written) in [
@@ -10269,11 +10498,16 @@ mod withdrawal_names_what_a_dropped_record_leaves {
                 Some("permission_denied"),
                 "{label}: a grant that does not decode is not live"
             );
-            let err = s
-                .named_for(r_identity())
-                .await
-                .expect_err("an undecodable `minted_under` fails the naming closed");
-            assert!(err.to_string().contains("app/f8"), "{label}: {err}");
+            let named = s.named_for(r_identity()).await;
+            assert!(
+                !named.is_complete() && named.roots().is_empty(),
+                "{label}: an undecodable `minted_under` makes the naming incomplete (F14), \
+                 and this grant rests on no root it could judge: {named:?}"
+            );
+            assert!(
+                named.unjudged().iter().any(|u| u.contains("app/f8")),
+                "{label}: the naming names the entry it could not judge: {named:?}"
+            );
         }
     }
 
@@ -10283,43 +10517,38 @@ mod withdrawal_names_what_a_dropped_record_leaves {
     #[tokio::test]
     async fn f7_a_root_issued_to_a_delegator_is_not_named_for_its_delegate() {
         let s = setup(0xf7, s_identity()).await;
-        assert!(s.named_for(r_identity()).await.unwrap().is_empty());
+        assert!(s.complete_for(r_identity()).await.is_empty());
         assert_eq!(
-            s.named_for(s_identity()).await.unwrap(),
+            s.complete_for(s_identity()).await,
             vec![s.root.content_hash],
             "CONTROL: a withdrawal of S names it"
         );
     }
 
-    /// ⛔ **-F F11 (Amendment 3): the naming reads `minted_under` WHEREVER IT
-    /// IS STORED**, *"whichever operation or extension stored it"*. An entry
-    /// of a type no core writer uses, at a path no core writer writes
-    /// (`app/ledger/1`), carries `minted_under` naming a root issued to R whose
-    /// record is not held: the naming for R includes it. Before F11 the walk
-    /// read three homes, and this entry was invisible to it.
+    /// ⛔ **-F Am. 5 row F-14: the naming reads the AUTHORITY this peer stores,
+    /// at its homes, and names what it can.** R holds T1 (the handler grant at
+    /// `app/f8` rests on it). **(a)** an `app/` entity carrying `minted_under`
+    /// as text is bound at `app/ledger/1`: the naming includes T1 and is
+    /// COMPLETE — no reader honours that entity as authority, so it is data.
+    /// And an `app/` entity carrying a well-formed `minted_under` to another
+    /// root of R is not named either (F11's whole-namespace reading, which
+    /// this replaces). **(b)** the same text entity at a POLICY path: the
+    /// policy reader honours that path (a dead entry, F12), so the naming
+    /// includes T1 and reports itself INCOMPLETE, naming the path. And
+    /// `minted_under: null` at a policy entry is absent (§1.3), never
+    /// unjudged.
     ///
-    /// And `minted_under: null` is absent (§1.3, F12), at an entry of any
-    /// type and at a policy entry alike: passed over, never unjudged.
-    ///
-    /// **Mutation:** restore the three-home walk; the first assert goes red.
+    /// **Mutations, measured:** the whole-namespace walk restored → (a) goes
+    /// red (incomplete); F9's fail-closed restored → (b) names nothing.
     #[tokio::test]
-    async fn f11_the_naming_reads_minted_under_wherever_it_is_stored() {
-        let s = setup(0xf1, s_identity()).await;
-        let r_root = entity_capability::CapabilityToken {
-            minted_under: None,
-            grants: vec![],
-            granter: entity_capability::Granter::Single(s.shared.identity_hash),
-            grantee: r_identity(),
-            parent: None,
-            created_at: entity_capability::wall_clock_ms() - 7_200_000,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: Some(entity_capability::Nonce::fresh()),
-        }
-        .to_entity()
-        .unwrap();
-        s.shared.content_store.put(r_root.clone()).unwrap();
+    async fn f14_the_naming_reads_stored_authority_and_names_what_it_can() {
+        let s = setup(0xf1, r_identity()).await;
+        let t1 = s.root.content_hash;
+        assert_eq!(
+            s.complete_for(r_identity()).await,
+            vec![t1],
+            "CONTROL: T1 named, complete"
+        );
         let bind = |path: String, entity: entity_entity::Entity| {
             let shared = s.shared.clone();
             async move {
@@ -10341,60 +10570,128 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             )
             .unwrap()
         };
-        assert!(
-            s.named_for(r_identity()).await.unwrap().is_empty(),
-            "the premise: nothing names R's root yet (its record is not held)"
-        );
+        let other_root = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(s.shared.identity_hash),
+            grantee: r_identity(),
+            parent: None,
+            created_at: entity_capability::wall_clock_ms() - 7_200_000,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: Some(entity_capability::Nonce::fresh()),
+        }
+        .to_entity()
+        .unwrap();
+        s.shared.content_store.put(other_root.clone()).unwrap();
+
+        // (a)
         bind(
             format!("/{}/app/ledger/1", s.pid),
+            carrying("app/ledger/entry", entity_ecf::text("not a hash")),
+        )
+        .await;
+        bind(
+            format!("/{}/app/ledger/2", s.pid),
             carrying(
                 "app/ledger/entry",
-                entity_ecf::Value::Bytes(r_root.content_hash.to_bytes().to_vec()),
+                entity_ecf::Value::Bytes(other_root.content_hash.to_bytes().to_vec()),
             ),
         )
         .await;
         assert_eq!(
-            s.named_for(r_identity()).await.unwrap(),
-            vec![r_root.content_hash],
-            "F11: an entry carrying `minted_under` is walked wherever it is stored"
+            s.named_for(r_identity()).await,
+            entity_handler::IssuedRoots::Complete(vec![t1]),
+            "F-14 (a): an entity outside the homes is data — read neither to name nor to fail"
         );
 
-        bind(
-            format!("/{}/app/ledger/2", s.pid),
-            carrying("app/ledger/entry", entity_ecf::Value::Null),
-        )
-        .await;
+        // `null` at a policy entry is absent, not unjudged.
         bind(
             format!("/{}/system/capability/policy/default", s.pid),
             carrying(entity_types::TYPE_CAP_POLICY_ENTRY, entity_ecf::Value::Null),
         )
         .await;
-        assert_eq!(
-            s.named_for(r_identity())
-                .await
-                .expect("`minted_under: null` is absent (§1.3), not an entry that does not decode"),
-            vec![r_root.content_hash],
-        );
+        assert_eq!(s.complete_for(r_identity()).await, vec![t1]);
 
-        // CONTROL: the same key carrying a value that is not a `system/hash`
-        // is an entry that does not decode, and fails the naming closed (F9).
+        // (b)
+        let at_policy = format!("/{}/system/capability/policy/r", s.pid);
         bind(
-            format!("/{}/app/ledger/3", s.pid),
+            at_policy.clone(),
             carrying("app/ledger/entry", entity_ecf::text("not a hash")),
         )
         .await;
-        let err = s
-            .named_for(r_identity())
-            .await
-            .expect_err("an undecodable `minted_under` fails the naming closed");
-        assert!(err.to_string().contains("app/ledger/3"), "{err}");
+        let named = s.named_for(r_identity()).await;
+        assert_eq!(
+            named.roots(),
+            &[t1],
+            "F-14 (b): every root it can judge is still named"
+        );
+        assert!(
+            !named.is_complete() && named.unjudged().iter().any(|u| u.contains(&at_policy)),
+            "F-14 (b): an entry at an authority home it cannot judge makes it incomplete, \
+             named: {named:?}"
+        );
     }
 
-    /// **IDENTITY's `peer_config` is a stored entry too**, and the naming
-    /// **fails closed** on an entry whose chain does not resolve: it may name
-    /// R, so a short list would report a withdrawal complete that is not.
+    /// ⛔ **-F Am. 6 row F-14 (c): an entry that returns is judged by a fresh
+    /// naming** (§15.1, F18: a withdrawal is complete after a naming that
+    /// reports itself complete). R holds T1 through the handler grant at
+    /// `app/f8`, T1's record dropped; the grant's bound entity is not held.
+    /// The first naming **does not include T1 and reports itself incomplete**,
+    /// naming the path, and cannot be read as complete. The bytes return; the
+    /// next naming **includes T1 and is complete**, and after T1's `revoke` the
+    /// handler's next access under its grant is refused. Nothing here was
+    /// changed for it: the naming re-reads the store each time.
     #[tokio::test]
-    async fn the_naming_walks_peer_config_and_fails_closed_on_an_unresolved_chain() {
+    async fn f14_c_an_entry_that_returns_is_judged_by_a_fresh_naming() {
+        let s = setup(0xc4, r_identity()).await;
+        let path = handler_grant_path(&s.pid, "app/f8");
+        let gh = s
+            .shared
+            .location_index
+            .lookup(&path)
+            .await
+            .unwrap()
+            .expect("the grant is bound");
+        let grant = s.shared.content_store.load(&gh).await.unwrap().unwrap();
+        assert!(s.shared.content_store.remove(&gh), "setup: the bytes go");
+
+        let first = s.named_for(r_identity()).await;
+        assert!(
+            first.roots().is_empty()
+                && !first.is_complete()
+                && first.unjudged().iter().any(|u| u.contains(&path)),
+            "the first naming does not include T1 and reports itself incomplete: {first:?}"
+        );
+        assert!(
+            first.into_complete().is_err(),
+            "CONTROL: the first naming alone is not a complete withdrawal"
+        );
+
+        s.shared.content_store.put(grant).unwrap();
+        let second = s.complete_for(r_identity()).await;
+        assert_eq!(
+            second,
+            vec![s.root.content_hash],
+            "the bytes returned: T1 is named"
+        );
+        for root in &second {
+            s.revoke(root).await;
+        }
+        assert_eq!(
+            s.dispatch().await,
+            Some("permission_denied"),
+            "after T1's revoke the handler's grant is refused"
+        );
+    }
+
+    /// **IDENTITY's `peer_config` is a stored entry too**, and an entry whose
+    /// chain does not resolve makes the naming **incomplete** (F14): it may
+    /// name R, so a list read as complete would report a withdrawal complete
+    /// that is not.
+    #[tokio::test]
+    async fn the_naming_walks_peer_config_and_is_incomplete_on_an_unresolved_chain() {
         let s = setup(0xfc, s_identity()).await;
         let pc_root = entity_capability::CapabilityToken {
             minted_under: None,
@@ -10434,7 +10731,7 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             .await;
         entity_handler::refused_as_store_error(&bound, "peer_config binds").unwrap();
         assert_eq!(
-            s.named_for(r_identity()).await.unwrap(),
+            s.complete_for(r_identity()).await,
             vec![pc_root.content_hash],
             "peer_config's root is named without its record"
         );
@@ -10447,11 +10744,12 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             .set_async(&pc_path, pc, entity_store::EmitContext::default())
             .await;
         entity_handler::refused_as_store_error(&bound, "peer_config binds").unwrap();
-        let err = s
-            .named_for(r_identity())
-            .await
-            .expect_err("an unresolved chain fails the naming, never a short list");
-        assert!(err.to_string().contains("peer-config"), "{err}");
+        let named = s.named_for(r_identity()).await;
+        assert!(
+            !named.is_complete() && named.unjudged().iter().any(|u| u.contains("peer-config")),
+            "an unresolved chain makes the naming incomplete, never a complete short list: \
+             {named:?}"
+        );
     }
 }
 

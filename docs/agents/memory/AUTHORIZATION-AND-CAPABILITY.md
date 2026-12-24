@@ -289,8 +289,8 @@ from here.** Memory is where a finding waits while it is still only prose.
   delivery that minted it. `make_execute_fn` says why in as many words: *"caller_capability
   propagates unchanged through sub-dispatch chains so history transitions record the original
   external caller."* It is the chain initiator, for attribution. The authority §5.2 actually checks
-  for a sub-dispatch is the dispatching handler's `DispatchCeiling`, which the handler context does
-  not carry.
+  for a sub-dispatch is the dispatching handler's `DispatchCeiling`, which the handler context did
+  not carry until -F F17 (2026-12-08: `ctx.dispatching_grant`, the grant and its hash).
   **So the scope of a relocated check is a question about which dispatch KIND the field means
   something for, and there are three**: inbound wire (`is_external` — the field is the verified
   caller capability, and this is the only kind where it authorizes), in-process sub-dispatch
@@ -2322,3 +2322,50 @@ with only the token decoder strict, a presented leaf answered `400 verification_
 **Enforcement:** `f11_f12_a_stored_token_whose_minted_under_is_not_a_hash_does_not_decode` (`core/peer/src/connection.rs`),
 `a_minted_under_that_is_not_a_hash_does_not_decode.rs` (`core/protocol/tests`). ⚠ **Same shape, filed, not fixed:**
 `from_entity`'s `parent` and `grantee` arms.
+
+## ⛔ §6.8 row 2 for a SUB-DISPATCHED access is the DISPATCHING handler's grant, and the callee could not see it (-F Am. 5 F17, 2026-12-08)
+
+**Symptom.** A handler that sub-dispatches `system/handler:register` on its own behalf (no caller) is
+refused `403 capability_denied` whatever it asks for — or, at a seat that reads the null principal as
+the peer's own act, installs a handler holding any scope it asks for.
+
+**Mechanism.** `register` mints at the request of *the authority its access runs under* (§6.8): the
+principal's capability when it serves one, else **the executing handler's own grant** — the grant the
+sub-dispatch's handler-level check (§5.2's resource dimension in `make_execute_fn`, against
+`DispatchCeiling::Handler`) ran against. The callee's context carried its OWN `handler_grant`
+(`system/handler`'s) and `caller_capability` (attribution), neither of which is that authority. So the
+child could not bound the mint by it nor name it as `minted_under`, and refusing was the only safe
+answer. ⚠ The own-act branch was already keyed on the explicit state here (`ctx.peer_root`, from
+`DispatchCeiling::PeerRoot` only); go's was keyed on the author, the half F17 names.
+
+**Fix.** The dispatcher hands the callee the grant and its content hash
+(`HandlerContext::dispatching_grant`, set by `make_execute_fn_under` at the three production sites
+that know the hash). `register` takes `presented = principal ?? dispatching_grant`, refuses a mint
+whose authority it cannot name (an in-process principal handed over without its hash: never a grant
+recorded as this peer's own root), and persists nothing for the own-behalf case — the dispatching
+grant is stored authority already, bound at its home. **Enforcement:**
+`core/peer/tests/f17_a_register_a_handler_makes_on_its_own_behalf_is_bounded_by_its_grant.rs` (H beyond
+its grant → `403 scope_exceeds_authority`; within → installed, `minted_under` = H's grant; the peer's
+own act → no `minted_under`), red with `dispatching_grant` ignored.
+
+⚠ **Open, filed to arch through go (not this pass):** `ctx.capability_hash` is absent on every
+in-process dispatch, including one serving a principal (`ExecuteOptions::capability`), so every
+mint-at-a-caller's-request site that names its link from `capability_hash` (`request`, IDENTITY
+`configure`, compute's stored grant) cannot name a sub-dispatched principal's capability. `register`
+refuses that case; the others are go's five-site class at our tree, unaudited.
+
+## ⛔ The withdrawal naming reads stored authority at its HOMES, and names what it can (-F Am. 5 F14, 2026-12-08)
+
+F11 (Am. 3) made the naming read every binding in this peer's namespace that carries `minted_under`;
+with F9's fail-closed, **one `app/` entity with an undecodable field blocked every withdrawal** (our
+`-07-c` §4 item 2). F14: the subject is the authority a reader at this peer honours by `minted_under`
+— handler grants, policy entries, IDENTITY's `peer_config` (`STORED_AUTHORITY_PREFIXES`,
+`STORED_PEER_CONFIG_PATH` in `core/handler/src/issuance_record.rs`) — read by field at those homes
+whatever the type (row F-14 (b)). An entry it cannot judge makes the result
+`IssuedRoots::Incomplete { roots, unjudged }`, every judged root still named; `Err` is a listing that
+could not be read. ⚠ **Compute, subscription and continuation stored grants are NOT homes here**, by
+reading: each is a presented token verified through root trust at every use
+(`stored_authority_verifies`), so its root is named through the records. A new reader that honours a
+stored entry by `minted_under` without root trust owes its home to the list in the same edit.
+**Enforcement:** `connection.rs`'s `f14_the_naming_reads_stored_authority_and_names_what_it_can`, red
+under both the whole-namespace walk and F9's fail-closed.

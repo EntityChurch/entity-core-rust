@@ -206,19 +206,24 @@ pub async fn sweep_expired_issuance_records_async(
 /// the root filter below (grantee, unrevoked) is the only verdict either source
 /// gets.
 ///
-/// ⛔ **Fails closed.** A listing that cannot be read is `Err`; so is a record
-/// whose root cannot be judged — its body not stored or not a token, or its
-/// marker unreadable — because it may name this grantee, and a withdrawal that
-/// skipped it would leave a token live while reporting complete. A binding
-/// under the prefix that is not bound to its own root is no record held
-/// (`holds_issuance_record_via`), and is passed over. The same for a stored
-/// entry that does not decode or whose chain does not resolve to a root.
+/// ⛔ **An entry it cannot judge does not stop it: it names every root it can
+/// judge AND reports itself incomplete** (-F Amendment 5 F14, replacing F9's
+/// fail-closed). A record whose root cannot be judged — its body not stored or
+/// not a token, or its marker unreadable — may name this grantee; so may a
+/// stored entry that does not decode, whose chain does not resolve, or whose
+/// bound entity is not held (F15). Each is listed in
+/// [`IssuedRoots::Incomplete`], which cannot be read as complete, and every
+/// root that WAS judged is still named: withholding those left them live while
+/// the entry was repaired, and one bad entry blocked every withdrawal. A
+/// binding under the prefix that is not bound to its own root is no record
+/// held (`holds_issuance_record_via`), and is passed over. **`Err` only when a
+/// listing could not be read** — then nothing is known about what it held.
 pub async fn issued_roots_for_async(
     local_peer_id: &str,
     grantee: &Hash,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
-) -> Result<Vec<Hash>, StoreError> {
+) -> Result<IssuedRoots, StoreError> {
     let prefix = format!("/{local_peer_id}/{}", entity_hash::ISSUED_PREFIX);
     let mut candidates = Vec::new();
     for entry in entity_store::scan_all(location_index, &prefix).await? {
@@ -258,59 +263,129 @@ pub async fn issued_roots_for_async(
             Err(_) => unjudged.push(root.to_string()),
         }
     }
-    if !unjudged.is_empty() {
-        return Err(StoreError::Internal(format!(
-            "issued roots: {} issuance record(s) or stored entries could not be judged (root \
-             not stored or not a token, its marker unreadable, or an entry undecodable or its \
-             chain unresolved) and may name this grantee: {}",
-            unjudged.len(),
-            unjudged.join(", ")
-        )));
-    }
-    Ok(roots)
+    Ok(if unjudged.is_empty() {
+        IssuedRoots::Complete(roots)
+    } else {
+        IssuedRoots::Incomplete { roots, unjudged }
+    })
 }
 
-/// ⛔ **The root of every chain a stored entry carrying `minted_under` rests
-/// on** (-F F3 widened, Amendment 2 F9), and the entries it could not judge.
+/// What F3's naming found (-F Amendment 5 F14): every root it could judge, and
+/// whether that is all of them. **An enum so that no caller reads the roots
+/// without the variant that says whether the list is whole**: a withdrawal is
+/// not complete while an [`Self::Incomplete`] entry is stored.
+#[must_use = "a naming that is Incomplete leaves the withdrawal incomplete: revoke every root \
+              it names, and report the entries it could not judge"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssuedRoots {
+    /// Every entry judged: these are all the roots.
+    Complete(Vec<Hash>),
+    /// Every root the naming could judge, which a withdrawal still ends; and
+    /// each entry it could not, named (an issuance record or a stored entry's
+    /// path, with why). The withdrawal is not complete until each is repaired
+    /// or removed.
+    Incomplete {
+        roots: Vec<Hash>,
+        unjudged: Vec<String>,
+    },
+}
+
+impl IssuedRoots {
+    /// The roots named, complete or not — each one a withdrawal must end.
+    pub fn roots(&self) -> &[Hash] {
+        match self {
+            IssuedRoots::Complete(roots) | IssuedRoots::Incomplete { roots, .. } => roots,
+        }
+    }
+
+    /// The entries the naming could not judge; empty when complete.
+    pub fn unjudged(&self) -> &[String] {
+        match self {
+            IssuedRoots::Complete(_) => &[],
+            IssuedRoots::Incomplete { unjudged, .. } => unjudged,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(self, IssuedRoots::Complete(_))
+    }
+
+    /// The roots, only when the naming is complete; else `Err(self)`, the
+    /// partial naming and what it could not judge.
+    pub fn into_complete(self) -> Result<Vec<Hash>, Self> {
+        match self {
+            IssuedRoots::Complete(roots) => Ok(roots),
+            incomplete => Err(incomplete),
+        }
+    }
+}
+
+/// The homes of stored authority under `/{local}/` that are prefixes: handler
+/// grants and policy entries (see [`stored_authority_roots_async`]).
+const STORED_AUTHORITY_PREFIXES: [&str; 2] =
+    ["system/capability/grants/", "system/capability/policy/"];
+/// IDENTITY's `peer_config`, one path.
+const STORED_PEER_CONFIG_PATH: &str = "system/identity/peer-config";
+
+/// ⛔ **The root of every chain this peer's STORED AUTHORITY rests on** (-F F3
+/// widened, Amendment 2 F9), and the entries it could not judge.
 ///
-/// ⛔ **The subject is the FIELD, not a list of homes** (-F Amendment 3 F11:
-/// *"any entry this peer stores that carries `minted_under`, whichever
-/// operation or extension stored it"*). So the walk reads **every binding in
-/// this peer's own namespace** (`/{local}/`), and asks each entry whether it
-/// carries the field, rather than walking the three homes this tree's writers
-/// use today (`register`'s handler grants, `configure`'s policy entries,
-/// IDENTITY's `peer_config`). A list of homes was a census that a fourth writer
-/// would have been invisible to, with every row of the three green. A foreign
-/// namespace held here (`/{other}/…`, a mirror) is another peer's, and nothing
-/// stored there is authority at this peer.
+/// ⛔ **The subject is the authority this peer stores, read at its homes** (-F
+/// Amendment 5 F14, which narrows F11's *"any entry … that carries
+/// `minted_under`"*): an entry a reader at this peer honours BY its
+/// `minted_under`. Here that is three homes, each in this peer's own namespace
+/// (§1.4): `register`'s handler grants (`system/capability/grants/`, read at
+/// dispatch, §6.8 item 5), `configure`'s policy entries
+/// (`system/capability/policy/`, read at a mint) and IDENTITY's `peer_config`
+/// (repair set §7.6). An entity anywhere else carrying a field of that name is
+/// data: no reader honours it, so the naming neither reads it nor fails on it
+/// — F11's whole-namespace walk let anyone with an `app/` write grant block
+/// every withdrawal with one undecodable field.
+///
+/// ⚠ **The stored grants of compute, subscription and continuation (§6.5) are
+/// not homes HERE, and that is read, not assumed:** each is a token a caller
+/// presented, honoured through root trust at every use
+/// (`entity_protocol::stored_authority_verifies` /
+/// `stored_capability_verifies`, which discharge the root's issuance record).
+/// Its root is therefore named through the records above, and a root whose
+/// record is dropped is refused there whatever the naming says. A new reader
+/// that honours a stored entry by `minted_under` WITHOUT root trust owes its
+/// home to [`STORED_AUTHORITY_PREFIXES`] in the same edit.
 ///
 /// ⛔ **No verdict on the walk.** A link that is revoked, expired or not yet
 /// valid is walked through all the same: a refusal is one reading against one
 /// clock, and the naming's only filter is the root's own state (F9). The walk
 /// is `parent` to `parent` until `parent` is absent, over durable state.
 ///
-/// Unjudged, never skipped: a bound entity not stored, an entry that carries
-/// the field and does not decode (a `minted_under` that is not a `system/hash`
-/// included, and any token, policy entry or `peer_config`, whose definitions
-/// declare it), a link that is not stored or not a token, and a cycle.
-/// `minted_under: null` is absent (§1.3), not undecodable (F12). A listing that
-/// fails is `Err`.
+/// Unjudged, never skipped: a bound entity not held (F15), an entry of its
+/// type that does not decode (a `minted_under` that is not a `system/hash`
+/// included, at an entity of ANY type bound at a home — row F-14 (b)), a link
+/// that is not stored or not a token, and a cycle. `minted_under: null` is
+/// absent (§1.3), not undecodable (F12). A listing that fails is `Err`.
 async fn stored_authority_roots_async(
     local_peer_id: &str,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
 ) -> Result<(Vec<Hash>, Vec<String>), StoreError> {
-    let own = format!("/{local_peer_id}/");
-    let bound = entity_store::scan_all(location_index, &own).await?;
+    let mut bound = Vec::new();
+    for prefix in STORED_AUTHORITY_PREFIXES {
+        let prefix = format!("/{local_peer_id}/{prefix}");
+        for entry in entity_store::scan_all(location_index, &prefix).await? {
+            bound.push((entry.path, entry.hash));
+        }
+    }
+    let pc_path = format!("/{local_peer_id}/{STORED_PEER_CONFIG_PATH}");
+    if let Some(h) = location_index.lookup(&pc_path).await? {
+        bound.push((pc_path, h));
+    }
 
     let mut roots = Vec::new();
     let mut unjudged = Vec::new();
-    for entry in bound {
-        let path = entry.path;
-        let entity = match content_store.load(&entry.hash).await {
+    for (path, hash) in bound {
+        let entity = match content_store.load(&hash).await {
             Ok(Some(e)) => e,
             Ok(None) | Err(_) => {
-                unjudged.push(format!("{path} (entry not stored)"));
+                unjudged.push(format!("{path} (bound, its entity not held)"));
                 continue;
             }
         };
@@ -334,11 +409,13 @@ async fn stored_authority_roots_async(
 /// none (absent or `null`, §1.3); `Err` for one that carries it and does not
 /// decode.
 ///
-/// A type whose definition declares the field (a token, a policy entry,
-/// IDENTITY's `peer_config`) is decoded whatever its bytes, so a body of that
-/// type that does not decode is unjudged. Any other entity carries the field
-/// when its `data` is a map with a top-level `minted_under` key; the key's
-/// bytes are searched first, so an entity that cannot hold it is not decoded.
+/// Asked only of an entity bound at an authority home. A type whose
+/// definition declares the field (a token, a policy entry, IDENTITY's
+/// `peer_config`) is decoded whatever its bytes, so a body of that type that
+/// does not decode is unjudged. Any other entity at a home carries the field
+/// when its `data` is a map with a top-level `minted_under` key (the policy
+/// reader reads such an entry as dead, F12, and whose root it rests on cannot
+/// be read), and one whose `data` is not a map is unjudged (F-14 (d)).
 fn stored_minted_under(entity: &Entity) -> Result<Option<Hash>, ()> {
     match entity.entity_type.as_str() {
         entity_types::TYPE_CAP_TOKEN => entity_capability::CapabilityToken::from_entity(entity)
@@ -350,18 +427,15 @@ fn stored_minted_under(entity: &Entity) -> Result<Option<Hash>, ()> {
             let map = value.into_map().map_err(|_| ())?;
             minted_under_field(map)
         }
-        _ => {
-            const KEY: &[u8] = b"minted_under";
-            if !entity.data.windows(KEY.len()).any(|w| w == KEY) {
-                return Ok(None);
-            }
-            let Ok(ciborium::Value::Map(map)) =
-                ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice())
-            else {
-                return Ok(None);
-            };
-            minted_under_field(map)
-        }
+        // ⛔ **An entity at a home whose `data` is not a map is unjudged,
+        // whatever its type** (-F §15.3, row F-14 (d), ruled at the 0.8.4.10
+        // fold): *does not decode* is this decoder's verdict, and a
+        // withdrawal's completeness does not rest on it being right. This read
+        // such an entity as carrying no link when its bytes lacked the key.
+        _ => match ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice()) {
+            Ok(ciborium::Value::Map(map)) => minted_under_field(map),
+            _ => Err(()),
+        },
     }
 }
 

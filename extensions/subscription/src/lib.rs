@@ -1726,6 +1726,7 @@ mod tests {
         let params = make_params("primitive/null", entity_ecf::Value::Null);
         let execute = make_execute();
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -1748,6 +1749,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -1792,6 +1794,7 @@ mod tests {
         );
         let execute = make_execute();
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -1814,6 +1817,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -2259,6 +2263,7 @@ mod tests {
         included: std::collections::HashMap<Hash, Entity>,
     ) -> HandlerContext {
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -2284,6 +2289,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -3012,6 +3018,7 @@ mod tests {
         let sub_path = format!("/{}/system/subscription/sub-a", test_peer_id());
         index.set(&sub_path, sub_hash);
         let cancel = || HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             principal_capability: None,
@@ -3037,6 +3044,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -3113,6 +3121,7 @@ mod tests {
         inner.set(&sub_path, sub_hash);
         engine.register(sub);
         let cancel = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             principal_capability: None,
@@ -3138,6 +3147,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

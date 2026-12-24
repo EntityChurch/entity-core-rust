@@ -3960,6 +3960,8 @@ async fn a_policy_entry_outlives_its_roots_dropped_record_and_not_its_revoke() {
                 li.as_ref(),
             )
             .await
+            .expect("every listing read")
+            .into_complete()
             .expect("every entry judged");
             assert_eq!(
                 named,
@@ -4132,24 +4134,40 @@ async fn f12_an_entry_that_does_not_decode_is_dead_and_a_null_minted_under_is_ab
     )
     .unwrap();
     let author_hex = hex_of(&caller_author_hash());
-    for (what, entry, want) in [
-        ("CONTROL: no entry for R", None, STATUS_OK),
+    // `held: false` binds R's path to the entry's hash without storing it
+    // (-F Am. 5 F15: bound and not held is dead too).
+    for (what, entry, held, want) in [
+        ("CONTROL: no entry for R", None, true, STATUS_OK),
         (
             "`minted_under: null` (absent, §1.3)",
             Some(with_null_minted_under(&author_hex)),
+            true,
             STATUS_OK,
         ),
         (
             "another type at the policy path",
             Some(Entity::new("app/not-a-policy-entry", valid(&author_hex).data).unwrap()),
+            true,
             STATUS_FORBIDDEN,
         ),
         (
             "data that is not CBOR",
             Some(Entity::new(TYPE_CAP_POLICY_ENTRY, vec![0xff, 0x00]).unwrap()),
+            true,
             STATUS_FORBIDDEN,
         ),
-        ("no `grants`", Some(no_grants.clone()), STATUS_FORBIDDEN),
+        (
+            "no `grants`",
+            Some(no_grants.clone()),
+            true,
+            STATUS_FORBIDDEN,
+        ),
+        (
+            "F15: a valid entry bound and not held",
+            Some(valid(&author_hex)),
+            false,
+            STATUS_FORBIDDEN,
+        ),
     ] {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -4171,7 +4189,11 @@ async fn f12_an_entry_that_does_not_decode_is_dead_and_a_null_minted_under_is_ab
             default_hash,
         );
         if let Some(entry) = entry {
-            let h = store.put(entry).unwrap();
+            let h = if held {
+                store.put(entry).unwrap()
+            } else {
+                entry.content_hash
+            };
             li.set(&format!("/{pid}/system/capability/policy/{author_hex}"), h);
         }
         let res = handler

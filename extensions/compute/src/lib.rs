@@ -1961,6 +1961,7 @@ mod entity_native_tests {
         let params = Entity::new("primitive/map", params_data).unwrap();
 
         HandlerContext {
+            open_connection_only: false,
             handler_grant: Some(wildcard_grant()),
             caller_capability: Some(wildcard_grant()),
             // Row-1 defaults for a hand-built context: no principal and no
@@ -1983,6 +1984,7 @@ mod entity_native_tests {
             matching_grant: None,
             capability_hash: Some(Hash::compute("test", b"cap")),
             handler_grant_hash: Some(Hash::compute("test", b"hgrant")),
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -3492,6 +3494,7 @@ mod entity_native_tests {
         let execute = Entity::new("system/protocol/execute", exec_data).unwrap();
         let params = Entity::new("primitive/map", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap();
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             // ⚠ **Armed, because a dispatch with NOTHING to present is a shape
             // the wire cannot produce.** `build_dispatch_execute` now refuses
@@ -3520,6 +3523,7 @@ mod entity_native_tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -3590,6 +3594,7 @@ mod entity_native_tests {
             "uri" => entity_ecf::text("test")
         });
         let ctx = HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             // The whole point: nothing to present.
             caller_capability: None,
@@ -3610,6 +3615,7 @@ mod entity_native_tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

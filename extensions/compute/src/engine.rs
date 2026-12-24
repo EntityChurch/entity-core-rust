@@ -73,7 +73,8 @@ pub struct ComputeEngine {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
-    #[allow(dead_code)]
+    /// This peer's identity, the frame its stored installation grants verify
+    /// in (`re_evaluate_async`).
     identity_hash: Hash,
     compute_path_prefix: String,
     pub dependency_index: Arc<DependencyIndex>,
@@ -233,6 +234,48 @@ impl ComputeEngine {
                 )
                 .await;
         };
+        // ⛔ **The installation token is stored authority, and this is its
+        // later use: it verifies BEFORE the evaluation runs `[MUST]`** (compute
+        // proposal *a reactive re-evaluation verifies the authority it runs
+        // under*, §3; rows CR-1, CR-2). Nothing on the reactive road reaches
+        // `verify_request`: `lookup/tree` is a coverage check, the result write
+        // is a tree write, and nothing is dispatched. So a token revoked at any
+        // link, outside its interval, no longer held, or whose root's issuance
+        // record was dropped ran here forever, while `grant_verdict` read its
+        // expiry alone. The check is the one statement for stored authority
+        // (`stored_authority_verifies`: chain, signatures through the §3.5
+        // pointer `keep` wrote at install, every link's validity and marker,
+        // then the -K record), over what install persisted. A read that could
+        // not be done halts, never freezes.
+        if let Some(grant_entity) = grant.as_ref().filter(|_| grant_token.is_some()) {
+            match entity_protocol::stored_authority_verifies(
+                &self.local_peer_id,
+                self.identity_hash,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+                grant_entity,
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    return self
+                        .freeze_subgraph_async(
+                            &entry.subgraph_path,
+                            &installed.result_path,
+                            "installation_grant_invalid",
+                            ctx,
+                        )
+                        .await
+                }
+                Err(e) => {
+                    return Err(storage_halt(
+                        &e,
+                        "the installation grant's chain could not be read",
+                    ))
+                }
+            }
+        }
         // ⛔ -G Am. 1 G4: the entry whose constraints bound this evaluation's
         // budget is the one dispatch matched at install, asked of
         // `check_permission_with_grant`, never chosen by matching grant fields.
@@ -738,8 +781,57 @@ mod tests {
     // a value that does not decode is unresolvable, which DENIES. The previous
     // literal here was readable and decoded to nothing; it reddened 13 rows for a
     // reason none of them was about. This is
-    // `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
-    const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
+    // `Keypair::from_seed([0x11; 32]).peer_id()` ([`local_kp`]) — re-derive,
+    // never hand-edit. It is a keypair's, not a bare public key's, because an
+    // installation grant must verify here (CR-1): this peer signs it.
+    const TEST_PID: &str = "2KHoAk7A5JmhygZJAdBua8iRD1CnBoJRfUBHgZeXNRTeFg";
+
+    /// This peer's keypair: [`TEST_PID`] is its peer id.
+    fn local_kp() -> entity_crypto::Keypair {
+        entity_crypto::Keypair::from_seed([0x11; 32])
+    }
+
+    /// This peer's identity entity, the engine's frame.
+    fn local_identity() -> Entity {
+        local_kp().peer_entity().expect("peer entity")
+    }
+
+    /// ⛔ **An installation grant that VERIFIES here** (compute proposal §3,
+    /// CR-1): `token` with this peer as its granter, signed, its signature at
+    /// the §3.5 pointer and its -K issuance record bound, as install leaves
+    /// one (`keep`, then the record its root's mint wrote). A re-evaluation
+    /// verifies before it runs, so a fixture granted by an identity nobody
+    /// holds freezes `installation_grant_invalid` — live is not valid.
+    fn hold_local_grant(
+        cs: &Arc<dyn ContentStore>,
+        li: &dyn LocationIndex,
+        mut token: entity_capability::CapabilityToken,
+    ) -> Hash {
+        let kp = local_kp();
+        let identity = local_identity();
+        cs.put(identity.clone()).unwrap();
+        token.granter = entity_capability::Granter::Single(identity.content_hash);
+        // The installer, held as install keeps a grantee's `system/peer`.
+        let installer = entity_crypto::Keypair::from_seed([0x12; 32])
+            .peer_entity()
+            .unwrap();
+        token.grantee = cs.put(installer).unwrap();
+        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        let sig = entity_types::SignatureData {
+            target: grant,
+            signer: identity.content_hash,
+            signature: kp.sign(&grant.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let sig_h = cs.put(sig).unwrap();
+        li.set(
+            &entity_hash::invariant_signature_path(TEST_PID, &grant),
+            sig_h,
+        );
+        li.set(&entity_hash::issuance_record_path(TEST_PID, &grant), grant);
+        grant
+    }
 
     fn make_literal_int(n: i64) -> Entity {
         let data = entity_ecf::cbor_map! {
@@ -817,7 +909,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         let engine =
             ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
@@ -843,7 +935,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         let engine =
             ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
@@ -868,7 +960,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         // Store a literal at app/data/x
         let lit = make_literal_int(42);
@@ -938,7 +1030,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         // An authored compute/error carrying in-flight diagnostics, sitting in
         // the tree as ordinary data.
@@ -973,7 +1065,7 @@ mod tests {
             delegation_caveats: None,
             nonce: None,
         };
-        let grant_h = cs.put(grant.to_entity().unwrap()).unwrap();
+        let grant_h = hold_local_grant(&cs, li.as_ref(), grant);
 
         let meta_data = entity_ecf::cbor_map! {
             "installation_grant" => Value::Bytes(grant_h.to_bytes().to_vec()),
@@ -1057,7 +1149,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         // Seed the dependency-target binding at the QUALIFIED path (where
         // tree-writes actually land per V7 §5.4).
@@ -1125,7 +1217,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         // Store literal
         let lit = make_literal_int(42);
@@ -1187,7 +1279,7 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let identity_hash = Hash::compute("test", b"identity");
+        let identity_hash = local_identity().content_hash;
 
         // Store a tree lookup expression
         let lookup = make_tree_lookup("app/data/x");
@@ -1269,13 +1361,13 @@ mod tests {
                 delegation_caveats: None,
                 nonce: None,
             };
-            let grant = cs.put(token.to_entity().unwrap()).unwrap();
+            let grant = hold_local_grant(&cs, index.as_ref(), token);
             let sg = install_over(&cs, index.as_ref(), grant);
             let engine = Arc::new(ComputeEngine::new(
                 cs.clone(),
                 index.clone(),
                 TEST_PID.to_string(),
-                Hash::compute("test", b"identity"),
+                local_identity().content_hash,
             ));
             engine.dependency_index.add(
                 &format!("/{}/app/data/x", TEST_PID),
@@ -1298,6 +1390,175 @@ mod tests {
                 status_of(&cs, index.as_ref(), &sg).await,
                 if expired { "frozen" } else { "active" },
                 "expired = {expired}: an expired installation grant evaluates nothing"
+            );
+        }
+    }
+
+    /// A two-link installation chain as install leaves one: root R, which
+    /// THIS peer signed and recorded (-K), granting the installer; and T, the
+    /// installer's delegation to the grantee, presented at install. Every
+    /// link signed, its signature at the §3.5 pointer, every identity held.
+    /// Returns `(R, T)`; T is the installation grant.
+    fn hold_local_chain(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex) -> (Hash, Hash) {
+        // `/*/*`, not `*`: a bare `*` canonicalizes in each link's own granter
+        // frame (§5.5a), and the delegation would not attenuate.
+        let mut grants = entity_capability::wildcard_handler_grant();
+        grants[0].resources = entity_capability::PathScope::new(vec!["/*/*".into()]);
+        let token = |grantee: Hash, parent: Option<Hash>| entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: grants.clone(),
+            granter: entity_capability::Granter::Single(Hash::compute("t", b"set below")),
+            grantee,
+            parent,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let installer_kp = entity_crypto::Keypair::from_seed([0x12; 32]);
+        let installer = installer_kp.peer_entity().unwrap();
+        let root = hold_local_grant(cs, li, token(installer.content_hash, None));
+        let grantee = cs
+            .put(
+                entity_crypto::Keypair::from_seed([0x13; 32])
+                    .peer_entity()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut leaf = token(grantee, Some(root));
+        leaf.granter = entity_capability::Granter::Single(installer.content_hash);
+        let leaf = cs.put(leaf.to_entity().unwrap()).unwrap();
+        let sig = entity_types::SignatureData {
+            target: leaf,
+            signer: installer.content_hash,
+            signature: installer_kp.sign(&leaf.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        li.set(
+            &entity_hash::invariant_signature_path(installer_kp.peer_id().as_str(), &leaf),
+            cs.put(sig).unwrap(),
+        );
+        (root, leaf)
+    }
+
+    /// ⛔ **Compute proposal rows CR-1 and CR-2: a re-evaluation verifies its
+    /// installation token before it runs, so a revoked installation STOPS.**
+    /// A two-link chain ([`hold_local_chain`]), the subgraph evaluated once;
+    /// then each of: the installation token T revoked, its root R revoked
+    /// (*"or any link of its chain"*), R's issuance record dropped (CR-2). A
+    /// dependency changes: the result path holds `installation_grant_invalid`
+    /// and the subgraph is `frozen`; a further change writes nothing. Before:
+    /// `grant_verdict` read expiry alone, and the subgraph re-evaluated under
+    /// a revoked token forever. **CONTROL:** nothing ended → the re-evaluated
+    /// result. **Mutation, measured:** the verification removed → every
+    /// ended case re-evaluates (a result, `active`).
+    #[tokio::test]
+    async fn cr1_cr2_a_revoked_installation_stops() {
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            Nothing,
+            LeafRevoked,
+            RootRevoked,
+            RootRecordDropped,
+        }
+        for end in [
+            End::Nothing,
+            End::LeafRevoked,
+            End::RootRevoked,
+            End::RootRecordDropped,
+        ] {
+            let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+                Arc::new(MemoryLocationIndex::new()),
+            ));
+            let (root, leaf) = hold_local_chain(&cs, li.as_ref());
+            let sg = install_over(&cs, li.as_ref(), leaf);
+            let engine = ComputeEngine::new(
+                cs.clone(),
+                li.clone(),
+                TEST_PID.to_string(),
+                local_identity().content_hash,
+            );
+            let data_path = format!("/{}/app/data/x", TEST_PID);
+            let result_path = format!("/{}/app/results/1", TEST_PID);
+            engine.dependency_index.add(
+                &data_path,
+                DependencyEntry {
+                    expression_uri: "app/expr/1".into(),
+                    subgraph_path: "system/compute/processes/test1".into(),
+                },
+            );
+            let change = |n: i64| {
+                let h = cs.put(make_literal_int(n)).unwrap();
+                li.set(&data_path, h);
+                TreeChangeEvent {
+                    path: data_path.clone(),
+                    hash: h,
+                    previous_hash: None,
+                    new_hash: Some(h),
+                    change_type: entity_store::ChangeType::Modified,
+                    context: None,
+                }
+            };
+            engine
+                .on_tree_change_async(&change(1), &mut ExecutionContext::default())
+                .await
+                .expect("the first evaluation");
+            let first = li
+                .get(&result_path)
+                .expect("PREMISE: a result before the end");
+            let premise = cs.load(&first).await.unwrap().unwrap();
+            assert_ne!(
+                premise.entity_type, TYPE_ERROR,
+                "{end:?}: PREMISE: the installation verifies before it is ended"
+            );
+
+            let marker = |h: &Hash| entity_hash::revocation_marker_path(TEST_PID, h);
+            match end {
+                End::Nothing => {}
+                End::LeafRevoked => li.set(&marker(&leaf), leaf),
+                End::RootRevoked => li.set(&marker(&root), root),
+                End::RootRecordDropped => {
+                    li.remove(&entity_hash::issuance_record_path(TEST_PID, &root));
+                }
+            }
+            engine
+                .on_tree_change_async(&change(2), &mut ExecutionContext::default())
+                .await
+                .expect("re-evaluates or freezes");
+            let written = cs
+                .load(&li.get(&result_path).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let code = decode_data(&written).and_then(|d| data_str(&d, "code"));
+            if let End::Nothing = end {
+                assert_eq!(
+                    (
+                        written.entity_type.as_str(),
+                        status_of(&cs, li.as_ref(), &sg).await
+                    ),
+                    (TYPE_RESULT, "active".to_string()),
+                    "CONTROL: nothing ended → the re-evaluated result"
+                );
+                continue;
+            }
+            assert_eq!(
+                (code.as_deref(), status_of(&cs, li.as_ref(), &sg).await),
+                (Some("installation_grant_invalid"), "frozen".to_string()),
+                "{end:?}: an ended installation evaluates nothing more"
+            );
+            let frozen_at = li.get(&result_path);
+            engine
+                .on_tree_change_async(&change(3), &mut ExecutionContext::default())
+                .await
+                .expect("a frozen subgraph is passed over");
+            assert_eq!(
+                li.get(&result_path),
+                frozen_at,
+                "{end:?}: a frozen subgraph writes nothing on a further change"
             );
         }
     }
@@ -1342,7 +1603,7 @@ mod tests {
                 cs.clone(),
                 index.clone(),
                 TEST_PID.to_string(),
-                Hash::compute("test", b"identity"),
+                local_identity().content_hash,
             ));
             engine.dependency_index.add(
                 &format!("/{}/app/data/x", TEST_PID),
@@ -1413,13 +1674,13 @@ mod tests {
             delegation_caveats: None,
             nonce: None,
         };
-        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        let grant = hold_local_grant(&cs, li.as_ref(), token);
         install_over(&cs, li.as_ref(), grant);
         let engine = ComputeEngine::new(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
-            Hash::compute("test", b"identity"),
+            local_identity().content_hash,
         );
         let data_path = format!("/{}/app/data/x", TEST_PID);
         engine.dependency_index.add(
@@ -1465,6 +1726,100 @@ mod tests {
             li.get(&result_path),
             Some(first),
             "an unreadable body was read as absent and its `not_found` written over the result"
+        );
+    }
+
+    /// ⛔ **CR-3 (compute Am. 1 §9.1, `EXTENSION-COMPUTE` 3.40 §7.2): a read the
+    /// store did not complete DURING the installation token's verification
+    /// freezes nothing and writes nothing** — the re-evaluation halts `(500,
+    /// storage_error)`, the subgraph stays `active` and the result path keeps
+    /// what it held, so the next trigger verifies again. A refusal is the
+    /// store's answer and freezes; a failed read is no answer. Driven with a
+    /// token that verifies here (signed, its signature at the §3.5 pointer, its
+    /// -K record bound) whose SIGNATURE body is held and cannot be read: the
+    /// verification itself, not the grant read before it
+    /// (`an_unreadable_installation_grant_halts_and_does_not_freeze`), meets
+    /// the failure. **Control:** the same store, readable, re-evaluates and
+    /// writes the result.
+    #[tokio::test]
+    async fn cr3_a_failed_read_in_the_verification_freezes_nothing_and_writes_nothing() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::wildcard_handler_grant(),
+            granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+            grantee: Hash::compute("t", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let grant = hold_local_grant(&cs, li.as_ref(), token);
+        let subgraph = install_over(&cs, li.as_ref(), grant);
+        let engine = ComputeEngine::new(
+            cs.clone(),
+            li.clone(),
+            TEST_PID.to_string(),
+            local_identity().content_hash,
+        );
+        let data_path = format!("/{}/app/data/x", TEST_PID);
+        engine.dependency_index.add(
+            &data_path,
+            DependencyEntry {
+                expression_uri: "app/expr/1".into(),
+                subgraph_path: "system/compute/processes/test1".into(),
+            },
+        );
+        let result_path = format!("/{}/app/results/1", TEST_PID);
+        let changed = |h: Hash| TreeChangeEvent {
+            path: data_path.clone(),
+            hash: h,
+            previous_hash: None,
+            new_hash: Some(h),
+            change_type: entity_store::ChangeType::Modified,
+            context: None,
+        };
+
+        // Control: the token verifies, so the re-evaluation runs and writes.
+        let forty_two = cs.put(make_literal_int(42)).unwrap();
+        li.set(&data_path, forty_two);
+        engine
+            .on_tree_change_async(&changed(forty_two), &mut ExecutionContext::default())
+            .await
+            .expect("control: a verifying token re-evaluates");
+        let first = li.get(&result_path).expect("control: a result was written");
+
+        // The signature the verification reads is held and cannot be read.
+        let sig = li
+            .get(&entity_hash::invariant_signature_path(TEST_PID, &grant))
+            .expect("the fixture bound the signature pointer");
+        cold.make_unreadable(sig);
+        let forty_three = cs.put(make_literal_int(43)).unwrap();
+        li.set(&data_path, forty_three);
+        let halted = engine
+            .on_tree_change_async(&changed(forty_three), &mut ExecutionContext::default())
+            .await
+            .expect_err("⛔ a read the verification could not complete was judged");
+        assert_eq!(
+            (halted.error_code, halted.wire_code.as_str()),
+            (500, "storage_error"),
+            "assert the PAIR: a failed read halts, never a refusal"
+        );
+        assert_eq!(
+            status_of(&cs, li.as_ref(), &subgraph).await,
+            "active",
+            "⛔ CR-3: a failed read is no answer and freezes nothing"
+        );
+        assert_eq!(
+            li.get(&result_path),
+            Some(first),
+            "⛔ CR-3: the halted re-evaluation wrote to the result path"
         );
     }
 
@@ -1532,7 +1887,7 @@ mod tests {
             delegation_caveats: None,
             nonce: None,
         };
-        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        let grant = hold_local_grant(&cs, li.as_ref(), token);
         let meta = put(
             TYPE_SUBGRAPH,
             entity_ecf::cbor_map! {
@@ -1552,7 +1907,7 @@ mod tests {
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
-            Hash::compute("test", b"identity"),
+            local_identity().content_hash,
         );
         let data_path = format!("/{}/app/data/x", TEST_PID);
         engine.dependency_index.add(
@@ -1593,21 +1948,14 @@ mod tests {
     async fn reevaluate_add_under(resources: entity_capability::PathScope) -> Entity {
         let mut grants = entity_capability::wildcard_handler_grant();
         grants[0].resources = resources;
-        reevaluate_add(grants, None).await
+        reevaluate_add(grants).await
     }
 
     /// [`reevaluate_add_under`]'s fixture under an installation grant of
-    /// `grants`, its granter `granter` when given (held, so the grant's frame
-    /// resolves) or an identity this peer does not hold.
-    async fn reevaluate_add(
-        grants: Vec<entity_capability::GrantEntry>,
-        granter: Option<Entity>,
-    ) -> Entity {
+    /// `grants` this peer signed and recorded ([`hold_local_grant`]), so it
+    /// verifies and its frame resolves to this peer.
+    async fn reevaluate_add(grants: Vec<entity_capability::GrantEntry>) -> Entity {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let granter = match granter {
-            Some(identity) => cs.put(identity).unwrap(),
-            None => Hash::compute("t", b"granter"),
-        };
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
@@ -1632,7 +1980,8 @@ mod tests {
         let token = entity_capability::CapabilityToken {
             minted_under: None,
             grants,
-            granter: entity_capability::Granter::Single(granter),
+            // Set to this peer by `hold_local_grant`.
+            granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
             grantee: Hash::compute("t", b"grantee"),
             parent: None,
             created_at: 0,
@@ -1641,7 +1990,7 @@ mod tests {
             delegation_caveats: None,
             nonce: None,
         };
-        let grant = cs.put(token.to_entity().unwrap()).unwrap();
+        let grant = hold_local_grant(&cs, li.as_ref(), token);
         let meta = cs
             .put(
                 Entity::new(
@@ -1666,7 +2015,7 @@ mod tests {
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
-            Hash::compute("test", b"identity"),
+            local_identity().content_hash,
         );
         let data_path = format!("/{}/app/data/x", TEST_PID);
         engine.dependency_index.add(
@@ -1709,10 +2058,60 @@ mod tests {
     /// peer) and B first: B is the entry install matched, and its budget
     /// evaluates. **Mutation, measured:** restore the first-constraint walk;
     /// the split goes red (a `compute/result`).
+    /// ⛔ **core `-G` Amendment 3 row G-7: a reactive re-evaluation applies the
+    /// terms of the entry its installation matched** — split by RESOURCE, as
+    /// the row states it. Entry A authorizes `system/compute` `install` at the
+    /// root path with a loose `max_compute_operations`; entry B, for another
+    /// resource (`app/other/*`), carries `1`. A dependency changes: the
+    /// re-evaluation **completes** under A's budget. The kernels that took the
+    /// tightest limit across every entry applied B's, which authorized nothing
+    /// this installation does. **Control:** the two limits exchanged (A `1`,
+    /// B loose) → `budget_exhausted`.
+    #[tokio::test]
+    async fn g7_a_reactive_budget_is_the_authorizing_entrys_not_the_tightest() {
+        let budget = |ops: u64| {
+            Some(std::collections::BTreeMap::from([(
+                "system/compute".to_string(),
+                Value::Map(vec![(
+                    entity_ecf::text("max_compute_operations"),
+                    Value::Integer(ops.into()),
+                )]),
+            )]))
+        };
+        let wide = entity_capability::wildcard_handler_grant().remove(0);
+        let entry = |ops: u64, resources: &str| entity_capability::GrantEntry {
+            resources: entity_capability::PathScope::new(vec![resources.into()]),
+            constraints: budget(ops),
+            ..wide.clone()
+        };
+        let reads = entity_capability::GrantEntry {
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            ..wide.clone()
+        };
+        let row = reevaluate_add(vec![
+            entry(1_000, "/*/*"),
+            entry(1, "app/other/*"),
+            reads.clone(),
+        ])
+        .await;
+        assert_eq!(
+            row.entity_type, TYPE_RESULT,
+            "G-7: the authorizing entry's budget, never the tightest across entries: {row:?}"
+        );
+        let control =
+            reevaluate_add(vec![entry(1, "/*/*"), entry(1_000, "app/other/*"), reads]).await;
+        assert_eq!(
+            (
+                control.entity_type.clone(),
+                decode_data(&control).and_then(|d| data_str(&d, "code"))
+            ),
+            (TYPE_ERROR.to_string(), Some("budget_exhausted".to_string())),
+            "CONTROL: the authorizing entry's 1 exhausts"
+        );
+    }
+
     #[tokio::test]
     async fn a_reactive_budget_is_the_entry_install_matched_not_the_first_compute_constraint() {
-        let granter =
-            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
         let budget = |ops: u64| {
             Some(std::collections::BTreeMap::from([(
                 "system/compute".to_string(),
@@ -1754,25 +2153,21 @@ mod tests {
         };
         let exhausted = (TYPE_ERROR.to_string(), Some("budget_exhausted".to_string()));
 
-        let premise = reevaluate_add(vec![a.clone(), reads.clone()], Some(granter.clone())).await;
+        let premise = reevaluate_add(vec![a.clone(), reads.clone()]).await;
         assert_eq!(
             code_of(&premise),
             exhausted,
             "PREMISE: A's budget of 1 exhausts"
         );
 
-        let split = reevaluate_add(
-            vec![b_away, a.clone(), reads.clone()],
-            Some(granter.clone()),
-        )
-        .await;
+        let split = reevaluate_add(vec![b_away, a.clone(), reads.clone()]).await;
         assert_eq!(
             code_of(&split),
             exhausted,
             "G4: dispatch matched A at install, so A's budget binds, not B's"
         );
 
-        let control = reevaluate_add(vec![b_here, a, reads], Some(granter)).await;
+        let control = reevaluate_add(vec![b_here, a, reads]).await;
         assert_eq!(
             control.entity_type, TYPE_RESULT,
             "CONTROL: B matches this peer and is first, so its budget binds: {control:?}"
@@ -1815,7 +2210,7 @@ mod tests {
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
-            Hash::compute("test", b"identity"),
+            local_identity().content_hash,
         );
         assert_eq!(engine.rebuild_index_async().await.unwrap(), 1, "control");
         assert_eq!(engine.dependency_index.len(), 1, "control");

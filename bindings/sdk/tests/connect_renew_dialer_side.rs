@@ -327,20 +327,18 @@ async fn a_renew_over_a_connection_the_counterpart_dialled_is_ok_and_its_grant_i
         &[grant("system/tree", "files/r2/*", &["get"])],
     );
 
-    // Before: a plain memory dial mints B no §6.5 reciprocal grant, so the
-    // accepted endpoint holds nothing B may originate under. A dispatch here is
-    // refused at B (`no originating authority`, measured) — but read as STATE,
-    // not by dispatching, so this row measures renew alone (the last row in
-    // this file is the one about a refusal that sends nothing).
-    assert!(
-        b.peer_shared()
-            .remote
-            .get_inbound(&a_pid)
-            .and_then(|c| c.originating_capability())
-            .is_none(),
-        "before a renew B holds no originating authority over the accepted \
-         connection — else this row does not measure what the renew installs"
-    );
+    // ⛔ Re-taken (core §4.4, held at the acceptor since core `-I`'s 4(b)): a
+    // plain memory dial mints B no §6.5 reciprocal grant, but A serves, so its
+    // `authenticate.grant` is what B holds — A's handshake grant, minted before
+    // the policy above widened it. Read as STATE, not by dispatching, so this
+    // row measures renew alone: what the renew installs REPLACES it.
+    let before = b
+        .peer_shared()
+        .remote
+        .get_inbound(&a_pid)
+        .and_then(|c| c.originating_capability())
+        .map(|c| c.content_hash)
+        .expect("before a renew B holds A's §4.4 handshake grant");
 
     let token = within("renew", b.renew(&a_pid)).await.expect(
         "renew over the connection A dialled must be Ok — `no connection` here is \
@@ -363,6 +361,10 @@ async fn a_renew_over_a_connection_the_counterpart_dialled_is_ok_and_its_grant_i
             .map(|c| c.content_hash),
         Some(token),
         "the accepted endpoint's held grant is the renewed token"
+    );
+    assert_ne!(
+        token, before,
+        "the renew installed a grant under the widened policy, not the handshake's"
     );
     server.abort();
 }
@@ -492,8 +494,10 @@ async fn a_renew_toward_a_peer_with_no_connection_is_an_error() {
 /// found writing row 2, fixed by `PeerError::NoOriginatingAuthority`, which the
 /// dispatch site's §A1 demotion does not treat as a transport failure.
 ///
-/// Input: A dials B (plain memory dial, so B holds an accepted
-/// `InboundReentryEndpoint` and no §6.5 reciprocal grant); B dispatches
+/// Input: A, **a peer that serves nothing** (its grant resolver returns no
+/// entries, so core §4.4 has it send no `authenticate.grant`), dials B (plain
+/// memory dial, so B holds an accepted `InboundReentryEndpoint`, no §6.5
+/// reciprocal grant and no §4.4 grant); B dispatches
 /// `system/tree:get` to A. Observed: `send_execute` refuses at B with
 /// `PeerError::NoOriginatingAuthority` — nothing is
 /// sent — and `make_execute_fn`'s remote branch treats every `send_execute`
@@ -505,7 +509,14 @@ async fn a_renew_toward_a_peer_with_no_connection_is_an_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispatch_refused_before_sending_does_not_evict_the_accepted_connection() {
     let reg = MemoryTransportRegistry::new();
-    let a = peer(&reg);
+    // ⛔ Re-taken (core §4.4): a serving dialer's grant is held at the acceptor,
+    // so only a dialer that serves nothing leaves B without authority.
+    let a = PeerContextBuilder::new()
+        .generate_keypair()
+        .connector(Arc::new(MemoryConnector::new(reg.clone())))
+        .with_grant_resolver(|_, _| Some(Vec::new()))
+        .build()
+        .expect("peer builds");
     let b = peer(&reg);
     let a_pid = a.peer_id().to_string();
     let b_pid = b.peer_id().to_string();

@@ -292,6 +292,20 @@ pub trait PeerLink: Send + Sync {
     /// Whether a pooled outbound binding currently exists.
     fn is_connected(&self, peer_id: &str) -> bool;
 
+    /// ⛔ **Core `-I` I1 / §10.4 — the session open with `peer_id`, in either
+    /// direction, with no dial**: the pooled binding this peer dialed, else a
+    /// full-duplex session the target opened to us. What a dispatch marked
+    /// `open_connection_only` may use in place of
+    /// [`ensure_connected`](Self::ensure_connected). The default knows only
+    /// the pooled binding; `core/peer`'s link answers both directions.
+    fn open_session(&self, peer_id: &str) -> Option<ConnectedPeer> {
+        self.identity_hash_of(peer_id)
+            .map(|identity_hash| ConnectedPeer {
+                peer_id: peer_id.to_string(),
+                identity_hash,
+            })
+    }
+
     /// The pooled binding's remote identity hash, when connected.
     fn identity_hash_of(&self, peer_id: &str) -> Option<Hash>;
 
@@ -1164,7 +1178,17 @@ impl NetworkHandler {
         // one establishment (§10.3 obligation 5) and each answers as its own
         // dial would have (core §4.10(i)). Under the gate, N waiters on a
         // silent peer would be N sequential bounds.
-        let connected = link.ensure_connected(&peer_id, address.as_deref()).await;
+        // ⛔ Core `-I` I1 / §10.4: under the mark, the session open now or
+        // `503 no_open_connection` — before anything is installed or written,
+        // because the refusal observes nothing about the peer (N3).
+        let connected = if ctx.open_connection_only {
+            match link.open_session(&peer_id) {
+                Some(open) => Ok(open),
+                None => return Ok(entity_handler::no_open_connection_result(&peer_id)),
+            }
+        } else {
+            link.ensure_connected(&peer_id, address.as_deref()).await
+        };
 
         // M3: from here — whether a relationship exists, the answer, and what
         // is installed — calls for one `peer_id` run one at a time. The old
@@ -1437,7 +1461,17 @@ impl NetworkHandler {
             let st = session.state.lock().unwrap();
             (st.params.address.clone(), st.params.reconnect)
         };
-        match link.ensure_connected(&peer_id, address.as_deref()).await {
+        // ⛔ Core `-I` I1: a marked `reconnect` dials nothing. The continuation
+        // that drives a kept link's reconnect starts its own, unmarked context.
+        let reached = if ctx.open_connection_only {
+            match link.open_session(&peer_id) {
+                Some(open) => Ok(open),
+                None => return Ok(entity_handler::no_open_connection_result(&peer_id)),
+            }
+        } else {
+            link.ensure_connected(&peer_id, address.as_deref()).await
+        };
+        match reached {
             Ok(_) => {
                 // Recovery ends the failure episode (see maintain-peer's
                 // establish branch).
@@ -2466,7 +2500,12 @@ impl NetworkHandler {
                     &close_uri,
                     "close",
                     ctx.params.clone(),
-                    ExecuteOptions::default(),
+                    // A sub-request of this one, so it keeps core `-I`'s mark:
+                    // `self_execute` starts a fresh root, which inherits nothing.
+                    ExecuteOptions {
+                        open_connection_only: ctx.open_connection_only,
+                        ..Default::default()
+                    },
                 )
                 .await
             {

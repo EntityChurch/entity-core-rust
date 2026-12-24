@@ -1107,6 +1107,7 @@ async fn quorum_update_keeps_its_entitled_signers_carried_signatures() {
     )
     .unwrap();
     let ctx = HandlerContext {
+        open_connection_only: false,
         handler_grant: None,
         caller_capability: None,
         principal_capability: None,
@@ -1132,6 +1133,7 @@ async fn quorum_update_keeps_its_entitled_signers_carried_signatures() {
         matching_grant: None,
         capability_hash: None,
         handler_grant_hash: None,
+        dispatching_grant: None,
         bounds: None,
         is_external: false,
         reactive_trigger: false,
@@ -1245,6 +1247,7 @@ fn quorum_op_ctx(
     target: Option<String>,
 ) -> entity_handler::HandlerContext {
     entity_handler::HandlerContext {
+        open_connection_only: false,
         handler_grant: None,
         caller_capability: None,
         principal_capability: None,
@@ -1268,6 +1271,7 @@ fn quorum_op_ctx(
         matching_grant: None,
         capability_hash: None,
         handler_grant_hash: None,
+        dispatching_grant: None,
         bounds: None,
         is_external: false,
         reactive_trigger: false,
@@ -2228,6 +2232,7 @@ async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update
     )
     .unwrap();
     let ctx = HandlerContext {
+        open_connection_only: false,
         handler_grant: None,
         caller_capability: None,
         principal_capability: None,
@@ -2249,6 +2254,7 @@ async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update
         matching_grant: None,
         capability_hash: None,
         handler_grant_hash: None,
+        dispatching_grant: None,
         bounds: None,
         is_external: false,
         reactive_trigger: false,

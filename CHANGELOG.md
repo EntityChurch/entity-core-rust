@@ -13,14 +13,39 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
-The round below implements protocol proposals that have not yet folded into a numbered protocol text:
-core `-F` DRAFT 1 with Amendments 1 to 3, core `-G` DRAFT 1 with Amendment 1, core `-H` DRAFT 1, core `-E` DRAFT 2 (its E1 withdrawn by
-Amendment 2), `-A` R4 and R8, and `-38-D` D1–D3.
+The round below implements core `-F`, `-G` and `-H` and the `EXTENSION-COMPUTE` proposal *a reactive re-evaluation
+verifies the authority it runs under*, which have since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.10 and `EXTENSION-COMPUTE`
+3.40, and proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by Amendment 2), `-A` R4 and R8,
+`-38-D` D1–D3, core `-I` DRAFT 1 (*a dispatch that may not dial*) and the `EXTENSION-NETWORK` proposal that applies it to
+§10's ladder, DRAFT 1.
 
 ### Changed in ways that can break an existing caller
 
 **Breaking: yes.** The wire changed (`validate`'s request), a handshake no longer revokes, and several
-requests now answer with a refusal where they were served.
+requests now answer with a refusal where they were served. Three public structs gained a field
+(`ExecuteOptions`, `HandlerContext`, `entity_relay::ForwardCtx`), which breaks a caller that builds one
+with a struct literal and no `..Default::default()`.
+
+- **A dispatch can be marked `open_connection_only`, and then it opens no connection.** Set
+  `ExecuteOptions::open_connection_only` where a dispatch starts (`Peer::execute_with_options`, the SDK's
+  `PeerContext::execute`), or on a sub-request a handler makes. The dispatch and every sub-dispatch it
+  causes on this peer are carried by a session already open with the target, in either direction,
+  including a session the target opened to this peer. With no session open they fail `503
+  no_open_connection`: nothing is dialed, no traversal or relay fallback is tried, and no peer status is
+  written. A send that fails over a session believed open still marks the peer `suspect`, as without the
+  mark, and then answers `no_open_connection`. A sub-request inherits the mark whatever options it is
+  given, and the mark is never sent: a peer serving a marked request opens its own connections as usual.
+  It is honoured on each road that could connect: a handler's remote sub-dispatch, the delivery of a
+  marked dispatch's own `deliver_to` result, a relay's forward to its next hop (refused `503`, never
+  stored for later), and `system/network`'s `maintain-peer`, `reconnect` and close notice. A handler
+  reads the mark as `HandlerContext::open_connection_only`. New: `entity_handler::CODE_NO_OPEN_CONNECTION`,
+  `entity_handler::no_open_connection_result`, `RemoteState::open_session`, a provided
+  `PeerLink::open_session`, `ForwardCtx::open_connection_only`. The conformance scaffold's
+  `system/validate/dispatch-outbound` accepts `open_connection_only: true` to mark its own sub-dispatch.
+- **Behaviour: a withdrawal's naming is incomplete over an entity at an authority home whose `data` is not
+  a map, whatever its type.** Such an entity was read as resting on no root when its type declares no
+  `minted_under`; it is now listed as unjudged in `IssuedRoots::Incomplete`, and every root the naming
+  could judge is still named.
 
 - **Behaviour: a handshake mint revokes nothing.** A token minted at `authenticate` or `connect:renew`, at
   either end of a connection, leaves every earlier token of that identity live; neither is revoked nor its
@@ -29,13 +54,18 @@ requests now answer with a refusal where they were served.
   using, with what had been registered or configured under it. An identity can now hold several tokens,
   each ending at its `ttl_ms`, its revocation, or the drop of its record. **A complete withdrawal is the
   policy write, then `revoke` of every root issued to the identity**, which `Peer::issued_roots_for` (and
-  `entity_handler::issued_roots_for_async`) names: from the issuance records, and from the chain every
-  entry stored in this peer's namespace that carries `minted_under` rests on, whatever wrote it, whether
-  or not that root's record is still held and whatever the state of the chain's other links. It names
-  every unrevoked root, expired or not, and reads no clock: a root skipped as expired would be honored
-  again after the clock stepped back. The tokens `authenticate` and `renew` delivered and those `request`
-  minted are named alike. It fails with an error, naming nothing short, when a record or a stored entry
-  cannot be judged; `minted_under: null` is absent, not an entry that cannot be judged.
+  `entity_handler::issued_roots_for_async`) names: from the issuance records, and from the chain the
+  authority this peer stores rests on (the handler grants, policy entries and identity `peer_config`
+  read by their `minted_under`), whether or not that root's record is still held and whatever the state
+  of the chain's other links. An entity elsewhere that carries a `minted_under` field is not read. It
+  names every unrevoked root, expired or not, and reads no clock: a root skipped as expired would be
+  honored again after the clock stepped back. The tokens `authenticate` and `renew` delivered and those
+  `request` minted are named alike. It returns `entity_handler::IssuedRoots`: `Complete`, or
+  `Incomplete` with every root it could judge and each record or stored entry it could not (one that
+  does not decode, whose chain does not resolve, or whose bound entity is not held). A withdrawal
+  revokes every root named either way, and is not complete while such an entry is stored. Only a
+  listing that cannot be read is an error. `minted_under: null` is absent, not an entry that cannot be
+  judged.
 - **Security: every link of a capability chain must be a `system/capability/token`.** A chain link of
   any other type is refused at the chain step with `403 capability_denied`, before any signature, on a
   request's chain, on stored authority and on a chain verified directly. A holder's signature over an
@@ -51,8 +81,11 @@ requests now answer with a refusal where they were served.
   alike: it suppresses `default`, and its `ttl_ms`, where that field still reads, sets the lifetime.
   The handshake read an entry whose `minted_under` was not a hash as live, its grants applied; both
   readers read the other cases as no entry, so `default`, which may grant more, applied. A
-  `minted_under: null` is absent: `request` read it as dead. New:
-  `entity_capability::read_stored_policy_entry`, `PolicyEntryReading`, `StoredPolicyEntry`.
+  `minted_under: null` is absent: `request` read it as dead. **A policy path bound to an entity this peer
+  does not hold is dead too**: both readers read it as no entry, so losing an entry's bytes fell back to
+  `default`. A `ttl_ms` that does not decode is absent, so a dead entry's token then carries no
+  `expires_at`. New: `entity_capability::read_stored_policy_entry`, `PolicyEntryReading`,
+  `StoredPolicyEntry`.
 - **Security / behaviour: a capability token whose `minted_under` is not a hash does not decode.**
   `CapabilityToken::from_entity` read a `minted_under` that was present, not `null` and not bytes as
   absent. A stored handler grant carrying one was therefore dispatched as resting on nothing, and the
@@ -61,6 +94,31 @@ requests now answer with a refusal where they were served.
   permission_denied`, and the naming fails, naming its path. A presented capability, or a link in its
   chain, carrying one answers `403 capability_denied`: a text or integer value used to verify, and
   bytes that are not a hash were refused `400 verification_failed`.
+- **Security / behaviour: a revoked compute installation stops.** A reactive re-evaluation now
+  verifies its installation token before it runs, from what install kept: every link's signature,
+  validity and revocation marker, and the issuance record of its root. A failure writes
+  `installation_grant_invalid` at the result path and freezes the subgraph, which writes nothing more.
+  It checked the token's expiry only, so a subgraph installed under a token that was later revoked, or
+  whose root's record was dropped, kept reading and writing under it on every change of its
+  dependencies. New: `entity_protocol::stored_authority_verifies`, the one check of a stored capability
+  whose identities are read from the store (subscription's re-arm and delivery use it too).
+- **Security / behaviour: a handler a `register` installs on another handler's own behalf is bounded
+  by that handler's grant.** A handler that sub-dispatches `system/handler:register` with no caller
+  now mints the new handler's grant within its own grant and under it (`minted_under` names it), so
+  the new handler ends with the registering handler's authority. Such a `register` was refused `403
+  capability_denied` whatever it asked for; one asking beyond the registering handler's grant is now
+  `403 scope_exceeds_authority`. A `register` that serves an in-process principal without naming its
+  capability is refused `403 capability_denied` rather than minting a grant that rests on nothing.
+  **API:** `HandlerContext` gains the public field `dispatching_grant` (the grant the sub-dispatch's
+  check ran against, with its hash) and the builder method of that name, so a struct expression
+  building a `HandlerContext` must set it. New: `connection::make_execute_fn_under`, which
+  `make_execute_fn` calls with no hash.
+- **Security / behaviour: the creator check reads every link's type.** `check_creator_authority`
+  (continuation `install`, subscription `subscribe`, compute's install audit) treats a chain holding an
+  entity of another type as no chain: the writer is not found, the operation answers `403
+  embedded_cap_unauthorized`, and nothing is persisted. It found the writer at such an entity and
+  persisted a chain no verifier accepts. The type test is exact everywhere: a type that extends
+  `system/capability/token` is not one.
 - **Behaviour: a reactive compute re-evaluation's budget comes from the grant entry that authorized
   the install.** It used the first entry of the installation grant that carried a `system/compute`
   constraint, even one scoped to another peer or another handler. Such an entry, placed first with a
@@ -73,7 +131,7 @@ requests now answer with a refusal where they were served.
   passes dispatch had that grant's paths listed, read through `extract` and written through `merge` here,
   while a `get` naming the path was refused. The HTTP live surface's listing-descent applies the same match.
 - **API:** new `entity_capability::grant_admits_local_peer`, `Peer::issued_roots_for`,
-  `entity_handler::issued_roots_for_async`,
+  `entity_handler::issued_roots_for_async`, `entity_handler::IssuedRoots`,
   `entity_handler::require_single_listing_path` and `InboundReentryEndpoint::with_channel`.
   `entity_protocol::PersistedChain::RootUnrecorded` is removed; an exhaustive `match` must drop it.
 - **Behaviour: a stored authority no longer reads its root's issuance record.** A policy entry, a
@@ -97,8 +155,51 @@ requests now answer with a refusal where they were served.
 - **Behaviour:** a request whose author, or a chain link whose granter, uses a key type this peer cannot
   verify is `400 unsupported_key_type` (it was `401 authentication_failed` and `403 capability_denied`).
 
+### Added
+
+- **`PublishedRootClient` separates the proof from the walk, and takes a floor the caller holds.**
+  `fetch_verified_root` verifies the publisher's signed root and applies no `seq` floor, returning a
+  `VerifiedRoot` (its hash, data and `seq`); `resolve_in` walks a root already verified. `with_floor`
+  seeds the floor `fetch_root` and `resolve` enforce, and `floor` reads it back, so a reader can keep
+  the floor in its own durable state and judge an older root itself. `fetch_root` and `resolve` are
+  unchanged.
+- **SDK: `entity_sdk::exchange`, one entry point for keeping a copy current.** `ensure_current` walks an
+  ordered set of sources for one subject and answers `current`, `updated` or `unavailable`. The report
+  carries every source's attempt under nine outcomes that are never merged, the sources not asked and
+  why, and whether the pass could look at all. One of them, `incomplete`, is a source that served a
+  commitment (a signed root, a pointer) and does not serve what it names: it carries where the walk was
+  cut, it is final for that source, and the walk goes on to the next. The walker never reads a witness. A per-kind `Model`
+  verifies each answer and orders it as same, newer, older or diverged. An answer ordered older leaves the
+  held copy and the walk continues. An absence the writer signed is a served answer whose value is
+  nothing, and it removes the held copy only when ordered newer. Sources are visited live, then
+  published, then republisher, whatever order the caller passes. A source's leg and its `Endpoint` (a
+  peer reached by dispatch, or a URL) are independent, so any leg can be reached over any transport. A
+  pass started by a timer asks every source in `DialMode::OpenOnly`, whatever its transport; a source
+  whose transport cannot tell whether a link is open, such as an HTTP fetch, is not asked. A declared intent on any other trigger may dial, and the host's own limit is
+  lifted for it (`Reach::arm`). A truncated answer carries the point the next pass resumes from.
+  `OpenOnly` is honoured by each source until the kernel has a dispatch mode that refuses to dial.
+- **SDK: `PeerContext::network()`** (feature `network`), typed `maintain_peer` and `release_peer` for
+  `system/network`'s kept links.
+
 ### Fixed
 
+- **Security:** an `included` entity in a received envelope is now checked against the hash computed
+  from its own bytes. `decode_envelope` and `decode_content_envelope` compared each `included` key only
+  with the `content_hash` the entry carries, so an entry labelled with its key over other bytes was
+  accepted. A request still failed its later self-consistency check; a response met no other check, so a
+  peer answering `system/content:get` could return arbitrary bytes under the hash asked for and they were
+  stored. Such a frame is now refused `400 hash_mismatch` at the receive boundary (`WireError::IncludedKeyMismatch`),
+  and `ensure_closure` keeps a fetched body only if it re-hashes to its key, failing `EnsureClosureError::Decode`
+  otherwise and storing nothing from that response.
+- A blob whose declared `total_size` disagrees with its chunks, or one carrying an empty chunk, is no
+  longer reassembled or written to disk: `reassemble_async` and `reassemble_stream_async` now reach the
+  same completeness verdict `verify_content_async` does (`SizeMismatch`, `EmptyChunk`), so this peer and a
+  peer that verifies agree on whether a blob is complete.
+- A session a counterpart opened to this peer carries this peer's requests back to it. The capability a
+  serving dialer grants in `authenticate` (`grant`) was decoded and not kept, so every dispatch over such a
+  session was refused locally for want of authority, and a dispatch that could also dial the counterpart
+  did so instead. It is now held as the session's authority after the same checks a reciprocal grant
+  passes (its hash, its granter, its signature). New: `entity_protocol::authenticate_grant_token`.
 - The `system/handler` handler's published interface names its operations' types: `register` its
   request and result, `unregister` `primitive/any`.
 - An accepted connection reports the channel binding its session ran on — what §4.2a's `expires_at`

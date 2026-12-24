@@ -1162,3 +1162,20 @@ handler's return value is not where the rule lives. This is *a row that calls th
 cannot witness the call site* (`AGENTS.md`), with the encoder as the call site. **Enforcement:**
 `a_response_carries_its_result_inline_and_not_in_included` (`core/protocol`); go's
 `defer_fetch_entities` and `defer-content`, A/B against the parent (`CONFORMANCE-GATES.md`).
+
+## ⛔ A key compared with a CARRIED LABEL is not bound: hash the bytes (2026-12-08, K-83)
+
+`decode_envelope`'s `included` cause compared each key with the entry's own `content_hash` field and never hashed
+`data`, so the label and the key could agree over any bytes. It had a row, but the row forged only one axis (key
+swapped, label kept), which the label comparison refuses, so the other forgery (label = key, bytes forged) was never
+driven. A request was rescued later by `verify_request` step 2b's `validate()`. **A response had no later check**: a
+`system/content:get` holder could serve any bytes under the chunk hash asked for, and `ensure_closure` stored them
+(rust's memory stores do not recompute on `put`; go's and py's do). Found by browser-rust reading our code, not by
+a cross-impl run, because every honest sender's label and bytes agree.
+
+**The rule:** a hash a receiver *checks* is one it **computed**. A carried `content_hash` is the sender's claim, like
+the key. Comparing two claims binds neither of them. **A row for a binding forges each axis on its own**: key vs label,
+and label vs bytes. Rows: `included_key_binding.rs`
+`the_wire_decoder_refuses_an_included_body_that_does_not_hash_to_its_key`; `closure_integration.rs`
+`ensure_closure_keeps_a_body_only_if_it_rehashes_to_its_key`. **Grep before trusting a binding:** `!= carried`,
+`== entity.content_hash`, or `content_hash ==` with no `compute_format` on the same value.

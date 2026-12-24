@@ -35,7 +35,7 @@ pub use issuance_record::{
     drop_issuance_record_async, holds_issuance_record_async, holds_issuance_record_via,
     issued_roots_for_async, record_issuance_async, refused_as_store_error, store_refusal,
     store_refusal_result, sweep_expired_issuance_records_async, write_refusal_result,
-    IssuanceSweep, STATUS_INSUFFICIENT_STORAGE,
+    IssuanceSweep, IssuedRoots, STATUS_INSUFFICIENT_STORAGE,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
@@ -82,6 +82,29 @@ pub const STATUS_INTERNAL_ERROR: u32 = 500;
 pub const STATUS_NOT_SUPPORTED: u32 = 501;
 pub const STATUS_BAD_GATEWAY: u32 = 502;
 pub const STATUS_UNAVAILABLE: u32 = 503;
+
+/// ⛔ **Core `-I` I2 — `503 no_open_connection`, caller-side** (§6.12, §3.3's
+/// 503 row): an outbound dispatch made under
+/// [`ExecuteOptions::open_connection_only`] found no session open with its
+/// target. No frame was sent and no session was begun, so it is neither
+/// `connection_broken` nor any code meaning *unreachable*: a caller that
+/// reconnects on those would dial.
+pub const CODE_NO_OPEN_CONNECTION: &str = "no_open_connection";
+
+/// Core `-I` I2's refusal, as every road that honours the mark answers it.
+/// `target` names the peer no session was open with.
+pub fn no_open_connection_result(target: &str) -> HandlerResult {
+    HandlerResult::error(
+        STATUS_UNAVAILABLE,
+        error_entity(
+            CODE_NO_OPEN_CONNECTION,
+            &format!(
+                "no session is open with {target}, and a dispatch marked \
+                 open_connection_only begins none (core -I; EXTENSION-NETWORK §10.4)"
+            ),
+        ),
+    )
+}
 
 // ---------------------------------------------------------------------------
 // ExecuteFn — handler-to-handler dispatch (§6.8)
@@ -133,6 +156,20 @@ pub struct ExecuteOptions {
     /// enforced at the dispatch seam), so this is the convergence signal, not a
     /// gate — see `docs/status/ROUTING-2026-07-18-*`.
     pub reactive_trigger: bool,
+    /// ⛔ **Core `-I` I1 — this dispatch, and every sub-dispatch it causes on
+    /// this peer, begins no session `[MUST]`.** Set by whoever starts a
+    /// dispatch (`Peer::execute_with_options`, the SDK's `execute`), or added
+    /// by a handler to a sub-request it dispatches. An outbound dispatch made
+    /// under it is carried by a session already open with its target, in
+    /// either direction, or fails `503 no_open_connection` with nothing dialed
+    /// and no peer status written (`EXTENSION-NETWORK` §10.4).
+    ///
+    /// **It only narrows**: the dispatcher ORs this with the mark of the
+    /// context it dispatches from, so `false` here never clears an inherited
+    /// mark ([`HandlerContext::open_connection_only`]). **It is never placed on
+    /// the wire**: an inbound EXECUTE starts a context without it, so the
+    /// sessions a remote peer opens to serve the request are its own.
+    pub open_connection_only: bool,
 }
 
 /// Delivery specification (target URI + operation for forwarding results).
@@ -512,12 +549,14 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 ///
 /// ⚠ **The ceiling is a NUMBER and it has drifted; say the real one.** This
 /// doc read *"16 fields"* while the struct carried 19, and a stated ceiling
-/// that is already exceeded authorizes the next addition by default. It is 23
-/// now: `principal_capability` and `serve_bound` are §6.8 row 1's two
+/// that is already exceeded authorizes the next addition by default. It is 25
+/// now (it read 23 while carrying 24: `dispatching_grant`, -F F17, was not
+/// counted): `principal_capability` and `serve_bound` are §6.8 row 1's two
 /// authorities (0.8.3.1 / 0.8.3.3 names `ctx.serve_bound` explicitly),
 /// `peer_root` is §6.8's third dispatch row, which `is_external` cannot
-/// express, and `admit_carried` is `EXTENSION-INBOX` §3.2a step 5's dispatch.
-/// Each traces to (a). **Update this number when you add a field, or
+/// express, `admit_carried` is `EXTENSION-INBOX` §3.2a step 5's dispatch, and
+/// `open_connection_only` is core `-I` I1's mark, which §6.8 requires the
+/// context to carry. Each traces to (a). **Update this number when you add a field, or
 /// delete the sentence** — a ceiling nobody maintains is not a ceiling.
 pub struct HandlerContext {
     /// The handler's own capability grant.
@@ -597,6 +636,15 @@ pub struct HandlerContext {
     /// Content hash of the handler's own grant entity (from `system/capability/grants/{pattern}`).
     /// Available for per-write capability selection (§6.8 write authorization).
     pub handler_grant_hash: Option<Hash>,
+    /// ⛔ **The capability the sub-dispatch's handler-level check ran against,
+    /// and its content hash** — the DISPATCHING handler's own grant, for an
+    /// in-process sub-dispatch (`DispatchCeiling::Handler`); `None` at the
+    /// wire seam and for a peer-root dispatch. It is §6.8 row 2's authority
+    /// for an access the dispatching handler makes on its own behalf, which
+    /// the callee cannot otherwise see: its own `handler_grant` is the
+    /// callee's, and `caller_capability` is attribution. `register` mints
+    /// under it when no principal is served (-F Amendment 5 F17).
+    pub dispatching_grant: Option<(CapabilityToken, Hash)>,
     /// Execution bounds — TTL, budget, chain_id, visited (§5.9).
     /// chain_id correlates writes across a handler chain.
     pub bounds: Option<Bounds>,
@@ -650,6 +698,16 @@ pub struct HandlerContext {
     /// refuses a carried request rather than filing it. Traces to (a):
     /// `EXTENSION-INBOX` §9.1 *MUST Implement*.
     pub admit_carried: Option<AdmitCarriedFn>,
+    /// ⛔ **Core `-I` I1's mark on this dispatch** — set where the dispatch
+    /// started ([`ExecuteOptions::open_connection_only`]) or inherited from
+    /// the context that dispatched it. **Inherited, never cleared**: the
+    /// dispatcher carries it into the `execute_fn` this context holds, so a
+    /// handler's sub-request is marked whatever options it passes. Read it
+    /// where a handler reaches a session by any road other than
+    /// [`Self::execute`] (a seam that dials, a fresh root it starts): such a
+    /// road begins no session while this is set. `false` on every inbound wire
+    /// dispatch, because the mark is never on the wire.
+    pub open_connection_only: bool,
     // ⛔ **`case_b_revoke` is DELETED — revision 12 withdrew S-7 case (b).**
     //
     // ⭐ **The argument FOR the field was right and is worth keeping as a
@@ -982,11 +1040,13 @@ impl HandlerContext {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             peer_root: false,
             reactive_trigger: false,
             admit_carried: None,
+            open_connection_only: false,
         }
     }
 }
@@ -1013,11 +1073,13 @@ pub struct HandlerContextBuilder {
     matching_grant: Option<entity_capability::GrantEntry>,
     capability_hash: Option<Hash>,
     handler_grant_hash: Option<Hash>,
+    dispatching_grant: Option<(CapabilityToken, Hash)>,
     bounds: Option<Bounds>,
     is_external: bool,
     peer_root: bool,
     reactive_trigger: bool,
     admit_carried: Option<AdmitCarriedFn>,
+    open_connection_only: bool,
 }
 
 impl HandlerContextBuilder {
@@ -1091,6 +1153,12 @@ impl HandlerContextBuilder {
         self.handler_grant_hash = Some(v);
         self
     }
+
+    /// See [`HandlerContext::dispatching_grant`].
+    pub fn dispatching_grant(mut self, token: CapabilityToken, hash: Hash) -> Self {
+        self.dispatching_grant = Some((token, hash));
+        self
+    }
     pub fn bounds(mut self, v: Bounds) -> Self {
         self.bounds = Some(v);
         self
@@ -1120,6 +1188,12 @@ impl HandlerContextBuilder {
         self.admit_carried = Some(v);
         self
     }
+    /// Core `-I` I1's mark (see [`HandlerContext::open_connection_only`]).
+    /// Set by the dispatcher from the mark it dispatches under.
+    pub fn open_connection_only(mut self, v: bool) -> Self {
+        self.open_connection_only = v;
+        self
+    }
 
     pub fn build(self) -> HandlerContext {
         HandlerContext {
@@ -1141,11 +1215,13 @@ impl HandlerContextBuilder {
             matching_grant: self.matching_grant,
             capability_hash: self.capability_hash,
             handler_grant_hash: self.handler_grant_hash,
+            dispatching_grant: self.dispatching_grant,
             bounds: self.bounds,
             is_external: self.is_external,
             peer_root: self.peer_root,
             reactive_trigger: self.reactive_trigger,
             admit_carried: self.admit_carried,
+            open_connection_only: self.open_connection_only,
         }
     }
 }

@@ -1415,6 +1415,24 @@ impl RemoteState {
         self.inbound.lock().unwrap().get(peer_id).cloned()
     }
 
+    /// ⛔ **The session open with `peer_id`, in either direction, or none** —
+    /// the one statement of *open* for every road that may not begin a session
+    /// (core `-I` I1; `EXTENSION-NETWORK` §10.4 N2): the session this peer
+    /// dialed (§10 step 1), else the full-duplex session the target opened to
+    /// us (step 1a; §6.5.1b's MAY is a MUST under the mark). No dial, no wait on
+    /// an establishment another caller started (§10.3 obligation 5), no seam.
+    ///
+    /// *Open* is this peer's own session state, not a tree read: a responder
+    /// writes no `system/connection` record (it holds no dialable address for
+    /// the remote, §6.7.1), so a test that read the record would never find an
+    /// accepted session open (browser-rust `A-08c-1`, reading (a)). A binding
+    /// whose transport has ended is still the binding: a send over it fails at
+    /// once, and the transport-error seam demotes it exactly as for an unmarked
+    /// dispatch, so a peer's status never depends on which dispatch touched it.
+    pub fn open_session(&self, peer_id: &str) -> Option<Arc<dyn RemoteEndpoint>> {
+        self.get(peer_id).or_else(|| self.get_inbound(peer_id))
+    }
+
     /// Evict `endpoint` from the outbound pool iff it is still the bound
     /// entry for `peer_id` (`Arc::ptr_eq`), returning whether it was.
     ///
@@ -2492,13 +2510,9 @@ async fn renew_held_grant_unscoped(
     // dialled is a race, so the counterpart may hold the connection we
     // ACCEPTED — measured in two browsers: the first version looked only at the
     // outbound pool and answered *"no connection"* to a peer it was talking to.
-    let endpoint = shared
-        .remote
-        .get(peer_id)
-        .or_else(|| shared.remote.get_inbound(peer_id))
-        .ok_or_else(|| {
-            PeerError::ConnectionError(format!("connect:renew: no connection to {peer_id}"))
-        })?;
+    let endpoint = shared.remote.open_session(peer_id).ok_or_else(|| {
+        PeerError::ConnectionError(format!("connect:renew: no connection to {peer_id}"))
+    })?;
     let request_id = endpoint.next_request_id();
     // §4.4 / §3.8: no `author`, no `capability`, empty params — §3.8's
     // empty-params shape, a `primitive/any` over the empty map, authored like

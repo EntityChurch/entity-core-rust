@@ -160,6 +160,13 @@ pub struct ForwardCtx<'a> {
     /// (core §4.2a); that interim is go's too, and is recorded in
     /// `docs/SPEC-AMBIGUITIES.md`.
     pub carried_inbox: Option<&'a str>,
+    /// ⛔ **Core `-I` I1 — the forward was dispatched under
+    /// `open_connection_only`** (the relay handler's own context carried it).
+    /// The hop is then carried by a session already open with `next_hop`, in
+    /// either direction, or it is refused `503 no_open_connection`: no dial,
+    /// and never [`ForwardOutcome::Unreachable`], whose §6.2.1 fallback stores
+    /// the message for a delivery the marked pass did not find open.
+    pub open_connection_only: bool,
 }
 
 /// Pluggable outbound delivery for Mode F. Implemented in `core/peer` over the

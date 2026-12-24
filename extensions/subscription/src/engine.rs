@@ -1413,21 +1413,12 @@ impl Engine {
         local_identity: Hash,
         cap_entity: &Entity,
     ) -> Result<Result<(), &'static str>, entity_store::StoreError> {
-        let mut identities = HashMap::new();
-        if let Ok(cap) = CapabilityToken::from_entity(cap_entity) {
-            for h in cap.granter.as_single().into_iter().chain([&cap.grantee]) {
-                if let Some(identity) = self.content_store.load(h).await? {
-                    identities.insert(*h, identity);
-                }
-            }
-        }
-        entity_protocol::stored_capability_verifies(
+        entity_protocol::stored_authority_verifies(
             &self.local_peer_id,
             local_identity,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             cap_entity,
-            &identities,
         )
         .await
     }

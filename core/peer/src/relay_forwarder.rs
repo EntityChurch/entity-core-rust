@@ -316,6 +316,20 @@ impl RelayForwarder for PeerRelayForwarder {
         // destination, so this is a connection to the destination itself.
         // Intermediate hop: next_hop is the next RELAY peer. A connect/dial
         // failure is exactly the §6.2.1 "unreachable" trigger.
+        // ⛔ Core `-I` I1: a marked forward is carried by a session open with
+        // the next hop, or refused — never a dial, and never `Unreachable`,
+        // whose fallback stores the message for later.
+        if ctx.open_connection_only && self.pool.open_session(ctx.next_hop).is_none() {
+            return ForwardOutcome::Refused {
+                status: entity_handler::STATUS_UNAVAILABLE,
+                code: entity_handler::CODE_NO_OPEN_CONNECTION.to_string(),
+                message: format!(
+                    "no session is open with the next hop {}, and a forward marked \
+                     open_connection_only begins none (core -I)",
+                    ctx.next_hop
+                ),
+            };
+        }
         let grant_from = self.grant_from.read().unwrap().upgrade();
         let conn = match get_or_connect_granting(
             &self.pool,
@@ -665,6 +679,7 @@ mod tests {
         let ctx_with =
             |grant: Option<&entity_capability::CapabilityToken>, is_terminal: bool| -> bool {
                 let ctx = ForwardCtx {
+                    open_connection_only: false,
                     destination: "z6MkDest",
                     next_hop: if is_terminal {
                         "z6MkDest"
@@ -854,6 +869,7 @@ mod tests {
         let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
         let outcome = forwarder
             .forward(ForwardCtx {
+                open_connection_only: false,
                 destination: "z6MkSomeDestination",
                 next_hop: &next_pid,
                 is_terminal: false,
@@ -916,6 +932,104 @@ mod tests {
         }
     }
 
+    /// ⛔ **Core `-I` I1 on the relay hop: a forward marked
+    /// `open_connection_only` dials no next hop, and is refused rather than
+    /// `Unreachable`** — whose §6.2.1 fallback would store the message for a
+    /// delivery the marked pass did not find open. The next hop is a live,
+    /// listening peer with a published profile, so the unmarked control dials
+    /// it (and then meets the gate, as the row above pins); the marked forward
+    /// must leave the registry's dial count where it was.
+    #[tokio::test]
+    async fn a_marked_forward_dials_no_next_hop() {
+        use crate::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+
+        let registry = MemoryTransportRegistry::new();
+        let next = crate::PeerBuilder::new()
+            .identity_keypair(IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed(
+                [0xd4; 32],
+            )))
+            .build()
+            .unwrap();
+        let next_pid = next.peer_id().to_string();
+        let listener = MemoryListener::bind(next_pid.clone(), registry.clone()).unwrap();
+        let next_shared = next.shared();
+        next.start_engines(&next_shared);
+        crate::runtime::spawn(async move {
+            let _ = crate::server::run(listener, next_shared).await;
+        });
+        tokio::task::yield_now().await;
+
+        let relay_kp = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xd5; 32]));
+        let local_pid = relay_kp.peer_id().to_string();
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let next_hex = IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xd4; 32]))
+            .peer_entity()
+            .unwrap()
+            .content_hash
+            .to_hex();
+        let profile = crate::transport_profile::TcpProfileData::for_local_listener(
+            &next_pid,
+            format!("memory://{next_pid}"),
+            1_000,
+        );
+        let hash = cs.put(profile.to_entity()).unwrap();
+        li.set(
+            &format!("/{local_pid}/system/peer/transport/{next_hex}/primary"),
+            hash,
+        );
+        let forwarder = PeerRelayForwarder::new(
+            relay_kp.clone_identity(),
+            cs.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            Arc::new(MemoryConnector::new(registry.clone())),
+            local_pid.clone(),
+            entity_hash::HASH_ALGORITHM_SHA256,
+            relay_kp.peer_entity().unwrap().content_hash,
+        );
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        let forward = |open_connection_only: bool| {
+            forwarder.forward(ForwardCtx {
+                open_connection_only,
+                destination: "z6MkSomeDestination",
+                next_hop: &next_pid,
+                is_terminal: false,
+                ttl_hops: 3,
+                onward_route: &[],
+                expires_at: None,
+                inner: &inner,
+                handler_grant: None,
+                carried_inbox: None,
+            })
+        };
+
+        match forward(true).await {
+            ForwardOutcome::Refused { status, code, .. } => assert_eq!(
+                (status, code.as_str()),
+                (503, "no_open_connection"),
+                "assert the PAIR: core -I I2's refusal, not the gate's 403"
+            ),
+            ForwardOutcome::Unreachable => panic!(
+                "⛔ `Unreachable` takes §6.2.1's store: a deferred delivery the marked \
+                 pass did not find open"
+            ),
+            ForwardOutcome::Forwarded { .. } => panic!("⛔ nothing was open to forward over"),
+        }
+        assert_eq!(
+            registry.dial_count(),
+            0,
+            "⛔ the marked forward dialed the next hop"
+        );
+
+        // CONTROL: unmarked, the forward dials the next hop (then meets PD-2).
+        let _ = forward(false).await;
+        assert_eq!(
+            registry.dial_count(),
+            1,
+            "control: the unmarked forward dials"
+        );
+    }
+
     /// ⛔ **AN UNREACHABLE HOP IS `Unreachable`, NOT A GATE REFUSAL — AND THE
     /// ORDER IS WHAT MAKES THAT TRUE `[MUST]`** (`EXTENSION-RELAY` 1.8 §3.1.1
     /// and §6.2.1; py's **`SA-PY-98`**, `ROUTING-2026-10-20-a` §3).
@@ -971,6 +1085,7 @@ mod tests {
         let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
         let outcome = forwarder
             .forward(ForwardCtx {
+                open_connection_only: false,
                 destination: "z6MkNobodyHome",
                 next_hop: "z6MkNobodyHome",
                 is_terminal: false,
@@ -1094,6 +1209,7 @@ mod tests {
             // the subject, the bytes the dial sent are.
             let _ = forwarder
                 .forward(ForwardCtx {
+                    open_connection_only: false,
                     destination: &next_pid,
                     next_hop: &next_pid,
                     is_terminal: false,

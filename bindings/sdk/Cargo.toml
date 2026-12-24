@@ -34,6 +34,8 @@ entity-tree.workspace = true
 entity-peer = { path = "../../core/peer", default-features = false }
 # compute `install` walks its subgraph for the literal capabilities to carry.
 entity-compute = { workspace = true, optional = true }
+# `network` names `maintain-peer`'s and `release-peer`'s param types.
+entity-network = { workspace = true, optional = true }
 async-trait.workspace = true
 ciborium.workspace = true
 thiserror.workspace = true
@@ -56,6 +58,8 @@ handlers = ["entity-peer/handlers"]
 attestation = ["entity-peer/attestation"]
 quorum = ["entity-peer/quorum"]
 identity = ["entity-peer/identity"]
+# `PeerContext::network()`: the kept-link verbs (`maintain-peer`, `release-peer`).
+network = ["entity-peer/network", "dep:entity-network"]
 # ⛔ The kernel road (`PeerContext::{peer, peer_shared}`, `PeerManager::{peer,
 # peer_shared}`): the signing key, the raw store, the pool, a dispatch with no
 # capability. Off by default, so a consumer that needs it names itself here, in
@@ -106,7 +110,7 @@ wasm-bindgen-test = "0.3"
 # `start_local_watcher`, and a consumer that wants a directory on a peer names
 # the feature itself (as `entity-browser-rust`'s desktop backend does). A
 # dev-dependency's features never reach a consumer.
-entity-sdk = { path = ".", default-features = false, features = ["kernel-access", "local-files"] }
+entity-sdk = { path = ".", default-features = false, features = ["kernel-access", "local-files", "network"] }
 entity-peer = { path = "../../core/peer", default-features = false, features = ["capability-handler"] }
 entity-store = { workspace = true, features = ["testing"] }
 # `composed_handler_and_seed_policy` builds a DURABLE default peer, so it needs

@@ -96,6 +96,44 @@ pub async fn stored_capability_verifies(
     .await
 }
 
+/// [`stored_capability_verifies`] for **authority a handler stored for
+/// later** (§6.5), whose identities are what the handler persisted: the leaf's
+/// granter and grantee are read from durable state and handed in as
+/// `included`. ⭐ **The one call for a stored capability no request carries**
+/// — a subscription's (load re-arm and delivery liveness) and a compute
+/// installation's (each reactive re-evaluation) — so the roads cannot ask
+/// different questions.
+pub async fn stored_authority_verifies(
+    local_peer_id: &str,
+    local_identity: Hash,
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
+    cap: &Entity,
+) -> Result<Result<(), &'static str>, entity_store::StoreError> {
+    let mut identities = HashMap::new();
+    if let Ok(token) = entity_capability::CapabilityToken::from_entity(cap) {
+        for h in token
+            .granter
+            .as_single()
+            .into_iter()
+            .chain([&token.grantee])
+        {
+            if let Some(identity) = content_store.load(h).await? {
+                identities.insert(*h, identity);
+            }
+        }
+    }
+    stored_capability_verifies(
+        local_peer_id,
+        local_identity,
+        content_store,
+        location_index,
+        cap,
+        &identities,
+    )
+    .await
+}
+
 /// One pass of [`stored_capability_verifies`] over what has been read ahead.
 /// Free of side effects: it runs once per pass.
 fn standing_pass(

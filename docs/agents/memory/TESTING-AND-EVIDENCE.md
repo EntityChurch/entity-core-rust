@@ -1249,6 +1249,19 @@ exactly like a measured one.
 
 ---
 
+## A debugging SNAPSHOT restored after a probe reverts every edit made since it was taken
+
+*(2026-12-08, first instance — an anti-pattern entry, not a rule.)* To print one value, a file was
+copied aside, an `eprintln!` added, the row run, and the copy put back. Between the copy and the restore,
+a NEW function had been added to the same file (`stored_authority_verifies`, in `standing.rs`). The
+restore deleted it silently: nothing failed until the next compile, and a restore that lands before an
+unrelated green run would have shipped the loss. **Do:** take a probe's or a mutation's snapshot
+immediately before that probe's edit and restore it immediately after, with nothing edited between; or
+reverse-apply the probe's own edit. **Check before every gate run:** `git diff | grep -nE
+'^\+.*(DBG|eprintln|false &&|filter\(\|_\| false\))'` finds a probe or mutation left in, and a `grep -c`
+of each function the session added finds one a restore removed. `scripts/mutate.sh` applies and
+reverts one edit by itself, which is the safer road.
+
 ## A mutation that only half-applies reports PASS, and reads as a vacuous row
 
 **Symptom.** You mutate the fix, the row stays green, and you are one keystroke from writing
@@ -1503,7 +1516,11 @@ pointer.)* *(Third, 2026-11-24, deliver-token DRAFT 2: while a same-peer deliver
 token, nothing checked what any producer minted. The day an arrival checked it, the SDK's token
 named `system/inbox` for a handler at `system/sdk/subs/{id}` and travelled without its signature,
 and 18 fixture rows here — py counted 33 of its own — held tokens rooted at the wrong peer. **A
-shortcut that never checked hides every producer it never checked.**)* **Enforcement:**
+shortcut that never checked hides every producer it never checked.**)* *(Fourth, 2026-12-08, CR-1: six
+compute engine rows armed installation grants signed by nobody, granted by an identity nobody held. They
+passed because the reactive road read expiry alone; the day it verified, all six froze
+`installation_grant_invalid`. They now hold a grant this peer signs, keeps and records
+(`engine.rs`'s `hold_local_grant`).)* **Enforcement:**
 `core/handler/tests/liveness_is_not_validity.rs` fails any reader that keeps a live statement
 without verifying it, and the row pairs in `extensions/{identity,role}/src/tests.rs` move under
 the plant of removing each verify (measured 2026-11-02).
@@ -1605,6 +1622,64 @@ its exception on both. **Fix:** one predicate, `dispatched_with_no_authority`, c
 local road's call removed, measured with `scripts/mutate.sh`), whose control is the same handler declaring a
 scope (`403 permission_denied`). Its body's sub-dispatch is `403 capability_denied`: from the tree's side the
 probe is the caller.
+
+**The eighth shape, 2026-12-08 (core `-H` Am. 2, H-5; go SF-2) — a TYPE rule wired into one READER of a
+chain.** H1 (*every link is a `system/capability/token`*) was built in `verify_capability_chain`
+(`chain_structure`) and in `persisted_chain_async`. `check_creator_authority` walks the same chain with
+`collect_authority_chain`, which decodes `granter`/`grantee`/`parent` from any entity's data, and tested no
+type: continuation `install` found the writer as the `granter` of an `app/receipt` parent and **persisted**
+the chain (measured: `200`). Not a hole in what is honoured (every verifier refuses that chain at first
+use), but state no verifier accepts, and two checks over one chain answering two ways. **Do:** a rule
+about what a chain IS belongs to every reader of a chain — grep `collect_authority_chain` and
+`decode_capability_chain_fields`, not the verifier's name. **Enforcement:**
+`continuation`'s `h5_a_parent_of_another_type_is_no_chain_at_install` and `core/protocol`'s
+`h5_the_creator_check_reads_every_links_type`, both red with the type test disabled.
+
+**The ninth shape, 2026-12-08 (compute proposal CR-1/CR-2, arch `-07-i`) — the SPEC's own premise named
+the wrong road.** `EXTENSION-COMPUTE` §7.2 said revocation on the reactive road is *"checked automatically by
+dispatch-layer `verify_request`"*. Nothing on that road reaches it: `lookup/tree` is a coverage check, the
+result write is a tree write, an in-process sub-dispatch is gated on a handler's grant. All three kernels
+built the text, so a revoked installation re-evaluated forever, and every row was green because no row
+revoked an installation and then changed a dependency. **Do:** when a text says *"X is enforced elsewhere"*,
+trace the road to *elsewhere* (A1) before relying on it. **Fix:** `re_evaluate_async` calls
+`entity_protocol::stored_authority_verifies` before it evaluates. **Enforcement:**
+`compute`'s `cr1_cr2_a_revoked_installation_stops` (leaf revoked, root revoked, root's record dropped;
+red with the call disabled).
+
+## ⛔ A member decoded on one road and held on another: a fallback that dials HIDES the gap, and a rule that forbids the fallback finds it
+
+*(2026-12-08, the tenth shape of AGENTS.md's "a step wired into one road", found building core
+`-I`.)* §4.4's `authenticate.grant` (*"a serving peer that dials sends `grant`"*) was **sent** by
+our dialer and **decoded** by our responder (`AuthenticateData::grant`) and read by nothing. The
+dialer side held the grant it received (`keep_the_held_connection_grant`); the acceptor held only
+§6.5's rendezvous `reentry-grant` frame. So a session the counterpart opened carried no request of
+ours: every dispatch over it was refused locally, *"no originating authority"*. Nothing noticed,
+because §6.11(b)'s inbound fallback fires only on a **resolution miss**: any peer with a profile
+was dialed instead. Core `-I`'s 4(b) (*a session the target opened MUST carry a marked dispatch*)
+removed the dial, and the row failed with that message. go's own 4(b) reached B and was refused
+there on authority (its G-08c-A1 item 1), the same gap read from the other side.
+
+**Do:** for a member the spec makes one end SEND, grep for the reader at the other end, not only
+the decoder (`rg '\.grant\b' core/peer`). When a rule forbids a fallback, re-run the rows the
+fallback used to rescue. **Enforcement:** `net_4b_a_session_the_target_opened_carries_a_marked_dispatch`
+(`core/peer/tests/a_dispatch_that_may_not_dial_dials_nothing.rs`), red with
+`accept_authenticate_grant`'s call removed; one acceptance for both carriers
+(`connection::hold_dialers_grant`).
+
+⚠ **The row that pinned the gap already said so** (`test_s65_…`: *"stays green only because our
+responder does not yet keep a received `grant` … held by a gap"*), and its question to arch had
+sat open two weeks. A comment that names a gap is a row waiting to be re-taken, not a reason to
+leave it green. ⚠ And the re-take's doc edit swallowed the row's `#[tokio::test]`: the filter
+then ran 2 rows instead of 3 and reported ok. **Count the rows a filter runs.**
+
+## A gate started before the last edit measures a tree that never existed
+
+*(2026-12-08.)* A background `make test` started while rows were still being written compiled
+some crates before an edit and some after, and held the cargo lock over every targeted run. Its
+result would have been cited for a commit whose tree it never saw. **Do:** start the gate when
+the tree is final; if an edit lands mid-run, stop the run (and its container: `podman ps`, then
+`podman stop` the one you started) and start again. **Enforcement:** none but order; the packet
+cites the log of the run that started after the last edit.
 
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 

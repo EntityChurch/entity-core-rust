@@ -692,12 +692,14 @@ impl Peer {
     /// `request`'s alike (post-0.8.4 -F F3, §6.2's SHOULD expose). A complete
     /// withdrawal is the policy write, **then** `revoke` of each of these: a
     /// mint revokes nothing (F1), so an identity can hold several.
-    /// ⛔ **`Err` when a record could not be judged**, never a short list —
-    /// see [`entity_handler::issued_roots_for_async`].
+    /// ⛔ **An entry it cannot judge makes it [`entity_handler::IssuedRoots::Incomplete`]**
+    /// (-F Amendment 5 F14): every root it could judge is still named, and the
+    /// withdrawal is not complete while that entry is stored. `Err` only when
+    /// a listing could not be read — see [`entity_handler::issued_roots_for_async`].
     pub async fn issued_roots_for(
         &self,
         identity: &entity_hash::Hash,
-    ) -> Result<Vec<entity_hash::Hash>, entity_store::StoreError> {
+    ) -> Result<entity_handler::IssuedRoots, entity_store::StoreError> {
         entity_handler::issued_roots_for_async(
             self.peer_id.as_str(),
             identity,
@@ -5109,6 +5111,7 @@ mod tests {
             let execute =
                 entity_entity::Entity::new(entity_types::TYPE_EXECUTE, execute_data).unwrap();
             HandlerContext {
+                open_connection_only: false,
                 handler_grant: None,
                 caller_capability: None,
                 // §6.8 row 3: the peer invoking its own tree handler directly
@@ -5137,6 +5140,7 @@ mod tests {
                 matching_grant: None,
                 capability_hash: None,
                 handler_grant_hash: None,
+                dispatching_grant: None,
                 bounds: None,
                 is_external: false,
                 reactive_trigger: false,
@@ -10880,7 +10884,12 @@ mod tests {
             .unwrap(),
             "-F F1: nor is its record dropped because another was minted"
         );
-        let mut named = client.issued_roots_for(&server_identity).await.unwrap();
+        let mut named = client
+            .issued_roots_for(&server_identity)
+            .await
+            .unwrap()
+            .into_complete()
+            .expect("every entry judged");
         named.sort_by_key(|h| h.to_hex());
         let mut both = vec![t1, t2];
         both.sort_by_key(|h| h.to_hex());
@@ -14197,29 +14206,28 @@ mod tests {
         );
     }
 
-    /// The §8.2 asymmetric non-regression vector (arch ruling, 2026-08-05): a
-    /// peer reached by **ordinary dial-by-address** MUST NOT gain reciprocal
-    /// originating authority.
+    /// ⛔ **RE-TAKEN 2026-12-08: a dial-by-address gives the acceptor the
+    /// dialer's core §4.4 grant and nothing more.** This was the §8.2
+    /// asymmetric non-regression vector (arch ruling, 2026-08-05: *a peer
+    /// reached by ordinary dial-by-address MUST NOT gain reciprocal originating
+    /// authority*), and it asserted the acceptor held nothing. Core §4.4 (arch
+    /// A-25i-3, 2026-11-25) then made a serving dialer send `authenticate.grant`
+    /// on every dial, *"the initiator's capability for the responder"*, and this
+    /// row stayed green only because our responder decoded that grant and never
+    /// held it (our `R-25a-1` to arch, open). Core `-I`'s 4(b) measured the gap;
+    /// the responder now holds it (`accept_authenticate_grant`).
     ///
-    /// This is the vector the pre-narrowing build would fail — it fired the
-    /// reciprocal grant from the shared client handshake, so *every* full-peer
-    /// dial handed the acceptor reach-back into the dialer. No §3 rendezvous key
-    /// is brought here, so the establishment is the asymmetric one §6.6
-    /// describes: C asked S for service, and nothing about that authorizes S to
-    /// originate into C.
-    ///
-    /// Paired with its positive twin above, this is what makes the discriminator
-    /// observable at all: the two tests differ *only* in how the connection was
-    /// established, and the authority outcome must follow that difference.
-    ///
-    /// ⚠ **Under question since core §4.4 was ruled to bind the dialer** (arch
-    /// A-25i-3, 2026-11-25): a serving dialer now sends `authenticate.grant` —
-    /// floor ∪ its policy entry — on EVERY dial, this one included. This row
-    /// stays green only because our responder does not yet keep a received
-    /// `grant`, so it is held by a gap, not by the 08-05 ruling. Routed to arch
-    /// (our `-25-a`): is the §8.2 vector withdrawn?
+    /// **What survives of the old vector:** no §6.5 reciprocal grant is minted
+    /// on a dial-by-address (`connect_and_pool` passes
+    /// `established_via_rendezvous_key: false`; the positive twin above pins the
+    /// mint), so what the acceptor holds is exactly the token the dialer minted
+    /// for it at the handshake, recorded in the dialer's session row, and a
+    /// request the acceptor originates under it is sent and answered. A dialer
+    /// that serves nothing sends no `grant`, and its acceptor then holds nothing
+    /// (`a_dispatch_refused_before_sending_does_not_evict_the_accepted_connection`
+    /// in `bindings/sdk`).
     #[tokio::test]
-    async fn test_s65_dial_by_address_grants_no_reciprocal_authority() {
+    async fn test_s65_a_dial_by_address_gives_the_acceptor_the_dialers_grant_and_nothing_more() {
         use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
 
         let registry = MemoryTransportRegistry::new();
@@ -14269,12 +14277,41 @@ mod tests {
             endpoint.expect("S should hold an inbound endpoint for the peer that dialed");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        assert!(
-            endpoint.originating_capability().is_none(),
-            "§8.2: a dial-by-address acceptor MUST NOT hold reciprocal originating authority"
+        let held = endpoint
+            .originating_capability()
+            .map(|c| c.content_hash)
+            .expect("core §4.4: the acceptor holds the serving dialer's grant");
+        let server_identity = server_shared.identity_hash;
+        let row_path = format!(
+            "/{}/{}",
+            client_pid,
+            crate::session_entity::PeerSession::relative_path(&server_identity)
+        );
+        let row = client_shared
+            .location_index
+            .lookup(&row_path)
+            .await
+            .unwrap()
+            .expect("the dialer's session row for the acceptor");
+        let minted = crate::session_entity::PeerSession::from_entity(
+            &client_shared
+                .content_store
+                .load(&row)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+        .minted_capability
+        .map(|c| c.hash);
+        assert_eq!(
+            Some(held),
+            minted,
+            "what the acceptor holds is exactly the §4.4 grant the dialer minted for it at \
+             the handshake — no §6.5 reciprocal mint on a dial-by-address"
         );
 
-        // And the refusal is local and named, not a misleading remote status.
+        // And it is wielded: the request is sent and the dialer answers it.
         let empty_params = entity_entity::Entity::new(
             "system/params",
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
@@ -14293,17 +14330,8 @@ mod tests {
             None,
         )
         .await;
-        match outcome {
-            Err(e) => assert!(
-                e.to_string().contains("no originating authority"),
-                "the refusal must name the condition, got: {}",
-                e
-            ),
-            Ok(resp) => panic!(
-                "§8.2: originating over an asymmetric connection must fail closed, \
-                 got status {}",
-                resp.status
-            ),
+        if let Err(e) = outcome {
+            panic!("the acceptor's request under the dialer's grant was not sent: {e}");
         }
 
         server_handle.abort();

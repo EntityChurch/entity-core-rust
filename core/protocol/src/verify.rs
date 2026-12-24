@@ -1537,6 +1537,21 @@ pub fn check_creator_authority(
 ) -> Result<CreatorAuthorityResult, ChainWalkError> {
     let resolve = |h: &Hash| included.get(h).cloned();
     let chain = collect_authority_chain(cap_hash, resolve)?;
+    // ⛔ **core `-H` Am. 2 (§11): H1 holds here too, exactly** (Am. 1). A
+    // collection holding an entity of another type is no chain, so the writer
+    // is in none: the second outcome (`found: false`, the caller's `403`), and
+    // NOTHING collected for the caller to persist. Not the first outcome
+    // (`404`): every entity resolved, and what failed is what one of them is.
+    // The fields above decode from any entity's data, so only the type says.
+    if chain
+        .iter()
+        .any(|(entity, _)| entity.entity_type != TYPE_CAP_TOKEN)
+    {
+        return Ok(CreatorAuthorityResult {
+            found: false,
+            chain: Vec::new(),
+        });
+    }
     let mut found = false;
     for (entity, fields) in &chain {
         match &fields.granter {

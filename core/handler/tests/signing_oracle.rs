@@ -124,6 +124,7 @@ const SIGNING_SITES: &[(&str, &str)] = &[
     ("core/peer/src/lib.rs", "(a) the relay advertisement and the handler grant, both built here; plus inline-test fixtures"),
     ("core/protocol/src/lib.rs", "(p) inline-test fixtures"),
     ("extensions/compute/src/lib.rs", "(p) inline-test fixture — a granter's signature over a delegated link, for the item-20 retention row"),
+    ("extensions/compute/src/engine.rs", "(p) inline-test fixtures — installation grants this peer and an installer sign, for the rows a re-evaluation now verifies (CR-1/CR-2, `hold_local_grant`)"),
     ("extensions/continuation/src/lib.rs", "(p) inline-test fixture — the installer's signature over its own dispatch capability, for the DRAFT 9 item-6 retention row"),
     ("extensions/subscription/src/lib.rs", "(p) inline-test fixture — a granter's signature over a deliver token, for the DRAFT 9 item-6 renewal row"),
     ("extensions/registry/src/registration.rs", "(a) the registry ownership proof over a request entity this peer authored"),

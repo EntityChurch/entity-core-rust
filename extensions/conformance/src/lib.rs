@@ -166,6 +166,24 @@ impl DispatchOutboundHandler {
             );
         }
 
+        // Core `-I` I1, the harness's local entry point for the mark: the
+        // request asks THIS peer to make its own sub-dispatch marked
+        // `open_connection_only` (a handler adding the mark to a sub-request it
+        // dispatches). The mark never leaves the peer: the EXECUTE sent below
+        // carries nothing of it. Absent is unmarked; anything but a bool is
+        // refused rather than read as either.
+        let open_connection_only = match data.as_map().and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("open_connection_only"))
+                .map(|(_, v)| v)
+        }) {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return invalid("open_connection_only", "not a bool"),
+            },
+        };
+
         // §7a.2a in-band cap-passing: the authority entities and the opaque
         // `value` ride nested in params as raw CBOR. Extract them with byte
         // fidelity — a decode+re-encode would break content-hash recomputation
@@ -319,6 +337,7 @@ impl DispatchOutboundHandler {
         let opts = ExecuteOptions {
             capability: cap,
             included,
+            open_connection_only,
             ..Default::default()
         };
         let downstream = match execute_fn(target, operation, outbound_params, opts).await {

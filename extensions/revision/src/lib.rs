@@ -4452,6 +4452,10 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
         matching_grant: parent.matching_grant.clone(),
         capability_hash: parent.capability_hash,
         handler_grant_hash: parent.handler_grant_hash,
+        // The same dispatch, so the same dispatching handler's grant.
+        dispatching_grant: parent.dispatching_grant.clone(),
+        // Core `-I` I1: the same dispatch, so the same mark.
+        open_connection_only: parent.open_connection_only,
         bounds: parent.bounds.clone(),
         // PROPOSAL-CONVERGENT-MIRRORING §2.3 D4: propagate the parent's
         // external-origin flag so receiver-local-op rejection still fires
@@ -5864,6 +5868,7 @@ mod tests {
         let execute = Entity::new("system/protocol/execute", exec_data).unwrap();
 
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // Row-1 defaults for a hand-built context: no principal and no
@@ -5886,6 +5891,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

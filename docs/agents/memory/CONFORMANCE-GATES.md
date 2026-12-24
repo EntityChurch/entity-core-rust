@@ -1002,5 +1002,7 @@ one. DRAFT 6 §4 makes those rows ours to own.
 paused clock), `preauth::tests` ((e)'s eviction, (g)'s backstop, (h) per source and in total, the /64 key) and
 `connection::connect_renew_tests::a_renew_past_h_is_429_rate_limited`. Each was red under its mutation.
 ⚠ **go's `resource_bounds.r3_connection_flood` (a §4.10(c) row) PASSES here because of (h)**, not (c), which is
-unbuilt: the flood crosses 200 handshakes per second from one source. Do not cite r3 as (c).
+unbuilt: the flood crosses 200 handshakes per second from one source. Do not cite r3 as (c). ⚠ **And it WARNs
+whenever the flood runs slower than (h)'s rate** (2026-12-08, go oracle `9751a006` at SHA-384: passes 1 and 8 warned
+at 3.5 s, 1b and 6 passed at 2.5 s, one binary). A WARN on r3 is (c) missing, not a regression; build (c).
 

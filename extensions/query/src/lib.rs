@@ -907,6 +907,7 @@ mod tests {
         let params =
             Entity::new("system/query/expression", entity_ecf::to_ecf(&expr_data)).unwrap();
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // §6.8 row 3: a bare fixture is the PEER invoking the handler
@@ -930,6 +931,7 @@ mod tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,
@@ -2078,6 +2080,7 @@ mod sqlite_handler_tests {
         let params =
             Entity::new("system/query/expression", entity_ecf::to_ecf(&expr_data)).unwrap();
         HandlerContext {
+            open_connection_only: false,
             handler_grant: None,
             caller_capability: None,
             // §6.8 row 3: a bare fixture is the PEER invoking the handler
@@ -2101,6 +2104,7 @@ mod sqlite_handler_tests {
             matching_grant: None,
             capability_hash: None,
             handler_grant_hash: None,
+            dispatching_grant: None,
             bounds: None,
             is_external: false,
             reactive_trigger: false,

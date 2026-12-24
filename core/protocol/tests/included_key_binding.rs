@@ -298,3 +298,52 @@ fn the_wire_decoder_refuses_an_included_entity_filed_under_a_foreign_hash() {
         "expected the mis-keyed-entry refusal, got: {err}"
     );
 }
+
+/// ⛔ **K-83: the key binds the entry's BYTES, recomputed — never its carried
+/// label.** The row above swaps the key and leaves the label, so a decoder
+/// comparing key with label refuses it; this one forges the other way — the
+/// label names the key and the `data` is something else — which that decoder
+/// admitted. A response meets no `verify_request` after the decoder, so a
+/// `system/content:get` holder could serve any bytes behind the hash asked for.
+#[test]
+fn the_wire_decoder_refuses_an_included_body_that_does_not_hash_to_its_key() {
+    let kp = Keypair::from_seed([7u8; 32]);
+    let root = Entity::new(
+        "system/validate/root",
+        entity_ecf::to_ecf(&entity_ecf::text("r")),
+    )
+    .unwrap();
+    let ident = kp.peer_entity().unwrap();
+    let ident_hash = ident.content_hash;
+
+    let mut honest = std::collections::BTreeMap::new();
+    honest.insert(ident_hash, ident.clone());
+    let control = entity_wire::encode_envelope(&entity_entity::Envelope::with_included(
+        root.clone(),
+        honest,
+    ));
+    entity_wire::decode_envelope(&control).expect("CONTROL: a correctly keyed envelope decodes");
+
+    // The forgery: key and label both name the identity; the bytes are not it.
+    let forged_entity = Entity {
+        entity_type: ident.entity_type.clone(),
+        data: entity_ecf::to_ecf(&entity_ecf::text("not this identity")),
+        content_hash: ident_hash,
+    };
+    let mut forged_map = std::collections::BTreeMap::new();
+    forged_map.insert(ident_hash, forged_entity);
+    let forged =
+        entity_wire::encode_envelope(&entity_entity::Envelope::with_included(root, forged_map));
+
+    let err = entity_wire::decode_envelope(&forged)
+        .expect_err("the decoder admitted an included body that does not hash to its key");
+    assert!(
+        matches!(err, entity_wire::WireError::IncludedKeyMismatch { .. }),
+        "expected the mis-keyed-entry refusal (400 hash_mismatch), got: {err}"
+    );
+    // The open-content decoder runs the same cause.
+    assert!(matches!(
+        entity_wire::decode_content_envelope(&forged),
+        Err(entity_wire::WireError::IncludedKeyMismatch { .. })
+    ));
+}

@@ -140,6 +140,7 @@ fn build_ctx(
     identity_hash: Hash,
 ) -> HandlerContext {
     HandlerContext {
+        open_connection_only: false,
         handler_grant: None,
         caller_capability: caller,
         // Row-1 defaults for a hand-built context: no principal and no
@@ -164,6 +165,7 @@ fn build_ctx(
         matching_grant: None,
         capability_hash: None,
         handler_grant_hash: None,
+        dispatching_grant: None,
         bounds: None,
         is_external: false,
         reactive_trigger: false,

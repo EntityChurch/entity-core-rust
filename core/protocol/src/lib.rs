@@ -20,12 +20,12 @@ use thiserror::Error;
 
 // Re-export public API
 pub use connect::{
-    build_authenticate_envelope, build_authenticate_envelope_with_grant, build_connect_execute,
-    build_connect_execute_at, build_responder_first_frame, check_response_hello_peer_id,
-    connect_execute_member_refusal, default_advertised_hash_formats, default_advertised_key_types,
-    default_advertised_protocols, hello_timestamp_now, negotiate_active_format,
-    protocols_compatible, AuthenticateData, AuthenticateGrant, Connection, ConnectionState,
-    HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
+    authenticate_grant_token, build_authenticate_envelope, build_authenticate_envelope_with_grant,
+    build_connect_execute, build_connect_execute_at, build_responder_first_frame,
+    check_response_hello_peer_id, connect_execute_member_refusal, default_advertised_hash_formats,
+    default_advertised_key_types, default_advertised_protocols, hello_timestamp_now,
+    negotiate_active_format, protocols_compatible, AuthenticateData, AuthenticateGrant, Connection,
+    ConnectionState, HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
 };
 // ⛔ **The `durable` module is DELETED.** It held the seam gate (revision 11
 // withdrew the rule), `OperatorChoices` / `TreeOperatorChoices` (the
@@ -54,7 +54,7 @@ pub use session_proof::{
     author as author_session_proof, verify as verify_session_proof, SessionProofData, SessionRole,
     VerifiedProof,
 };
-pub use standing::stored_capability_verifies;
+pub use standing::{stored_authority_verifies, stored_capability_verifies};
 pub use verify::{
     capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
     collect_chain_bundle, decode_execute_fields, is_revoked, minted_for, persisted_chain_async,
@@ -1863,6 +1863,47 @@ mod tests {
             res.found,
             "CONTROL: carried, the writer is found at the root"
         );
+    }
+
+    /// ⛔ **core `-H` Am. 2 (§11), H-5's shape at the function**: a parent of
+    /// another type, carrying the writer as `granter`, is no chain — `found:
+    /// false` and nothing to persist. Exact (Am. 1): a type that extends the
+    /// token type is not one either. CONTROL: the same parent as a token →
+    /// found. The operation rows are in `extensions/{continuation,subscription,
+    /// compute}`.
+    #[test]
+    fn h5_the_creator_check_reads_every_links_type() {
+        let writer = Hash::compute("test", b"writer");
+        let holder = Hash::compute("test", b"holder");
+        let token_parent = make_cap_entity(writer, holder, None);
+        for other in [
+            "app/receipt",
+            "system/capability/token/receipt",
+            "system/capability",
+        ] {
+            let parent = Entity::new(other, token_parent.data.clone()).unwrap();
+            let child = make_cap_entity(holder, holder, Some(parent.content_hash));
+            let included: std::collections::HashMap<Hash, Entity> = [
+                (parent.content_hash, parent.clone()),
+                (child.content_hash, child.clone()),
+            ]
+            .into();
+            let res = check_creator_authority(&child.content_hash, &writer, &included).unwrap();
+            assert!(!res.found, "{other}: a parent of another type is no link");
+            assert!(
+                res.chain.is_empty(),
+                "{other}: nothing collected to persist"
+            );
+        }
+        let child = make_cap_entity(holder, holder, Some(token_parent.content_hash));
+        let included: std::collections::HashMap<Hash, Entity> = [
+            (token_parent.content_hash, token_parent.clone()),
+            (child.content_hash, child.clone()),
+        ]
+        .into();
+        let res = check_creator_authority(&child.content_hash, &writer, &included).unwrap();
+        assert!(res.found, "CONTROL: the parent as a token holds the writer");
+        assert_eq!(res.chain.len(), 2);
     }
 
     /// The error-entity payload itself must be well-formed CBOR with the

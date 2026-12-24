@@ -807,17 +807,33 @@ fn decode_envelope_inner(data: &[u8], policy: WrapperPolicy) -> Result<Envelope,
     // format freeze; if a cross-format addressing case is ever legitimate it
     // must be spelled as its own field, not as a key that does not match its
     // value.
+    //
+    // ⛔ **THE KEY BINDS THE BYTES, RECOMPUTED — NOT THE CARRIED LABEL**
+    // (§1.8 item 1: *"any entry's key is not `content_hash({type, data})`"*;
+    // browser-rust K-83). This loop used to compare the key with the entry's
+    // own `content_hash` field and never hash `data`, so an entry carrying the
+    // key as its label over any bytes at all passed. A request still met
+    // `verify_request` step 2b's `validate()` after admission — but a
+    // RESPONSE meets nothing else: a `system/content:get` holder could serve
+    // arbitrary bytes behind the chunk hash asked for, and they were kept.
+    // Both comparisons stay: a carried label that disagrees with its key is
+    // the same refusal, and the stored `content_hash` is the carried one.
     let mut included: BTreeMap<Hash, Entity> = BTreeMap::new();
     for entry in entries {
         let key = hash_from_wire(&entry.key_bytes)?;
         let carried = hash_from_wire(&entry.hash_bytes)?;
-        if key != carried {
+        let recomputed =
+            Hash::compute_format(&entry.entity_type, &entry.entity_data, key.algorithm).map_err(
+                |e| WireError::CborDecode(format!("included entry cannot be recomputed: {e}")),
+            )?;
+        let actual = if key != carried { carried } else { recomputed };
+        if key != actual {
             // Typed, not stringly — the caller has to tell this apart from
             // un-parseable bytes to answer it. See
             // `WireError::IncludedKeyMismatch`.
             return Err(WireError::IncludedKeyMismatch {
                 key: key.to_string(),
-                actual: carried.to_string(),
+                actual: actual.to_string(),
             });
         }
         included.insert(
@@ -935,8 +951,10 @@ pub fn envelope_name(envelope: &Envelope) -> Hash {
 ///
 /// ⚠ **Most of the test is already discharged by [`decode_envelope`]** — the
 /// canonical pass, the closed wrapper, and each `included` key binding to its
-/// entity. What is left, and what this function actually checks, is the root:
-/// `put` step 1's entity test, and the root's own `content_hash` binding, which
+/// entity's **recomputed** hash (it compared the carried label until K-83, so,
+/// by reading, an on-path edit of an entry's `data` kept the honest name).
+/// What is left, and what this function actually checks, is the root: `put`
+/// step 1's entity test, and the root's own `content_hash` binding, which
 /// nothing upstream verifies because a root has no key to bind it against.
 pub fn established_envelope_name(envelope: &Envelope) -> Option<Hash> {
     let root = &envelope.root;

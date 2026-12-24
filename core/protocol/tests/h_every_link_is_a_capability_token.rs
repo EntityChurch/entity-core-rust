@@ -44,6 +44,14 @@ struct Id {
     peer_id: String,
 }
 
+/// ⛔ **core `-H` Amendment 1 row H-4: the type test is EXACT.** A type that
+/// `extends` `system/capability/token` (§2.9) is not one, and type conformance
+/// (§2.11) is not this test. A type definition declaring the extension is no
+/// input to the verifier — it reads the type string, never a definition — so
+/// each row below names such a type, and `app/receipt` beside it, so a prefix
+/// match fails too, not only an is-a read.
+const EXTENDS_TOKEN: &str = "system/capability/token/receipt";
+
 fn id(seed: u8) -> Id {
     let kp = Keypair::from_seed([seed; 32]);
     let entity = PeerData {
@@ -136,6 +144,8 @@ fn a_one_link_chain_of_another_type_is_403_capability_denied() {
     let holder = id(0x62);
     for (ty, want) in [
         ("primitive/any", Some((403, "capability_denied"))),
+        (EXTENDS_TOKEN, Some((403, "capability_denied"))),
+        ("app/receipt", Some((403, "capability_denied"))),
         (TYPE_CAP_TOKEN, None),
     ] {
         let mut inc = BTreeMap::new();
@@ -164,7 +174,12 @@ fn a_middle_link_of_another_type_is_403_capability_denied() {
     let v = id(0x64);
     let a = id(0x65);
     let b = id(0x66);
-    for (ty, refused) in [("primitive/any", true), (TYPE_CAP_TOKEN, false)] {
+    for (ty, refused) in [
+        ("primitive/any", true),
+        (EXTENDS_TOKEN, true),
+        ("app/receipt", true),
+        (TYPE_CAP_TOKEN, false),
+    ] {
         let mut inc = BTreeMap::new();
         identities(&[&local, &v, &a, &b], &mut inc);
         let root = link(TYPE_CAP_TOKEN, &local, v.hash, None, &mut inc);
@@ -197,7 +212,12 @@ fn a_middle_link_of_another_type_is_403_capability_denied() {
 fn a_presented_capability_of_another_type_is_403_capability_denied() {
     let local = id(0x67);
     let author = id(0x68);
-    for (ty, refused) in [("primitive/any", true), (TYPE_CAP_TOKEN, false)] {
+    for (ty, refused) in [
+        ("primitive/any", true),
+        (EXTENDS_TOKEN, true),
+        ("app/receipt", true),
+        (TYPE_CAP_TOKEN, false),
+    ] {
         let mut inc = BTreeMap::new();
         identities(&[&local, &author], &mut inc);
         let cap = link(ty, &local, author.hash, None, &mut inc);
