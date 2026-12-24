@@ -41,8 +41,8 @@
 //!
 //! ⭐ **A peer source enforces `OpenOnly` at dispatch, never by a check alone.**
 //! Under [`DialMode::OpenOnly`] its dispatches carry the kernel's
-//! `ExecuteOptions::open_connection_only` mark (core `-I`, `EXTENSION-NETWORK`
-//! §10.4, `K-82`; inherited by every sub-dispatch, never on the wire), and a
+//! `ExecuteOptions::open_connection_only` mark (`SDK-OPERATIONS` §4.1.4,
+//! `K-82`; inherited by every sub-dispatch, never on the wire), and a
 //! marked dispatch that finds no session fails `503 no_open_connection`, which
 //! the source reports as [`NotAttempted::NoOpenLink`]. A check for an open link
 //! before asking is a fast path only: DX §19-4 says a check followed by an

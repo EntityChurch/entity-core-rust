@@ -571,6 +571,19 @@ pub fn verify_response(
 /// verify, decides nothing — *"an extra entry that does not verify decides
 /// nothing"* (-M §2 item 2).
 ///
+/// ⛔ **ONE REFUSAL IS THE SESSION'S PEER'S OWN, WHATEVER THE `audience`: the
+/// drain's `503 session_closing`** (`-M` Amendment 2 §10.1, R-M1: *"A refusal
+/// judged before member types, the drain's `503 session_closing` among them, is
+/// the session's peer's own, and M2 does not bind it."*). No peer `audience`
+/// names judged anything, so there is no responder's identity to carry, and it
+/// is accepted under the **session's** key — named, as every response is. Before
+/// this a draining carrier's refusal of a request for another peer was
+/// discarded here and the caller waited out its deadline (go `-10-b` §5 defect
+/// 4, the same defect at go). It ends the wait with *not admitted, resend*: it
+/// grants nothing, and the carrier could as well have sent nothing. **Only that
+/// refusal**: any other answer the session's key signs for another audience is
+/// still discarded (P-8).
+///
 /// On failure the first candidate's rejection is returned for the diagnostic;
 /// with no candidate at all it is [`ResponseRejection::BadSignature`] (no
 /// signature by the peer asked verifies), or `Unsigned` when the response
@@ -586,6 +599,10 @@ pub fn verify_response_for_audience(
         Some(a) if a != session_peer_id => a,
         _ => return verify_response(envelope, session_identity, request),
     };
+    if is_session_closing(envelope) && verify_response(envelope, session_identity, request).is_ok()
+    {
+        return Ok(());
+    }
     let mut first_failure = None;
     for candidate in envelope
         .included
@@ -618,6 +635,20 @@ pub fn verify_response_for_audience(
             }
         }
     }
+}
+
+/// Whether `envelope` is the drain's refusal, `503 session_closing` (§4.0
+/// *Close* step 1): the one refusal judged before member types that names its
+/// envelope (`-M` Amendment 2 §10.1). Read off the status and the error's
+/// `code` together; a `503` with any other code is not it.
+fn is_session_closing(envelope: &Envelope) -> bool {
+    parse_execute_response(envelope).is_ok_and(|r| {
+        r.status == entity_handler::STATUS_UNAVAILABLE
+            && matches!(
+                entity_handler::decode_error_entity(&r.result),
+                Some((Some(code), _)) if code == "session_closing"
+            )
+    })
 }
 
 /// §7.4's `peer_id_of`: the `peer_id` a `system/peer` derives to, `None` for an

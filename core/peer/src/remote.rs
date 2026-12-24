@@ -1452,9 +1452,9 @@ impl RemoteState {
 
     /// ⛔ **The session open with `peer_id`, in either direction, or none** —
     /// the one statement of *open* for every road that may not begin a session
-    /// (core `-I` I1; `EXTENSION-NETWORK` §10.4 N2): the session this peer
+    /// (`SDK-OPERATIONS` §4.1.4; `EXTENSION-NETWORK` §10's first rung): the session this peer
     /// dialed (§10 step 1), else the full-duplex session the target opened to
-    /// us (step 1a; §6.5.1b's MAY is a MUST under the mark). No dial, no wait on
+    /// us (§10's first rung; §6.5.1b's MAY is a MUST under the mark). No dial, no wait on
     /// an establishment another caller started (§10.3 obligation 5), no seam.
     ///
     /// *Open* is this peer's own session state, not a tree read: a responder
@@ -1677,53 +1677,6 @@ async fn connect_and_pool_unscoped(
         crate::keepalive::Role::Dialed,
     );
     Ok(endpoint)
-}
-
-/// ⛔ **A `dial_address` as the one address string every dial road reads**
-/// (core `PROPOSAL-POST-0.8.4-D` Amendment 4 §9.3: `protocol` and `channel`
-/// mean what §3.13's `system/transport` fields of those names mean, `address`
-/// is one entry of its `addresses`). `tcp`: `host:port` (a `tcp://` prefix is
-/// read as the same), its binding named by `channel` exactly as a profile's is
-/// at [`resolve_transport_address`] (absent or `ecs` = the floor; an
-/// unregistered name, or a present `""`, names no binding). `websocket`: a
-/// `ws://` / `wss://` URL, on `ecs`. Anything else is a transport this peer
-/// does not dial from an address. `Err` is **not dialed**, and nothing falls
-/// back to a profile: the address was the one the caller gave.
-pub(crate) fn dial_address_url(da: &entity_handler::DialAddress) -> Result<String, String> {
-    match da.protocol.as_str() {
-        "tcp" => {
-            let host = da.address.strip_prefix("tcp://").unwrap_or(&da.address);
-            if host.is_empty() || host.contains("://") {
-                return Err(format!("tcp address {:?} is not host:port", da.address));
-            }
-            match da.channel.as_deref() {
-                None | Some(entity_protocol::channel::CHANNEL_ECS) => Ok(format!("tcp://{host}")),
-                Some(named) if entity_protocol::channel::is_registered(named) => {
-                    Ok(format!("{named}://{host}"))
-                }
-                Some(named) => Err(format!(
-                    "channel {named:?} names no §4.0a binding this peer speaks"
-                )),
-            }
-        }
-        "websocket" => {
-            if !(da.address.starts_with("ws://") || da.address.starts_with("wss://")) {
-                return Err(format!(
-                    "websocket address {:?} is not a ws:// or wss:// URL",
-                    da.address
-                ));
-            }
-            match da.channel.as_deref() {
-                None | Some(entity_protocol::channel::CHANNEL_ECS) => Ok(da.address.clone()),
-                Some(named) => Err(format!(
-                    "channel {named:?} over websocket: §4.0a's bindings compose with tcp only"
-                )),
-            }
-        }
-        other => Err(format!(
-            "transport {other:?} is not one this peer dials from an address"
-        )),
-    }
 }
 
 /// Get or create a pooled connection to a remote peer.
@@ -3469,7 +3422,7 @@ async fn perform_connect_granting_unbounded(
     // ⛔ **§4.7: "the proof's `peer_id` is the peer it dialed"** — checked HERE,
     // before `authenticate` leaves, so a listener answering as another peer
     // learns nothing of who dialed it. A dial that NAMES a peer (the pooled
-    // dialers, `connect_and_pool_to`, a `dial_address`) passes it; `None` is a
+    // dialers, `connect_and_pool_to`) passes it; `None` is a
     // DISCOVERY dial (`perform_connect`, `connect_and_pool` by address), whose
     // caller accepts the `peer_id` it received. Until 2026-12-09 every dial
     // passed `None` (the comment named an untracked item, `R-DIAL-1`), and the

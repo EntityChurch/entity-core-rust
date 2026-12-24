@@ -260,6 +260,7 @@ const FROZEN: &[&str] = &[
     "empty_query",
     "encode_failed",
     "endpoint_decode",
+    // HISTORY `rollback` (target recorded, bytes not held): undefined in any spec, asked of arch (B-507).
     "entity_not_found",
     "entity_too_large",
     "entry_decode",
@@ -332,9 +333,10 @@ const FROZEN: &[&str] = &[
     "no_head",
     "no_inbox_relay",
     "no_local_state",
-    // Core `-I` I2 (DRAFT 1, `PROPOSAL-POST-0.8.4-I`): §6.12's caller-side
-    // row and §3.3's 503 row. A marked dispatch found no open session. Held
-    // as proposed text until `-I` folds, as go holds it.
+    // `SDK-OPERATIONS` §12.6 (the open-only draft's S2, DRAFT 1): an
+    // open-only dispatch found no open session, nothing sent. The SDK's code,
+    // never a peer's answer on the wire; it left core §6.12 and §3.3 at
+    // 0.8.4.15 (`-O`), where `-I` had put it.
     "no_open_connection",
     "no_parent",
     "no_parent_cap",
@@ -357,6 +359,7 @@ const FROZEN: &[&str] = &[
     "payload_unauthorized",
     "permission_denied",
     "policy_rejected",
+    // ATTESTATION `supersede`, `previous_hash` not held or not admitted: undefined in any spec, filed upstream (B-507).
     "previous_not_found",
     "put_by_mismatch",
     "quorum_chain_forked",

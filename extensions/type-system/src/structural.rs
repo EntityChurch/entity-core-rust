@@ -13,18 +13,43 @@
 //! once, before the walk ([`load_type_graph`], at most [`MAX_TYPES`]); a name
 //! that did not load is *not resolved*, which refuses as the top-level type
 //! does. The walk is synchronous over that graph, an `extends` cycle refuses,
-//! and a value nested deeper than [`MAX_DEPTH`] refuses rather than recursing.
-//! Before this the check descended nothing: a string where a record was
-//! declared answered `valid: true`.
+//! and validation that needs more than [`MAX_DEPTH`] levels refuses rather than
+//! recursing. Before this the check descended nothing: a string where a record
+//! was declared answered `valid: true`.
+//!
+//! ⛔ **A LEVEL IS WHAT `-M` Amendment 2 §10.3 SAYS IT IS, AND NOTHING ELSE**:
+//! *"one step of resolution or descent: an `extends` link followed, or a
+//! `type_ref` followed into a nested value"*. An array element, a map value and
+//! a record member are not levels. This counted exactly those (each element and
+//! member one level, `extends` none), so a type nesting itself through
+//! `array_of` failed at about 32 records and a 65-link `extends` chain passed:
+//! one input, two answers against go (go `-10-b` §5 defects 3 and 5).
 
 use std::collections::{HashMap, HashSet};
 
 use ciborium::Value;
 use entity_ecf::ValueExt;
 
-/// The deepest a value is descended (each array element, map value and record
-/// member is one level). Deeper is a violation, never a pass.
+/// The levels `validate` descends, exactly (`ENTITY-NATIVE-TYPE-SYSTEM` §15.3
+/// as core `PROPOSAL-POST-0.8.4-M` Amendment 2 §10.3 makes it a MUST for
+/// `validate`; *provisional: build 64*). A level is an `extends` link followed,
+/// or a `type_ref` followed into a record; the count runs along one path from
+/// the entity's own type. A value whose validation needs a 65th level is not
+/// satisfied: a violation naming the top-level member it was under, never a
+/// pass.
 pub(crate) const MAX_DEPTH: usize = 64;
+
+/// §10.3's default `key_type` (`ENTITY-NATIVE-TYPE-SYSTEM` §4.2's `key_type`
+/// row and §7.3's key arm: *"`field_spec.key_type or "primitive/string"`"*).
+const DEFAULT_KEY_TYPE: &str = "primitive/string";
+
+/// The fault a 65th level reports (§10.3).
+fn too_deep() -> String {
+    format!(
+        "validation descends deeper than {MAX_DEPTH} levels (ENTITY-NATIVE-TYPE-SYSTEM §15.3; \
+         -M Am. 2 §10.3)"
+    )
+}
 
 /// The most type definitions one `validate` loads. A name past it is not
 /// resolved, so a type graph wider than this refuses rather than passing.
@@ -51,8 +76,12 @@ pub(crate) fn referenced_types(def: &Value, out: &mut Vec<String>) {
 }
 
 fn spec_refs(spec: &Value, out: &mut Vec<String>) {
-    if let Some(name) = spec.get("type_ref").and_then(|v| v.as_text()) {
-        out.push(name.to_string());
+    // A `map_of`'s `key_type` is part of the declared type (§10.4), so it is
+    // loaded with the rest: a key type left out of the graph is *not resolved*.
+    for key in ["type_ref", "key_type"] {
+        if let Some(name) = spec.get(key).and_then(|v| v.as_text()) {
+            out.push(name.to_string());
+        }
     }
     for key in ["array_of", "map_of"] {
         if let Some(inner) = spec.get(key) {
@@ -91,6 +120,9 @@ where
     Ok(graph)
 }
 
+/// A record's merged field specs, by name.
+pub(crate) type Fields = Vec<(String, Value)>;
+
 /// What a named type is, structurally.
 enum Shape {
     /// It is (or extends) this primitive, and is checked as it (NTS §5.5.2,
@@ -106,10 +138,13 @@ enum Shape {
     Record(Vec<(String, Value)>),
 }
 
-fn shape_of(name: &str, graph: &TypeGraph) -> Result<Shape, String> {
+/// `name`'s shape, resolved through its `extends` chain starting `level`
+/// levels deep, and the level after every link followed (each is one, §10.3).
+fn shape_of(name: &str, graph: &TypeGraph, level: usize) -> Result<(Shape, usize), String> {
     if is_primitive(name) {
-        return Ok(Shape::Primitive(name.to_string()));
+        return Ok((Shape::Primitive(name.to_string()), level));
     }
+    let mut level = level;
     let mut fields: Vec<(String, Value)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut current = name;
@@ -130,15 +165,23 @@ fn shape_of(name: &str, graph: &TypeGraph) -> Result<Shape, String> {
             }
         }
         match def.get("extends").and_then(|v| v.as_text()) {
-            Some(parent) if is_primitive(parent) => {
-                return Ok(Shape::Primitive(parent.to_string()))
+            Some(parent) => {
+                // The link to a primitive is a link too: 65 links above
+                // `primitive/uint` is a 65th level (VIOLATION-FIELD-6).
+                level += 1;
+                if level > MAX_DEPTH {
+                    return Err(format!("type {name}: {}", too_deep()));
+                }
+                if is_primitive(parent) {
+                    return Ok((Shape::Primitive(parent.to_string()), level));
+                }
+                current = parent;
             }
-            Some(parent) => current = parent,
             None => break,
         }
     }
     fields.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Shape::Record(fields))
+    Ok((Shape::Record(fields), level))
 }
 
 /// A whole value against a named type — the top level's check for a type that
@@ -148,15 +191,17 @@ pub(crate) fn check_named(value: &Value, name: &str, graph: &TypeGraph) -> Resul
 }
 
 /// The merged fields of a record type, for the top level's per-member pass
-/// (empty for a fieldless one, whose data is still a map); `Ok(None)` for a
-/// type that is (or extends) a primitive, checked whole.
+/// (empty for a fieldless one, whose data is still a map), with the level its
+/// members are checked at — the entity's own type's `extends` links; the top
+/// record itself is not a descent (§10.3). `Ok(None)` for a type that is (or
+/// extends) a primitive, checked whole.
 pub(crate) fn record_fields(
     name: &str,
     graph: &TypeGraph,
-) -> Result<Option<Vec<(String, Value)>>, String> {
-    match shape_of(name, graph)? {
-        Shape::Record(fields) => Ok(Some(fields)),
-        Shape::Primitive(_) => Ok(None),
+) -> Result<Option<(Fields, usize)>, String> {
+    match shape_of(name, graph, 0)? {
+        (Shape::Record(fields), level) => Ok(Some((fields, level))),
+        (Shape::Primitive(_), _) => Ok(None),
     }
 }
 
@@ -166,7 +211,7 @@ pub(crate) fn check_member(
     value: Option<&Value>,
     spec: &Value,
     graph: &TypeGraph,
-    depth: usize,
+    level: usize,
 ) -> Result<(), String> {
     let optional = spec
         .get("optional")
@@ -179,25 +224,23 @@ pub(crate) fn check_member(
         // Core §2.4: a present null on an optional member is valid and is
         // read as absent.
         Some(Value::Null) if optional => Ok(()),
-        Some(v) => check_value(v, spec, graph, depth),
+        Some(v) => check_value(v, spec, graph, level),
     }
 }
 
-/// A value against a field spec (NTS §7.3).
-fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, depth: usize) -> Result<(), String> {
-    if depth > MAX_DEPTH {
-        return Err(format!("nested deeper than {MAX_DEPTH} levels"));
-    }
+/// A value against a field spec (NTS §7.3), `level` levels deep. Only a
+/// `type_ref` into a record adds a level (§10.3): an array element, a map key
+/// or value and a union variant are checked at the level they are under.
+fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, level: usize) -> Result<(), String> {
     if let Some(name) = spec.get("type_ref").and_then(|v| v.as_text()) {
-        return check_type_ref(value, name, graph, depth);
+        return check_type_ref(value, name, graph, level);
     }
     if let Some(element) = spec.get("array_of") {
         let Value::Array(items) = value else {
             return Err("declared an array, not an array".to_string());
         };
         for (i, item) in items.iter().enumerate() {
-            check_value(item, element, graph, depth + 1)
-                .map_err(|e| format!("element {i}: {e}"))?;
+            check_value(item, element, graph, level).map_err(|e| format!("element {i}: {e}"))?;
         }
         return Ok(());
     }
@@ -205,8 +248,18 @@ fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, depth: usize) -> 
         let Value::Map(entries) = value else {
             return Err("declared a map, not a map".to_string());
         };
-        for (i, (_, v)) in entries.iter().enumerate() {
-            check_value(v, element, graph, depth + 1).map_err(|e| format!("entry {i}: {e}"))?;
+        // ⛔ **The keys are descended too** (`-M` Amendment 2 §10.4: *"`map_of`
+        // (its keys and its values)"*; NTS §7.3's key arm). They were never
+        // read: a text key under `key_type: primitive/uint` answered `valid:
+        // true` (VIOLATION-FIELD-7).
+        let key_type = spec
+            .get("key_type")
+            .and_then(|v| v.as_text())
+            .unwrap_or(DEFAULT_KEY_TYPE);
+        for (i, (k, v)) in entries.iter().enumerate() {
+            check_key(k, key_type, graph, level)
+                .map_err(|e| format!("key {i}: declared key_type {key_type}: {e}"))?;
+            check_value(v, element, graph, level).map_err(|e| format!("entry {i}: {e}"))?;
         }
         return Ok(());
     }
@@ -217,7 +270,7 @@ fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, depth: usize) -> 
         // NTS §7.3.1: the first variant that matches wins.
         if variants
             .iter()
-            .any(|variant| check_value(value, variant, graph, depth).is_ok())
+            .any(|variant| check_value(value, variant, graph, level).is_ok())
         {
             return Ok(());
         }
@@ -227,15 +280,34 @@ fn check_value(value: &Value, spec: &Value, graph: &TypeGraph, depth: usize) -> 
     Ok(())
 }
 
+/// A map key against its `key_type`: a primitive, or a type extending one
+/// (NTS §4.2: *"`key_type` MUST reference a concrete primitive type or a type
+/// that extends a concrete primitive"*), its `extends` links counted as levels.
+/// A `key_type` that is a record is satisfied by no key; one that does not
+/// resolve is not satisfied (`-M` Amendment 1 §9.5 (b)).
+fn check_key(key: &Value, key_type: &str, graph: &TypeGraph, level: usize) -> Result<(), String> {
+    match shape_of(key_type, graph, level)? {
+        (Shape::Primitive(p), _) => check_primitive(key, &p),
+        (Shape::Record(_), _) => Err(format!(
+            "{key_type} is a record, and a key_type must be a primitive or extend one"
+        )),
+    }
+}
+
 fn check_type_ref(
     value: &Value,
     name: &str,
     graph: &TypeGraph,
-    depth: usize,
+    level: usize,
 ) -> Result<(), String> {
-    match shape_of(name, graph)? {
-        Shape::Primitive(p) => check_primitive(value, &p),
-        Shape::Record(fields) => {
+    match shape_of(name, graph, level)? {
+        (Shape::Primitive(p), _) => check_primitive(value, &p),
+        (Shape::Record(fields), level) => {
+            // The descent into the record's value is a level (§10.3).
+            let level = level + 1;
+            if level > MAX_DEPTH {
+                return Err(format!("declared {name}: {}", too_deep()));
+            }
             let Value::Map(entries) = value else {
                 return Err(format!(
                     "declared {name}, a record, but the value is not a map"
@@ -246,8 +318,7 @@ fn check_type_ref(
                     .iter()
                     .find(|(k, _)| k.as_text() == Some(member.as_str()))
                     .map(|(_, v)| v);
-                check_member(v, spec, graph, depth + 1)
-                    .map_err(|e| format!("member {member}: {e}"))?;
+                check_member(v, spec, graph, level).map_err(|e| format!("member {member}: {e}"))?;
             }
             Ok(())
         }

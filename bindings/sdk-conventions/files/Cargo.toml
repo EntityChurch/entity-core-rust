@@ -44,5 +44,8 @@ js-sys = "0.3"
 
 [dev-dependencies]
 # `spawn`'s gate runs a current-thread runtime with a `LocalSet`, B's model.
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 entity-sdk-dispatch = { path = "../dispatch", features = ["test-rig"] }
+# `a_two_peer_run_fits_a_test_threads_stack`: two whole peers, as a host builds them (`K-85`, `K-86`).
+entity-peer = { path = "../../../core/peer", features = ["sqlite", "signaling", "websocket"] }
+entity-sdk = { path = "../../../bindings/sdk" }

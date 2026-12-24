@@ -583,7 +583,7 @@ impl RelayHandler {
                     // field.
                     handler_grant: ctx.handler_grant.as_ref(),
                     carried_inbox: carried_inbox.as_deref(),
-                    // Core `-I` I1: a marked forward dials no next hop.
+                    // `SDK-OPERATIONS` §4.1.4 (open-only): a marked forward dials no next hop.
                     open_connection_only: ctx.open_connection_only,
                 })
                 .await

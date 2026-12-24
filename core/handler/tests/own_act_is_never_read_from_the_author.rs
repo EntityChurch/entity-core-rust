@@ -96,10 +96,19 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/role/src/handler.rs",
-        1,
+        2,
         "`rl2_authority` (`attenuation_floor`): RL2's floor for `assign`, `define`, \
-         `re-derive`. Row \
-         `b466_assign_attenuates_from_the_acts_authority_not_the_propagated_capability`.",
+         `re-derive`; `role_mint_carry` (`bounding`): core -N rule 4's presented chain, the \
+         act's authority, none for the peer's own act (as `request`). Rows \
+         `b466_assign_attenuates_from_the_acts_authority_not_the_propagated_capability`, \
+         `n_rule4_role_assign_is_judged_as_a_delegation_from_the_callers_leaf`.",
+    ),
+    (
+        "extensions/attestation/src/handler.rs",
+        1,
+        "`admit_previous`: `supersede`'s `previous_hash` is not judged on the peer's own act \
+         (§6.8 row 3, reads what it holds); every other act admits it by supplied or readable \
+         (core §6.8). Row `attestation_supersede_inadmissible_previous_answers_as_not_held`.",
     ),
     (
         "extensions/identity/src/ops/configure.rs",
@@ -110,12 +119,15 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/continuation/src/lib.rs",
-        2,
+        3,
         "`bound_deliver_to`, at `install` and `resume`; `resumer_capability`, the authority \
-         `resume`'s re-dispatch is armed with (§3.7). Rows \
+         `resume`'s re-dispatch is armed with (§3.7); `refused_by_mint_caveats`, core `-N` \
+         rule 4 on the result deliver_token a `resume` mints (the peer's own act presents \
+         nothing and is refused nothing). Rows \
          `b466_a_sub_dispatched_install_bounds_deliver_to_by_the_dispatching_grant`, \
          `b466_resume_honours_deliver_to_and_bounds_it_by_the_acts_authority`, \
-         `resume_dispatches_under_the_resumers_capability_not_the_handlers_grant`.",
+         `resume_dispatches_under_the_resumers_capability_not_the_handlers_grant`, \
+         `resume_deliver_token_is_bounded_by_the_resumers_delegation_caveats`.",
     ),
 ];
 

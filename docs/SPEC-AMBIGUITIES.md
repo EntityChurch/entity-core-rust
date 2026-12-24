@@ -8290,7 +8290,8 @@ recommend the MUST bind the refusal, not when the signature is made. (2) `400 mi
 
 ## `A-DA4-1` — an unmarked `dial_address` that cannot be reached, or answers as another peer
 
-**Spec:** core `-D` Amendment 4 §9.3. **Status:** interim, 2026-12-09.
+**Spec:** core `-D` Amendment 4 §9.3. **Status:** moot, 2026-12-10: arch `-09-l` withdrew Amendment 4 (core 0.8.4.15),
+and `dispatch-outbound`'s `dial_address` is removed here.
 
 **Ambiguity.** Only `503 no_open_connection` (a marked dispatch) is pinned. An unmarked dispatch whose `dial_address`
 is undialable, does not connect, or answers as a different identity has no stated code.
@@ -8323,3 +8324,69 @@ convention, not core protocol), and is the only handler under `bindings/sdk-conv
 
 **Interim choice.** Kept as browser-rust built it; asked of browser-rust (`-09-g` to them) to route it to arch as a
 convention proposal. Its wire shape is not part of our published surface until a convention names it.
+
+## `A-RP-1` — `revision:pull`'s remote failures have no code, and five causes share one (browser-rust `K-87`)
+
+**Spec:** `EXTENSION-REVISION` 3.17 §4.4.8 (`pull`). **Status:** interim, routed, 2026-12-10.
+
+**Ambiguity.** §4.4.8 defines `pull` as a remote `fetch`, `fetch-entities` rounds and a local merge, and pins one
+outcome (an empty remote is `200 remote_empty`). It names **no code for any remote failure**: the remote never
+answered, the remote refused (`401`/`403`/`404`), its answer was not an envelope or did not decode, the trie did not
+arrive whole. We answer all of them `502 remote_fetch_failed`, a spelling no specification defines (go's census
+counts it among revision pull's), and only the message tells them apart. A caller's remedy differs per cause
+(retry later, renew, give up, report a fault), and a sub-dispatch's SDK `503 no_open_connection` (open-only draft
+S2: *nothing was attempted*) is turned into the same `502`, which is S4's *"count it as did not look"* broken by the
+handler between.
+
+**Interim choice.** Unchanged: `502 remote_fetch_failed` for each, except D-5's `502 entity_too_large`. Recommended to
+arch: a code per cause in §4.4.8's error table, with the remote's own `status` and `code` carried as members of the
+error entity when the remote answered (`incomplete_walk`'s `missing_hash`/`declared_by` is the precedent), and a
+SHOULD that a handler answers a sub-dispatch's `no_open_connection` as itself.
+
+## `A-CN-2` — how a chain carries the author the depth brake must record
+
+**Spec:** CONTINUATION resume draft Amendment 1 §9.3 (SA-PY-166, RESUME-AUTHOR-1): the depth brake writes
+`original_author`. **Status:** interim, 2026-12-10.
+
+**Ambiguity.** `system/bounds` has no author member, so nothing on a chain says who began it; a hop knows only its own
+author.
+
+**Interim choice.** A peer-local record keyed by `chain_id` (at most 4096 chains, oldest dropped), filled at the first
+advance this peer sees on a chain and restored by `resume` from the entry it consumes; else the hop's author, else this
+peer. A chain crossing peers is *begun* at each peer by the author of the hop that arrived. We recommend the draft say
+where the originator travels (a `bounds` member, or the entry), since a local record cannot follow a chain across peers.
+
+## `A-M2-1` — where `-M` Amendment 2 §10.3's level count starts, and the narrowing walk's bound
+
+**Spec:** core `-M` Amendment 2 §10.3 (VIOLATION-FIELD-6), §10.2, `ENTITY-NATIVE-TYPE-SYSTEM` §4.2. **Status:**
+interim, 2026-12-10.
+
+**Ambiguity.** (1) Whether the entity's own type's `extends` links count, and whether the link to a primitive counts.
+(2) §10.3 names `validate`'s descent, not the narrowing walk. (3) A `key_type` naming a record.
+
+**Interim choice.** (1) Both count, as go's `validate_descent_am2_test.go` does: 64 links valid, 65 fails (`field ""` for
+the entity's own type, else the top-level member). (2) The narrowing walk counts the subject's own link as level 1 and
+fails past 64, naming `extends`, as go. (3) No key satisfies it (§4.2's MUST: a primitive or one that extends one); an
+unresolved `key_type` is `valid: false`.
+
+## `A-ATT-2` — whose read admits `supersede`'s `previous_hash`
+
+**Spec:** core §6.8 (*a hash the request names is authority to nothing*), `EXTENSION-ATTESTATION` §6.2, arch `-09-q` §5.
+**Status:** interim, 2026-12-10.
+
+**Ambiguity.** *Readable* needs a reader; the peer's own act and a handler acting on its own behalf have no principal.
+
+**Interim choice.** The peer's own act reads what it holds. Any other act with no principal is admitted by *supplied*
+only (refusing is the narrow side; no road in this tree sub-dispatches `supersede`). The readable check runs in
+`system/tree`'s frame with a declared tree-`get` ceiling, because ATTESTATION declares no `max_scope` and its own serve
+bound would deny every read. A supplied entity that is not an attestation answers `404 previous_not_found` with its own
+message, as go.
+
+## `A-RL-2` — ROLE under rule 4: `define`'s cascade and where `re-derive` places the token
+
+**Spec:** core `-N` Amendment 1 §10.5 (R-A6); go `-10-b` §3 item 2 (b)–(d). **Status:** interim, 2026-12-10, go's
+readings, which arch has not ruled on (c) or (d).
+
+**Interim choice.** (b) `re-derive` under a denying chain is refused `403 capability_denied` up front. (c) `define`'s
+cascade under such a chain writes the definition and skips the assignees, who keep their token. (d) `re-derive` places
+the token under the re-deriver's leaf. A role with no grants is never refused, and its token carries depth 0.

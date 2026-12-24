@@ -160,6 +160,69 @@ use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::remote_read::{list_keys_at, read_entity_at, RemoteReadError};
 use entity_sdk_port::port::Renewing;
 
+/// ⭐ **Why a [`TreeSource`] could not look** — a failure, never an absence (`Ok(None)` is that).
+///
+/// A live peer's read keeps its typed [`RemoteReadError`], so a caller asks the variant
+/// ([`Self::is_no_open_link`], [`Self::is_unreachable`]) and never the sentence (`CR-09g-5`). It
+/// was a `String`, and the chat and feed legs told *nothing was asked* from *we could not reach
+/// them* by matching English. Every other source (an origin over HTTP, a mirror, the held tree)
+/// says why in words. [`Display`](std::fmt::Display) is the text a `String` carried before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// A live peer's read failed: [`PeerTreeSource`]'s outcome, typed.
+    Remote(RemoteReadError),
+    /// Any other source's failure, in words.
+    Other(String),
+}
+
+impl SourceError {
+    /// Was the read not made, because no link was open and the handle opens none?
+    pub fn is_no_open_link(&self) -> bool {
+        matches!(self, SourceError::Remote(e) if e.is_no_open_link())
+    }
+
+    /// Did the read give up for want of a path to the peer (the establish ladder ran out)?
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, SourceError::Remote(e) if e.is_unreachable())
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceError::Remote(e) => e.fmt(f),
+            SourceError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+impl From<RemoteReadError> for SourceError {
+    fn from(e: RemoteReadError) -> Self {
+        SourceError::Remote(e)
+    }
+}
+
+impl From<String> for SourceError {
+    fn from(why: String) -> Self {
+        SourceError::Other(why)
+    }
+}
+
+impl From<&str> for SourceError {
+    fn from(why: &str) -> Self {
+        SourceError::Other(why.to_string())
+    }
+}
+
+/// For a caller whose own error is still a sentence: the text, and the variant ends there.
+impl From<SourceError> for String {
+    fn from(e: SourceError) -> String {
+        e.to_string()
+    }
+}
+
 /// Why a pointer body's bytes are not in hand. **Three parties, kept apart for
 /// AP40's reason:** what a reader may be told, and who could fix it, differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +262,7 @@ pub trait TreeSource {
     fn get(
         &self,
         relative_key: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, String>>>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, SourceError>>>>;
 
     /// The immediate child key **names** bound under a peer-relative prefix, for
     /// §4.3 rule 6's fallback — *"a reader that cannot fetch \[the index] falls
@@ -224,7 +287,7 @@ pub trait TreeSource {
     fn list(
         &self,
         relative_prefix: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, String>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, SourceError>>>> {
         let _ = relative_prefix;
         Box::pin(std::future::ready(Ok(None)))
     }
@@ -350,7 +413,7 @@ impl TreeSource for PeerTreeSource {
     fn get(
         &self,
         relative_key: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, String>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, SourceError>>>> {
         let dispatch = self.dispatch.clone();
         let author = self.author.clone();
         let path = self.path_for(&relative_key);
@@ -362,21 +425,19 @@ impl TreeSource for PeerTreeSource {
             } else {
                 read_entity_at(&dispatch, &author, &path).await
             };
-            // **Stringified here and nowhere earlier.** `TreeSource`'s contract
-            // is `Result<_, String>`, so the typed outcome ends at this
-            // boundary — which is why every `RemoteReadError` variant's
-            // `Display` is a distinct sentence rather than a shared "read
-            // failed". A reader who is not granted the prefix reads *why*.
+            // ⭐ **Kept typed** (`SourceError::Remote`): a caller asks the
+            // variant, and a reader who is not granted the prefix still reads
+            // *why*, because every `RemoteReadError` has its own sentence.
             match first {
                 Err(refused @ RemoteReadError::NotShared { .. }) => {
                     if !spend_renew(&renew, &author).await {
-                        return Err(refused.to_string());
+                        return Err(refused.into());
                     }
                     read_entity_at(&dispatch, &author, &path)
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(SourceError::from)
                 }
-                other => other.map_err(|e| e.to_string()),
+                other => other.map_err(SourceError::from),
             }
         })
     }
@@ -384,7 +445,7 @@ impl TreeSource for PeerTreeSource {
     fn list(
         &self,
         relative_prefix: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, String>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, SourceError>>>> {
         let dispatch = self.dispatch.clone();
         let author = self.author.clone();
         let path = self.path_for(&relative_prefix);
@@ -398,13 +459,13 @@ impl TreeSource for PeerTreeSource {
             let listed = match list_keys_at(&dispatch, &author, &path).await {
                 Err(refused @ RemoteReadError::NotShared { .. }) => {
                     if !spend_renew(&renew, &author).await {
-                        return Err(refused.to_string());
+                        return Err(refused.into());
                     }
                     list_keys_at(&dispatch, &author, &path).await
                 }
                 other => other,
             };
-            listed.map(Some).map_err(|e| e.to_string())
+            listed.map(Some).map_err(SourceError::from)
         })
     }
 }
@@ -420,5 +481,38 @@ async fn spend_renew(renew: &Rc<RefCell<Option<Renewing>>>, author: &str) -> boo
             tracing::debug!(author, %why, "feed: renew did not run; keeping the refusal");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entity_sdk_dispatch::dispatch_handle::DispatchError;
+
+    /// ⭐ `CR-09g-5`: a source's failure is classified by its variant. A sentence that quotes the
+    /// no-open-link text or the ladder's phrase is neither, and the text a `String` carried is kept.
+    #[test]
+    fn a_source_error_is_classified_by_its_variant_and_reads_as_before() {
+        let no_link = RemoteReadError::NoOpenLink { peer: "p".into() };
+        let quoting: SourceError = no_link.to_string().into();
+        assert!(!quoting.is_no_open_link() && !quoting.is_unreachable());
+        let typed: SourceError = no_link.clone().into();
+        assert!(typed.is_no_open_link() && !typed.is_unreachable());
+        assert_eq!(typed.to_string(), no_link.to_string());
+        let gave_up: SourceError = RemoteReadError::Unreachable {
+            detail: DispatchError::Unreachable {
+                attempts: 10,
+                last: Box::new(DispatchError::worker("closed".into())),
+            },
+        }
+        .into();
+        assert!(gave_up.is_unreachable() && !gave_up.is_no_open_link());
+        let quoting_path: SourceError =
+            format!("x: {}", entity_sdk_dispatch::remote_read::NO_PATH).into();
+        assert!(!quoting_path.is_unreachable());
+        assert_eq!(
+            String::from(quoting_path),
+            format!("x: {}", entity_sdk_dispatch::remote_read::NO_PATH)
+        );
     }
 }

@@ -13,15 +13,17 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
-The round below implements core `-F`, `-G`, `-H`, `-I`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
+The round below implements core `-F`, `-G`, `-H`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
 reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
 content-store allowance is `true`, and `install` admits what it allows*, which have since folded as
 `ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41, and core
-`-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14, the version
-this tree is pinned to. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
+`-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14. This tree is
+pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.15, which removed core `-I` (*a dispatch marked `open_connection_only`*) from the
+protocol and from `EXTENSION-NETWORK` (1.26); the mode itself is kept, as the `SDK-OPERATIONS` draft *an open-only
+`execute` begins no session for anything it causes* (§4.1.4, §12.6), below. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
 Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-M` DRAFT 1 and Amendment 1 (*what a reader verifies with travels to
 it, and two results are named*), core `-N` DRAFT 1 (*a mint at a caller's request passes on no more than the capability
-could*), core `-D` Amendment 4 (`dispatch-outbound`'s dial address), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
+could*), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
 rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes*, the
 `EXTENSION-CONTINUATION` draft *a resume is judged before it consumes*, and `EXTENSION-CONTENT` v3.9 (*the blob carries
 its chunk sizes*; *one chunker for all content*; *a trie key is routed by its own bytes*; *a chunk size is the sender's
@@ -48,8 +50,7 @@ so entities it called valid can now be invalid.
 **Content v3.9 changes every blob hash once.** `system/content/blob` gains a required `sizes`, and every producer
 writes FastCDC at 1 MiB, so every blob hash, and every hash built over a blob (a file tree, a site root), changes; a
 blob without `sizes` is refused for reassembly and chunk selection. `entity_content::VerifyError` gained two variants
-(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_handler::ExecuteOptions` gained
-`dial_address`. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
+(`MalformedBlob`, `ChunkSizeMismatch`), which breaks an exhaustive `match`. `entity_compute::types::ClosureValue` gained a private field, so it is built with `ClosureValue::new`
 and no longer with a struct literal. `HandlerContext::caller_capability` changed its documented meaning at a
 sub-dispatch: it is the sub-dispatch's own authority, no longer the chain initiator's. Several refusals changed their
 code: a chain link, leaf token or granter identity that does not decode is `403 capability_denied` (it was
@@ -94,7 +95,8 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `system/deletion-marker` and `system/continuation/abandon-request` are published with `fields: {}` as their homes
   write it, so their content hashes change (`-C` row 57).
 
-- **A dispatch can be marked `open_connection_only`, and then it opens no connection.** Set
+- **A dispatch can be made open-only, and then it opens no connection** (`SDK-OPERATIONS` draft §4.1.4; the code
+  `503 no_open_connection` is §12.6's, an SDK code that a peer never answers with on the wire). Set
   `ExecuteOptions::open_connection_only` where a dispatch starts (`Peer::execute_with_options`, the SDK's
   `PeerContext::execute`), or on a sub-request a handler makes. The dispatch and every sub-dispatch it
   causes on this peer are carried by a session already open with the target, in either direction,
@@ -108,8 +110,7 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   stored for later), and `system/network`'s `maintain-peer`, `reconnect` and close notice. A handler
   reads the mark as `HandlerContext::open_connection_only`. New: `entity_handler::CODE_NO_OPEN_CONNECTION`,
   `entity_handler::no_open_connection_result`, `RemoteState::open_session`, a provided
-  `PeerLink::open_session`, `ForwardCtx::open_connection_only`. The conformance scaffold's
-  `system/validate/dispatch-outbound` accepts `open_connection_only: true` to mark its own sub-dispatch.
+  `PeerLink::open_session`, `ForwardCtx::open_connection_only`.
 - **Behaviour: code that arrives as data runs with no authority.** An expression `compute/lookup/tree` reads is
   evaluated with no capability, no dispatch, no content-store allowance and no sealed set, in an empty scope, and admits
   only what the evaluation itself created; a cell holding a literal still reads as its value. A closure runs with the
@@ -278,6 +279,25 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   on a suspended path was enough to run its target. A resume whose authority does not cover the target is refused
   `403 capability_denied`, and one with no authority at all is refused before the suspended continuation is consumed.
   The peer's own resume is unchanged.
+- **API (`entity-sdk-dispatch`):** a `DispatchFuture` ends in `DispatchError`, not `String`: `Peer` (the SDK's
+  failure, keeping its §12 `status` and structured `code`), `Worker`, `Decode`, and `Unreachable`, which
+  `remote_execute` now returns when its establish ladder gives up. `RemoteReadError::Unreachable`'s `detail` is a
+  `DispatchError`, and `RemoteReadError::is_unreachable` and `is_no_open_link` answer from the variant. Every message
+  reads as it did (`Display` is unchanged), and `From<DispatchError> for String` keeps a `?` into a `String` error
+  compiling. A caller that matched on the error as a `String`, or built `Unreachable` from one, changes.
+- **API (`entity-sdk-exchange`, `entity-sdk-feed`, `entity-sdk-chat`):** a `TreeSource` fails with `SourceError`, not
+  `String`: `Remote(RemoteReadError)` for a live peer's read, kept typed, and `Other(String)` for every other source.
+  `SourceError::is_no_open_link` and `is_unreachable` answer from the variant; `FeedReadError::NoIndex`'s `detail` is a
+  `SourceError`, and the chat and feed legs classify by it. `remote_read::is_no_open_link`, which matched a sentence, is
+  removed. Every message reads as it did. A `TreeSource` implementation changes its two signatures (`From<String>` and
+  `From<&str>` let its `Err(…)` take `.into()`, and `?` converts).
+- **API (`entity-sdk-files`):** a byte walk fails with `HoldError`, not `String`: `Unreachable` (the establish ladder
+  gave up), `NotFound` (the holder answered `404`), `Missing` (it answered and left the blob out), `Refused` (`403`)
+  and `Failed`. `file_offer::hold_into`, `hold_from` and `pull_file`, and `folder_sync::hold`, return it, and
+  `SyncReport::missing` carries it. `HoldError::is_unreachable`, `is_not_served` and `is_refused` answer from the
+  variant, and the folder sync's byte pass branches on them. `file_offer::is_not_served(&str)` and `is_refused(&str)`,
+  which matched a sentence, are removed. Every message reads as it did, and `From<HoldError> for String` keeps a `?`
+  into a `String` error compiling.
 
 ### Added
 
@@ -351,11 +371,6 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 - **`local/files:get-request`** (`DOMAIN-LOCAL-FILES` v1.6): serves the content the handler's own record holds at the
   request's path, and only that; a blob hash the path does not hold is `409 hash_mismatch`. `GetRequestData`,
   `TYPE_GET_REQUEST` and the `local/files/get-request` type.
-- **`dispatch-outbound` takes `dial_address`** (core `-D` Amendment 4): `{protocol, address, channel?}` reaches a third
-  peer for one invocation and writes nothing (no transport profile, no status); under `open_connection_only` it is
-  never dialed, and an open session in either direction is used first. A `target` naming this peer is a local
-  sub-dispatch. At a peer with `EXTENSION-NETWORK`, `maintain-peer` joins its declared operation set.
-  `entity_handler::DialAddress`, `DispatchOutboundHandler::with_network_maintain_peer`.
 - **API for core `-N`:** `entity_capability::{mint_caveats, MintCarry}` and
   `entity_handler::{mint_chain_of, mint_caveats_for, mint_caveat_refusal}`; `entity_peer::preauth::peer_source_key`;
   `entity_protocol::member_types::judge_deliver_to` is public.
@@ -364,6 +379,42 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **Security: ATTESTATION `supersede` no longer reveals which attestations the peer holds.** `previous_hash` is admitted
+  only when the request carries it in `included`, or when it is bound at the request's resource where the caller may
+  read it. Any other hash is answered exactly as a hash the peer does not hold, `404 previous_not_found`, with one body.
+- **Security: ROLE `assign` and `re-derive` are judged as a delegation from the caller's presented capability** (core
+  `-N` rule 4). A chain whose caveats forbid a child is refused `403 capability_denied`; otherwise the role's token
+  carries the remaining `max_delegation_depth` and expires within the chain's least `max_delegation_ttl`. Under such a
+  chain, `define` writes the definition and leaves existing tokens in place.
+- **A `resume` whose `deliver_to` is under a capability that forbids a child is refused `403 capability_denied`** before
+  the entry is consumed, and the result's deliver token expires within the chain's least `max_delegation_ttl` (core `-N`
+  rule 4).
+- **CONTINUATION:** a suspension made by the depth brake now records `original_author` (who began the chain) and
+  `suspended_at`, so this peer's own suspensions can be resumed. `resume` answers `400 not_suspended` for an entry that
+  is not a `system/continuation/suspended` (a required member missing or of the wrong type), and the entry stays bound;
+  it no longer invents a `chain_id`. A `deliver_to` naming another peer's inbox is `400 missing_deliver_token` at
+  `install` (nothing is stored) and at `resume` (judged before the entry is read; it was `404` or `403`).
+- **`system/type:validate` counts a level as core `-M` Amendment 2 §10.3 defines it** (an `extends` link followed, or
+  a `type_ref` followed into a nested value) and fails closed past 64, naming the top-level member. Array elements and
+  record members no longer count as levels, so a self-nesting type was refused at about 32 records; `extends` links now
+  count. `map_of` keys are checked against `key_type` (default `primitive/string`), so a map with non-text keys and no
+  `key_type` is `valid: false`. A type whose `extends` does not resolve, cycles, or runs past 64 links names `field:
+  "extends"` (it named `""`).
+- **A caller accepts a draining peer's `503 session_closing`** signed under the session's key, rather than discarding it
+  and waiting out its deadline (`-M` Amendment 2 §10.1).
+- **A ROLE `ttl` that overflows the clock sets no expiry** (it wrote the largest representable instant).
+- **A handshake token whose lifetime overflows the clock carries no expiry**, rather than expiring at the largest
+  representable instant (core `-N` Amendment 1, R-A5).
+- **`system/capability` and `system/signature` publish their operations' input and output types** in their handler
+  interfaces, as core §6.2's blocks give them; they published operation names only.
+- **`system/local-files` `write` refuses a missing or doubled input with its own code**: `400 missing_input` when
+  neither `bytes` nor `content` is given, `400 ambiguous_input` when both are (DOMAIN-LOCAL-FILES v1.4 §3.2,
+  Appendix A). Both answered `400 invalid_params` before, with the distinction only in the message.
+- **A dispatch no longer needs hundreds of kilobytes of stack in an unoptimized build.** A peer's internal dispatch
+  built every future it awaits, and its handler context, inline, so a debug build kept all of them on the stack for
+  as long as the dispatch ran, about 560 KiB for each nested dispatch. Two peers keeping a folder in one test process
+  overflowed the 2 MiB stack a test thread gets. The large pieces are now built in frames of their own and only the
+  boxed result is kept. Release builds were not affected.
 - **The file walks in `entity-sdk-files` check each chunk against the blob's `sizes`** (CONTENT v3.9 R1). The
   whole-file read, the streamed read, keeping a file from another peer and the ranged read kept a running total, so a
   blob whose sizes added up but put a byte in the wrong chunk was read in full and accepted. A chunk whose payload is
@@ -408,8 +459,9 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   §4.7: *"the proof's `peer_id` is the peer it dialed"*). Every dial ran the handshake as a discovery dial and the
   pooled dialers then pooled the connection under the peer they had asked for, so a transport profile for one peer
   naming another's listener sent this peer's `authenticate`, and every later dispatch to the first peer, to the
-  second. A dial by profile, by traversal or by `dial_address` now ends at the responder's first frame when it is not
-  the peer named. `remote::connect_and_pool_to` dials an address that must answer as a given peer. no longer resolves, by hash, what a frame with authority
+  second. A dial by profile or by traversal now ends at the responder's first frame when it is not the peer named.
+  `remote::connect_and_pool_to` dials an address that must answer as a given peer.
+- **Security: code read through `compute/lookup/tree` no longer resolves, by hash, what a frame with authority
   produced** — a scope it captured, a construct it materialized, a closure it built, a value a `store` it ran wrote. A
   guessed hash could confirm a value the code had no authority to read; it now answers `compute/error{not_found}`, and
   a closure read from the tree whose environment was captured with authority answers `scope_unreachable`

@@ -65,7 +65,12 @@ async fn a_local_resume_with_deliver_to_delivers_through_the_token_it_mints() {
                     text("params"),
                     Value::Map(vec![(text("mode"), text("entity"))]),
                 ),
+                (
+                    text("original_author"),
+                    Value::Bytes(shared.identity_hash.to_bytes().to_vec()),
+                ),
                 (text("reason"), text("validation_test")),
+                (text("suspended_at"), entity_ecf::integer(1_700_000_000_000)),
                 (
                     text("resource"),
                     Value::Map(vec![(text("targets"), Value::Array(vec![text(&target)]))]),

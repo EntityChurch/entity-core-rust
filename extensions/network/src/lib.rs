@@ -292,7 +292,7 @@ pub trait PeerLink: Send + Sync {
     /// Whether a pooled outbound binding currently exists.
     fn is_connected(&self, peer_id: &str) -> bool;
 
-    /// ⛔ **Core `-I` I1 / §10.4 — the session open with `peer_id`, in either
+    /// ⛔ **`SDK-OPERATIONS` §4.1.4 (`EXTENSION-NETWORK` §10's first rung) — the session open with `peer_id`, in either
     /// direction, with no dial**: the pooled binding this peer dialed, else a
     /// full-duplex session the target opened to us. What a dispatch marked
     /// `open_connection_only` may use in place of
@@ -1178,7 +1178,7 @@ impl NetworkHandler {
         // one establishment (§10.3 obligation 5) and each answers as its own
         // dial would have (core §4.10(i)). Under the gate, N waiters on a
         // silent peer would be N sequential bounds.
-        // ⛔ Core `-I` I1 / §10.4: under the mark, the session open now or
+        // ⛔ `SDK-OPERATIONS` §4.1.4 (`EXTENSION-NETWORK` §10's first rung): under the mark, the session open now or
         // `503 no_open_connection` — before anything is installed or written,
         // because the refusal observes nothing about the peer (N3).
         let connected = if ctx.open_connection_only {
@@ -1461,7 +1461,7 @@ impl NetworkHandler {
             let st = session.state.lock().unwrap();
             (st.params.address.clone(), st.params.reconnect)
         };
-        // ⛔ Core `-I` I1: a marked `reconnect` dials nothing. The continuation
+        // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): a marked `reconnect` dials nothing. The continuation
         // that drives a kept link's reconnect starts its own, unmarked context.
         let reached = if ctx.open_connection_only {
             match link.open_session(&peer_id) {
@@ -2500,7 +2500,7 @@ impl NetworkHandler {
                     &close_uri,
                     "close",
                     ctx.params.clone(),
-                    // A sub-request of this one, so it keeps core `-I`'s mark:
+                    // A sub-request of this one, so it keeps the open-only option:
                     // `self_execute` starts a fresh root, which inherits nothing.
                     ExecuteOptions {
                         open_connection_only: ctx.open_connection_only,

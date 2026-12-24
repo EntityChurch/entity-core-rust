@@ -316,7 +316,7 @@ impl RelayForwarder for PeerRelayForwarder {
         // destination, so this is a connection to the destination itself.
         // Intermediate hop: next_hop is the next RELAY peer. A connect/dial
         // failure is exactly the §6.2.1 "unreachable" trigger.
-        // ⛔ Core `-I` I1: a marked forward is carried by a session open with
+        // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): a marked forward is carried by a session open with
         // the next hop, or refused — never a dial, and never `Unreachable`,
         // whose fallback stores the message for later.
         if ctx.open_connection_only && self.pool.open_session(ctx.next_hop).is_none() {
@@ -325,7 +325,7 @@ impl RelayForwarder for PeerRelayForwarder {
                 code: entity_handler::CODE_NO_OPEN_CONNECTION.to_string(),
                 message: format!(
                     "no session is open with the next hop {}, and a forward marked \
-                     open_connection_only begins none (core -I)",
+                     open-only dispatch begins none (SDK-OPERATIONS §4.1.4)",
                     ctx.next_hop
                 ),
             };
@@ -932,7 +932,7 @@ mod tests {
         }
     }
 
-    /// ⛔ **Core `-I` I1 on the relay hop: a forward marked
+    /// ⛔ **The open-only option on the relay hop (`SDK-OPERATIONS` §4.1.4): a forward marked
     /// `open_connection_only` dials no next hop, and is refused rather than
     /// `Unreachable`** — whose §6.2.1 fallback would store the message for a
     /// delivery the marked pass did not find open. The next hop is a live,
@@ -1007,7 +1007,7 @@ mod tests {
             ForwardOutcome::Refused { status, code, .. } => assert_eq!(
                 (status, code.as_str()),
                 (503, "no_open_connection"),
-                "assert the PAIR: core -I I2's refusal, not the gate's 403"
+                "assert the PAIR: SDK-OPERATIONS §12.6's refusal, not the gate's 403"
             ),
             ForwardOutcome::Unreachable => panic!(
                 "⛔ `Unreachable` takes §6.2.1's store: a deferred delivery the marked \

@@ -77,7 +77,7 @@ use crate::records::{
     IndexHead, IndexPage,
 };
 /// The transport a reader walks: moved to `exchange-host` (`DESIGN-2026-12-08-j` step 2), re-exported beside the reader that takes it.
-pub use entity_sdk_exchange::tree::TreeSource;
+pub use entity_sdk_exchange::tree::{SourceError, TreeSource};
 use entity_sdk_records::embed::EmbedPayload;
 use entity_sdk_records::entity_ref::EntityRef;
 
@@ -457,7 +457,9 @@ pub fn recomputed_hash(entity: &Entity) -> Result<Hash, String> {
 pub enum FeedReadError {
     /// The head is absent or unreadable. **Fatal for us and not for the
     /// convention** — see [`read_feed`]'s note on §4.3 rule 6.
-    NoIndex { detail: String },
+    NoIndex {
+        detail: entity_sdk_exchange::tree::SourceError,
+    },
     /// **The source answered, there is no feed index, and this source has no
     /// enumeration fallback.** A fact about the publisher's deployment, not a
     /// failure of ours — and that is the whole reason it is not [`Self::NoIndex`].
@@ -682,7 +684,10 @@ pub async fn read_feed_from<S: TreeSource + ?Sized>(
         let entity = src
             .get(key.clone())
             .await
-            .map_err(|detail| FeedReadError::PageMissing { page, detail })?
+            .map_err(|detail| FeedReadError::PageMissing {
+                page,
+                detail: detail.to_string(),
+            })?
             .ok_or_else(|| FeedReadError::PageMissing {
                 page,
                 detail: "the page does not resolve".into(),
@@ -791,7 +796,7 @@ async fn read_one<S: TreeSource + ?Sized>(
             .await
             .map_err(|detail| FeedReadError::EntryUnreachable {
                 entry: *hash,
-                detail,
+                detail: detail.to_string(),
             })?
     else {
         return Ok(None);
@@ -1027,7 +1032,9 @@ impl TreeSource for Tree {
     fn get(
         &self,
         relative_key: String,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<Entity>, String>>>> {
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Option<Entity>, entity_sdk_exchange::tree::SourceError>>>,
+    > {
         let found = self.0.get(&relative_key).cloned();
         Box::pin(std::future::ready(Ok(found)))
     }

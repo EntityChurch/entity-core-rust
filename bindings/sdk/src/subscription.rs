@@ -62,8 +62,8 @@ pub struct SubscribeOptions {
     /// max duration, rate limit). See [`SubscribeLimits`].
     pub limits: Option<SubscribeLimits>,
     /// ⭐ **The subscribe may use only a session already open with its target**
-    /// (`ExecuteOptions::open_connection_only`, core `-I`, `EXTENSION-NETWORK`
-    /// §10.4, `K-82`): with none open it answers `503 no_open_connection` and
+    /// (`ExecuteOptions::open_connection_only`, `SDK-OPERATIONS` §4.1.4,
+    /// `K-82`): with none open it answers `503 no_open_connection` and
     /// dials nothing. What a loop that may not dial passes (DX §19-4; a timer's
     /// doorbell, `entity-browser-rust` `B-343`). **Never on the wire**: it marks
     /// the local dispatch, as the kernel's mark always does. Default `false`.

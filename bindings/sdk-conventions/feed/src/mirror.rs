@@ -11,6 +11,7 @@ use entity_sdk_records::entity_ref::EntityRef;
 
 use crate::read::{finish_entry, recomputed_hash, ReadEntry, TreeSource};
 use crate::records::{entry_key, FeedError, FeedMirror, MirrorSubject};
+use entity_sdk_exchange::tree::SourceError;
 
 // ---------------------------------------------------------------------------
 // Reading a mirror
@@ -46,8 +47,9 @@ impl<M: MirrorSource + ?Sized> TreeSource for Scoped<'_, M> {
     fn get(
         &self,
         relative_key: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, String>>>> {
-        self.src.get(self.peer.clone(), relative_key)
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, SourceError>>>> {
+        let read = self.src.get(self.peer.clone(), relative_key);
+        Box::pin(async move { read.await.map_err(SourceError::from) })
     }
 }
 

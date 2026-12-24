@@ -9064,3 +9064,121 @@ async fn n_rule4_identity_configure_is_judged_as_a_delegation_and_its_caps_carry
         "-N rule 4: the controller's cap carries the depth that remains, 2 − 1"
     );
 }
+
+/// ⛔ **IDENTITY controller caps live within the configurer's least
+/// `max_delegation_ttl`** (core `-N` rule 4; Amendment 1 §10.5, A-64-1 (4):
+/// *"under a `max_delegation_ttl`, what is minted lives within it"* — a
+/// controller cap is held by the controller, so it is the child; arch `-09-q`
+/// §2 found rust right). The clamp was built with rule 4 and had no row of
+/// its own: the depth row above passes with it deleted. `max_delegation_ttl`
+/// 60 000 → every cap's `expires_at ≤ created_at + 60 000`; control: no
+/// caveats → no clamp.
+#[tokio::test]
+async fn n_rule4_identity_controller_caps_are_clamped_within_the_least_max_delegation_ttl() {
+    let run = |caveats: Option<entity_capability::DelegationCaveats>| async move {
+        let mut h = Harness::new();
+        h.add_peer("k1", 10);
+        h.add_peer("k2", 11);
+        h.add_peer("k3", 12);
+        h.add_peer("ctrl", 20);
+        let q_hash = h.add_quorum(&["k1", "k2", "k3"], 2);
+        h.identity_hashes.insert("quorum".into(), q_hash);
+        h.keypairs
+            .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+        h.add_identity_cert(
+            "quorum",
+            "ctrl",
+            "controller",
+            "public",
+            &["k1", "k2"],
+            None,
+        );
+        let handler = h.handler();
+        let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+        let narrow_grant = Value::Map(vec![
+            (
+                text("handlers"),
+                Value::Map(vec![(
+                    text("include"),
+                    Value::Array(vec![text("system/tree")]),
+                )]),
+            ),
+            (
+                text("operations"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("get")]))]),
+            ),
+            (
+                text("resources"),
+                Value::Map(vec![(text("include"), Value::Array(vec![text("/*/*")]))]),
+            ),
+        ]);
+        let params = to_ecf(&Value::Map(vec![
+            (text("bindings"), Value::Array(vec![])),
+            (text("controller_grants"), Value::Array(vec![narrow_grant])),
+            (
+                text("trusts_quorum"),
+                Value::Bytes(q_hash.to_bytes().to_vec()),
+            ),
+        ]));
+        let mut ctx = build_ctx(&handler, "configure", Some(&pc_path), params);
+        let leaf = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::unrestricted_handler_scope(),
+            granter: entity_capability::Granter::Single(h.local_identity_hash),
+            grantee: h.local_identity_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: caveats,
+            nonce: None,
+        };
+        arm_principal(&h, &mut ctx, &leaf);
+        let result = handler.handle(&ctx).await.expect("handle ok");
+        let data: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let field = |name: &str| {
+            data.as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some(name)))
+                .map(|(_, v)| v.clone())
+        };
+        let code = field("code").and_then(|v| v.as_text().map(str::to_string));
+        let mut depths = Vec::new();
+        if let Some(caps) =
+            field("local_peer_to_controller_caps").and_then(|v| v.as_array().cloned())
+        {
+            for c in caps {
+                let h_cap = Hash::from_bytes(c.as_bytes().unwrap()).unwrap();
+                let e = h.content_store.load(&h_cap).await.unwrap().unwrap();
+                let t = entity_capability::CapabilityToken::from_entity(&e).unwrap();
+                depths.push((t.created_at, t.expires_at));
+            }
+        }
+        (result.status, code, depths)
+    };
+    let (status, code, caps) = run(Some(entity_capability::DelegationCaveats {
+        no_delegation: None,
+        max_delegation_depth: None,
+        max_delegation_ttl: Some(60_000),
+        unknown_keys: Vec::new(),
+    }))
+    .await;
+    assert_eq!(status, STATUS_OK, "{code:?}");
+    assert!(!caps.is_empty(), "the record issues a controller cap");
+    for (created_at, expires_at) in caps {
+        let exp = expires_at.expect("-N rule 4: the least max_delegation_ttl clamps the cap");
+        assert!(
+            exp <= created_at + 60_000,
+            "-N rule 4: a controller cap's expires_at {exp} is no later than created_at \
+             {created_at} + 60000"
+        );
+    }
+    let (status, code, caps) = run(None).await;
+    assert_eq!(status, STATUS_OK, "{code:?}");
+    assert!(!caps.is_empty());
+    for (created_at, expires_at) in caps {
+        assert!(
+            expires_at.is_none_or(|e| e > created_at + 60_000),
+            "control: a chain with no caveats does not clamp ({expires_at:?})"
+        );
+    }
+}

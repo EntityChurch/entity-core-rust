@@ -54,7 +54,18 @@ pub struct NarrowingViolation {
 /// `extends`. Returns the collected narrowing violations.
 ///
 /// Cycle detection (§1.5 invariant 3) is graph-level: a name already
-/// visited fails closed with a single synthetic "cycle" violation.
+/// visited fails closed with a single synthetic "cycle" violation. The walk
+/// is a loop over a visited set, never recursion, so a STORED cycle cannot
+/// take the stack (go `-10-b` §5 defect 1 was exactly that).
+///
+/// ⛔ **And it follows at most 64 `extends` links** (`ENTITY-NATIVE-TYPE-SYSTEM`
+/// §15.3 as `-M` Amendment 2 §10.3 makes it exact for `validate`: *"A level is
+/// one step of resolution or descent: an `extends` link followed"*). A 65th
+/// link is a walk fault, the same synthetic shape as a cycle, so two
+/// validators holding one graph agree on `valid`.
+///
+/// A walk fault (a cycle, an unresolved parent, a 65th link) is the one
+/// violation with an empty `field`; a per-field one names the parent field.
 ///
 /// ⛔ **A parent that is held and cannot be READ is `Err`**, never *parent not
 /// resolved* (K-41): the walk stops at the parent it could not read, so the
@@ -75,12 +86,27 @@ pub async fn verify_narrowing(
     visited.insert(child_name);
 
     let mut current = child_def.clone();
+    let mut level = 0usize;
     while let Some(parent_name) = current
         .get("extends")
         .and_then(|v| v.as_text())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
     {
+        level += 1;
+        if level > crate::structural::MAX_DEPTH {
+            violations.push(NarrowingViolation {
+                field: String::new(),
+                constraint: String::new(),
+                reason: format!(
+                    "the extends chain needs more than {} levels at {} \
+                     (ENTITY-NATIVE-TYPE-SYSTEM §15.3; -M Am. 2 §10.3)",
+                    crate::structural::MAX_DEPTH,
+                    parent_name
+                ),
+            });
+            break;
+        }
         if !visited.insert(parent_name.clone()) {
             violations.push(NarrowingViolation {
                 field: String::new(),

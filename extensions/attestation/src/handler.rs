@@ -273,15 +273,14 @@ impl AttestationHandler {
             Ok(h) => h,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string())),
         };
-        let previous = match self.index.get(&previous_hash) {
-            Some(p) => p,
-            None => {
-                return Ok(error(
-                    STATUS_NOT_FOUND,
-                    "previous_not_found",
-                    "previous_hash not in attestation index",
-                ))
-            }
+        // ⛔ `previous_hash` is a hash the caller names: admitted by SUPPLIED
+        // or READABLE, never by held, and an inadmissible one is answered
+        // exactly as one not held (core §6.8; arch `-09-q` §5). See
+        // [`Self::admit_previous`].
+        let previous = match self.admit_previous(ctx, &resource, &previous_hash).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(previous_not_held()),
+            Err(refused) => return Ok(*refused),
         };
         let properties = match get_field(&map, "properties") {
             None | Some(ciborium::Value::Null) => previous.properties.clone(),
@@ -318,6 +317,94 @@ impl AttestationHandler {
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
         };
         self.persist(&resource, entity, &att, ctx).await
+    }
+
+    /// ⛔ **Is `previous_hash` admitted for this request?** (core §6.8 *A hash
+    /// the request names is authority to nothing*; EXTENSION-ATTESTATION §6.2
+    /// `previous_hash`; arch `-09-q` §5, go `b65b3431`'s
+    /// `attestation_supersede_inadmissible_previous_answers_as_not_held`.)
+    ///
+    /// `supersede` reads the attestation it names — it copies `attesting` and
+    /// `attested` into a statement bound where the caller reads it — so the
+    /// index lookup was a by-hash read of every attestation the peer holds,
+    /// and the `200`/`404` split told the caller which ones. Admitted only
+    /// when it is
+    ///
+    /// 1. **supplied**: carried in this request's `included` under the hash
+    ///    the peer computes ([`HandlerContext::supplied`]); or
+    /// 2. **readable**: bound at a path the request names — `supersede` names
+    ///    one, its resource — where the principal may `get` in
+    ///    `system/tree`'s frame. Checked from the capability BEFORE the
+    ///    binding is read, so a refused path answers alike whether or not
+    ///    anything is bound there. The peer never searches for another path
+    ///    the hash is bound at.
+    ///
+    /// The peer's own act (§6.8 row 3) is not judged by the rule and reads
+    /// what it holds. ⚠ **A handler on its own behalf, or no authority, admits
+    /// SUPPLIED only** (`check_caller_path_under` refuses without a
+    /// principal): no in-tree road sub-dispatches `supersede`, and refusing is
+    /// the narrow side. `Ok(None)` is *not held or not admitted*, one answer
+    /// ([`previous_not_held`]); `Err` is the caller's to be told (a supplied
+    /// entity that is not an attestation) or a binding the store could not
+    /// read (`500`), never answered as absent.
+    async fn admit_previous(
+        &self,
+        ctx: &HandlerContext,
+        resource: &str,
+        h: &Hash,
+    ) -> Result<Option<AttestationData>, Box<HandlerResult>> {
+        if ctx.act_authority().is_peer_own_act() {
+            return Ok(self.index.get(h));
+        }
+        if let Some(e) = ctx.supplied(h) {
+            // Supplied, so saying what it is discloses nothing.
+            if e.entity_type != entity_types::TYPE_ATTESTATION {
+                return Err(Box::new(error(
+                    STATUS_NOT_FOUND,
+                    "previous_not_found",
+                    &format!(
+                        "previous_hash names a {}, not a {}",
+                        e.entity_type,
+                        entity_types::TYPE_ATTESTATION
+                    ),
+                )));
+            }
+            return AttestationData::from_entity(e).map(Some).map_err(|err| {
+                Box::new(error(
+                    STATUS_NOT_FOUND,
+                    "previous_not_found",
+                    &format!("previous_hash: {err}"),
+                ))
+            });
+        }
+        // Readable: `system/tree`'s frame, under `system/tree`'s serve bound
+        // (the read is the tree's, asked from here — the shape of core `-L`
+        // Amendment 5 item 3). ATTESTATION's own serve bound declares no tree
+        // `get`, so it is never the ceiling; the principal's capability is
+        // what narrows.
+        let ceiling = entity_capability::ServeBound::declared(
+            entity_capability::serve_bound_scope(&["system/tree"], &["get"]),
+        );
+        if ctx
+            .check_caller_path_under(
+                "get",
+                resource,
+                "system/tree",
+                &self.local_peer_id,
+                Some(&ceiling),
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        match self.location_index.lookup(resource).await {
+            Ok(Some(bound)) if bound == *h => Ok(self.index.get(h)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(Box::new(entity_handler::store_refusal_result(
+                &e,
+                "attestation:supersede: the binding at the resource",
+            ))),
+        }
     }
 
     // -------------------------------------------------------------------
@@ -581,6 +668,19 @@ fn make_error_entity(code: &str, message: &str) -> Entity {
 
 fn error(status: u32, code: &str, message: &str) -> HandlerResult {
     HandlerResult::error(status, make_error_entity(code, message))
+}
+
+/// `supersede`'s ONE answer for a `previous_hash` not held OR not admitted
+/// (core §6.8: *"the same status, code and body, at the same step"*). The
+/// message names nothing the two cases could differ by — not the hash, not
+/// the path, not the index. `previous_not_found` is defined in no
+/// specification: filed upstream (B-507), spelling kept as go keeps it.
+fn previous_not_held() -> HandlerResult {
+    error(
+        STATUS_NOT_FOUND,
+        "previous_not_found",
+        "previous_hash names no attestation this request supplied or may read at its resource path",
+    )
 }
 
 fn create_result(attestation_hash: Hash) -> HandlerResult {

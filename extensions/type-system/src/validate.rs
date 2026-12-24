@@ -209,13 +209,16 @@ impl TypeHandler {
                     format!("declared {type_name}, a record, but the data is not a map"),
                 ));
             }
-            Ok(Some(fields)) => {
+            // Each member is checked at the level the entity's own type's
+            // `extends` links reach (`-M` Amendment 2 §10.3: the count runs
+            // along one path from the entity's own type).
+            Ok(Some((fields, level))) => {
                 for (field_name, spec) in &fields {
                     let value = entity_fields
                         .iter()
                         .find(|(k, _)| k.as_text() == Some(field_name.as_str()))
                         .map(|(_, v)| v);
-                    if let Err(reason) = structural::check_member(value, spec, &graph, 0) {
+                    if let Err(reason) = structural::check_member(value, spec, &graph, level) {
                         violations.push(structural_violation(field_name, reason));
                     }
                 }
@@ -311,11 +314,21 @@ impl TypeHandler {
             // of the `system/type` entity it is in** (`-M` M3 with Amendment 1
             // §9.5 (f)); the field spec inside it that failed goes in
             // `reason`, which is never compared. It named that inner field:
-            // the dotted-path reading M3 forbids, one level down. A walk fault
-            // that names no field (a cycle, an unresolved parent) stays `""`.
+            // the dotted-path reading M3 forbids, one level down.
+            //
+            // ⛔ **A walk fault names `extends`** (`-M` Amendment 2 §10.2,
+            // R-M3; row VIOLATION-FIELD-5): a parent that does not resolve, a
+            // chain that cycles, or one longer than §10.3's 64 levels is
+            // located at the top-level member `extends` — (f)'s `fields` needs
+            // a parent that resolves. It was `""`. `verify_narrowing` reports
+            // a walk fault as the one violation with no `field` (a per-field
+            // one carries the parent field spec's name).
             for nv in narrowing_violations {
                 let (field, reason) = if nv.field.is_empty() {
-                    (String::new(), format!("narrowing violation: {}", nv.reason))
+                    (
+                        "extends".to_string(),
+                        format!("narrowing walk: {}", nv.reason),
+                    )
                 } else {
                     (
                         "fields".to_string(),

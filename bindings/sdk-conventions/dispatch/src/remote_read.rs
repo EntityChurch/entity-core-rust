@@ -57,6 +57,7 @@ use entity_entity::Entity;
 use entity_handler::ExecuteOptions;
 
 use crate::dispatch_handle::DispatchHandle;
+use crate::error::DispatchError;
 
 /// How many times a **remote** dispatch is retried while a path is still being
 /// established, and how long to wait between tries. See [`remote_execute`].
@@ -111,12 +112,13 @@ pub async fn remote_execute(
     operation: String,
     params: Entity,
     opts: ExecuteOptions,
-) -> Result<entity_handler::HandlerResult, String> {
-    let mut last = String::new();
-    for attempt in 0..ESTABLISH_TRIES {
+) -> Result<entity_handler::HandlerResult, DispatchError> {
+    let mut attempt = 0;
+    loop {
         if attempt > 0 {
             crate::dispatch_handle::delay_ms(ESTABLISH_GAP_MS).await;
         }
+        attempt += 1;
         match dispatch
             .execute(
                 handler_uri.clone(),
@@ -129,39 +131,35 @@ pub async fn remote_execute(
             Ok(result) => return Ok(result),
             Err(e) => {
                 tracing::debug!(
-                    "remote-read: {handler_uri} {operation} attempt {} failed: {e}",
-                    attempt + 1
+                    "remote-read: {handler_uri} {operation} attempt {attempt} failed: {e}"
                 );
-                last = e;
+                if attempt == ESTABLISH_TRIES {
+                    return Err(DispatchError::Unreachable {
+                        attempts: ESTABLISH_TRIES,
+                        last: Box::new(e),
+                    });
+                }
             }
         }
     }
-    Err(format!(
-        "{last} (gave up after {ESTABLISH_TRIES} attempts — {NO_PATH}; if you met by \
-         name, check both sides installed an establisher)"
-    ))
 }
 
-/// ⛔ **The phrase every [`remote_execute`] give-up carries**, and so the one
-/// test for *we could not reach them*, as against an answer they gave. Read it
-/// through [`is_unreachable`]: a caller that goes on asking the same peer after
-/// this has paid the ten tries again for each ask (`B-200` 2).
+/// The phrase every [`remote_execute`] give-up carries, for the person reading it. ⛔ **Code tests the
+/// variant** ([`DispatchError::Unreachable`], [`RemoteReadError::is_unreachable`]): a caller that goes
+/// on asking the same peer after one has paid the ten tries again for each ask (`B-200` 2).
 pub const NO_PATH: &str = "no path to the peer was established";
 
-/// Did this remote dispatch give up for want of a path to the peer?
+/// Did this remote dispatch give up for want of a path to the peer? **Read off the sentence**, so
+/// only for a failure that reaches us as one: `entity-sdk-files`' `folder_sync::Failure::of_reason`,
+/// over `revision:pull`'s message, is the last caller, and it waits on the kernel typing that
+/// operation's causes (entity-browser-rust `K-87`). Everything else tests a variant.
 pub fn is_unreachable(why: &str) -> bool {
     why.contains(NO_PATH)
 }
 
-/// ⛔ **The phrase [`RemoteReadError::NoOpenLink`] carries**, and so the one test,
-/// across a boundary that keeps only the sentence (`TreeSource`'s `String`), for
-/// *nothing was asked*. Read it through [`is_no_open_link`].
+/// The sentence [`RemoteReadError::NoOpenLink`] carries, for the person reading it. ⛔ Code tests the
+/// variant ([`RemoteReadError::is_no_open_link`]), never this text (`CR-09g-5`).
 const NO_OPEN_LINK: &str = "no connection to the peer was open, and this read opens none";
-
-/// Was this read not made, because no link was open and the handle opens none?
-pub fn is_no_open_link(why: &str) -> bool {
-    why.contains(NO_OPEN_LINK)
-}
 
 /// Why a remote read did not return an entity — **never why it returned none.**
 ///
@@ -173,11 +171,13 @@ pub enum RemoteReadError {
     NotShared { path: String },
     /// Any other non-2xx. Their peer answered, with a fault.
     Faulted { status: u32, path: String },
-    /// The dispatch never landed, after the establish ladder gave up.
-    Unreachable { detail: String },
+    /// The dispatch never landed. After the establish ladder, `detail` is
+    /// [`DispatchError::Unreachable`]; a one-shot read's single failure is not
+    /// ([`Self::is_unreachable`]).
+    Unreachable { detail: DispatchError },
     /// ⭐ **Nothing was asked** (`B-343`): the dispatch went through an
     /// [open-only](DispatchHandle::open_only) handle, no session with `peer` was
-    /// open, and the kernel opened none (`503 no_open_connection`, core `-I`).
+    /// open, and the kernel opened none (`503 no_open_connection`, `SDK-OPERATIONS` §12.6).
     /// Never *unreachable*: nobody tried to reach them, and a caller that
     /// reconnected on it would dial on a timer's behalf.
     NoOpenLink { peer: String },
@@ -188,6 +188,18 @@ pub enum RemoteReadError {
 }
 
 impl RemoteReadError {
+    /// ⭐ **Did the read give up for want of a path to the peer?** The establish
+    /// ladder ran out ([`DispatchError::Unreachable`]). A one-shot read that failed
+    /// once has not established that, and is not this.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, RemoteReadError::Unreachable { detail } if detail.is_unreachable())
+    }
+
+    /// ⭐ **Was the read not made**, because no link was open and the handle opens none?
+    pub fn is_no_open_link(&self) -> bool {
+        matches!(self, RemoteReadError::NoOpenLink { .. })
+    }
+
     /// The one-word label for this outcome, so a gate can assert the four are
     /// four without asserting on a whole sentence a translator may move.
     pub fn kind(&self) -> &'static str {
@@ -483,7 +495,7 @@ mod tests {
                 path: "/p/app/feed/index".into(),
             },
             RemoteReadError::Unreachable {
-                detail: "no route".into(),
+                detail: DispatchError::worker("no route".into()),
             },
             RemoteReadError::Malformed {
                 path: "/p/app/feed/".into(),
@@ -499,7 +511,16 @@ mod tests {
             "a sixth outcome needs its own word and its own row here"
         );
         // Nothing asked is never an outage, or a caller reconnects on a timer's behalf.
-        assert!(is_no_open_link(&all[4].to_string()) && !is_unreachable(&all[4].to_string()));
+        assert!(all[4].is_no_open_link() && !all[4].is_unreachable());
+        // One failed attempt is not an established absence of a path: only the ladder's give-up is.
+        assert!(!all[2].is_unreachable() && !all[2].is_no_open_link());
+        let gave_up = RemoteReadError::Unreachable {
+            detail: DispatchError::Unreachable {
+                attempts: ESTABLISH_TRIES,
+                last: Box::new(DispatchError::worker("no route".into())),
+            },
+        };
+        assert!(gave_up.is_unreachable() && is_unreachable(&gave_up.to_string()));
 
         // The sentences differ too, and the one that matters most is that a
         // refusal never reads as an outage.

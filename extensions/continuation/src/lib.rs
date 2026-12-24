@@ -247,6 +247,55 @@ pub struct ContinuationHandler {
     /// `system/signature` handler via [`Self::with_retentions`], so a `keep`
     /// from outside sees what this install holds.
     retentions: Arc<entity_store::Retentions>,
+    /// This peer's identity hash: `original_author` when the peer's own act
+    /// began a chain (§2.4, the resume draft's Am. 1 §9.3). Set by
+    /// [`Self::with_identity`].
+    identity: Option<Hash>,
+    /// Who began each chain this handler advanced on ([`ChainAuthors`]).
+    chain_authors: std::sync::Mutex<ChainAuthors>,
+}
+
+/// How many chains [`ChainAuthors`] remembers. A chain is begun per trigger, so
+/// the record is bounded and the oldest chain is forgotten first; a forgotten
+/// chain falls back to the hop's own author.
+const CHAIN_AUTHOR_MEMORY: usize = 4096;
+
+/// ⛔ **Who began each chain, as the chain carries it** (§2.4 *"`original_author`
+/// identifies who initiated the chain"*; the resume draft's Am. 1 §9.3: *"the
+/// author of the request that began the chain, as the chain carries it: never
+/// the handler that writes the suspension, and the peer itself only when the
+/// peer's own act began the chain"*). `system/bounds` carries `chain_id` and
+/// `chain_depth` and no author, and the depth brake fires many hops in, where
+/// the hop's author need not be whoever began the chain. So the chain carries
+/// its author here, keyed on its `chain_id`, noted the first time this handler
+/// sees the chain (an advance that roots it, or the first advance on a
+/// `chain_id` it was handed) and restored by a `resume` from the entry it
+/// consumes. Peer-local, as the chain's `chain_id` is (a chain that crosses
+/// peers is begun again at each, by whoever authored the hop that crossed).
+#[derive(Default)]
+struct ChainAuthors {
+    authors: HashMap<String, Hash>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ChainAuthors {
+    /// Record `author` as who began `chain_id`, unless the chain names one.
+    fn note(&mut self, chain_id: &str, author: Hash) {
+        if self.authors.contains_key(chain_id) {
+            return;
+        }
+        self.authors.insert(chain_id.to_string(), author);
+        self.order.push_back(chain_id.to_string());
+        while self.order.len() > CHAIN_AUTHOR_MEMORY {
+            if let Some(old) = self.order.pop_front() {
+                self.authors.remove(&old);
+            }
+        }
+    }
+
+    fn get(&self, chain_id: &str) -> Option<Hash> {
+        self.authors.get(chain_id).copied()
+    }
 }
 
 /// The authority a continuation (or a join) binds: its `dispatch_capability`.
@@ -393,7 +442,38 @@ impl ContinuationHandler {
             marker_retention_ms: marker_collect::DEFAULT_MARKER_RETENTION_MS,
             last_marker_collect: std::sync::Mutex::new(None),
             retentions: registered(Arc::new(entity_store::Retentions::new())),
+            identity: None,
+            chain_authors: std::sync::Mutex::new(ChainAuthors::default()),
         }
+    }
+
+    /// This peer's identity hash, which a suspension names as `original_author`
+    /// when the peer's own act began the chain (§2.4; Am. 1 §9.3).
+    pub fn with_identity(mut self, identity: Hash) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Record who began `chain_id` — `author`, else this peer — unless the
+    /// chain already names one ([`ChainAuthors`]).
+    fn note_chain_author(&self, chain_id: &str, author: Option<Hash>) {
+        if let Some(who) = author.or(self.identity) {
+            if let Ok(mut authors) = self.chain_authors.lock() {
+                authors.note(chain_id, who);
+            }
+        }
+    }
+
+    /// `original_author` for a suspension on `chain_id` (§2.4; Am. 1 §9.3):
+    /// who the chain carries as its beginner, else the hop's author, else this
+    /// peer. `None` only for a handler that knows none of the three.
+    fn chain_author(&self, chain_id: &str, hop_author: Option<Hash>) -> Option<Hash> {
+        self.chain_authors
+            .lock()
+            .ok()
+            .and_then(|a| a.get(chain_id))
+            .or(hop_author)
+            .or(self.identity)
     }
 
     /// Share the peer's declared retentions (see the field).
@@ -746,6 +826,11 @@ impl ContinuationHandler {
             handler_grant: ctx.handler_grant_hash,
             parent_bounds: ctx.bounds.clone(),
         };
+        // §2.4 / Am. 1 §9.3: the chain carries who began it. The first advance
+        // this handler sees on a chain notes its author (a chain this advance
+        // roots is begun by this request's author; the peer's own act names the
+        // peer), and every later hop reads the note, whoever authored that hop.
+        self.note_chain_author(&chain_err.chain_id, ctx.author);
 
         // STANDING-MODEL §4 O5: extend the reap-on-touch above to a sweep of
         // every tracked deadline-carrying join, not just the one this advance
@@ -1179,8 +1264,25 @@ impl ContinuationHandler {
                 entity_ecf::text("reason"),
                 entity_ecf::text(CODE_BOUNDS_EXCEEDED),
             ),
+            // ⛔ **Whoever writes a suspended entry writes every member §2.4
+            // requires `[MUST]`** (the resume draft's Am. 1 §9.3): `suspended_at`
+            // is when the entry was written; `original_author` below.
+            (
+                entity_ecf::text("suspended_at"),
+                entity_ecf::Value::Integer(capture_failure_timestamp_ms().into()),
+            ),
             (entity_ecf::text("target"), entity_ecf::text(target)),
         ];
+        // `original_author` is who began the chain, as the chain carries it —
+        // never this handler (Am. 1 §9.3). A `system/hash`, so a 33-byte bstr
+        // (§4.5). Absent only from a handler that knows no author and no
+        // identity, and §3.7 then refuses the entry `400 not_suspended`.
+        if let Some(author) = self.chain_author(&chain_err.chain_id, chain_err.author) {
+            body.push((
+                entity_ecf::text("original_author"),
+                entity_ecf::Value::Bytes(author.to_bytes().to_vec()),
+            ));
+        }
         if let Some(rt) = resource {
             let targets_arr: Vec<entity_ecf::Value> =
                 rt.targets.iter().map(entity_ecf::text).collect();
@@ -1496,11 +1598,10 @@ impl ContinuationHandler {
             // The continuation's own onward chain dispatch is never a reactive
             // delivery trigger — the marker tags only the deliverer's advance.
             reactive_trigger: false,
-            // Core `-I` I1 is the dispatcher's to carry: an advance made under
-            // a marked dispatch sends under it, and `false` here clears nothing.
+            // The open-only option (`SDK-OPERATIONS` §4.1.4) is the
+            // dispatcher's to carry: an advance made under an open-only
+            // dispatch sends under it, and `false` here clears nothing.
             open_connection_only: false,
-            // A continuation reaches its target as any dispatch does.
-            dial_address: None,
         };
 
         tracing::debug!(
@@ -1954,10 +2055,9 @@ impl ContinuationHandler {
                 bounds: dispatch_bounds(chain_err),
                 included: Vec::new(),
                 reactive_trigger: false,
-                // As the forward dispatch above: the dispatcher carries core
-                // `-I`'s mark, and `false` clears nothing.
+                // As the forward dispatch above: the dispatcher carries the
+                // open-only option, and `false` clears nothing.
                 open_connection_only: false,
-                dial_address: None,
             };
 
             let join_before_reset = JoinData {
@@ -2575,6 +2675,20 @@ impl ContinuationHandler {
             }
         };
 
+        // ⛔ **A `deliver_to` on another peer's inbox is `400
+        // missing_deliver_token`, and nothing is stored** (the resume draft's
+        // Am. 1 §9.1, INSTALL-DELIVER-1): a property of the continuation the
+        // request carries, judged with it — before the dispatch capability is
+        // admitted or the chain walked, before anything is stored, and before
+        // *Bounded by the installer* reads any authority (`bound_deliver_to`).
+        let deliver_to = match kind {
+            "forward" => decode_continuation(&ctx.params)?.deliver_to,
+            _ => decode_join(&ctx.params)?.deliver_to,
+        };
+        if let Some(refused) = self.foreign_deliver_to(deliver_to.as_ref()) {
+            return Ok(refused);
+        }
+
         // ⛔ Step 4's resolve: **the dispatch_capability is admitted only as
         // CARRIED** — an entry of this request's `included` whose hash the
         // peer computes is the named one. Never the content store (core §6.5
@@ -2657,10 +2771,6 @@ impl ContinuationHandler {
         // could name another inbox and have this peer mint a token for it.
         // The peer's own install (§6.8 row 3) is its explicit state, never the
         // absence of a principal (B-466: `bound_deliver_to`).
-        let deliver_to = match kind {
-            "forward" => decode_continuation(&ctx.params)?.deliver_to,
-            _ => decode_join(&ctx.params)?.deliver_to,
-        };
         // ⛔ §3.6a: the token names one path and one operation, so a
         // `deliver_to` carrying a `*` asks for a pattern no installer can be
         // bounded to — refused here as well as at the mint (G-09a-1). This
@@ -2848,6 +2958,63 @@ impl ContinuationHandler {
 }
 
 impl ContinuationHandler {
+    /// ⛔ **§3.6a's premise as a check: the inbox is the host's `[MUST]`** (the
+    /// resume draft's Am. 1 §9.1, R-N4). This host mints the result
+    /// `deliver_token` from its own authority over an inbox it owns, so a
+    /// `deliver_to` whose `uri` is not in this peer's namespace has no token
+    /// this host can produce, and the receiver would refuse the delivery
+    /// (`EXTENSION-INBOX` §2.3). No capability makes it mintable, so it is `400
+    /// missing_deliver_token` — never `403`, which would say a permission was
+    /// lacking — wherever a `deliver_to` is taken for a later mint (`install`,
+    /// `resume`), before anything is read, stored or consumed and before the
+    /// caller's authority is read.
+    fn foreign_deliver_to(&self, deliver_to: Option<&DeliverySpec>) -> Option<HandlerResult> {
+        let dt = deliver_to?;
+        if names_this_peer(&dt.uri, &self.local_peer_id) {
+            return None;
+        }
+        Some(error_result(
+            STATUS_BAD_REQUEST,
+            "missing_deliver_token",
+            "deliver_to names another peer's inbox: this host mints the result deliver_token \
+             from its own authority over an inbox it owns, so no token that peer accepts can \
+             be minted for it (EXTENSION-CONTINUATION §3.6a; EXTENSION-INBOX §2.3)",
+        ))
+    }
+
+    /// ⛔ **Core `-N` rule 4's refusal for a result `deliver_token` minted at
+    /// this act's request** (§6.2 *Mints at a caller's request*, rule 4; §5.7
+    /// `mint_caveats`): the token would stand as a CHILD of the authority the
+    /// act runs under, so a caveat of that authority's chain that forbids a
+    /// child — `no_delegation` on the leaf, an exhausted depth, a caveat not
+    /// understood, a chain that does not resolve — is `403 capability_denied`
+    /// (`mint_caveat_refusal`). The peer's own act presents nothing and is
+    /// refused nothing. The time half (the least `max_delegation_ttl`) clamps
+    /// the token at the mint and never refuses. A link this peer could not
+    /// READ is the store's pair.
+    async fn refused_by_mint_caveats(
+        &self,
+        ctx: &HandlerContext,
+        what: &str,
+    ) -> Option<HandlerResult> {
+        let (presented, _) = ctx.act_authority().bounding()?;
+        match entity_handler::mint_caveats_for(
+            presented,
+            &ctx.included,
+            self.content_store.as_ref(),
+            capture_failure_timestamp_ms(),
+        )
+        .await
+        {
+            Err(e) => Some(entity_handler::store_refusal_result(
+                &e,
+                &format!("{what}: the presented capability's chain"),
+            )),
+            Ok(Err(_)) => Some(entity_handler::mint_caveat_refusal(what)),
+            Ok(Ok(_)) => None,
+        }
+    }
+
     /// ⛔ **A `deliver_to`'s deliver_token is bounded by the authority the
     /// act runs under** (§3.6a v1.27; core §6.2 *Mints at a caller's request*,
     /// rule 1; `POST-0.8.3.31-A` §5.5a surface 4, X-12) — at `install` and at
@@ -2968,6 +3135,13 @@ impl ContinuationHandler {
         // request is `400 invalid_params` at a path holding no entry as at one
         // holding it — never `404` at one and `400` at the other.
         let request = judge_resume_request(&ctx.params.data)?;
+        // ⛔ **A `deliver_to` on another peer's inbox is `400
+        // missing_deliver_token`, judged here with the request** (the resume
+        // draft's Am. 1 §9.1, §9.5's step 2): before the entry is read, so a
+        // path holding no entry answers it too, and before any authority is.
+        if let Some(refused) = self.foreign_deliver_to(request.deliver_to.as_ref()) {
+            return Ok(refused);
+        }
 
         let execute_fn = ctx
             .execute_fn
@@ -3019,7 +3193,24 @@ impl ContinuationHandler {
             ));
         }
 
-        let suspended = decode_suspended(&entity)?;
+        // ⛔ **An entry that does not satisfy §2.4's type is not a suspended
+        // continuation, whatever its type name says** (the resume draft's Am. 1
+        // §9.2, R-N3): `400 not_suspended`, before anything is consumed. Only
+        // the name was tested, and an entry with no `chain_id` was dispatched
+        // on a freshly minted one.
+        let suspended = match decode_suspended(&entity) {
+            Ok(s) => s,
+            Err(why) => {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "not_suspended",
+                    &format!(
+                        "the entry at the path is not a system/continuation/suspended: {why} \
+                         (EXTENSION-CONTINUATION §2.4, §3.7)"
+                    ),
+                ))
+            }
+        };
 
         // Step 4 (R2): ⛔ **bounds are the request's, member by member; the
         // chain is the suspended one's.** Each member `bounds` carries is kept
@@ -3036,7 +3227,7 @@ impl ContinuationHandler {
         if bounds.ttl.is_none() {
             bounds.ttl = Some(DEFAULT_CHAIN_TTL);
         }
-        bounds.chain_id = Some(suspended.chain_id.clone().unwrap_or_else(new_chain_id));
+        bounds.chain_id = Some(suspended.chain_id.clone());
         bounds.chain_depth = Some(0);
 
         // Step 5 (R3): `resolution` merges as §2.1's Merge mode; a non-map on
@@ -3062,21 +3253,17 @@ impl ContinuationHandler {
                      operation (EXTENSION-CONTINUATION §3.6a)",
                 ));
             }
-            // ⛔ **A `deliver_to` on another peer cannot be minted for**: the
-            // result token is self-rooted at this peer (§3.6a's premise: the
-            // inbox is in the host's namespace), and no other peer honors a
-            // root it did not sign, so the delivery is refused wherever it
-            // lands. Refused here, before the delete, with the code the
-            // receiver would answer (EXTENSION-INBOX §2.3; go's reading, sent
-            // to arch).
-            if !names_this_peer(&dt.uri, &self.local_peer_id) {
-                return Ok(error_result(
-                    STATUS_BAD_REQUEST,
-                    "missing_deliver_token",
-                    "deliver_to names another peer's inbox: the result deliver_token is \
-                     self-rooted at this peer, so no token that peer honors can be minted \
-                     for it (EXTENSION-CONTINUATION §3.6a, §3.7; EXTENSION-INBOX §2.3)",
-                ));
+            // ⛔ **Core `-N` rule 4: the token is judged as a delegation from
+            // the resumer's presented leaf** (§6.2 *Mints at a caller's
+            // request*; `-N` Am. 1 §10.7: §3.6a's *Bounded by the installer* is
+            // rules 1–4). A chain that forbids a child refuses here, before
+            // the delete (Am. 1 §9.4), ahead of rule 1's subset test as at
+            // `request`; the dispatch's mint carries the clamp.
+            if let Some(refused) = self
+                .refused_by_mint_caveats(ctx, "system/continuation:resume")
+                .await
+            {
+                return Ok(refused);
             }
             if let Some(refused) = self
                 .bound_deliver_to(ctx, dt, "system/continuation:resume")
@@ -3113,6 +3300,10 @@ impl ContinuationHandler {
         // Removing it here answered the other path `404` (2026-12-09).
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
+        // The resumed dispatch is the suspended chain, so it carries who began
+        // it (Am. 1 §9.3): a re-suspension downstream names that author, not
+        // the resumer.
+        self.note_chain_author(&suspended.chain_id, Some(suspended.original_author));
 
         let opts = ExecuteOptions {
             resource: suspended.resource.clone(),
@@ -3386,9 +3577,12 @@ struct SuspendedData {
     resource: Option<entity_capability::ResourceTarget>,
     params: Option<Vec<u8>>,
     /// §2.4's `chain_id`: the chain the suspended work belongs to, which a
-    /// resume keeps (§3.7 R2, §3.10.5). `None` when the entry carries no text
-    /// there.
-    chain_id: Option<String>,
+    /// resume keeps (§3.7 R2, §3.10.5). Required: an entry with none is not
+    /// suspended (Am. 1 §9.2).
+    chain_id: String,
+    /// §2.4's `original_author`: who began the chain (Am. 1 §9.3), which the
+    /// resumed chain goes on carrying.
+    original_author: Hash,
 }
 
 // ---------------------------------------------------------------------------
@@ -3637,38 +3831,78 @@ fn decode_join(entity: &Entity) -> Result<JoinData, HandlerError> {
     })
 }
 
-fn decode_suspended(entity: &Entity) -> Result<SuspendedData, HandlerError> {
+/// ⛔ **The entry judged as a `system/continuation/suspended` (§2.4), every
+/// member against its declared type** (the resume draft's Am. 1 §9.2, R-N3):
+/// `Err` names what the data lacks, and `resume` answers it `400
+/// not_suspended` before anything is consumed. Required: `target` (a tree
+/// path), `operation`, `reason` and `chain_id` (strings), `original_author` (a
+/// `system/hash`, a bstr that decodes as one, §4.5) and `suspended_at` (a
+/// uint). Optional: `resource` (a `system/protocol/resource-target`) and
+/// `params` (any); an optional member that is `null` is absent (§1.3).
+/// Unknown members are ignored (`chain_depth`, which the depth brake writes
+/// for observation).
+///
+/// ⚠ **Interim reading:** an empty `target` or `operation` text does not
+/// satisfy the type — no tree path and no operation is the empty string, and
+/// read as one the resume would consume the entry and then fail its dispatch.
+///
+/// A fresh `chain_id` was minted here for an entry carrying none: §9.2 rules
+/// that out (`chain_id` is identity, core §3.11, and only a `tree:put` writes
+/// such an entry), so the type carries it as a `String`.
+fn decode_suspended(entity: &Entity) -> Result<SuspendedData, String> {
     let val: ciborium::Value = ciborium::from_reader(entity.data.as_slice())
-        .map_err(|e| HandlerError::InvalidParams(format!("decode suspended: {}", e)))?;
-    let map = val
-        .as_map()
-        .ok_or_else(|| HandlerError::InvalidParams("suspended not a map".into()))?;
-
-    let mut target = String::new();
-    let mut operation = String::new();
-    let mut resource = None;
-    let mut params = None;
-    let mut chain_id = None;
-
-    for (k, v) in map {
-        match k.as_text() {
-            Some("target") => target = v.as_text().unwrap_or("").to_string(),
-            Some("operation") => operation = v.as_text().unwrap_or("").to_string(),
-            Some("chain_id") => chain_id = v.as_text().map(str::to_string),
-            Some("resource") => resource = decode_resource_target(v),
-            Some("params") => {
-                params = Some(match v {
-                    ciborium::Value::Bytes(b) => b.clone(),
-                    _ => {
-                        let mut buf = Vec::new();
-                        ciborium::into_writer(v, &mut buf).unwrap_or(());
-                        buf
-                    }
-                });
-            }
-            _ => {}
+        .map_err(|e| format!("its data does not decode: {e}"))?;
+    let map = val.as_map().ok_or("its data is not a map")?;
+    let member = |name: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(name))
+            .map(|(_, v)| v)
+            .filter(|v| !v.is_null())
+    };
+    let text = |name: &str| -> Result<String, String> {
+        match member(name) {
+            None => Err(format!("it has no `{name}`, which §2.4 requires")),
+            Some(v) => match v.as_text() {
+                Some(t) if !t.is_empty() => Ok(t.to_string()),
+                Some(_) => Err(format!("its `{name}` is empty")),
+                None => Err(format!("its `{name}` is not a string")),
+            },
+        }
+    };
+    let target = text("target")?;
+    let operation = text("operation")?;
+    text("reason")?;
+    let chain_id = text("chain_id")?;
+    let original_author = match member("original_author") {
+        None => return Err("it has no `original_author`, which §2.4 requires".into()),
+        Some(v) => v
+            .as_bytes()
+            .and_then(|b| Hash::from_bytes(b).ok())
+            .ok_or("its `original_author` is not a system/hash")?,
+    };
+    match member("suspended_at") {
+        None => return Err("it has no `suspended_at`, which §2.4 requires".into()),
+        Some(v) => {
+            v.as_integer()
+                .and_then(|i| u64::try_from(i128::from(i)).ok())
+                .ok_or("its `suspended_at` is not a uint")?;
         }
     }
+    let resource = match member("resource") {
+        None => None,
+        Some(v) => Some(
+            decode_resource_target(v)
+                .ok_or("its `resource` is not a system/protocol/resource-target")?,
+        ),
+    };
+    let params = member("params").map(|v| match v {
+        ciborium::Value::Bytes(b) => b.clone(),
+        _ => {
+            let mut buf = Vec::new();
+            ciborium::into_writer(v, &mut buf).unwrap_or(());
+            buf
+        }
+    });
 
     Ok(SuspendedData {
         target,
@@ -3676,6 +3910,7 @@ fn decode_suspended(entity: &Entity) -> Result<SuspendedData, HandlerError> {
         resource,
         params,
         chain_id,
+        original_author,
     })
 }
 
@@ -7333,6 +7568,110 @@ mod tests {
         );
     }
 
+    /// A peer id that is not this handler's (`test_peer_id`'s).
+    fn another_peer_id() -> String {
+        entity_crypto::Keypair::from_seed([7u8; 32])
+            .peer_id()
+            .to_string()
+    }
+
+    /// ⛔ **INSTALL-DELIVER-1: a `deliver_to` on another peer's inbox is `400
+    /// missing_deliver_token`, and nothing is stored** (the resume draft's Am. 1
+    /// §9.1, R-N4; §3.6a's premise as a check; go's row
+    /// `install_deliver_to_on_another_peers_inbox_is_missing_deliver_token`).
+    /// This host mints from its own authority over an inbox it owns, so no token
+    /// it can mint is one another peer accepts — a property of the request,
+    /// judged before *Bounded by the installer* reads any authority. Arm (a)
+    /// runs under the peer's own act, which no bound narrows; arm (b) under no
+    /// authority at all, which the bound refuses `403`, so it fails two steps
+    /// and only the order answers `400`. Before this row's commit (a) installed
+    /// `(200, "", true)` and (b) answered `403 capability_denied`.
+    #[tokio::test]
+    async fn install_deliver_to_on_another_peers_inbox_is_missing_deliver_token() {
+        let foreign = format!("entity://{}/system/inbox/x", another_peer_id());
+        assert_eq!(
+            b466_install(B466Arm::PeerRoot, foreign.clone()).await,
+            (400, "missing_deliver_token".to_string(), false),
+            "(a) under an authority no bound narrows: 400, nothing installed"
+        );
+        assert_eq!(
+            b466_install(B466Arm::Nothing, foreign).await,
+            (400, "missing_deliver_token".to_string(), false),
+            "(b) the request's property is judged before the installer's authority"
+        );
+        let own = format!("entity://{}/system/inbox/x", test_peer_id());
+        let (status, _, installed) = b466_install(B466Arm::PeerRoot, own).await;
+        assert_eq!(
+            (status, installed),
+            (200, true),
+            "control: the host's own inbox installs"
+        );
+    }
+
+    /// ⛔ **RESUME-DELIVER-1 arm ③: a `deliver_to` on another peer's inbox is
+    /// `400 missing_deliver_token`, judged with the request, before the entry
+    /// is read** (the resume draft's Am. 1 §9.1, §9.5's step 2; go's row
+    /// `resume_deliver_to_carries_its_deliver_token` ③). At a path holding no
+    /// entry it is `400` too, never `404`; a foreign `deliver_to` naming a
+    /// pattern fails two steps and is `400`, never the pattern's `403`. Before
+    /// this row's commit the check ran after the read and the pattern test: the
+    /// empty path answered `404 not_found` and the pattern `403
+    /// scope_exceeds_authority`.
+    #[tokio::test]
+    async fn resume_deliver_to_on_another_peers_inbox_is_missing_deliver_token_before_the_entry_is_read(
+    ) {
+        use entity_ecf::{text, Value};
+        let request = |uri: String| {
+            Value::Map(vec![(
+                text("deliver_to"),
+                Value::Map(vec![
+                    (text("operation"), text("receive")),
+                    (text("uri"), text(uri)),
+                ]),
+            )])
+        };
+        let other = another_peer_id();
+        for (arm, uri, planted) in [
+            (
+                "a planted entry",
+                format!("entity://{other}/system/inbox/x"),
+                true,
+            ),
+            (
+                "a path holding no entry",
+                format!("entity://{other}/system/inbox/x"),
+                false,
+            ),
+            (
+                "a foreign pattern",
+                format!("entity://{other}/system/inbox/*"),
+                true,
+            ),
+        ] {
+            let seen = resume_planted(
+                request(uri),
+                planted.then(|| suspended_members("susp-chain")),
+            )
+            .await;
+            assert_eq!(
+                (seen.status, seen.code.as_str()),
+                (400, "missing_deliver_token"),
+                "{arm}: §9.1"
+            );
+            assert_eq!(seen.still_bound, planted, "{arm}: nothing consumed");
+            assert!(
+                seen.dispatched.is_none(),
+                "{arm}: the target received nothing"
+            );
+        }
+        let control = resume_planted(
+            request(format!("entity://{}/system/inbox/x", test_peer_id())),
+            Some(suspended_members("susp-chain")),
+        )
+        .await;
+        assert_eq!(control.status, 200, "control: the host's own inbox resumes");
+    }
+
     /// One resume of a planted suspended continuation, its request naming
     /// `deliver_uri`, under `arm`: `(status, code, still suspended, the
     /// deliver_to the re-dispatch carried)`.
@@ -7346,14 +7685,7 @@ mod tests {
         let susp_path = format!("/{pid}/system/continuation/b466-resume");
         let susp = Entity::new(
             "system/continuation/suspended",
-            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                (entity_ecf::text("operation"), entity_ecf::text("process")),
-                (entity_ecf::text("target"), entity_ecf::text("app/sink")),
-                (
-                    entity_ecf::text("reason"),
-                    entity_ecf::text(CODE_BOUNDS_EXCEEDED),
-                ),
-            ])),
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(suspended_members("b466"))),
         )
         .unwrap();
         let hash = h.content_store.put(susp).unwrap();
@@ -9043,6 +9375,63 @@ mod tests {
         );
     }
 
+    /// ⛔ **The depth brake's suspension names who BEGAN the chain, not the hop
+    /// that braked** (§2.4; the resume draft's Am. 1 §9.3: *"the author of the
+    /// request that began the chain, as the chain carries it: never the handler
+    /// that writes the suspension"*). X's advance is the first this handler sees
+    /// on chain `carried`; a later hop on the same chain, authored by Y, reaches
+    /// the brake. The entry writes `original_author` = X and a `suspended_at`.
+    /// Before this row's commit the brake wrote neither member; with the chain's
+    /// note removed it names Y.
+    #[tokio::test]
+    async fn a_depth_brake_names_who_began_the_chain_not_the_hop_that_braked() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/cd-author", test_peer_id());
+        let x = install_standing_cont(&h, &path).await;
+        let y = Hash::compute("test", b"a-later-hop");
+        let on_chain = |depth: u64| {
+            Some(Bounds {
+                chain_id: Some("carried".into()),
+                chain_depth: Some(depth),
+                ..Default::default()
+            })
+        };
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let first =
+            advance_ctx_with_bounds(x, &path, capturing_mock(captured.clone()), on_chain(1));
+        assert_eq!(
+            h.handle(&first).await.unwrap().status,
+            STATUS_OK,
+            "control: X's hop dispatches"
+        );
+        let braked = advance_ctx_with_bounds(
+            y,
+            &path,
+            capturing_mock(captured.clone()),
+            on_chain(MAX_CHAIN_DEPTH),
+        );
+        assert_eq!(h.handle(&braked).await.unwrap().status, STATUS_RATE_LIMITED);
+
+        let at = format!("/{}/system/continuation/suspended/carried", test_peer_id());
+        let hash = h.location_index.get(&at).expect("the suspension is bound");
+        let body = h.content_store.load(&hash).await.unwrap().unwrap();
+        let data: ciborium::Value = ciborium::from_reader(body.data.as_slice()).unwrap();
+        let member = |name: &str| {
+            data.as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some(name)))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            member("original_author").and_then(|v| v.as_bytes().cloned()),
+            Some(x.to_bytes().to_vec()),
+            "original_author is X, who began the chain — not Y, whose hop braked"
+        );
+        assert!(
+            matches!(member("suspended_at").and_then(|v| v.as_integer()).map(i128::from), Some(t) if t > 0),
+            "suspended_at is when the entry was written"
+        );
+    }
+
     /// The synchronous mirror of the above: on the direct forward-dispatch path
     /// (`reactive_trigger == false`) the brake MUST NOT self-bind — the caller
     /// advance observes the 429 and binds, so a brake self-bind would double it.
@@ -9082,14 +9471,7 @@ mod tests {
     async fn test_resume_roots_chain_depth_fresh() {
         let h = make_handler();
         let susp_path = format!("/{}/system/continuation/cd-resume", test_peer_id());
-        let susp_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("operation"), entity_ecf::text("process")),
-            (entity_ecf::text("target"), entity_ecf::text("app/sink")),
-            (
-                entity_ecf::text("reason"),
-                entity_ecf::text(CODE_BOUNDS_EXCEEDED),
-            ),
-        ]));
+        let susp_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(suspended_members("cd")));
         let susp = Entity::new("system/continuation/suspended", susp_data).unwrap();
         let hash = h.content_store.put(susp).unwrap();
         h.location_index.set(&susp_path, hash);
@@ -9134,6 +9516,25 @@ mod tests {
         dispatched: Option<(Option<Bounds>, Vec<u8>)>,
     }
 
+    /// Every member §2.4 requires of a suspended `app/sink:process` on
+    /// `chain_id` — `original_author` and `suspended_at` included, without
+    /// which `resume` refuses the entry `400 not_suspended` (the resume draft's
+    /// Am. 1 §9.2).
+    fn suspended_members(chain_id: &str) -> Vec<(entity_ecf::Value, entity_ecf::Value)> {
+        use entity_ecf::{text, Value};
+        vec![
+            (text("chain_id"), text(chain_id)),
+            (text("operation"), text("process")),
+            (
+                text("original_author"),
+                Value::Bytes(Hash::compute("test", b"chain-author").to_bytes().to_vec()),
+            ),
+            (text("reason"), text(CODE_BOUNDS_EXCEEDED)),
+            (text("suspended_at"), entity_ecf::integer(1_700_000_000_000)),
+            (text("target"), text("app/sink")),
+        ]
+    }
+
     /// One resume, as the peer's own act, of a suspended `app/sink:process`
     /// planted with `suspended_params` and `chain_id: "susp-chain"` (`plant:
     /// false` plants nothing), the request's `data` being `request`.
@@ -9142,19 +9543,27 @@ mod tests {
         suspended_params: Option<entity_ecf::Value>,
         plant: bool,
     ) -> ResumeSeen {
-        use entity_ecf::{text, Value};
+        let body = plant.then(|| {
+            let mut body = suspended_members("susp-chain");
+            if let Some(p) = suspended_params {
+                body.push((entity_ecf::text("params"), p));
+            }
+            body
+        });
+        resume_planted(request, body).await
+    }
+
+    /// One resume, as the peer's own act, of a `system/continuation/suspended`
+    /// entry whose data is the map `body` (`None` plants nothing), the
+    /// request's `data` being `request`.
+    async fn resume_planted(
+        request: entity_ecf::Value,
+        body: Option<Vec<(entity_ecf::Value, entity_ecf::Value)>>,
+    ) -> ResumeSeen {
+        use entity_ecf::Value;
         let h = make_handler();
         let susp_path = format!("/{}/system/continuation/suspended/draft", test_peer_id());
-        if plant {
-            let mut body = vec![
-                (text("chain_id"), text("susp-chain")),
-                (text("operation"), text("process")),
-                (text("reason"), text(CODE_BOUNDS_EXCEEDED)),
-                (text("target"), text("app/sink")),
-            ];
-            if let Some(p) = suspended_params {
-                body.push((text("params"), p));
-            }
+        if let Some(body) = body {
             let susp = Entity::new(
                 "system/continuation/suspended",
                 entity_ecf::to_ecf(&Value::Map(body)),
@@ -9200,6 +9609,76 @@ mod tests {
         }
     }
 
+    /// ⛔ **RESUME-CHAIN-1: an entry that does not satisfy §2.4's type is not a
+    /// suspended continuation** (the resume draft's Am. 1 §9.2, R-N3; go's row
+    /// `resume_of_an_entry_with_no_chain_id_is_not_suspended`). `chain_id` is
+    /// identity, not a bound (core §3.11), and only a `tree:put` writes such an
+    /// entry, so a fresh id would let its writer move work out of its chain.
+    /// Each arm is `400 not_suspended`, the entry still bound and nothing
+    /// dispatched; the control dispatches on the entry's own `chain_id`. Before
+    /// this row's commit the arm with no `chain_id` dispatched on a fresh one,
+    /// and the arms missing `original_author` or `suspended_at` dispatched.
+    #[tokio::test]
+    async fn resume_of_an_entry_not_of_the_suspended_type_is_not_suspended() {
+        use entity_ecf::Value;
+        let without = |name: &str| {
+            let mut body = suspended_members("susp-chain");
+            body.retain(|(k, _)| k.as_text() != Some(name));
+            body
+        };
+        let retyped = |name: &str, v: Value| {
+            let mut body = without(name);
+            body.push((entity_ecf::text(name), v));
+            body
+        };
+        for (arm, body) in [
+            ("no chain_id", without("chain_id")),
+            ("no original_author", without("original_author")),
+            ("no suspended_at", without("suspended_at")),
+            (
+                "a chain_id that is not a string",
+                retyped("chain_id", entity_ecf::integer(7)),
+            ),
+            (
+                "an original_author that is not a system/hash",
+                retyped("original_author", entity_ecf::text("someone")),
+            ),
+            (
+                "a suspended_at that is not a uint",
+                retyped("suspended_at", entity_ecf::integer(-1)),
+            ),
+            ("no reason", without("reason")),
+        ] {
+            let seen = resume_planted(Value::Map(vec![]), Some(body)).await;
+            assert_eq!(
+                (seen.status, seen.code.as_str()),
+                (400, "not_suspended"),
+                "{arm}: §9.2"
+            );
+            assert!(
+                seen.still_bound,
+                "{arm}: the refused resume consumed the entry"
+            );
+            assert!(
+                seen.dispatched.is_none(),
+                "{arm}: the target received a dispatch"
+            );
+        }
+
+        let control =
+            resume_planted(Value::Map(vec![]), Some(suspended_members("susp-chain"))).await;
+        assert_eq!(
+            control.status, 200,
+            "control: the entry of §2.4's type is dispatched"
+        );
+        let (bounds, _) = control.dispatched.expect("control: dispatched");
+        assert_eq!(
+            bounds.and_then(|b| b.chain_id).as_deref(),
+            Some("susp-chain"),
+            "control: on the entry's own chain_id"
+        );
+    }
+
     /// ⛔ **An unbind ends a binding, never the bytes** (2026-12-09). One
     /// suspended body bound at two paths: resuming or abandoning the first used
     /// to remove the body from the content store, so the second path, still
@@ -9208,17 +9687,12 @@ mod tests {
     /// `content_store.remove` calls put back at resume or abandon.
     #[tokio::test]
     async fn one_body_at_two_paths_survives_a_resume_or_an_abandon_of_either() {
-        use entity_ecf::{text, Value};
+        use entity_ecf::Value;
         for first in ["resume", "abandon"] {
             let h = make_handler();
             let body = Entity::new(
                 "system/continuation/suspended",
-                entity_ecf::to_ecf(&Value::Map(vec![
-                    (text("chain_id"), text("susp-chain")),
-                    (text("operation"), text("process")),
-                    (text("reason"), text(CODE_BOUNDS_EXCEEDED)),
-                    (text("target"), text("app/sink")),
-                ])),
+                entity_ecf::to_ecf(&Value::Map(suspended_members("susp-chain"))),
             )
             .unwrap();
             let hash = h.content_store.put(body).unwrap();

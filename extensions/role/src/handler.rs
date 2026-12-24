@@ -225,6 +225,51 @@ impl Handler for RoleHandler {
 }
 
 impl RoleHandler {
+    /// ⛔ **Core `-N` rule 4 at a role-derived mint** (Amendment 1 §10.5,
+    /// R-A6): the token is a root minted at the caller's request (ROLE §5.1,
+    /// §5.3 item 4, RL2), so it stands as a child of the act's presented leaf
+    /// — the caller's capability, or a handler's own grant followed by the
+    /// chain its `minted_under` names — never of the role handler's grant,
+    /// which bounds its lifetime only (§5.3 item 1). The one statement of
+    /// the rule is [`entity_handler::mint_caveats_for`], as at capability
+    /// `request`. The peer's own act presents none and imposes none.
+    async fn role_mint_carry(
+        &self,
+        ctx: &HandlerContext,
+        created_at: u64,
+    ) -> Result<Result<entity_capability::MintCarry, entity_capability::MintCarry>, StoreError>
+    {
+        match ctx.act_authority().bounding() {
+            Some((presented, _)) => {
+                entity_handler::mint_caveats_for(
+                    presented,
+                    &ctx.included,
+                    self.content_store.as_ref(),
+                    created_at,
+                )
+                .await
+            }
+            None => Ok(Ok(entity_capability::MintCarry::default())),
+        }
+    }
+
+    /// [`Self::role_mint_carry`] for a cascade, read on ONE clock.
+    async fn cascade_mint(
+        &self,
+        ctx: &HandlerContext,
+        refuse_denied: bool,
+    ) -> Result<CascadeMint, StoreError> {
+        let created_at = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Ok(CascadeMint {
+            created_at,
+            carry: self.role_mint_carry(ctx, created_at).await?,
+            refuse_denied,
+        })
+    }
+
     // -------------------------------------------------------------------
     // §4.3 assign
     // -------------------------------------------------------------------
@@ -360,14 +405,39 @@ impl RoleHandler {
         // v1.7 §5.3 / §4.3 step 5: compute the issued cap's expires_at
         // BEFORE the RL2 check so the hypothetical and the persisted cap
         // share shape ("RL2 OK at issue, chain-invalid at use" closed).
+        // ONE clock read for the mint: the token's `created_at`, the role.ttl
+        // term and rule 4's clamp (the two-clock-reads trap, core `-N`).
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        // ⛔ **Core `-N` rule 4 (Amendment 1 §10.5, R-A6): the role-derived
+        // token is a root minted at the assigner's request, so it is judged as
+        // a delegation from the assigner's presented leaf — before RL2 (rule
+        // 1).** A caveat of that chain that forbids a child is `403
+        // capability_denied`, nothing written; else the token carries the
+        // depth that remains and lives within the least `max_delegation_ttl`.
+        // The role handler's grant bounds its lifetime only, never its
+        // position (ROLE §5.3 item 1).
+        let carry = match self.role_mint_carry(ctx, now_ms).await {
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: the presented capability's chain",
+                ))
+            }
+            // `-N` N-e: a mint whose grants are empty passes nothing on and
+            // is not refused; it carries depth 0 all the same.
+            Ok(Err(c)) if derived_grants.is_empty() => c.fail_closed(),
+            Ok(Err(_)) => return Ok(entity_handler::mint_caveat_refusal("role:assign")),
+            Ok(Ok(c)) => c,
+        };
         let parent_expires = ctx.handler_grant.as_ref().and_then(|c| c.expires_at);
         let role_ttl = role_metadata_ttl(&role_def.metadata);
-        let cap_expires_at =
-            effective_expires_at(parent_expires, role_ttl, caller_cap.expires_at, now_ms);
+        let cap_expires_at = carry.clamp_expiry(
+            now_ms,
+            effective_expires_at(parent_expires, role_ttl, caller_cap.expires_at, now_ms),
+        );
 
         let hypothetical = build_hypothetical_token(
             derived_grants.clone(),
@@ -465,7 +535,9 @@ impl RoleHandler {
                 grantee_hash,
                 derived_grants,
                 None,
+                now_ms,
                 cap_expires_at,
+                carry.caveats(),
                 ctx.author,
             )
             .await
@@ -908,14 +980,17 @@ impl RoleHandler {
         grantee: Hash,
         grants: Vec<GrantEntry>,
         parent: Option<Hash>,
+        // The mint's ONE clock read, which `expires_at` and rule 4's clamp
+        // were computed from (core `-N`: two reads for one mint is the
+        // expiry trap).
+        now_ms: u64,
         expires_at: Option<u64>,
+        // Core `-N` rule 4: the depth that remains below the caller's leaf
+        // ([`entity_capability::MintCarry::caveats`]).
+        delegation_caveats: Option<entity_capability::DelegationCaveats>,
         author: Option<Hash>,
     ) -> Result<Hash, DeriveFailure> {
         let refused = |e: String| DeriveFailure::Refused(e);
-        let now_ms = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         // ⛔ **No seam strip (revision 11).** `author` is still threaded in and
         // is still load-bearing: S-15's extension-mint clause will need the
         // key whose authority wrote these grants, which is a different question
@@ -935,7 +1010,7 @@ impl RoleHandler {
             // use-time even when RL2 grant-coverage passed at issue-time.
             expires_at,
             not_before: None,
-            delegation_caveats: None,
+            delegation_caveats,
             // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
             nonce: Some(entity_capability::Nonce::fresh()),
         };
@@ -1232,6 +1307,22 @@ impl RoleHandler {
         // Re-derive cascade per §5.5 / IA9 (issue-first ordering). The
         // caller's cap is passed for the per-assignee RL2 re-check
         // (SI-15 skip-and-continue).
+        //
+        // ⛔ Core `-N` rule 4: the cascade re-issues at the DEFINER's request,
+        // so each T_new stands under the definer's leaf. Where that chain
+        // forbids a child the definition is still written — it is not a mint
+        // — and every assignee keeps T_old, skipped as an RL2 failure is
+        // (§5.5). go `-10-b` §3 item 2 (c); arch has not ruled it, and it is
+        // the reading that refuses only what rule 4 refuses (the mints).
+        let mint = match self.cascade_mint(ctx, false).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:define: the presented capability's chain",
+                ))
+            }
+        };
         let re_derived = match self
             .re_derive_role_assignees(
                 &context,
@@ -1239,6 +1330,7 @@ impl RoleHandler {
                 Some(caller_cap),
                 &ctx.included,
                 ctx.author,
+                mint,
             )
             .await
         {
@@ -1326,6 +1418,26 @@ impl RoleHandler {
             ));
         };
 
+        // ⛔ Core `-N` rule 4 (Amendment 1 §10.5): every token re-derive mints
+        // is a root minted at THIS caller's request, a child of its presented
+        // leaf (go `-10-b` §3 item 2 (d): the assigner's chain is not kept —
+        // ROLE's listed rule-3 gap). Where that chain forbids a child every
+        // mint would be refused by a property of the REQUEST, not of any
+        // assignee, so the operation is refused `403 capability_denied`
+        // before the cascade touches anything (item 2 (b)): §5.5's
+        // skip-and-continue is for a per-assignee RL2 failure that can leave
+        // earlier T_new issued, which this refusal cannot. The cascade does
+        // it, after it has read the definition (N-e: a role with no grants is
+        // never refused).
+        let mint = match self.cascade_mint(ctx, true).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:re-derive: the presented capability's chain",
+                ))
+            }
+        };
         let summary = match self
             .re_derive_role_assignees(
                 &context,
@@ -1333,6 +1445,7 @@ impl RoleHandler {
                 Some(caller_cap),
                 &ctx.included,
                 ctx.author,
+                mint,
             )
             .await
         {
@@ -1747,6 +1860,8 @@ impl RoleHandler {
         // one it replaces, which is the direction that makes skipping the
         // clause here a live escalation rather than an inconsistency.
         author: Option<Hash>,
+        // Core `-N` rule 4 for every mint of the cascade, and its clock.
+        mint: CascadeMint,
     ) -> Result<ReDeriveSummary, Box<HandlerResult>> {
         let refused = |e: StoreError, what: &str| {
             Box::new(entity_handler::store_refusal_result(
@@ -1770,6 +1885,14 @@ impl RoleHandler {
             Ok(r) => r,
             Err(_) => return Ok(ReDeriveSummary::default()),
         };
+        // `re-derive`'s up-front refusal (rule 4), before any assignment is
+        // read or any token minted. A role with no grants mints nothing that
+        // passes anything on, and rule 4 does not refuse it (`-N` N-e).
+        if mint.refuse_denied && mint.carry.is_err() && !role_def.grants.is_empty() {
+            return Err(Box::new(entity_handler::mint_caveat_refusal(
+                "role:re-derive",
+            )));
+        }
 
         let assignment_prefix = self.qualify(&prefix_role_assignment(context));
         let entries = entity_store::scan_all(self.location_index.as_ref(), &assignment_prefix)
@@ -1805,10 +1928,7 @@ impl RoleHandler {
             .and_then(|e| CapabilityToken::from_entity(&e).ok())
             .and_then(|t| t.expires_at);
         let role_ttl = role_metadata_ttl(&role_def.metadata);
-        let now_ms = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now_ms = mint.created_at;
 
         for entry in entries {
             // entry.path = `/{pid}/system/role/{context}/assignment/{peer_id_hex}/{role_name}`
@@ -1857,14 +1977,31 @@ impl RoleHandler {
                 .map(|g| resolve_grant_templates(g, context, &assignee_hex))
                 .collect();
 
+            // Core `-N` rule 4: a mint the caller's chain forbids is skipped,
+            // and the assignee keeps T_old, as for an RL2 failure (§5.5).
+            // Reached at `define` (`re-derive` refused up front). A mint with
+            // no grants is not refused (N-e) and carries depth 0.
+            let carry = match mint.carry {
+                Ok(c) => c,
+                Err(c) if derived_grants.is_empty() => c.fail_closed(),
+                Err(_) => {
+                    summary.skipped_grantees.push(grantee_hash);
+                    continue;
+                }
+            };
+
             // v1.7 §5.3: per-assignee MIN_DEFINED expires_at, computed
             // BEFORE the RL2 check so the hypothetical and persisted cap
-            // share shape.
-            let cap_expires_at = effective_expires_at(
-                parent_expires,
-                role_ttl,
-                caller_cap.and_then(|c| c.expires_at),
+            // share shape — clamped within the caller chain's least
+            // `max_delegation_ttl` (rule 4).
+            let cap_expires_at = carry.clamp_expiry(
                 now_ms,
+                effective_expires_at(
+                    parent_expires,
+                    role_ttl,
+                    caller_cap.and_then(|c| c.expires_at),
+                    now_ms,
+                ),
             );
 
             // SI-15 v1.6: per-assignee RL2 check (skip-and-continue).
@@ -1915,7 +2052,9 @@ impl RoleHandler {
                     grantee_hash,
                     derived_grants,
                     None,
+                    now_ms,
                     cap_expires_at,
+                    carry.caveats(),
                     author,
                 )
                 .await
@@ -2097,8 +2236,22 @@ fn effective_expires_at(
     caller_expires: Option<u64>,
     now_ms: u64,
 ) -> Option<u64> {
-    let role_expires = role_ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+    // ⛔ An unrepresentable `now + role.ttl` is no term: it DROPS OUT of the
+    // minimum (core `-N` Amendment 1 §10.3, R-A5; §5.6 rule 3), as `request`
+    // step 4's terms and `MintCarry::clamp_expiry` do. `saturating_add` wrote
+    // `u64::MAX`, an `expires_at` on a token no bound limits.
+    let role_expires = role_ttl_ms.and_then(|ttl| now_ms.checked_add(ttl));
     min_defined(&[parent_expires, role_expires, caller_expires])
+}
+
+/// Core `-N` rule 4 for a re-derive cascade's mints: the clock they share, and
+/// what the caller's chain gives them (`Err`: it forbids a child).
+struct CascadeMint {
+    created_at: u64,
+    carry: Result<entity_capability::MintCarry, entity_capability::MintCarry>,
+    /// `re-derive` refuses the operation up front where the chain denies;
+    /// `define`'s cascade skips each assignee instead.
+    refuse_denied: bool,
 }
 
 /// SI-20 v1.6: detect template variables in any path-shaped field of a

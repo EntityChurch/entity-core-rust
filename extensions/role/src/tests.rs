@@ -3878,3 +3878,308 @@ async fn b466_assign_attenuates_from_the_acts_authority_not_the_propagated_capab
     assert_eq!(r.status, STATUS_OK, "(c) control: {}", code_of(&r));
     assert!(li.get(&path).is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Core `-N` rule 4 at ROLE (Amendment 1 §10.5, R-A6): a role-derived token is
+// a root minted at the caller's request, so it stands where `request`'s token
+// stands — a child of the caller's presented leaf.
+// ---------------------------------------------------------------------------
+
+fn caveats(
+    no_delegation: Option<bool>,
+    depth: Option<u64>,
+    ttl: Option<u64>,
+) -> entity_capability::DelegationCaveats {
+    entity_capability::DelegationCaveats {
+        no_delegation,
+        max_delegation_depth: depth,
+        max_delegation_ttl: ttl,
+        unknown_keys: Vec::new(),
+    }
+}
+
+/// `wildcard_cap` carrying `c` as its `delegation_caveats`.
+fn caveated_cap(
+    identity_hash: Hash,
+    c: Option<entity_capability::DelegationCaveats>,
+) -> CapabilityToken {
+    let mut cap = wildcard_cap(identity_hash);
+    cap.delegation_caveats = c;
+    cap
+}
+
+/// The token `(context, seg, role)`'s linkage names, decoded.
+async fn linked_cap(
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    pid: &str,
+    context: &str,
+    seg: &str,
+    role: &str,
+) -> Option<(Hash, CapabilityToken)> {
+    let h = linked_token(cs, li, pid, context, seg, role).await?;
+    let e = cs.load(&h).await.unwrap()?;
+    Some((h, CapabilityToken::from_entity(&e).unwrap()))
+}
+
+fn re_derive_params(role: &str) -> Entity {
+    Entity::new(
+        "system/role/re-derive-request",
+        to_ecf(&Value::Map(vec![(text("role"), text(role))])),
+    )
+    .unwrap()
+}
+
+/// ⛔ **`assign` is judged as a delegation from the caller's presented leaf**
+/// (core `-N` rule 4; Amendment 1 §10.5 R-A6; go `-10-b` §1). It minted with
+/// `delegation_caveats: None` and no clamp, so a leaf carrying `no_delegation`
+/// that covered `assign` handed its holder — or anyone it assigned — a
+/// caveat-free root (the confused deputy `-N` closes at `request`).
+///
+/// `no_delegation` → `403 capability_denied`, nothing written; depth 2 → the
+/// token carries 1; `max_delegation_ttl` 60 000 → `expires_at ≤ created_at +
+/// 60 000`; control: no caveats → none carried, no expiry.
+#[tokio::test]
+async fn n_rule4_role_assign_is_judged_as_a_delegation_from_the_callers_leaf() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let assign = |seed: u8, c: Option<entity_capability::DelegationCaveats>| {
+        let (_, seg) = make_assignee(&cs, seed);
+        let path = format!("/{}/{}", pid, path_role_assignment("g", &seg, "member"));
+        let ctx = build_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            Some(caveated_cap(identity_hash, c)),
+            &pid,
+            identity_hash,
+        );
+        let handler = handler.clone();
+        async move { (handler.handle(&ctx).await.unwrap(), seg, path) }
+    };
+
+    let (r, seg, path) = assign(0xD1, Some(caveats(Some(true), None, None))).await;
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("capability_denied".into())),
+        "-N rule 4: a leaf carrying no_delegation passes nothing on through assign"
+    );
+    assert!(li.get(&path).is_none(), "no assignment written");
+    assert!(
+        linked_token(&cs, &li, &pid, "g", &seg, "member")
+            .await
+            .is_none(),
+        "no token minted"
+    );
+
+    let (r, seg, _) = assign(0xD2, Some(caveats(None, Some(2), None))).await;
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    let (_, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    assert_eq!(
+        tok.delegation_caveats.and_then(|c| c.max_delegation_depth),
+        Some(1),
+        "-N rule 4: the token stands one hop below the leaf, 2 − 1"
+    );
+
+    let (r, seg, _) = assign(0xD3, Some(caveats(None, None, Some(60_000)))).await;
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    let (_, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    let exp = tok
+        .expires_at
+        .expect("-N rule 4: the least max_delegation_ttl clamps the lifetime");
+    assert!(
+        exp <= tok.created_at + 60_000,
+        "-N rule 4: expires_at {exp} is no later than created_at {} + 60000",
+        tok.created_at
+    );
+
+    let (r, seg, _) = assign(0xD4, None).await;
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    let (_, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    assert_eq!(
+        (tok.delegation_caveats, tok.expires_at),
+        (None, None),
+        "control: a chain with no caveats imposes none"
+    );
+}
+
+/// ⛔ **`re-derive` under a chain that denies a child is refused up front,
+/// `403 capability_denied`** (core `-N` rule 4; go `-10-b` §3 item 2 (b)):
+/// every token it would mint stands under the re-deriver's leaf, so the
+/// denial is a property of the REQUEST, not of any assignee — §5.5's
+/// skip-and-continue is for a per-assignee RL2 failure. T_old stays linked,
+/// unmarked. Then (d): under depth 2 the re-deriver's T_new carries 1 — it
+/// stands under the RE-DERIVER's leaf, not the assigner's (`-N` §10.5; ROLE's
+/// listed rule-3 gap: the assigner's chain is not kept).
+#[tokio::test]
+async fn n_rule4_role_re_derive_under_a_denying_chain_is_refused_and_t_new_stands_under_the_re_deriver(
+) {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let (_, seg) = make_assignee(&cs, 0xD5);
+    let path = format!("/{}/{}", pid, path_role_assignment("g", &seg, "member"));
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK);
+    let t_old = linked_token(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "member"));
+    let re_derive = |c| {
+        build_ctx(
+            "re-derive",
+            &role_path,
+            re_derive_params("member"),
+            Some(caveated_cap(identity_hash, c)),
+            &pid,
+            identity_hash,
+        )
+    };
+
+    let r = handler
+        .handle(&re_derive(Some(caveats(Some(true), None, None))))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (STATUS_FORBIDDEN, Some("capability_denied".into())),
+        "-N rule 4: a re-deriver whose leaf carries no_delegation mints nothing"
+    );
+    assert_eq!(
+        linked_token(&cs, &li, &pid, "g", &seg, "member").await,
+        Some(t_old),
+        "T_old stays linked"
+    );
+    assert!(!marked(&li, &pid, &t_old), "T_old is not revoked");
+
+    let r = handler
+        .handle(&re_derive(Some(caveats(None, Some(2), None))))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    let (t_new, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    assert_ne!(t_new, t_old, "a T_new was issued");
+    assert_eq!(
+        tok.delegation_caveats.and_then(|c| c.max_delegation_depth),
+        Some(1),
+        "-N rule 4: T_new stands one hop below the re-deriver's leaf"
+    );
+}
+
+/// ⛔ **`define` under a chain that denies a child writes the definition and
+/// re-derives NOTHING: every assignee keeps T_old** (core `-N` rule 4; go
+/// `-10-b` §3 item 2 (c)). A definition is not a mint, so it is not refused;
+/// the cascade's mints are, each as §5.5's skip-and-continue skips an RL2
+/// failure.
+#[tokio::test]
+async fn n_rule4_role_define_under_a_denying_chain_writes_the_definition_and_assignees_keep_t_old()
+{
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let (_, seg) = make_assignee(&cs, 0xD6);
+    let path = format!("/{}/{}", pid, path_role_assignment("g", &seg, "member"));
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK);
+    let t_old = linked_token(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    let role_path = format!("/{}/{}", pid, path_role_definition("g", "member"));
+    let before = li.get(&role_path);
+    let narrower = GrantEntry {
+        operations: IdScope::new(vec!["get".into()]),
+        ..shared_template_grant()
+    };
+    let r = handler
+        .handle(&build_ctx(
+            "define",
+            &role_path,
+            define_params(&[narrower]),
+            Some(caveated_cap(
+                identity_hash,
+                Some(caveats(Some(true), None, None)),
+            )),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    assert_ne!(li.get(&role_path), before, "the definition is written");
+    assert_eq!(
+        linked_token(&cs, &li, &pid, "g", &seg, "member").await,
+        Some(t_old),
+        "-N rule 4: no T_new under a definer whose chain forbids a child; T_old stays"
+    );
+    assert!(!marked(&li, &pid, &t_old), "T_old is not revoked");
+}
+
+/// ⛔ **A `role.ttl` whose `created_at + ttl` overflows u64 drops out of
+/// §5.3's `MIN_DEFINED`** (core `-N` Amendment 1 §10.3, R-A5: *"not
+/// representable … drops out (§5.6 rule 3)"*; go `-10-b` §5 defect 3).
+/// `saturating_add` wrote `expires_at: u64::MAX` — a term the rule says is
+/// not there, and an `expires_at` on a token no bound limits.
+#[tokio::test]
+async fn a_role_ttl_that_overflows_drops_out_of_the_expiry() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    let role = RoleData {
+        name: "member".into(),
+        grants: vec![shared_template_grant()],
+        metadata: Some(vec![(
+            text("ttl"),
+            Value::Integer(ciborium::value::Integer::from(u64::MAX)),
+        )]),
+    };
+    let hash = cs.put(role.to_entity().unwrap()).unwrap();
+    li.set(
+        &format!("/{}/{}", pid, path_role_definition("g", "member")),
+        hash,
+    );
+    let (_, seg) = make_assignee(&cs, 0xD7);
+    let path = format!("/{}/{}", pid, path_role_assignment("g", &seg, "member"));
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+    let (_, tok) = linked_cap(&cs, &li, &pid, "g", &seg, "member")
+        .await
+        .unwrap();
+    assert_eq!(
+        tok.expires_at, None,
+        "R-A5: an unrepresentable role.ttl bound is no term; nothing else bounds this token"
+    );
+}

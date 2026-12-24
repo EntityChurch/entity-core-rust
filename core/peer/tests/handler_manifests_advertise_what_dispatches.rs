@@ -143,3 +143,89 @@ fn every_manifest_names_a_registered_handler_and_every_handler_has_one() {
         );
     }
 }
+
+/// ⛔ **The core handlers' interfaces carry §6.2's types, not only operation
+/// names** (arch G-09p-2). `system/capability` and `system/signature` published
+/// names only: a reader could not learn what `request` takes or `keep` returns.
+/// Each `(operation, input_type, output_type)` below is §6.2's block, and a
+/// manifest that drops a type, or adds one the block does not name, fails.
+#[tokio::test]
+async fn the_core_handlers_publish_section_6_2s_types() {
+    let peer = PeerBuilder::new()
+        .keypair(Keypair::from_seed([0x22; 32]))
+        .build()
+        .expect("peer builds");
+    let pid = peer.peer_id().to_string();
+    type Op = (&'static str, Option<&'static str>, Option<&'static str>);
+    let blocks: &[(&str, &[Op])] = &[
+        (
+            "system/capability",
+            &[
+                (
+                    "request",
+                    Some("system/capability/request"),
+                    Some("system/capability/grant"),
+                ),
+                ("revoke", Some("system/capability/revoke-request"), None),
+                ("configure", Some("system/capability/policy-entry"), None),
+                (
+                    "delegate",
+                    Some("system/capability/delegate-request"),
+                    Some("system/capability/grant"),
+                ),
+            ],
+        ),
+        (
+            "system/signature",
+            &[(
+                "keep",
+                Some("system/signature/keep-request"),
+                Some("system/signature/keep-result"),
+            )],
+        ),
+        (
+            "system/handler",
+            &[
+                (
+                    "register",
+                    Some("system/handler/register-request"),
+                    Some("system/handler/register-result"),
+                ),
+                ("unregister", Some("primitive/any"), None),
+            ],
+        ),
+    ];
+    for (pattern, ops) in blocks {
+        let manifest = peer
+            .tree()
+            .load(&format!("/{pid}/system/handler/{pattern}"))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{pattern}: no manifest"));
+        let value: ciborium::Value = ciborium::from_reader(manifest.data.as_slice()).unwrap();
+        let published = value
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("operations"))
+            .and_then(|(_, v)| v.as_map())
+            .expect("operations is a map");
+        for (op, input, output) in *ops {
+            let spec = published
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(*op))
+                .and_then(|(_, v)| v.as_map())
+                .unwrap_or_else(|| panic!("{pattern}:{op} is not published"));
+            let member = |name: &str| {
+                spec.iter()
+                    .find(|(k, _)| k.as_text() == Some(name))
+                    .and_then(|(_, v)| v.as_text())
+            };
+            assert_eq!(
+                (member("input_type"), member("output_type")),
+                (*input, *output),
+                "⛔ {pattern}:{op} does not publish §6.2's types"
+            );
+        }
+    }
+}

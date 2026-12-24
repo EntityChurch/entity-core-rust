@@ -209,14 +209,16 @@ const SITES: &[(&str, usize, At, &str)] = &[
     (
         "extensions/role/src/handler.rs",
         3,
-        At::PeerOwn,
+        At::Caller("n_rule4_role_assign_is_judged_as_a_delegation_from_the_callers_leaf"),
         "`derive_and_persist_token` is the choke point both `assign` and the re-derive \
          cascade reach; `delegate` passes `parent: Some(..)` and is a child; \
          `build_hypothetical_token` is the RL2 probe, compared against and never persisted. \
-         ⛔ **`assign`/`derive` are on revision 14's *to read* list for S-15** — *\"Not yet \
-         read against it, and read before the fold: `EXTENSION-ROLE` assign and derive\"* — \
-         so this is `PeerOwn` **pending that reading**, not settled. RL2 is the only bound \
-         today, and `author` is threaded in ready for rule 1.",
+         ⛔ **Read, and ruled: a role-derived token is a root minted at the caller's \
+         request** (core `-N` Amendment 1 §10.5, R-A6), a child of the caller's presented \
+         leaf. RL2 is rule 1; rule 4 judges the presented chain before it (`role_mint_carry`, \
+         through `mint_caveats_for`) and the token carries the depth that remains, clamped \
+         within the least `max_delegation_ttl`. Re-derive: \
+         `n_rule4_role_re_derive_under_a_denying_chain_is_refused_and_t_new_stands_under_the_re_deriver`.",
     ),
 ];
 

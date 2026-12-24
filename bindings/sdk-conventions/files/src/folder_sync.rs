@@ -38,6 +38,7 @@
 //! engine wrote them — through the engine's own `prefix_hash`, never a copy of
 //! it — and [`resolve`] is `system/revision:resolve`. Nothing here picks a side.
 
+use crate::file_offer::HoldError;
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -100,7 +101,7 @@ pub async fn ask_to_join(
     {
         Ok(result) if result.status < 400 => Ok(()),
         Ok(result) => Err(AskRefused::Refused(result.status)),
-        Err(e) => Err(AskRefused::Failed(e)),
+        Err(e) => Err(AskRefused::Failed(e.to_string())),
     }
 }
 
@@ -117,7 +118,7 @@ pub struct SyncReport {
     pub fetched_chunks: usize,
     pub chunks: usize,
     /// Files whose bytes are not here, and why. Non-empty ⇒ **not kept**.
-    pub missing: Vec<(String, String)>,
+    pub missing: Vec<(String, HoldError)>,
     /// Paths changed on both peers, waiting for the person ([`conflicts`]).
     pub conflicts: Vec<String>,
     /// Our own folder could not be listed after the pull.
@@ -406,11 +407,7 @@ where
     // and nothing after would bring one (measured: `FILES-SWEEP-RETRIES`, a join's
     // renew made while A served no files, then `403` on every later run). The pull
     // leg's rule, one renew a run, so a real refusal stays a refusal.
-    if pass
-        .missing
-        .iter()
-        .any(|(_, why)| crate::file_offer::is_refused(why))
-    {
+    if pass.missing.iter().any(|(_, why)| why.is_refused()) {
         if let Some(renew) = renew.take() {
             match renew.await {
                 Ok(_) => {
@@ -499,7 +496,7 @@ struct Pass {
     held: usize,
     fetched_chunks: usize,
     chunks: usize,
-    missing: Vec<(String, String)>,
+    missing: Vec<(String, HoldError)>,
 }
 
 /// ⭐ **The byte pass: every listed file held, and the holder asked until it is
@@ -516,10 +513,10 @@ struct Pass {
 async fn byte_pass<F, Fut>(files: &[(String, FileRecord)], bound_ms: u32, mut hold: F) -> Pass
 where
     F: FnMut(String, FileRecord, bool) -> Fut,
-    Fut: std::future::Future<Output = Result<crate::file_offer::Held, String>>,
+    Fut: std::future::Future<Output = Result<crate::file_offer::Held, HoldError>>,
 {
     let mut pass = Pass::default();
-    let mut away: Option<String> = None;
+    let mut away: Option<HoldError> = None;
     for (rel, record) in files {
         let ask = away.is_none();
         // Boxed: a hold is the deepest future in a sync, and inline it overflowed
@@ -528,10 +525,9 @@ where
             match within(bound_ms, Box::pin(hold(rel.clone(), record.clone(), ask))).await {
                 Some(answer) => (answer, false),
                 None => (
-                    Err(format!(
-                        "its bytes did not arrive within {} s",
-                        bound_ms / 1000
-                    )),
+                    Err(HoldError::Failed {
+                        text: format!("its bytes did not arrive within {} s", bound_ms / 1000),
+                    }),
                     true,
                 ), // i18n-ignore — a diagnostic; the surface's sentence is translated
             };
@@ -542,13 +538,13 @@ where
                 pass.chunks += held.total;
             }
             Err(why) => {
-                if ask && (wedged || entity_sdk_dispatch::remote_read::is_unreachable(&why)) {
+                if ask && (wedged || why.is_unreachable()) {
                     away = Some(why.clone());
                 }
                 let why = match (&away, ask) {
-                    (Some(first), false) => {
-                        format!("not asked: the holder was away this sync ({first})")
-                    } // i18n-ignore — a diagnostic
+                    (Some(first), false) => HoldError::Failed {
+                        text: format!("not asked: the holder was away this sync ({first})"),
+                    }, // i18n-ignore — a diagnostic
                     _ => why,
                 };
                 pass.missing.push((rel.clone(), why));
@@ -584,8 +580,8 @@ async fn hold_verified(
     dispatch: &DispatchHandle,
     folder_id: &str,
     record: FileRecord,
-    hold: impl std::future::Future<Output = Result<crate::file_offer::Held, String>>,
-) -> Result<crate::file_offer::Held, String> {
+    hold: impl std::future::Future<Output = Result<crate::file_offer::Held, HoldError>>,
+) -> Result<crate::file_offer::Held, HoldError> {
     let key = (
         dispatch.local_peer_id(),
         folder_id.to_string(),
@@ -607,16 +603,19 @@ async fn held_here(
     dispatch: &DispatchHandle,
     folder_id: &str,
     record: &FileRecord,
-) -> Result<crate::file_offer::Held, String> {
+) -> Result<crate::file_offer::Held, HoldError> {
     use crate::file_offer::{hold_into, Holder};
     let ns = person_files::NAMESPACE;
     if !person_files::is_delivered(dispatch, folder_id, &record.content).await {
-        return Err("its contents never arrived in this folder".into()); // i18n-ignore — a diagnostic
+        return Err(HoldError::Failed {
+            text: "its contents never arrived in this folder".into(), // i18n-ignore — a diagnostic
+        });
     }
     hold_verified(dispatch, folder_id, record.clone(), async {
         hold_into(dispatch, Holder::Local, ns, ns, &record.content)
             .await
-            .map_err(|e| format!("its bytes are not here ({e})")) // i18n-ignore — a diagnostic
+            .map_err(|e| e.reworded(|e| format!("its bytes are not here ({e})")))
+        // i18n-ignore — a diagnostic
     })
     .await
 }
@@ -767,7 +766,7 @@ pub async fn hold(
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
-) -> Result<crate::file_offer::Held, String> {
+) -> Result<crate::file_offer::Held, HoldError> {
     // The record's size first, free: a file over the limit costs no round trip.
     // `hold_into` checks the manifest's own size too, which is the authority.
     crate::file_offer::admit_received(record.size)?;
@@ -783,7 +782,9 @@ pub async fn hold(
             return Ok(held);
         }
     }
-    let mut last = String::new();
+    let mut last = HoldError::Failed {
+        text: String::new(),
+    };
     for remote in members {
         match hold_from(dispatch, remote, folder_id, rel, record).await {
             Ok(held) => return Ok(held),
@@ -801,7 +802,7 @@ async fn hold_from(
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
-) -> Result<crate::file_offer::Held, String> {
+) -> Result<crate::file_offer::Held, HoldError> {
     let held = hold_from_unmarked(dispatch, remote, folder_id, rel, record).await?;
     person_files::mark_delivered(dispatch, folder_id, &record.content).await?;
     Ok(held)
@@ -813,7 +814,7 @@ async fn hold_from_unmarked(
     folder_id: &str,
     rel: &str,
     record: &FileRecord,
-) -> Result<crate::file_offer::Held, String> {
+) -> Result<crate::file_offer::Held, HoldError> {
     use crate::file_offer::{hold_into, Holder};
     let path = person_files::file_path(remote, folder_id, rel);
     let source = Holder::File {
@@ -835,7 +836,7 @@ async fn hold_from_unmarked(
         // their version under a new name here (`….keep-both-…`), and they may have
         // renamed since. So ask which of THEIR paths holds this blob now, and read
         // it through that one — the grant still decides; nothing is asked by hash.
-        Err(why) if crate::file_offer::is_not_served(&why) => {
+        Err(why) if why.is_not_served() => {
             let theirs = person_files::read_peer_folder(dispatch, remote, folder_id)
                 .await
                 .map_err(|_| why.clone())?;
@@ -1563,7 +1564,7 @@ pub async fn keep_one_copy(
             .put(person_files::file_path(&me, folder_id, original), entity)
             .await?;
     }
-    dispatch.remove(copy_path).await
+    dispatch.remove(copy_path).await.map_err(String::from)
 }
 
 /// Bind `resolved` at `path` inside the folder (or unbind it for `None`),
@@ -2384,7 +2385,7 @@ mod within_tests {
                         total: 1,
                     }),
                     ("f1", true) => std::future::pending().await,
-                    _ => Err("its bytes are not here".to_string()),
+                    _ => Err("its bytes are not here".to_string().into()),
                 }
             }
         })
@@ -2397,12 +2398,12 @@ mod within_tests {
                 .to_vec()
         );
         assert!(
-            pass.missing[0].1.contains("did not arrive within"),
+            pass.missing[0].1.text().contains("did not arrive within"),
             "{:?}",
             pass.missing
         );
         assert!(
-            pass.missing[1].1.starts_with("not asked"),
+            pass.missing[1].1.text().starts_with("not asked"),
             "{:?}",
             pass.missing
         );
@@ -2410,27 +2411,39 @@ mod within_tests {
 
     /// The other way the asking ends: a give-up for want of a path. A refusal
     /// is an answer, and the holder is asked about the next file.
+    ///
+    /// ⛔ **And it is the VARIANT that ends it, never the sentence** (`CR-09g-5`):
+    /// f0 is a fault whose text quotes the give-up phrase, f1 a refusal, and
+    /// both are asked past; only f2's typed give-up stops the asking.
     #[tokio::test]
     async fn an_unreachable_holder_ends_the_asking_and_a_refusal_does_not() {
-        let unreachable = format!(
+        use crate::file_offer::HoldError;
+        let quoting = format!(
             "x (gave up after 10 attempts — {})",
             entity_sdk_dispatch::remote_read::NO_PATH
         );
         let asked = std::cell::RefCell::new(Vec::new());
         let pass = super::byte_pass(&files(4), 5_000, |rel, _, ask| {
             asked.borrow_mut().push(ask);
-            let unreachable = unreachable.clone();
+            let quoting = quoting.clone();
             async move {
                 match rel.as_str() {
-                    "f0" => Err("get-request refused: status 403".to_string()),
-                    "f1" => Err(unreachable),
-                    _ => Err("its bytes are not here".to_string()),
+                    "f0" => Err(HoldError::Failed { text: quoting }),
+                    "f1" => Err(HoldError::Refused {
+                        text: "get-request refused: status 403".into(),
+                    }),
+                    "f2" => Err(HoldError::Unreachable {
+                        text: "no path".into(),
+                    }),
+                    _ => Err("its bytes are not here".to_string().into()),
                 }
             }
         })
         .await;
-        assert_eq!(asked.into_inner(), [true, true, false, false]);
+        assert_eq!(asked.into_inner(), [true, true, true, false]);
         assert_eq!(pass.missing.len(), 4);
+        assert!(pass.missing[1].1.is_refused(), "{:?}", pass.missing);
+        assert!(!pass.missing[0].1.is_refused(), "{:?}", pass.missing);
     }
 }
 

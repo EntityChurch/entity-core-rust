@@ -44,8 +44,8 @@ pub mod conversions;
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
 /// **v20:** `WireExecuteOptions.open_connection_only: bool` (`#[serde(default)]`).
-/// Until v19 the mark (`ExecuteOptions::open_connection_only`, core `-I`,
-/// `EXTENSION-NETWORK` §10.4, `K-82`) was dropped at the proxy, so on the Worker
+/// Until v19 the mark (`ExecuteOptions::open_connection_only`, `SDK-OPERATIONS`
+/// §4.1.4, `K-82`) was dropped at the proxy, so on the Worker
 /// arm a dispatch that must not open a connection could dial: `entity-browser-rust`'s
 /// timer passes (DX §19-4, its `B-343`). Bumped, not only defaulted, because a
 /// v19 worker would IGNORE the field and dial, which is the defect.

@@ -13,7 +13,7 @@ use entity_sdk_published::http::{BinSource, PollError};
 use entity_sdk_published::signed_fetch::{PinnedPublisher, SignedFetchError, SignedSession};
 
 use crate::body::BlobMiss;
-use entity_sdk_exchange::tree::TreeSource;
+use entity_sdk_exchange::tree::{SourceError, TreeSource};
 
 // ---------------------------------------------------------------------------
 // The real source
@@ -100,7 +100,7 @@ impl<B: BinSource + 'static> TreeSource for OriginFeedSource<B> {
     fn get(
         &self,
         relative_key: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, String>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Entity>, SourceError>>>> {
         let session = Rc::clone(&self.session);
         let bin = Rc::clone(&self.bin);
         let refused = Rc::clone(&self.refused);
@@ -118,7 +118,7 @@ impl<B: BinSource + 'static> TreeSource for OriginFeedSource<B> {
                 // The origin carries no signed root for this author: nothing published here, which
                 // the reader reports as *no feed* (an answer), never as an outage (B-324 4d).
                 Err(SignedFetchError::NoRoot(_)) => Ok(None),
-                Err(e) => Err(noting_refusal(&refused, e)),
+                Err(e) => Err(noting_refusal(&refused, e).into()),
             }
         })
     }

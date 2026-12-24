@@ -154,3 +154,51 @@ async fn control_a_dial_naming_b_that_reaches_b_is_pooled_as_b() {
         "control: pooled as B"
     );
 }
+
+/// The same check on the ADDRESS road: [`remote::connect_and_pool_to`] dials an
+/// address that must answer as the peer it names. Its first caller (core `-D`
+/// Amendment 4's `dial_address`) is withdrawn; the function stays public, so it
+/// keeps a row of its own.
+async fn dial_address_as_b(a: &Peer, listener: &str, b_pid: &str) -> Result<String, String> {
+    remote::connect_and_pool_to(&a.shared(), &format!("memory://{listener}"), b_pid)
+        .await
+        .map(|endpoint| endpoint.remote_peer_id().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn an_address_that_must_answer_as_b_and_answers_as_c_ends_at_cs_first_frame() {
+    let (a, b, c) = three(0x81, false).await;
+    let (a_pid, b_pid, c_pid) = (
+        a.peer_id().to_string(),
+        b.peer_id().to_string(),
+        c.peer_id().to_string(),
+    );
+    dial_address_as_b(&a, &c_pid, &b_pid)
+        .await
+        .expect_err("⛔ an address that must answer as B answered as C and was accepted (§4.7)");
+    assert!(
+        a.shared().remote.get(&b_pid).is_none() && a.shared().remote.get(&c_pid).is_none(),
+        "nothing is pooled, under B or C, for a connection to C"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        c.shared().remote.get_inbound(&a_pid).is_none(),
+        "C holds no session from A"
+    );
+}
+
+#[tokio::test]
+async fn control_an_address_that_answers_as_b_is_pooled_as_b() {
+    let (a, b, _c) = three(0x91, false).await;
+    let b_pid = b.peer_id().to_string();
+    assert_eq!(
+        dial_address_as_b(&a, &b_pid, &b_pid).await,
+        Ok(b_pid.clone()),
+        "control: B's listener answers as B"
+    );
+    assert!(
+        a.shared().remote.get(&b_pid).is_some(),
+        "control: pooled as B"
+    );
+}

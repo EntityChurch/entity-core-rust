@@ -1808,3 +1808,194 @@ async fn verify_over_an_unreadable_signature_is_a_storage_error_not_invalid_sign
         "a signature the store could not read was answered as a verdict"
     );
 }
+
+// ---------------------------------------------------------------------------
+// supersede's `previous_hash`: admitted by SUPPLIED or READABLE, never by held
+// ---------------------------------------------------------------------------
+
+/// The `supersede` request a row sends: `previous_hash`, a property naming the
+/// arm (so no two arms mint the same successor bytes), at `resource`.
+fn supersede_ctx(
+    resource: &str,
+    previous: Hash,
+    arm: &str,
+    included: HashMap<Hash, Entity>,
+) -> entity_handler::HandlerContextBuilder {
+    let params = Entity::new(
+        "system/attestation/supersede-request",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+            (
+                text("previous_hash"),
+                ciborium::Value::Bytes(previous.to_bytes()),
+            ),
+            (
+                text("properties"),
+                ciborium::Value::Map(vec![(text("arm"), text(arm))]),
+            ),
+        ])),
+    )
+    .unwrap();
+    let execute = Entity::new(
+        "system/protocol/execute",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("operation"),
+            text("supersede"),
+        )])),
+    )
+    .unwrap();
+    entity_handler::HandlerContext::builder(execute, params)
+        .pattern("system/attestation")
+        .operation("supersede")
+        .resource_target(entity_capability::ResourceTarget {
+            targets: vec![resource.to_string()],
+            exclude: vec![],
+        })
+        .included(included)
+}
+
+/// ⛔ **`attestation_supersede_inadmissible_previous_answers_as_not_held`**
+/// (go `b65b3431`; core §6.8 *a hash the request names is authority to
+/// nothing*: *"An inadmissible hash is answered as a hash not held `[MUST]`:
+/// the same status, code and body, at the same step of the operation"*;
+/// EXTENSION-ATTESTATION §6.2 `previous_hash`; arch `-09-q` §5).
+///
+/// `previous_hash` was looked up in the index: a hash not held answered `404
+/// previous_not_found`, and one held for anyone answered `200`, copying its
+/// `attesting`/`attested` into a statement bound where the caller reads it.
+/// So `supersede` was a probe of which attestations the peer holds.
+///
+/// Arms, all under one principal whose `get` covers `/{local}/app/*` only:
+/// never held · held, neither carried nor bound at the resource · held and
+/// bound at a resource the principal may NOT `get` — all three ONE answer,
+/// (status, code, body) byte for byte (the body names neither the hash nor
+/// the path). Controls: carried in `included` → `200`; named by its own
+/// binding as the resource → `200`; the peer's own act reads what it holds →
+/// `200`.
+#[tokio::test]
+async fn attestation_supersede_inadmissible_previous_answers_as_not_held() {
+    use entity_handler::Handler;
+    let mut h = Harness::new();
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    let local_kp = Keypair::from_seed([0x63; 32]);
+    let local = local_kp.peer_id().to_string();
+    let local_entity = local_kp.peer_entity().unwrap();
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.index.clone(),
+        local.clone(),
+    );
+    // A: held, indexed, bound at its own path under `app/`.
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = h.add_raw(a.clone(), Some("alice"));
+    let p_a = format!("/{local}/app/a");
+    h.location_index.set(&p_a, a_hash);
+    // S: held, bound at a path the principal may not `get`.
+    let s = att(alice, bob, "app-secret", None);
+    let s_hash = h.add_raw(s, Some("alice"));
+    let p_s = format!("/{local}/secret/s");
+    h.location_index.set(&p_s, s_hash);
+    // N: never sent to the peer.
+    let never = att(bob, alice, "app-never", None)
+        .to_entity()
+        .unwrap()
+        .content_hash;
+
+    let principal = entity_capability::CapabilityToken {
+        minted_under: None,
+        grants: vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec![
+                "system/tree".into(),
+                "system/attestation".into(),
+            ]),
+            resources: entity_capability::PathScope::new(vec![format!("/{local}/app/*")]),
+            operations: entity_capability::IdScope::new(vec!["get".into(), "supersede".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: entity_capability::Granter::Single(local_entity.content_hash),
+        grantee: alice,
+        parent: None,
+        created_at: 1,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    };
+    let frame = || {
+        let mut m = HashMap::new();
+        m.insert(local_entity.content_hash, local_entity.clone());
+        m
+    };
+    let run = |resource: String, previous: Hash, arm: &'static str, carry: bool| {
+        let mut included = frame();
+        if carry {
+            let e = a.to_entity().unwrap();
+            included.insert(e.content_hash, e);
+        }
+        let ctx = supersede_ctx(&resource, previous, arm, included)
+            .principal_capability(principal.clone())
+            .caller_capability(principal.clone())
+            .build();
+        let handler = &handler;
+        async move { handler.handle(&ctx).await.unwrap() }
+    };
+    let answer = |r: &entity_handler::HandlerResult| {
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        (
+            r.status,
+            code,
+            r.result.entity_type.clone(),
+            r.result.data.clone(),
+        )
+    };
+
+    let not_held = answer(&run(format!("/{local}/app/never"), never, "never", false).await);
+    assert_eq!(
+        (not_held.0, not_held.1.as_deref()),
+        (404, Some("previous_not_found")),
+        "a previous_hash never held"
+    );
+    let held = answer(&run(format!("/{local}/app/held"), a_hash, "held", false).await);
+    assert_eq!(
+        held, not_held,
+        "a held attestation the request neither carries nor names a path to was answered \
+         differently from one never held — supersede is a probe of what the peer holds \
+         (core §6.8)"
+    );
+    let unreadable = answer(&run(p_s.clone(), s_hash, "unreadable", false).await);
+    assert_eq!(
+        unreadable, not_held,
+        "bound at the resource, but at a path the principal may not get: not readable, so \
+         answered as not held"
+    );
+
+    // Controls: the refusals above are the admission rule, not a supersede
+    // that fails for A.
+    let supplied = run(format!("/{local}/app/supplied"), a_hash, "supplied", true).await;
+    assert_eq!(
+        supplied.status,
+        200,
+        "control: A carried in included is supplied — {:?}",
+        entity_handler::decode_error_entity(&supplied.result)
+    );
+    let readable = run(p_a.clone(), a_hash, "readable", false).await;
+    assert_eq!(
+        readable.status,
+        200,
+        "control: A named by its own binding as the resource is readable — {:?}",
+        entity_handler::decode_error_entity(&readable.result)
+    );
+    let own = supersede_ctx(&format!("/{local}/app/own"), a_hash, "own", HashMap::new())
+        .peer_root(true)
+        .build();
+    let own = handler.handle(&own).await.unwrap();
+    assert_eq!(
+        own.status,
+        200,
+        "control: the peer's own act is not judged by the rule and reads what it holds — {:?}",
+        entity_handler::decode_error_entity(&own.result)
+    );
+}

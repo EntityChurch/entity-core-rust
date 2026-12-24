@@ -1,8 +1,10 @@
-//! ⛔ **Core `-I` and `EXTENSION-NETWORK` §10.4: a dispatch marked
-//! `open_connection_only` begins no session, and neither does any sub-dispatch
-//! it causes on this peer** (core `PROPOSAL-POST-0.8.4-I` DRAFT 1 I1/I2; arch
-//! `PROPOSAL-EXTENSION-NETWORK-A-DISPATCH-MARKED-OPEN-CONNECTION-ONLY-TAKES-RUNG-ONE-AND-NEVER-DIALS`
-//! DRAFT 1 N1–N3; arch `-08-e` G-08e-1, relayed by go).
+//! ⛔ **An open-only dispatch begins no session, and neither does anything it
+//! causes on this peer** (`SDK-OPERATIONS` §4.1.4 and §12.6, arch
+//! `PROPOSAL-SDK-AN-OPEN-ONLY-EXECUTE-BEGINS-NO-SESSION-FOR-ANYTHING-IT-CAUSES-AND-NEVER-REACHES-THE-WIRE`
+//! DRAFT 1, S1/S2, its rows `SDK-OPEN-ONLY-1`…`-7`). Until 0.8.4.15 this was
+//! core `-I` with the NETWORK companion's rung rule; arch `-10-b` moved it to
+//! the SDK tier, unchanged in behaviour. Row names below keep their `-I`-era
+//! prefixes; the map to the draft's rows is in each line.
 //!
 //! Two in-process peers over the memory transport. A holds a durable profile
 //! for B, so an unmarked dispatch from A to B dials; **a dial is a `connect`
@@ -11,18 +13,19 @@
 //! evidence and not a dial that could not have happened anyway (§6's
 //! satisfaction mode).
 //!
-//! - **I-1** — a marked ROOT whose handler sub-dispatches to B with no options
-//!   of its own: the sub-dispatch inherits the mark → `503 no_open_connection`,
-//!   no dial, no peer status written (N3). The falsifier for a peer that
-//!   honours the mark only where it was set.
-//! - **I1, "added by a handler"** — an unmarked root whose handler marks its
-//!   own sub-request (the road go's `dispatch-outbound` scaffold drives).
-//! - **I-2 / NET-OPEN-ONLY-4(a)** — a session A dialed carries a marked
-//!   dispatch, with no new dial.
-//! - **NET-OPEN-ONLY-4(b)** — a session B opened to A carries it: §6.5.1b's
-//!   MAY is a MUST under the mark.
-//! - **I-3's root** — the mark is not on the wire: B's handler, serving A's
-//!   marked dispatch, runs unmarked.
+//! - **I-1 = SDK-OPEN-ONLY-1** — a marked ROOT whose handler sub-dispatches to
+//!   B with no options of its own: the sub-dispatch inherits the mark → `503
+//!   no_open_connection`, no dial, no peer status written (row 6's status
+//!   half). The falsifier for a peer that honours the mark only where it was set.
+//! - **S1, "a handler may add it"** — an unmarked root whose handler marks its
+//!   own sub-request.
+//! - **SDK-OPEN-ONLY-2** — a session A dialed carries a marked dispatch, with
+//!   no new dial; and one B opened to A carries it (§6.5.1b's MAY is a MUST
+//!   under the mark).
+//! - **SDK-OPEN-ONLY-3's root** — the mark is not on the wire: B's handler,
+//!   serving A's marked dispatch, runs unmarked.
+//! - **SDK-OPEN-ONLY-4** — the delivery of a marked call's own `deliver_to`
+//!   result inherits it: nothing is dialed to deliver.
 //! - **NETWORK's `maintain-peer`** under the mark dials nothing.
 //!
 //! The relay hop's row is in `relay_forwarder.rs` (it drives the forwarder
@@ -307,7 +310,7 @@ async fn i1_the_sub_request_of_a_marked_root_inherits_the_mark_and_dials_nothing
         (status, code.as_str()),
         REFUSED,
         "⛔ the root was marked and the leg passed no options: its sub-request \
-         inherits the mark (core -I I1), so with no session open it is refused — \
+         inherits the mark (SDK-OPERATIONS §4.1.4), so with no session open it is refused — \
          assert the PAIR"
     );
     assert_eq!(p.dials(), before, "⛔ the marked sub-dispatch dialed B");
@@ -366,7 +369,7 @@ async fn i2_a_session_this_peer_dialed_carries_a_marked_dispatch() {
     assert_eq!(
         (status, code.as_str()),
         (200, ""),
-        "⛔ NET-OPEN-ONLY-4(a): the session A dialed is open, so it carries the \
+        "⛔ SDK-OPEN-ONLY-2: the session A dialed is open, so it carries the \
          marked dispatch"
     );
     assert_eq!(p.dials(), after_dial, "no new dial over an open session");
@@ -389,8 +392,8 @@ async fn net_4b_a_session_the_target_opened_carries_a_marked_dispatch() {
     assert_eq!(
         (status, code.as_str()),
         (200, ""),
-        "⛔ NET-OPEN-ONLY-4(b): a full-duplex session the target opened MUST carry a \
-         marked dispatch (§10.4) — refusing here answers the same dispatch two ways \
+        "⛔ SDK-OPEN-ONLY-2: a full-duplex session the target opened MUST carry a \
+         marked dispatch (§4.1.4) — refusing here answers the same dispatch two ways \
          across two peers"
     );
     assert_eq!(p.dials(), after_b_dialed, "⛔ A dialed B under the mark");
@@ -413,7 +416,7 @@ async fn i3_the_mark_is_not_on_the_wire() {
     );
     assert!(
         !p.b_saw_mark.load(Ordering::SeqCst),
-        "⛔ core -I I1: the mark is never on the wire — B serves A's marked \
+        "⛔ §4.1.4: the option is never on the wire — B serves A's marked \
          dispatch in a context of its own, and the sessions B opens are B's"
     );
 }
@@ -460,4 +463,68 @@ async fn net_a_marked_maintain_peer_dials_nothing() {
     let r = request(false).await.expect("maintain-peer answers");
     assert_eq!(r.status, 200, "control: unmarked, maintain-peer connects");
     assert_eq!(p.dials(), before + 1, "control: and that took a dial");
+}
+
+/// ⛔ **SDK-OPEN-ONLY-4: the delivery of the call's own result inherits the
+/// option.** A marked root with `deliver_to` naming B's inbox-like handler: the
+/// call is answered `202` locally, and its result is never delivered by a dial,
+/// with no session open. Control: unmarked, the delivery dials B.
+#[tokio::test]
+async fn sdk_open_only_4_the_results_delivery_inherits_the_mark() {
+    let p = pair(0x3d).await;
+    let call = |mark: bool| {
+        let params = Entity::new(
+            "app/leg/request",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("mark"), entity_ecf::Value::Bool(false)),
+                // The leg's own sub-request stays on A (no echo there: a 404
+                // it reports), so only the delivery could reach B.
+                (entity_ecf::text("target"), entity_ecf::text(&p.a_pid)),
+            ])),
+        )
+        .unwrap();
+        p.a.execute_with_options(
+            LEG,
+            "call",
+            params,
+            ExecuteOptions {
+                open_connection_only: mark,
+                deliver_to: Some(entity_handler::DeliverySpec {
+                    uri: format!("entity://{}/{ECHO}", p.b_pid),
+                    operation: "echo".to_string(),
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let before = p.dials();
+    let r = call(true).await.expect("the marked call answers");
+    assert_eq!(
+        r.status, 202,
+        "a deliver_to call is accepted, its result delivered later"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        p.dials(),
+        before,
+        "⛔ the marked call's result was delivered by dialing B"
+    );
+    assert!(
+        p.a.shared().remote.open_session(&p.b_pid).is_none(),
+        "nothing was established"
+    );
+
+    // CONTROL: unmarked, the delivery dials B, so the zero above is evidence.
+    let r = call(false).await.expect("the unmarked call answers");
+    assert_eq!(r.status, 202);
+    let mut waited = 0;
+    while p.dials() == before && waited < 40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    assert_eq!(
+        p.dials(),
+        before + 1,
+        "control: the unmarked delivery dialed B"
+    );
 }

@@ -205,19 +205,22 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     // Present, not non-empty — an empty `bytes` is the canonical empty-file
     // write. Filed back to architecture as a spec pseudocode bug: §4.3 line
     // 407's `len(params.bytes) > 0` rejects valid empty-file writes.
+    // ⛔ v1.4: the discriminator is the CODE (`EXTENSION-CONTENT` Appendix A's,
+    // Appendix A's table here), never a label in the message under
+    // `invalid_params` — a caller cannot branch on an optional message.
     let has_bytes = params.bytes.is_some();
     let has_content = params.content.is_some();
     match (has_bytes, has_content) {
         (true, true) => {
             return bad_request(
-                "invalid_params",
-                "ambiguous_input: exactly one of bytes / content must be set",
+                "ambiguous_input",
+                "exactly one of bytes / content must be set, and both were",
             )
         }
         (false, false) => {
             return bad_request(
-                "invalid_params",
-                "missing_input: exactly one of bytes / content must be set",
+                "missing_input",
+                "exactly one of bytes / content must be set, and neither was",
             )
         }
         _ => {}

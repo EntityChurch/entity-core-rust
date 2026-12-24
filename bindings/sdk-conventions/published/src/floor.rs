@@ -84,7 +84,7 @@ impl TreeIo for entity_sdk_dispatch::dispatch_handle::DispatchHandle {
     }
     fn put(&self, path: String, entity: Entity) -> TreeFuture<()> {
         let fut = entity_sdk_dispatch::dispatch_handle::DispatchHandle::put(self, path, entity);
-        Box::pin(fut)
+        Box::pin(async move { fut.await.map_err(String::from) })
     }
 }
 

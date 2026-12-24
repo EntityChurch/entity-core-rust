@@ -29,9 +29,8 @@ use entity_sdk::exchange::{
 use entity_sdk_convention::app_paths::conversation_messages_prefix;
 use entity_sdk_convention::chat::CHAT_MESSAGE_TYPE;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
-use entity_sdk_dispatch::remote_read::{is_no_open_link, is_unreachable};
 use entity_sdk_exchange::kept_current::Status;
-use entity_sdk_exchange::tree::{PeerTreeSource, TreeSource};
+use entity_sdk_exchange::tree::{PeerTreeSource, SourceError, TreeSource};
 use entity_sdk_port::port::{HostPeer, Renewing};
 
 /// The subject: `member`'s messages in `conversation`, owned by the member (CHAT §13: N owned legs).
@@ -116,15 +115,16 @@ impl MemberLeg {
         }
     }
 
-    fn not_served(why: String) -> Asked<Fetched> {
+    /// ⭐ By the variant, never the sentence (`CR-09g-5`).
+    fn not_served(why: SourceError) -> Asked<Fetched> {
         // The link went between the check and the listing, and the open-only handle opened none.
-        if is_no_open_link(&why) {
+        if why.is_no_open_link() {
             return Asked::NotAttempted(NotAttempted::NoOpenLink);
         }
-        if is_unreachable(&why) {
+        if why.is_unreachable() {
             Asked::NotServed(NotServed::Unheard)
         } else {
-            Asked::NotServed(NotServed::Faulted(why))
+            Asked::NotServed(NotServed::Faulted(why.to_string()))
         }
     }
 }
@@ -458,5 +458,45 @@ mod tests {
             matches!(substituted, Err(Unusable::Unreadable(_))),
             "a message bound at another key was accepted"
         );
+    }
+
+    /// ⭐ `CR-09g-5`: the branch is the variant's, never the sentence's. A failure whose text merely
+    /// QUOTES the no-open-link sentence or the ladder's give-up phrase is a fault; the typed outcomes
+    /// keep their branches. Red under the text classifiers this replaced (the first two arms).
+    #[test]
+    fn a_member_leg_branches_on_the_variant_never_the_sentence() {
+        use entity_sdk_dispatch::dispatch_handle::DispatchError;
+        use entity_sdk_dispatch::remote_read::{RemoteReadError, NO_PATH};
+        let quoting_no_link = RemoteReadError::NoOpenLink { peer: "m".into() }.to_string();
+        assert!(matches!(
+            MemberLeg::not_served(SourceError::Other(quoting_no_link)),
+            Asked::NotServed(NotServed::Faulted(_))
+        ));
+        assert!(matches!(
+            MemberLeg::not_served(SourceError::Other(format!("relay said: {NO_PATH}"))),
+            Asked::NotServed(NotServed::Faulted(_))
+        ));
+        assert!(matches!(
+            MemberLeg::not_served(RemoteReadError::NoOpenLink { peer: "m".into() }.into()),
+            Asked::NotAttempted(NotAttempted::NoOpenLink)
+        ));
+        let gave_up = RemoteReadError::Unreachable {
+            detail: DispatchError::Unreachable {
+                attempts: 10,
+                last: Box::new(DispatchError::worker("closed".into())),
+            },
+        };
+        assert!(matches!(
+            MemberLeg::not_served(gave_up.into()),
+            Asked::NotServed(NotServed::Unheard)
+        ));
+        // One failed attempt (a dial) is a fault, as it was: only the ladder's give-up is unheard.
+        let once = RemoteReadError::Unreachable {
+            detail: DispatchError::worker("closed".into()),
+        };
+        assert!(matches!(
+            MemberLeg::not_served(once.into()),
+            Asked::NotServed(NotServed::Faulted(_))
+        ));
     }
 }

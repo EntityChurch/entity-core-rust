@@ -39,7 +39,6 @@ use entity_sdk::exchange::{
 };
 
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
-use entity_sdk_dispatch::remote_read::is_no_open_link;
 use entity_sdk_port::port::{HostPeer, Renewing};
 use entity_sdk_published::floor::{self, TreeIo};
 use entity_sdk_published::http::BinSource;
@@ -223,7 +222,7 @@ impl Source<Raw> for LiveLeg {
             let src = if self.link_open { src } else { src.dialing() };
             let read = read_feed(&src, &self.author, WINDOW).await;
             // The link went between the check and the first read: nothing was asked.
-            if matches!(&read, Err(FeedReadError::NoIndex { detail }) if is_no_open_link(detail)) {
+            if matches!(&read, Err(FeedReadError::NoIndex { detail }) if detail.is_no_open_link()) {
                 return Asked::NotAttempted(NotAttempted::NoOpenLink);
             }
             *self.said.borrow_mut() = Some(fact_of(&read, |e| {
@@ -999,14 +998,20 @@ impl TreeSource for HeldSource<'_> {
     fn get(
         &self,
         relative_key: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Entity>, String>>>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                Output = Result<Option<Entity>, entity_sdk_exchange::tree::SourceError>,
+            >,
+        >,
+    > {
         use entity_sdk::body_copy::HeldRead;
         let read = self.port.read(&format!("{}{relative_key}", self.root));
         Box::pin(std::future::ready(match read {
             HeldRead::Ready(e) => Ok(Some(e)),
             HeldRead::NotHeld => Ok(None),
-            HeldRead::Loading => Err("not loaded yet".to_string()),
-            HeldRead::Unreadable => Err("unreadable".to_string()),
+            HeldRead::Loading => Err("not loaded yet".into()),
+            HeldRead::Unreadable => Err("unreadable".into()),
         }))
     }
 }

@@ -86,15 +86,15 @@ pub const STATUS_NOT_SUPPORTED: u32 = 501;
 pub const STATUS_BAD_GATEWAY: u32 = 502;
 pub const STATUS_UNAVAILABLE: u32 = 503;
 
-/// ⛔ **Core `-I` I2 — `503 no_open_connection`, caller-side** (§6.12, §3.3's
-/// 503 row): an outbound dispatch made under
-/// [`ExecuteOptions::open_connection_only`] found no session open with its
-/// target. No frame was sent and no session was begun, so it is neither
+/// ⛔ **`503 no_open_connection`, the SDK's code** (`SDK-OPERATIONS` §12.6, the
+/// open-only draft's S2; it left core at 0.8.4.15): an outbound dispatch made
+/// under [`ExecuteOptions::open_connection_only`] found no session open with
+/// its target. No frame was sent and no session was begun, so it is neither
 /// `connection_broken` nor any code meaning *unreachable*: a caller that
-/// reconnects on those would dial.
+/// reconnects on those would dial. Never on the wire as a peer's answer.
 pub const CODE_NO_OPEN_CONNECTION: &str = "no_open_connection";
 
-/// Core `-I` I2's refusal, as every road that honours the mark answers it.
+/// §12.6's refusal, as every road that honours the option answers it.
 /// `target` names the peer no session was open with.
 pub fn no_open_connection_result(target: &str) -> HandlerResult {
     HandlerResult::error(
@@ -102,8 +102,8 @@ pub fn no_open_connection_result(target: &str) -> HandlerResult {
         error_entity(
             CODE_NO_OPEN_CONNECTION,
             &format!(
-                "no session is open with {target}, and a dispatch marked \
-                 open_connection_only begins none (core -I; EXTENSION-NETWORK §10.4)"
+                "no session is open with {target}, and an open-only dispatch \
+                 begins none (SDK-OPERATIONS §4.1.4)"
             ),
         ),
     )
@@ -117,11 +117,11 @@ pub const CODE_CONNECTION_BROKEN: &str = "connection_broken";
 pub const CODE_RECV_TIMEOUT: &str = "recv_timeout";
 
 /// ⛔ **A send that failed over an established session answers the
-/// TRANSPORT'S code, marked `open_connection_only` or not** (G-08j-2; core
-/// §6.8: *"A send over such a session that fails answers as any send does
-/// (§6.12: `connection_broken` or `recv_timeout`, its outcome unknown), and the
-/// mark adds no resend (§6.11(c))"*). `503` either way; never
-/// [`no_open_connection_result`], which says no frame was sent.
+/// TRANSPORT'S code, open-only or not** (G-08j-2; core §6.11(c), §6.12;
+/// `SDK-OPERATIONS` §4.1.4's failed-send clause): `connection_broken` or
+/// `recv_timeout`, its outcome unknown, and the option adds no resend. `503`
+/// either way; never [`no_open_connection_result`], which says no frame was
+/// sent.
 pub fn send_failed_result(timed_out: bool, detail: &str) -> HandlerResult {
     let entity = if timed_out {
         error_entity(CODE_RECV_TIMEOUT, detail)
@@ -181,13 +181,15 @@ pub struct ExecuteOptions {
     /// enforced at the dispatch seam), so this is the convergence signal, not a
     /// gate — see `docs/status/ROUTING-2026-07-18-*`.
     pub reactive_trigger: bool,
-    /// ⛔ **Core `-I` I1 — this dispatch, and every sub-dispatch it causes on
-    /// this peer, begins no session `[MUST]`.** Set by whoever starts a
-    /// dispatch (`Peer::execute_with_options`, the SDK's `execute`), or added
-    /// by a handler to a sub-request it dispatches. An outbound dispatch made
-    /// under it is carried by a session already open with its target, in
-    /// either direction, or fails `503 no_open_connection` with nothing dialed
-    /// and no peer status written (`EXTENSION-NETWORK` §10.4).
+    /// ⛔ **Open-only: this dispatch, and every dispatch it causes on this
+    /// peer, begins no session `[MUST]`** (`SDK-OPERATIONS` §4.1.4, the
+    /// open-only draft's S1; core `-I` until it left core at 0.8.4.15). Set by
+    /// whoever starts a dispatch (`Peer::execute_with_options`, the SDK's
+    /// `execute`), or added by a handler to a sub-request it dispatches. An
+    /// outbound dispatch made under it is carried by a session already open
+    /// with its target, in either direction, or fails `503
+    /// no_open_connection` (§12.6) with nothing dialed and no peer status
+    /// written: `EXTENSION-NETWORK` §10's first rung only.
     ///
     /// **It only narrows**: the dispatcher ORs this with the mark of the
     /// context it dispatches from, so `false` here never clears an inherited
@@ -195,27 +197,6 @@ pub struct ExecuteOptions {
     /// the wire**: an inbound EXECUTE starts a context without it, so the
     /// sessions a remote peer opens to serve the request are its own.
     pub open_connection_only: bool,
-    /// ⛔ **Where to reach this dispatch's REMOTE target when no session with
-    /// it is open, for this one dispatch** (core `PROPOSAL-POST-0.8.4-D`
-    /// Amendment 4 §9.3, the `dispatch-outbound` contract). Input, never state:
-    /// the dispatcher, and anything it calls, **writes nothing from it** — no
-    /// transport profile, peer record or status — so no later dispatch finds
-    /// it. A session already open with the target, in either direction,
-    /// carries the dispatch first; under [`Self::open_connection_only`] it is
-    /// never dialed; a local target ignores it; no sub-dispatch inherits it.
-    pub dial_address: Option<DialAddress>,
-}
-
-/// One address for a remote peer, in the fields `ENTITY-CORE-PROTOCOL`
-/// §3.13's `system/transport` names: `protocol` as its `protocol`, `address`
-/// as one entry of its `addresses`, `channel` as its `channel` (absent = the
-/// floor, `ecs`; a present `""` names no binding and is not dialed, §4.0a).
-/// See [`ExecuteOptions::dial_address`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DialAddress {
-    pub protocol: String,
-    pub address: String,
-    pub channel: Option<String>,
 }
 
 /// Delivery specification (target URI + operation for forwarding results).
@@ -639,7 +620,7 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 /// authorities (0.8.3.1 / 0.8.3.3 names `ctx.serve_bound` explicitly),
 /// `peer_root` is §6.8's third dispatch row, which `is_external` cannot
 /// express, `admit_carried` is `EXTENSION-INBOX` §3.2a step 5's dispatch, and
-/// `open_connection_only` is core `-I` I1's mark, which §6.8 requires the
+/// `open_connection_only` is the open-only option (`SDK-OPERATIONS` §4.1.4), which §6.8 requires the
 /// context to carry. Each traces to (a). **Update this number when you add a field, or
 /// delete the sentence** — a ceiling nobody maintains is not a ceiling.
 pub struct HandlerContext {
@@ -791,7 +772,7 @@ pub struct HandlerContext {
     /// refuses a carried request rather than filing it. Traces to (a):
     /// `EXTENSION-INBOX` §9.1 *MUST Implement*.
     pub admit_carried: Option<AdmitCarriedFn>,
-    /// ⛔ **Core `-I` I1's mark on this dispatch** — set where the dispatch
+    /// ⛔ **The open-only option on this dispatch** (`SDK-OPERATIONS` §4.1.4) — set where the dispatch
     /// started ([`ExecuteOptions::open_connection_only`]) or inherited from
     /// the context that dispatched it. **Inherited, never cleared**: the
     /// dispatcher carries it into the `execute_fn` this context holds, so a
@@ -1424,7 +1405,7 @@ impl HandlerContextBuilder {
         self.admit_carried = Some(v);
         self
     }
-    /// Core `-I` I1's mark (see [`HandlerContext::open_connection_only`]).
+    /// The open-only option, §4.1.4 (see [`HandlerContext::open_connection_only`]).
     /// Set by the dispatcher from the mark it dispatches under.
     pub fn open_connection_only(mut self, v: bool) -> Self {
         self.open_connection_only = v;

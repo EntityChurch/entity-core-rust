@@ -857,7 +857,7 @@ pub async fn enable_versioning(dispatch: &DispatchHandle, folder_id: &str) -> Ve
         Ok(result) => {
             VersioningState::Off(format!("the peer refused it (status {})", result.status))
         }
-        Err(e) => VersioningState::Off(e),
+        Err(e) => VersioningState::Off(e.to_string()),
     }
 }
 
@@ -1047,7 +1047,7 @@ pub async fn pull_folder(
                 (None, None) => format!("the other device refused it (status {})", result.status),
             });
         }
-        Err(e) => return PullOutcome::Refused(e),
+        Err(e) => return PullOutcome::Refused(e.to_string()),
     };
     let merge = match entity_sdk::revision::decode_merge_result(&result.result) {
         Ok(merge) => merge,
@@ -1178,7 +1178,7 @@ impl PullVersioning {
         {
             Ok(r) if r.status < 400 => Ok(()),
             Ok(r) => Err(format!("status {}", r.status)),
-            Err(e) => Err(e),
+            Err(e) => Err(e.to_string()),
         }
     }
 }
@@ -1546,20 +1546,19 @@ pub async fn copy_peer_folder(
             .put(file_path(&me, &created.id, dir), directory_entity()?)
             .await
         {
-            out.failed.push((dir.clone(), why));
+            out.failed.push((dir.clone(), why.to_string()));
         }
     }
     for file in &listing.files {
         let bytes = match file_offer::admit_received(file.record.size) {
-            Ok(()) => {
-                file_offer::pull_file(
-                    dispatch,
-                    owner,
-                    &file_path(owner, folder_id, &file.rel),
-                    &file.record.content,
-                )
-                .await
-            }
+            Ok(()) => file_offer::pull_file(
+                dispatch,
+                owner,
+                &file_path(owner, folder_id, &file.rel),
+                &file.record.content,
+            )
+            .await
+            .map_err(String::from),
             Err(why) => Err(why),
         };
         let placed = match bytes {
@@ -1847,6 +1846,7 @@ pub async fn mark_delivered(
             delivered_entity()?,
         )
         .await
+        .map_err(String::from)
 }
 
 /// Was `blob` delivered into `folder_id` here ([`mark_delivered`])? A read that

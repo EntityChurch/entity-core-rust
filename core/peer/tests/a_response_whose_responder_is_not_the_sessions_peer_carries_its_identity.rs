@@ -885,3 +885,147 @@ async fn the_caller_verifies_a_forwarded_answer_under_the_identity_deriving_to_i
         got.map(|r| r.map(|p| p.status))
     );
 }
+
+/// A refusal `status`/`code` to `req`, signed by `signer`, carrying nothing,
+/// naming `req` unless `named` is false.
+fn refusal_by(
+    signer: &IdentityKeypair,
+    req: &Envelope,
+    status: u32,
+    code: &str,
+    named: bool,
+) -> Envelope {
+    let rid = entity_protocol::decode_execute_fields(&req.root.data)
+        .unwrap()
+        .request_id;
+    let env = entity_protocol::build_execute_response(
+        &rid,
+        status,
+        entity_handler::error_entity(code, "the carrier is draining"),
+    )
+    .unwrap();
+    entity_protocol::sign_response(
+        signer,
+        signer.peer_entity().unwrap().content_hash,
+        env,
+        named.then(|| entity_wire::envelope_name(req)),
+        FLOOR,
+    )
+    .unwrap()
+}
+
+/// ⛔ **RESP-IDENT-2 arm b's caller half (`-M` Amendment 2 §10.1, R-M1): a
+/// DRAINING carrier's `503 session_closing` to a request for another peer is
+/// accepted under the SESSION's key, and ends the wait promptly.** §10.1: *"A
+/// refusal judged before member types, the drain's `503 session_closing` among
+/// them, is the session's peer's own, and M2 does not bind it."* No peer the
+/// `audience` names judged anything, so there is no responder's identity to
+/// carry. Before this, M2's `audience` rule discarded it and the caller waited
+/// out its deadline for a request that was never admitted (go `-10-b` §5 defect
+/// 4, the same defect at go).
+///
+/// | answer from H (the session's peer) to a request for X | expected |
+/// |---|---|
+/// | `503 session_closing`, signed by H, named | **accepted**, as `503` `session_closing` |
+/// | `503` with another code, signed by H, named | **discarded** — only the drain's refusal |
+/// | `503 session_closing`, signed by a third party Y, Y carried | **discarded** — the session's key only |
+/// | `503 session_closing`, signed by H, naming nothing | **discarded** — every response is named |
+///
+/// The reentry direction (`connection.rs`) reads the same function; this row
+/// drives the dialer's reader, the road a carrier's forwarded answer takes.
+#[tokio::test]
+async fn the_caller_accepts_a_draining_carriers_session_closing_under_the_session_key() {
+    let client = IdentityKeypair::Ed25519(Keypair::from_seed([0xb1; 32]));
+    let h_kp = IdentityKeypair::Ed25519(Keypair::from_seed([0xb2; 32]));
+    let x_kp = IdentityKeypair::Ed448(Ed448Keypair::from_seed(&[0xb3; 57]).unwrap());
+    let y_kp = Arc::new(IdentityKeypair::Ed25519(Keypair::from_seed([0xb4; 32])));
+    let x_pid = x_kp.peer_id().to_string();
+
+    let h = Arc::new(IdentityKeypair::Ed25519(Keypair::from_seed([0xb2; 32])));
+    let answer: Answer = Arc::new({
+        let y_kp = y_kp.clone();
+        move |req: &Envelope| {
+            let rid = entity_protocol::decode_execute_fields(&req.root.data)
+                .ok()?
+                .request_id;
+            Some(match rid.as_str() {
+                "dr-closing" => refusal_by(&h, req, 503, "session_closing", true),
+                "dr-other-503" => refusal_by(&h, req, 503, "storage_error", true),
+                "dr-third" => {
+                    let mut env = refusal_by(&y_kp, req, 503, "session_closing", true);
+                    env.include(y_kp.peer_entity().unwrap());
+                    env
+                }
+                "dr-unnamed" => refusal_by(&h, req, 503, "session_closing", false),
+                _ => return None,
+            })
+        }
+    });
+    let link = carrier_link(h_kp, &client, answer).await;
+
+    let ask = |rid: &'static str| {
+        let env = remote::build_authenticated_execute(
+            &client,
+            &link.capability,
+            &link.auth_included,
+            &HashMap::new(),
+            rid,
+            &format!("/{x_pid}/system/tree"),
+            &x_pid,
+            "get",
+            &empty_params(),
+            None,
+            None,
+            None,
+            FLOOR,
+        )
+        .unwrap();
+        let link = &link;
+        async move {
+            tokio::time::timeout(
+                Duration::from_millis(1500),
+                link.dispatch_raw(rid.to_string(), entity_wire::encode_envelope(&env)),
+            )
+            .await
+        }
+    };
+
+    let before = link.discarded_responses();
+    let got = ask("dr-closing").await;
+    let pair = match &got {
+        Ok(Ok(r)) => Some((
+            r.status,
+            entity_handler::decode_error_entity(&r.result).and_then(|(code, _)| code),
+        )),
+        _ => None,
+    };
+    assert_eq!(
+        pair,
+        Some((503, Some("session_closing".to_string()))),
+        "-M Am. 2 §10.1: a draining carrier's `503 session_closing` is the session's \
+         peer's own, accepted under the session's key and surfaced promptly — never \
+         discarded to a `recv_timeout`; got {:?}",
+        got.map(|r| r.map(|p| p.status))
+    );
+    assert_eq!(
+        link.discarded_responses(),
+        before,
+        "the drain's refusal is not counted as discarded"
+    );
+
+    for rid in ["dr-other-503", "dr-third", "dr-unnamed"] {
+        let before = link.discarded_responses();
+        let got = ask(rid).await;
+        assert!(
+            got.is_err(),
+            "{rid}: only the drain's `503 session_closing`, named and signed under the \
+             session's key, is excepted from M2; this must end nothing, got {:?}",
+            got.map(|r| r.map(|p| p.status))
+        );
+        assert_eq!(
+            link.discarded_responses(),
+            before + 1,
+            "{rid}: discarded, and counted (§3.3)"
+        );
+    }
+}

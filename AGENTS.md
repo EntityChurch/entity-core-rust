@@ -12,10 +12,10 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.14, replacing `entity-core-rs`. It
-**implements** the spec. Three deployment roles from one codebase:
-data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
-WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.15, replacing `entity-core-rs`. It
+**implements** the spec. Three roles from one codebase: data toolkit,
+embedded peer, standalone server. Crate DAG: `docs/ARCHITECTURE.md`; WASM and the worker stack:
+`docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
 
 ## Our public surface — what "breaking" is measured against
 
@@ -108,26 +108,26 @@ when I hit it*** — enter at [`INDEX.md`](docs/agents/memory/INDEX.md), indexed
 
 **One question decides where a finding goes:** *would a competent newcomer need this **before**
 their first change, or only when they hit it?* The second is memory. ⚠ **This file is AT its
-cap**: landing a rule here means compressing or relocating one in the same edit, and *"no room"*
-is not a reason to skip the ratchet.
+cap**: a rule landing here compresses or relocates one in the same edit; *"no room"* never
+skips the ratchet.
 
 ⭐ **An entry that could become a check SHOULD become one — and is then deleted from memory.**
 Memory is where a finding waits *while it is still only prose*, not where findings retire.
 
 ## Setup / environment
 
-- **Cargo workspace.** Build via `make` over podman (host needs only `make` + podman); see
-  `Makefile` for the verb set. **Edition 2021; toolchain pinned to 1.94.1** via
-  `rust-toolchain.toml` (ships `clippy`, `rustfmt` and `wasm32-unknown-unknown`).
-- Idioms: `tokio` (base `features = ["sync"]`), `ciborium`, `thiserror`, `async-trait`; Godot
-  `gdext 0.4`; FFI `cdylib` + `cbindgen`.
+- **Cargo workspace**, built by `make` over podman (host needs `make` + podman). **Edition 2021;
+  toolchain 1.94.1** (`rust-toolchain.toml`: `clippy`, `rustfmt`, `wasm32-unknown-unknown`).
+- Idioms: `tokio` (base `sync`), `ciborium`, `thiserror`, `async-trait`; Godot `gdext 0.4`;
+  FFI `cdylib` + `cbindgen`.
 
 ## Build & test
 
 **The gate: `make test` · `make lint` · `make godot` · `make wasm`, plus `make test-browser` for a
 store or SDK-barrier change** (`make check` = all but `wasm`; its browser image needs the network).
 **`make features` on top whenever a change adds or moves a `cfg` guard.** Two members are out of
-`default-members` on purpose; each exclusion names its lane.
+`default-members` on purpose; each exclusion names its lane. ⛔ **`test` is `--release`; hosts run us
+UNOPTIMIZED** (ratified, K-85/86), so it ends with `test-stack` (debug, 2 MiB).
 
 **Where the gate does not reach is written down, not remembered — read `BUILD-AND-RUST.md` before
 adding a `cfg` guard, a crate or a `make` verb.** It carries the cfg matrix (a `#[cfg(feature)]`

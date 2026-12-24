@@ -1,10 +1,10 @@
-//! ⛔ **NET-OPEN-ONLY-2 / G-08j-2: a send that fails over an established
+//! ⛔ **SDK-OPEN-ONLY-5 (was NET-OPEN-ONLY-2) / G-08j-2: a send that fails over an established
 //! session answers the TRANSPORT'S code — `connection_broken` or
 //! `recv_timeout`, `503` (§6.12) — marked `open_connection_only` or not, and
 //! never `no_open_connection`** (core 0.8.4.12 §6.8: *"A send over such a
 //! session that fails answers as any send does (§6.12: `connection_broken` or
 //! `recv_timeout`, its outcome unknown), and the mark adds no resend
-//! (§6.11(c))"*; arch `-08-n` §2; NETWORK 1.25 §10.4).
+//! (§6.11(c))"*; arch `-08-n` §2; `SDK-OPERATIONS` §4.1.4).
 //!
 //! `no_open_connection` says *"No frame was sent"*, which is false once a send
 //! failed under a request: the target may have admitted it. The marked road

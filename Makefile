@@ -55,7 +55,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image toolchain test clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser
+.PHONY: help build image toolchain test test-stack clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser
 
 .DEFAULT_GOAL := help
 
@@ -66,7 +66,8 @@ help:
 	@echo "entity-core-rust — make + podman (host needs only make + podman)"
 	@echo
 	@echo "  build    release build of the entity CLI in-container (alias: image)"
-	@echo "  test     cargo test --release across the workspace"
+	@echo "  test     cargo test --release across the workspace, then test-stack"
+	@echo "  test-stack  the two-peer row, unoptimized, on a 2 MiB stack (a host's debug suite)"
 	@echo "  lint     cargo clippy -D warnings + cargo fmt --check (read-only)"
 	@echo "  fmt      cargo fmt (writes)"
 	@echo "  check    lint + test + godot (the green gate)"
@@ -122,8 +123,17 @@ define RUN_TOOLCHAIN_MEM
 		sh -c '$(2)'
 endef
 
+# ⛔ `test` is `--release`, whose frames are small; a host's own suite runs a
+# debug build on 2 MiB test threads, and a kernel frame that outgrows that is
+# invisible here (K-85, K-86). `test-stack` runs the two-peer row unoptimized
+# on a named 2 MiB stack, and `test` runs it after the suite.
+STACK_ROW := cargo test -p entity-sdk-files --test a_two_peer_run_fits_a_test_threads_stack
+
 test: toolchain
-	$(call RUN_TOOLCHAIN,cargo test --release)
+	$(call RUN_TOOLCHAIN,cargo test --release && $(STACK_ROW))
+
+test-stack: toolchain
+	$(call RUN_TOOLCHAIN,$(STACK_ROW))
 
 clippy: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings)

@@ -258,6 +258,20 @@ async fn write_content_mode_dedup() {
     assert_eq!(disk, payload);
 }
 
+/// The `code` of an error result.
+fn error_code(res: &entity_handler::HandlerResult) -> Option<String> {
+    let v: Value = ciborium::from_reader(res.result.data.as_slice()).ok()?;
+    v.into_map()
+        .ok()?
+        .into_iter()
+        .find(|(k, _)| k.as_text() == Some("code"))
+        .and_then(|(_, val)| val.as_text().map(|s| s.to_string()))
+}
+
+/// ⛔ v1.4 §3.2 / Appendix A: the presence rule's two refusals are told apart by
+/// their CODE, `ambiguous_input` and `missing_input`. Until go `-09-j` pinned
+/// them this row asserted the `400` alone, and both answered `invalid_params`
+/// with the discriminator in the message, which a caller cannot branch on.
 #[tokio::test]
 async fn write_rejects_both_or_neither() {
     let (h, _cs, _li, _tmp) = build_handler().await;
@@ -269,7 +283,10 @@ async fn write_rejects_both_or_neither() {
         ))
         .await
         .unwrap();
-    assert_eq!(res_both.status, 400);
+    assert_eq!(
+        (res_both.status, error_code(&res_both).as_deref()),
+        (400, Some("ambiguous_input"))
+    );
     let res_neither = h
         .handle(&make_ctx(
             "write",
@@ -278,7 +295,10 @@ async fn write_rejects_both_or_neither() {
         ))
         .await
         .unwrap();
-    assert_eq!(res_neither.status, 400);
+    assert_eq!(
+        (res_neither.status, error_code(&res_neither).as_deref()),
+        (400, Some("missing_input"))
+    );
 }
 
 #[tokio::test]

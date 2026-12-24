@@ -223,6 +223,7 @@ pub async fn add_member(
     dispatch
         .put(member_path(&me, folder_id, remote), member_entity())
         .await
+        .map_err(String::from)
 }
 
 /// ⭐ **Join a folder `remote` shared with us** — the same act as [`add_member`],
@@ -259,7 +260,7 @@ pub async fn join(
                 origin_entity(&shared.owner).map_err(JoinRefused::Failed)?,
             )
             .await
-            .map_err(JoinRefused::Failed)?;
+            .map_err(|e| JoinRefused::Failed(e.to_string()))?;
     }
     add_member(dispatch, &shared.folder_id, &shared.owner, &shared.label)
         .await
@@ -292,9 +293,12 @@ pub(crate) async fn remove_member(
     };
     let rest = share.without_member(remote)?;
     if rest.grantees().is_empty() {
-        dispatch.remove(path).await
+        dispatch.remove(path).await.map_err(String::from)
     } else {
-        dispatch.put(path, crate::share::share_entity(&rest)?).await
+        dispatch
+            .put(path, crate::share::share_entity(&rest)?)
+            .await
+            .map_err(String::from)
     }
 }
 

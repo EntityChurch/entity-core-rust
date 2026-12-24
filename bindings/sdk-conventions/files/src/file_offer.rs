@@ -724,7 +724,7 @@ async fn list_offers_classified(
         resource_opts(&prefix),
     )
     .await
-    .map_err(ListFailure::Other)?;
+    .map_err(|e| ListFailure::Other(e.to_string()))?;
     // ⭐ **Through the ONE classifier, so a refusal is not reported as a
     // status code.** This read has three outcomes a person acts on differently
     // — *they have nothing offered* (404, an ordinary fact), *they have not
@@ -757,7 +757,7 @@ async fn list_offers_classified(
             resource_opts(&format!("{prefix}{id}")),
         )
         .await
-        .map_err(ListFailure::Other)?;
+        .map_err(|e| ListFailure::Other(e.to_string()))?;
         if leaf.status == 200 {
             if let Some(offer) = decode_manifest(&leaf.result) {
                 out.push(offer);
@@ -809,6 +809,7 @@ pub async fn pull_in(
         |_, _| {},
     )
     .await
+    .map_err(String::from)
 }
 
 /// ⭐ **A file's bytes, read through its folder** at `peer` (`B-189`): the
@@ -820,7 +821,7 @@ pub async fn pull_file(
     peer: &str,
     path: &str,
     blob: &Hash,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, HoldError> {
     walk_closure(
         dispatch,
         Holder::File {
@@ -866,6 +867,7 @@ pub async fn pull_offer_with<P: Fn(usize, usize)>(
         progress,
     )
     .await
+    .map_err(String::from)
 }
 
 /// The bytes of one of **our own** offers, read out of our own `system/content`.
@@ -886,7 +888,9 @@ pub async fn read_own_in(
     namespace: &str,
     blob: &Hash,
 ) -> Result<Vec<u8>, String> {
-    walk_closure(dispatch, Holder::Local, namespace, blob, |_, _| {}).await
+    walk_closure(dispatch, Holder::Local, namespace, blob, |_, _| {})
+        .await
+        .map_err(String::from)
 }
 
 /// ⭐ **Bytes `start..end` of one of our own files, reading only the chunks
@@ -1004,7 +1008,7 @@ pub async fn hold_from(
     remote_pid: &str,
     namespace: &str,
     blob: &Hash,
-) -> Result<Held, String> {
+) -> Result<Held, HoldError> {
     hold_into(
         dispatch,
         Holder::Peer(remote_pid),
@@ -1015,39 +1019,146 @@ pub async fn hold_from(
     .await
 }
 
+/// ⛔ **The phrase every *the holder did not serve this blob* error carries** —
+/// a `content-response` that lists it in `missing`. Since `A-23b-1` that is also
+/// how a holder answers a blob it holds and may not give you (another folder's
+/// blob through your path, a version it has moved past), so a reader cannot
+/// tell the two apart, and must not try. For people: code tests
+/// [`HoldError::is_not_served`].
+pub(crate) const NOT_SERVED: &str = "does not hold this file's contents";
+
+/// ⭐ **Why a byte walk did not hold or read a blob — typed, so a caller
+/// branches on a variant and never on a sentence** (`CR-09g-5`).
+///
+/// Each variant carries the text the walk has always produced, and
+/// [`Display`](std::fmt::Display) prints exactly that: the text is for people,
+/// the variant is for code. Before this type, `folder_sync` read `status 403`,
+/// `status 404` and the establish ladder's give-up phrase out of the sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldError {
+    /// The holder was never reached: the establish ladder gave up
+    /// ([`DispatchError::Unreachable`](entity_sdk_dispatch::error::DispatchError::Unreachable)).
+    /// A single failed attempt is not this.
+    Unreachable { text: String },
+    /// The holder answered `404`: no file at the path asked.
+    NotFound { text: String },
+    /// The holder answered and left the blob out (`missing`, [`NOT_SERVED`]):
+    /// it does not hold it, or may not give it to us there (`A-23b-1`).
+    Missing { text: String },
+    /// The holder answered `403`: the byte road is not granted to us.
+    Refused { text: String },
+    /// Anything else: a local fault, another status, a body that does not
+    /// hash to its address, a stalled closure, a file over the limit.
+    Failed { text: String },
+}
+
+impl HoldError {
+    /// Did the walk give up for want of a path to the holder?
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, HoldError::Unreachable { .. })
+    }
+
+    /// Did the holder decline this blob at this path — no file there (`404`),
+    /// or the blob in `missing`? The one test a caller with another road to try
+    /// (a keep-both copy, a renamed file: `folder_sync::hold`) asks.
+    pub fn is_not_served(&self) -> bool {
+        matches!(self, HoldError::NotFound { .. } | HoldError::Missing { .. })
+    }
+
+    /// Did the holder refuse us its byte road (`403`)? Under a grant minted
+    /// before the holder served `app/files`, that is the kernel's §3 filter
+    /// having dropped the entry, and a renew is what brings it (`folder_sync`).
+    pub fn is_refused(&self) -> bool {
+        matches!(self, HoldError::Refused { .. })
+    }
+
+    /// The sentence, for the person reading it.
+    pub fn text(&self) -> &str {
+        match self {
+            HoldError::Unreachable { text }
+            | HoldError::NotFound { text }
+            | HoldError::Missing { text }
+            | HoldError::Refused { text }
+            | HoldError::Failed { text } => text,
+        }
+    }
+
+    /// The same failure, its sentence reworded: **the variant does not change**,
+    /// so wrapping a message for a person never changes which branch code takes.
+    pub fn reworded(self, f: impl FnOnce(&str) -> String) -> Self {
+        let text = f(self.text());
+        match self {
+            HoldError::Unreachable { .. } => HoldError::Unreachable { text },
+            HoldError::NotFound { .. } => HoldError::NotFound { text },
+            HoldError::Missing { .. } => HoldError::Missing { text },
+            HoldError::Refused { .. } => HoldError::Refused { text },
+            HoldError::Failed { .. } => HoldError::Failed { text },
+        }
+    }
+
+    /// The walk's own answer: `status` from a holder that answered, never a 200.
+    fn answered(status: u32, text: String) -> Self {
+        match status {
+            403 => HoldError::Refused { text },
+            404 => HoldError::NotFound { text },
+            _ => HoldError::Failed { text },
+        }
+    }
+}
+
+impl std::fmt::Display for HoldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+impl std::error::Error for HoldError {}
+
+/// A step whose own error is still a sentence fails the walk as [`HoldError::Failed`].
+impl From<String> for HoldError {
+    fn from(text: String) -> Self {
+        HoldError::Failed { text }
+    }
+}
+
+/// A dispatch that did not answer: the ladder's give-up is
+/// [`HoldError::Unreachable`], anything else [`HoldError::Failed`]; the text is kept.
+impl From<entity_sdk_dispatch::error::DispatchError> for HoldError {
+    fn from(e: entity_sdk_dispatch::error::DispatchError) -> Self {
+        let text = e.to_string();
+        if e.is_unreachable() {
+            HoldError::Unreachable { text }
+        } else {
+            HoldError::Failed { text }
+        }
+    }
+}
+
+/// For a caller whose own error is still a sentence: `?` keeps the text.
+impl From<HoldError> for String {
+    fn from(e: HoldError) -> String {
+        match e {
+            HoldError::Unreachable { text }
+            | HoldError::NotFound { text }
+            | HoldError::Missing { text }
+            | HoldError::Refused { text }
+            | HoldError::Failed { text } => text,
+        }
+    }
+}
+
 /// [`hold_from`] with the two namespaces named apart: read from `source`'s
 /// `source_ns`, bind into OUR `target_ns`. A folder kept from another peer
 /// lives under their folder id there and ours here (`B-187`); and
 /// `Holder::Local` is a **rebind** — bytes this peer holds in one namespace,
 /// bound into another, every batch read here and none fetched.
-/// ⛔ **The phrase every *the holder did not serve this blob* error carries** —
-/// a `content-response` that lists it in `missing`. Since `A-23b-1` that is also
-/// how a holder answers a blob it holds and may not give you (another folder's
-/// blob through your path, a version it has moved past), so a reader cannot
-/// tell the two apart, and must not try. Read it through [`is_not_served`].
-pub(crate) const NOT_SERVED: &str = "does not hold this file's contents";
-
-/// Did the holder decline this blob at this path — no file there (`404`), or
-/// the blob in `missing`? The one test a caller with another road to try (a
-/// keep-both copy, a renamed file: `folder_sync::hold`) asks.
-pub fn is_not_served(why: &str) -> bool {
-    why.contains("status 404") || why.contains(NOT_SERVED)
-}
-
-/// Did the holder refuse us its byte road — `403`, a permission? Under a grant
-/// minted before the holder served `app/files`, that is the kernel's §3 filter
-/// having dropped the entry, and a renew is what brings it (`folder_sync`).
-pub fn is_refused(why: &str) -> bool {
-    why.contains("status 403")
-}
-
 pub async fn hold_into(
     dispatch: &DispatchHandle,
     source: Holder<'_>,
     source_ns: &str,
     target_ns: &str,
     blob: &Hash,
-) -> Result<Held, String> {
+) -> Result<Held, HoldError> {
     let local_pid = dispatch.local_peer_id();
     let local_ns = namespace_resource_for(&local_pid, target_ns);
     let remote_pid = source.pid(dispatch);
@@ -1073,10 +1184,9 @@ pub async fn hold_into(
         };
         fetch_into(dispatch, source, &remote_ns, &into, &[*blob]).await?;
         if !into.has(blob) {
-            return Err(format!(
-                "peer {remote_pid} {NOT_SERVED} ({})",
-                blob.to_hex()
-            ));
+            return Err(HoldError::Missing {
+                text: format!("peer {remote_pid} {NOT_SERVED} ({})", blob.to_hex()),
+            });
         }
     }
     let blob_entity = load_blob(&head, blob).await?;
@@ -1106,7 +1216,7 @@ pub async fn hold_into(
                 return Err(format!(
                     "closure stalled: {} chunk(s) still missing from peer {remote_pid} after a full batch",
                     missing.len()
-                ));
+                ).into());
             }
         }
         let mut chunks = Vec::with_capacity(batch.len());
@@ -1200,7 +1310,7 @@ async fn walk_closure<P: Fn(usize, usize)>(
     namespace: &str,
     blob: &Hash,
     progress: P,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, HoldError> {
     let mut bytes = Vec::new();
     walk_closure_bounded(
         dispatch,
@@ -1280,7 +1390,9 @@ pub async fn walk_closure_into<P: Fn(usize, usize), S: FnMut(&[u8])>(
     progress: P,
     sink: S,
 ) -> Result<u64, String> {
-    walk_closure_bounded(dispatch, holder, namespace, blob, None, progress, sink).await
+    walk_closure_bounded(dispatch, holder, namespace, blob, None, progress, sink)
+        .await
+        .map_err(String::from)
 }
 
 /// [`walk_closure_into`], refusing a declared size over `limit` before the
@@ -1294,31 +1406,33 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
     limit: Option<u64>,
     progress: P,
     mut sink: S,
-) -> Result<u64, String> {
+) -> Result<u64, HoldError> {
     use entity_ecf::ValueExt;
     let head: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let namespace = namespace_resource_for(&holder.pid(dispatch), namespace);
 
     fetch_into(dispatch, holder, &namespace, &head, &[*blob]).await?;
     if !head.has(blob) {
-        return Err(match holder {
-            Holder::Peer(pid) => format!(
-                "peer {pid} did not return the offered blob {} — the offer is stale",
-                blob.to_hex()
-            ),
-            Holder::File { peer, path, .. } => format!(
-                "peer {peer} {NOT_SERVED} at {path} ({}) — it may have changed",
-                blob.to_hex()
-            ),
-            Holder::Local => format!(
-                "this browser no longer holds the file's contents ({})",
-                blob.to_hex()
-            ),
+        return Err(HoldError::Missing {
+            text: match holder {
+                Holder::Peer(pid) => format!(
+                    "peer {pid} did not return the offered blob {} — the offer is stale",
+                    blob.to_hex()
+                ),
+                Holder::File { peer, path, .. } => format!(
+                    "peer {peer} {NOT_SERVED} at {path} ({}) — it may have changed",
+                    blob.to_hex()
+                ),
+                Holder::Local => format!(
+                    "this browser no longer holds the file's contents ({})",
+                    blob.to_hex()
+                ),
+            },
         });
     }
     let (size, sized) = sized_chunks(&load_blob(&head, blob).await?)?;
     if limit.is_some_and(|limit| size > limit) {
-        return Err(too_large_to_receive_message(size));
+        return Err(too_large_to_receive_message(size).into());
     }
     let total = sized.len();
     progress(0, total);
@@ -1337,7 +1451,8 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
                     "closure stalled: {} chunk(s) still missing after a full batch \
                      (the peer no longer holds them, or one chunk exceeds the frame budget)",
                     missing.len()
-                ));
+                )
+                .into());
             }
         }
         for (i, (h, declared)) in batch.iter().enumerate() {
@@ -1347,16 +1462,14 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
                 .map_err(|e| format!("chunk {} could not be read: {e}", h.to_hex()))?
                 .ok_or_else(|| format!("chunk {} left the scratch store", h.to_hex()))?;
             if chunk.entity_type != entity_types::TYPE_CONTENT_CHUNK {
-                return Err(format!(
-                    "{} is a {}, not a chunk",
-                    h.to_hex(),
-                    chunk.entity_type
-                ));
+                return Err(
+                    format!("{} is a {}, not a chunk", h.to_hex(), chunk.entity_type).into(),
+                );
             }
             let v: Value = ciborium::from_reader(chunk.data.as_slice())
                 .map_err(|e| format!("chunk body: {e}"))?;
             let Some(Value::Bytes(payload)) = v.get("payload") else {
-                return Err(format!("chunk {} has no payload", h.to_hex()));
+                return Err(format!("chunk {} has no payload", h.to_hex()).into());
             };
             // ⛔ Never past the declared size: a chunk is fed only when it is
             // the length the manifest's `sizes` names, and those add up to it.
@@ -1383,7 +1496,7 @@ async fn fetch_into(
     namespace: &str,
     store: &Arc<dyn ContentStore>,
     hashes: &[Hash],
-) -> Result<(), String> {
+) -> Result<(), HoldError> {
     #[cfg(any(test, feature = "test-rig"))]
     FETCHED.with(|f| f.set(f.get() + hashes.len()));
     let result = match holder {
@@ -1419,20 +1532,21 @@ async fn fetch_into(
         }
     };
     if result.status != 200 {
-        return Err(match holder {
-            Holder::File { path, .. } => {
-                format!("{path}: get-request refused: status {}", result.status)
-            }
-            _ => format!("content get refused: status {}", result.status),
-        });
+        return Err(HoldError::answered(
+            result.status,
+            match holder {
+                Holder::File { path, .. } => {
+                    format!("{path}: get-request refused: status {}", result.status)
+                }
+                _ => format!("content get refused: status {}", result.status),
+            },
+        ));
     }
     let refused = keep_included(store.as_ref(), &result.included);
     if refused > 0 {
         // The holder chose the bytes behind a hash we asked for: its answer is
         // unreadable, and the caller moves on to the next holder (`B-337`).
-        return Err(format!(
-            "{refused} served bodies do not hash to their address"
-        ));
+        return Err(format!("{refused} served bodies do not hash to their address").into());
     }
     Ok(())
 }
@@ -1515,5 +1629,60 @@ mod keep_included_tests {
 
         assert_eq!(keep_included(&store, [(&real.content_hash, &real)]), 0);
         assert!(store.has(&real.content_hash), "the real body is kept");
+    }
+}
+
+#[cfg(test)]
+mod hold_error_tests {
+    use super::HoldError;
+    use entity_sdk_dispatch::error::DispatchError;
+
+    /// ⛔ **A walk's failure is classified by what happened, never by its
+    /// sentence** (`CR-09g-5`): a fault that merely QUOTES `status 403`,
+    /// `status 404` or the give-up phrase is none of them, and the text a
+    /// person reads is the text the walk always produced.
+    #[test]
+    fn a_hold_error_is_its_variant_and_never_its_sentence() {
+        let refused = HoldError::answered(403, "p: get-request refused: status 403".into());
+        let gone = HoldError::answered(404, "p: get-request refused: status 404".into());
+        let other = HoldError::answered(500, "p: get-request refused: status 500".into());
+        assert!(refused.is_refused() && !refused.is_not_served());
+        assert!(gone.is_not_served() && !gone.is_refused());
+        assert!(!other.is_refused() && !other.is_not_served() && !other.is_unreachable());
+        assert_eq!(refused.to_string(), "p: get-request refused: status 403");
+
+        for quoting in [
+            "a log line about status 403".to_string(),
+            "a log line about status 404".to_string(),
+            format!("x — {}", entity_sdk_dispatch::remote_read::NO_PATH),
+            format!("peer p {} (abc)", super::NOT_SERVED),
+        ] {
+            let e = HoldError::from(quoting.clone());
+            assert!(
+                !e.is_refused() && !e.is_not_served() && !e.is_unreachable(),
+                "{quoting}"
+            );
+            assert_eq!(String::from(e), quoting);
+        }
+
+        let once = DispatchError::worker("the channel dropped".into());
+        let gave_up = DispatchError::Unreachable {
+            attempts: 10,
+            last: Box::new(once.clone()),
+        };
+        assert!(!HoldError::from(once.clone()).is_unreachable());
+        let typed = HoldError::from(gave_up.clone());
+        assert!(typed.is_unreachable());
+        assert_eq!(typed.to_string(), gave_up.to_string());
+    }
+
+    /// Wrapping the sentence for a person keeps the variant: `held_here`'s
+    /// *its bytes are not here (…)* is still a refusal when it was one.
+    #[test]
+    fn a_reworded_hold_error_keeps_its_variant() {
+        let e = HoldError::answered(403, "status 403".into())
+            .reworded(|t| format!("its bytes are not here ({t})"));
+        assert!(e.is_refused());
+        assert_eq!(e.text(), "its bytes are not here (status 403)");
     }
 }

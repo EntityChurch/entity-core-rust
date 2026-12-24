@@ -2085,13 +2085,19 @@ impl PeerBuilder {
                 signature_tree_bound,
             ),
         ));
-        bootstrap_handler(
+        // §6.2's Signature Handler block, types and all (as the capability
+        // handler's, G-09p-2).
+        bootstrap_handler_typed(
             &content_store,
             &pipeline,
             &pid,
             "signature",
             "system/signature",
-            &["keep"],
+            &[(
+                "keep",
+                Some("system/signature/keep-request"),
+                Some("system/signature/keep-result"),
+            )],
         )
         .await?;
 
@@ -2211,7 +2217,10 @@ impl PeerBuilder {
                     pipeline.clone(),
                     pid.clone(),
                 )
-                .with_retentions(retentions.clone()),
+                .with_retentions(retentions.clone())
+                // `original_author` when the peer's own act began a chain
+                // (CONTINUATION §2.4; the resume draft's Am. 1 §9.3).
+                .with_identity(identity_hash),
             );
             handler_registry.register(continuation.clone());
             bootstrap_registered(
@@ -2515,13 +2524,7 @@ impl PeerBuilder {
                 &["echo"],
             )
             .await?;
-            let dispatch = entity_conformance::DispatchOutboundHandler::new(&pid);
-            // ⛔ Core `-D` Am. 4 §9.3: at a peer that installs EXTENSION-NETWORK,
-            // `maintain-peer` joins the declared operation set (and nothing
-            // else does), so NET-OPEN-ONLY-7 has its wire row.
-            #[cfg(feature = "network")]
-            let dispatch = dispatch.with_network_maintain_peer();
-            let dispatch = Arc::new(dispatch);
+            let dispatch = Arc::new(entity_conformance::DispatchOutboundHandler::new(&pid));
             handler_registry.register(dispatch);
             bootstrap_handler(
                 &content_store,
@@ -2577,12 +2580,29 @@ impl PeerBuilder {
                 .with_retentions(retentions.clone()),
             );
             handler_registry.register(capability_handler.clone());
-            bootstrap_registered(
+            // ⛔ §6.2's Capability Handler block, types and all (arch G-09p-2):
+            // an interface publishing operation names only told a reader
+            // nothing a code generator or a validating caller could use.
+            bootstrap_handler_typed(
                 &content_store,
                 &pipeline,
                 &pid,
                 "capability",
-                capability_handler.as_ref(),
+                "system/capability",
+                &[
+                    (
+                        "request",
+                        Some(entity_types::TYPE_CAP_REQUEST),
+                        Some(entity_types::TYPE_CAP_GRANT),
+                    ),
+                    ("revoke", Some(entity_types::TYPE_CAP_REVOKE_REQUEST), None),
+                    ("configure", Some(entity_types::TYPE_CAP_POLICY_ENTRY), None),
+                    (
+                        "delegate",
+                        Some(entity_types::TYPE_CAP_DELEGATE_REQUEST),
+                        Some(entity_types::TYPE_CAP_GRANT),
+                    ),
+                ],
             )
             .await?;
         }
@@ -3905,7 +3925,6 @@ async fn publish_relay_self_advertise(
 #[cfg(any(
     feature = "continuation",
     feature = "revision",
-    feature = "capability-handler",
     feature = "registry",
     feature = "network"
 ))]
@@ -9331,6 +9350,13 @@ mod tests {
         );
     }
 
+    /// `server`'s identity hash as a `system/hash` bstr: a planted suspended
+    /// entry's `original_author` (§2.4).
+    #[cfg(feature = "continuation")]
+    fn shared_identity_bytes(server: &Peer) -> Vec<u8> {
+        server.shared().identity_hash.to_bytes().to_vec()
+    }
+
     /// One wire `resume` of a suspended `system/tree:put` at an app path, by a
     /// client whose default grant covers `system/continuation:resume` plus
     /// `extra` — `(status, code, whether the put's path is bound after)`.
@@ -9394,6 +9420,19 @@ mod tests {
                     )]),
                 ),
                 (entity_ecf::text("target"), entity_ecf::text("system/tree")),
+                // Every member §2.4 requires (the resume draft's Am. 1 §9.2).
+                (
+                    entity_ecf::text("chain_id"),
+                    entity_ecf::text("resume-authority"),
+                ),
+                (
+                    entity_ecf::text("original_author"),
+                    entity_ecf::Value::Bytes(shared_identity_bytes(&server)),
+                ),
+                (
+                    entity_ecf::text("suspended_at"),
+                    entity_ecf::integer(1_700_000_000_000),
+                ),
             ])),
         )
         .unwrap();
@@ -9570,6 +9609,13 @@ mod tests {
                     )]),
                 ),
                 (text("target"), text("system/compute")),
+                // Every member §2.4 requires (the resume draft's Am. 1 §9.2).
+                (text("chain_id"), text("resume-eval")),
+                (
+                    text("original_author"),
+                    Value::Bytes(shared_identity_bytes(&server)),
+                ),
+                (text("suspended_at"), entity_ecf::integer(1_700_000_000_000)),
             ])),
         )
         .unwrap();

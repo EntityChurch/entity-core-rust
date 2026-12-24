@@ -42,6 +42,8 @@ use entity_entity::Entity;
 use entity_handler::{ExecuteOptions, HandlerResult};
 use entity_hash::Hash;
 
+pub use crate::error::DispatchError;
+
 #[cfg(target_arch = "wasm32")]
 use entity_wasm_worker_proxy::{WebTransport, WorkerProxy};
 #[cfg(target_arch = "wasm32")]
@@ -51,9 +53,9 @@ use std::rc::Rc;
 /// `Rc`s and everything runs on the main thread), `Send` on native so a
 /// `tokio::spawn` can take it.
 #[cfg(not(target_arch = "wasm32"))]
-pub type DispatchFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+pub type DispatchFuture<T> = Pin<Box<dyn Future<Output = Result<T, DispatchError>> + Send>>;
 #[cfg(target_arch = "wasm32")]
-pub type DispatchFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
+pub type DispatchFuture<T> = Pin<Box<dyn Future<Output = Result<T, DispatchError>>>>;
 
 /// Sleep, on whichever runtime this is. Exists for **caller-owned retry**
 /// (§7.2.1): the §6.5 establisher runs exactly one negotiation and never
@@ -101,8 +103,8 @@ pub enum DispatchHandle {
         peer_id: String,
     },
     /// ⭐ **The same peer, and no dispatch through it may open a connection** (DX §19-4, `B-343`).
-    /// Every [`execute`](Self::execute) carries the kernel's `open_connection_only` mark (core `-I`,
-    /// `EXTENSION-NETWORK` §10.4, `K-82`), which every sub-dispatch inherits: a local
+    /// Every [`execute`](Self::execute) carries the kernel's `open_connection_only` mark (`SDK-OPERATIONS`
+    /// §4.1.4, `K-82`), which every sub-dispatch inherits: a local
     /// `revision:pull` made through it fetches from the remote only over a session already open. A
     /// marked dispatch that finds none answers `503 no_open_connection` and sends nothing
     /// ([`crate::remote_read::RemoteReadError::NoOpenLink`]). What a run that must not dial holds,
@@ -146,7 +148,10 @@ impl DispatchHandle {
         match self {
             DispatchHandle::Direct(ctx) => {
                 let fut = ctx.execute(handler_uri, operation, params, opts);
-                Box::pin(async move { fut.await.map_err(|e| e.to_string()) })
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
             }
             #[cfg(target_arch = "wasm32")]
             DispatchHandle::Worker { proxy, peer_id } => {
@@ -157,9 +162,10 @@ impl DispatchHandle {
                     let wire_result = proxy
                         .execute(peer_id, handler_uri, operation, wire_params, wire_opts)
                         .await
-                        .map_err(|e| format!("proxy.execute: {e:?}"))?;
-                    HandlerResult::try_from(wire_result)
-                        .map_err(|e| format!("WireHandlerResult→HandlerResult: {e}"))
+                        .map_err(|e| DispatchError::worker(format!("proxy.execute: {e:?}")))?;
+                    HandlerResult::try_from(wire_result).map_err(|e| {
+                        DispatchError::decode(format!("WireHandlerResult→HandlerResult: {e}"))
+                    })
                 })
             }
             DispatchHandle::OpenOnly(inner) => {
@@ -178,20 +184,14 @@ impl DispatchHandle {
         match self {
             DispatchHandle::Direct(ctx) => {
                 let fut = ctx.put(path, entity);
-                Box::pin(async move { fut.await.map(|_| ()).map_err(|e| e.to_string()) })
-            }
-            #[cfg(target_arch = "wasm32")]
-            DispatchHandle::Worker { proxy, peer_id } => {
-                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
                 Box::pin(async move {
-                    let wire = entity_wasm_worker_protocol::WireEntity::from(entity);
-                    proxy
-                        .put_and_wait_for_cache(peer_id, path, wire, 5_000)
-                        .await
-                        .map_err(|e| format!("proxy.put_and_wait_for_cache: {e:?}"))?;
-                    Ok(())
+                    fut.await
+                        .map(|_| ())
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
                 })
             }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { .. } => self.put_waiting(path, entity, 5_000),
             DispatchHandle::OpenOnly(inner) => inner.put(path, entity),
         }
     }
@@ -212,7 +212,7 @@ impl DispatchHandle {
                             tracing::warn!(?halted, path = %path, "dispatch: put landed, a consumer halted");
                             Ok(())
                         }
-                        Err(e) => Err(format!("direct put {path}: {e}")),
+                        Err(e) => Err(DispatchError::peer(format!("direct put {path}: {e}"), &e)),
                     }
                 })
             }
@@ -225,7 +225,7 @@ impl DispatchHandle {
                         .put(pid, path.clone(), wire)
                         .await
                         .map(|_| ())
-                        .map_err(|e| format!("worker put {path}: {e:?}"))
+                        .map_err(|e| DispatchError::worker(format!("worker put {path}: {e:?}")))
                 })
             }
             DispatchHandle::OpenOnly(inner) => inner.put_without_mirror_wait(path, entity),
@@ -281,7 +281,11 @@ impl DispatchHandle {
         match self {
             DispatchHandle::Direct(ctx) => {
                 let ctx = ctx.clone();
-                Box::pin(async move { ctx.remove(&path).await.map_err(|e| e.to_string()) })
+                Box::pin(async move {
+                    ctx.remove(&path)
+                        .await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
             }
             #[cfg(target_arch = "wasm32")]
             DispatchHandle::Worker { proxy, peer_id } => {
@@ -290,7 +294,7 @@ impl DispatchHandle {
                     proxy
                         .remove(peer_id, path)
                         .await
-                        .map_err(|e| format!("proxy.remove: {e:?}"))
+                        .map_err(|e| DispatchError::worker(format!("proxy.remove: {e:?}")))
                 })
             }
             DispatchHandle::OpenOnly(inner) => inner.remove_reporting(path),
@@ -323,7 +327,7 @@ impl DispatchHandle {
                             Ok(Over::Bound)
                         }
                         Err(entity_sdk::SdkError::Conflict { .. }) => Ok(Over::Moved),
-                        Err(e) => Err(format!("direct put {path}: {e}")),
+                        Err(e) => Err(DispatchError::peer(format!("direct put {path}: {e}"), &e)),
                     }
                 })
             }
@@ -338,7 +342,7 @@ impl DispatchHandle {
                     match proxy.put_cas(pid, path.clone(), wire, expected).await {
                         Ok(Ok(_)) => Ok(Over::Bound),
                         Ok(Err(_moved)) => Ok(Over::Moved),
-                        Err(e) => Err(format!("worker put {path}: {e:?}")),
+                        Err(e) => Err(DispatchError::worker(format!("worker put {path}: {e:?}"))),
                     }
                 })
             }
@@ -360,7 +364,10 @@ impl DispatchHandle {
                     match fut.await {
                         Ok(()) => Ok(Over::Bound),
                         Err(entity_sdk::SdkError::Conflict { .. }) => Ok(Over::Moved),
-                        Err(e) => Err(format!("direct remove {path}: {e}")),
+                        Err(e) => Err(DispatchError::peer(
+                            format!("direct remove {path}: {e}"),
+                            &e,
+                        )),
                     }
                 })
             }
@@ -372,7 +379,9 @@ impl DispatchHandle {
                     match proxy.remove_cas(pid, path.clone(), expected).await {
                         Ok(None) => Ok(Over::Bound),
                         Ok(Some(_moved)) => Ok(Over::Moved),
-                        Err(e) => Err(format!("worker remove {path}: {e:?}")),
+                        Err(e) => Err(DispatchError::worker(format!(
+                            "worker remove {path}: {e:?}"
+                        ))),
                     }
                 })
             }
@@ -591,6 +600,369 @@ impl DispatchHandle {
             DispatchHandle::OpenOnly(inner) => Box::pin(inner.content_remove(hash)).await,
         }
     }
+
+    /// [`Self::put`] with the Worker arm's wait for its mirror bounded by `timeout_ms` (the page's
+    /// `put_and_wait`: a surface that shows the write next waits until its mirror holds it, and
+    /// says how long it will). Direct: the dispatched put, as [`Self::put`]; `timeout_ms` is
+    /// unused, the in-process tree being the mirror.
+    pub fn put_waiting(&self, path: String, entity: Entity, timeout_ms: u32) -> DispatchFuture<()> {
+        match self {
+            DispatchHandle::Direct(_) => {
+                let _ = timeout_ms;
+                self.put(path, entity)
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    let wire = entity_wasm_worker_protocol::WireEntity::from(entity);
+                    proxy
+                        .put_and_wait_for_cache(peer_id, path, wire, timeout_ms)
+                        .await
+                        .map_err(|e| {
+                            DispatchError::worker(format!("proxy.put_and_wait_for_cache: {e:?}"))
+                        })?;
+                    Ok(())
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.put_waiting(path, entity, timeout_ms),
+        }
+    }
+
+    /// ⭐ **Write `entity` at `path` only if nothing is bound there**, checked by the kernel under the
+    /// write (CAS-create, `B-178`): `Ok(true)` seeded, `Ok(false)` already bound, nothing written.
+    /// Direct: `put_cas` expecting nothing (`409` = `false`). Worker: `put_cas_and_wait_for_cache`,
+    /// so a seed a surface reads on its first frame is in the mirror when this answers (the
+    /// Phase-21 race); `timeout_ms` bounds that wait.
+    pub fn put_if_absent(
+        &self,
+        path: String,
+        entity: Entity,
+        timeout_ms: u32,
+    ) -> DispatchFuture<bool> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let _ = timeout_ms;
+                let fut = ctx.put_cas(path, entity, None);
+                Box::pin(async move {
+                    match fut.await {
+                        Ok(_) => Ok(true),
+                        Err(entity_sdk::SdkError::Conflict { .. }) => Ok(false),
+                        Err(e) => Err(DispatchError::peer(format!("put_if_absent: {e}"), &e)),
+                    }
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    let wire = entity_wasm_worker_protocol::WireEntity::from(entity);
+                    let zero = entity_wasm_worker_protocol::WireHash::from(Hash::zero());
+                    match proxy
+                        .put_cas_and_wait_for_cache(peer_id, path, wire, zero, timeout_ms)
+                        .await
+                        .map_err(|e| {
+                            DispatchError::worker(format!(
+                                "proxy.put_cas_and_wait_for_cache (put_if_absent): {e:?}"
+                            ))
+                        })? {
+                        Ok(_) => Ok(true),
+                        Err(_already_bound) => Ok(false),
+                    }
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.put_if_absent(path, entity, timeout_ms),
+        }
+    }
+
+    /// L1 `system/query:find` on this peer. Direct: `PeerContext::query`. Worker: `proxy.query`,
+    /// at full fidelity since PROTOCOL_VERSION=4 (`total`, `cursor`, each match's type).
+    pub fn query(&self, expression: Entity) -> DispatchFuture<entity_sdk::QueryResults> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.query(expression);
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    let wire = entity_wasm_worker_protocol::WireEntity::from(expression);
+                    let results = proxy
+                        .query(peer_id, wire)
+                        .await
+                        .map_err(|e| DispatchError::worker(format!("proxy.query: {e:?}")))?;
+                    wire_query_results(results).map_err(DispatchError::decode)
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.query(expression),
+        }
+    }
+
+    /// L1 `system/query:count` on this peer. Direct: `PeerContext::count`. Worker: `proxy.count`.
+    pub fn count(&self, expression: Entity) -> DispatchFuture<u64> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.count(expression);
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    let wire = entity_wasm_worker_protocol::WireEntity::from(expression);
+                    proxy
+                        .count(peer_id, wire)
+                        .await
+                        .map_err(|e| DispatchError::worker(format!("proxy.count: {e:?}")))
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.count(expression),
+        }
+    }
+
+    /// Every handler manifest on this peer, sorted by `pattern`. ⚠ `pattern` is advertisement: to ask
+    /// *is X installed*, use [`Self::discover_handler_bindings`].
+    pub fn discover_handlers(&self) -> DispatchFuture<Vec<entity_sdk::HandlerInfo>> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.discover_handlers();
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { .. } => {
+                let bindings = self.discover_handler_bindings_from("proxy.discover_handlers");
+                Box::pin(
+                    async move { Ok(bindings.await?.into_iter().map(|(_, info)| info).collect()) },
+                )
+            }
+            DispatchHandle::OpenOnly(inner) => inner.discover_handlers(),
+        }
+    }
+
+    /// ⭐ Every handler on this peer keyed by its **binding**, the key a call resolves through (core
+    /// §6.6, `K-28`). Direct: `PeerContext::discover_handler_bindings`. Worker: `proxy.discover_handlers`,
+    /// whose `binding` the host fills since PROTOCOL_VERSION=14 (`K-29`).
+    pub fn discover_handler_bindings(
+        &self,
+    ) -> DispatchFuture<Vec<(String, entity_sdk::HandlerInfo)>> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.discover_handler_bindings();
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { .. } => {
+                self.discover_handler_bindings_from("proxy.discover_handlers")
+            }
+            DispatchHandle::OpenOnly(inner) => inner.discover_handler_bindings(),
+        }
+    }
+
+    /// The Worker arm's one handler listing, as `(binding, info)`, in the order the host sent.
+    #[cfg(target_arch = "wasm32")]
+    fn discover_handler_bindings_from(
+        &self,
+        what: &'static str,
+    ) -> DispatchFuture<Vec<(String, entity_sdk::HandlerInfo)>> {
+        let DispatchHandle::Worker { proxy, peer_id } = self else {
+            unreachable!("called on the Worker arm only");
+        };
+        let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+        Box::pin(async move {
+            let wire = proxy
+                .discover_handlers(peer_id)
+                .await
+                .map_err(|e| DispatchError::worker(format!("{what}: {e:?}")))?;
+            Ok(wire
+                .into_iter()
+                .map(|w| {
+                    (
+                        w.binding,
+                        entity_sdk::HandlerInfo {
+                            pattern: w.pattern,
+                            name: w.name,
+                            operations: w.operations,
+                        },
+                    )
+                })
+                .collect())
+        })
+    }
+
+    /// ⭐ **The immediate children of `prefix`, in `EXTENSION-TREE` §2's shape**: each child's rooted
+    /// path, its hash when something is bound there, and whether it has descendants, so a
+    /// directory-shaped child (no hash) is named. The L1 `list` on both arms: the same question,
+    /// answered by the same handler.
+    pub fn children(&self, prefix: String) -> DispatchFuture<Vec<Child>> {
+        let handle = self.clone();
+        Box::pin(async move {
+            let level = if prefix.ends_with('/') {
+                prefix
+            } else {
+                format!("{prefix}/")
+            };
+            Ok(handle
+                .children_at(&level)
+                .await
+                .map_err(|text| DispatchError::Peer {
+                    status: None,
+                    code: None,
+                    text,
+                })?
+                .into_iter()
+                .map(|(path, hash, has_children)| Child {
+                    path,
+                    hash,
+                    has_children,
+                })
+                .collect())
+        })
+    }
+
+    /// Open a connection from this peer to the peer at `address`, pooled so every later dispatch to
+    /// it reuses it; the remote peer's id. Direct: `PeerContext::connect_to`. Worker:
+    /// `proxy.connect_peer`. ⛔ An [open-only](Self::open_only) handle refuses, having sent nothing:
+    /// a connect IS opening a connection.
+    pub fn connect_to(&self, address: String) -> DispatchFuture<String> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.connect_to(&address);
+                Box::pin(async move {
+                    fut.await
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    let ok = proxy
+                        .connect_peer(peer_id, address)
+                        .await
+                        .map_err(|e| DispatchError::worker(format!("proxy.connect_peer: {e:?}")))?;
+                    Ok(ok.remote_peer_id)
+                })
+            }
+            DispatchHandle::OpenOnly(_) => Box::pin(async move {
+                Err(DispatchError::Peer {
+                    status: Some(entity_handler::STATUS_UNAVAILABLE),
+                    code: Some(entity_handler::CODE_NO_OPEN_CONNECTION.to_string()),
+                    text: format!("connect_to({address}): an open-only handle opens no connection"),
+                })
+            }),
+        }
+    }
+
+    /// Drop this peer's pooled connection to `remote`, so the next dial handshakes fresh (adopting a
+    /// grant authored since). Idempotent. ⛔ **The eviction runs when the future is awaited, never when
+    /// it is made**: on wasm an evicted connection is never closed, and an eager evict on every tick
+    /// leaked a WebSocket per call until the browser refused new ones (199 in five minutes, 11-30).
+    /// Direct: `PeerContext::disconnect`. Worker: `proxy.disconnect_peer`.
+    pub fn disconnect(&self, remote: String) -> DispatchFuture<()> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    ctx.disconnect(&remote);
+                    Ok(())
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    proxy
+                        .disconnect_peer(peer_id, remote)
+                        .await
+                        .map_err(|e| DispatchError::worker(format!("proxy.disconnect_peer: {e:?}")))
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.disconnect(remote),
+        }
+    }
+
+    /// ⭐ `connect:renew` (core §4.4): ask the already-connected `remote` for the grant its policy
+    /// gives this peer now, and present it from here on; the renewed token's hash, hex. Direct:
+    /// `PeerContext::renew`. Worker: `proxy.renew_peer`. Sends over the open session only, so an
+    /// open-only handle passes it through.
+    pub fn renew(&self, remote: String) -> DispatchFuture<String> {
+        match self {
+            DispatchHandle::Direct(ctx) => {
+                let fut = ctx.renew(&remote);
+                Box::pin(async move {
+                    fut.await
+                        .map(|h| h.to_hex())
+                        .map_err(|e| DispatchError::peer(e.to_string(), &e))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            DispatchHandle::Worker { proxy, peer_id } => {
+                let (proxy, peer_id) = (proxy.clone(), peer_id.clone());
+                Box::pin(async move {
+                    proxy
+                        .renew_peer(peer_id, remote)
+                        .await
+                        .map_err(|e| DispatchError::worker(format!("proxy.renew_peer: {e:?}")))
+                })
+            }
+            DispatchHandle::OpenOnly(inner) => inner.renew(remote),
+        }
+    }
+}
+
+/// One child in [`DispatchHandle::children`]'s answer (`EXTENSION-TREE` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    /// The child's rooted path.
+    pub path: String,
+    /// What is bound AT `path`; `None` when it is directory-shaped (descendants, no binding).
+    pub hash: Option<Hash>,
+    /// Whether `path` has descendants. Independent of `hash`: a page can have sub-pages.
+    pub has_children: bool,
+}
+
+/// The worker's query answer, in the SDK's shape.
+#[cfg(target_arch = "wasm32")]
+fn wire_query_results(
+    wire: entity_wasm_worker_protocol::WireQueryResults,
+) -> Result<entity_sdk::QueryResults, String> {
+    let mut matches = Vec::with_capacity(wire.matches.len());
+    for m in wire.matches {
+        let hash = Hash::try_from(&m.content_hash).map_err(|e| format!("WireHash→Hash: {e}"))?;
+        let (entity, entity_type) = match m.entity {
+            Some(we) => {
+                let ent = Entity::try_from(we).map_err(|e| format!("WireEntity→Entity: {e}"))?;
+                let ty = ent.entity_type.clone();
+                (Some(ent), ty)
+            }
+            None => (None, m.entity_type),
+        };
+        matches.push(entity_sdk::QueryMatch {
+            path: m.path,
+            content_hash: hash,
+            entity_type,
+            entity,
+        });
+    }
+    Ok(entity_sdk::QueryResults {
+        matches,
+        has_more: wire.has_more,
+        total: wire.total,
+        cursor: wire.cursor,
+    })
 }
 
 /// [`DispatchHandle::put_over`]'s and [`DispatchHandle::remove_over`]'s answer.
@@ -830,5 +1202,103 @@ mod tests {
             Some(e.data)
         );
         assert!(handle.answers_content_sync());
+    }
+
+    /// [`DispatchHandle::put_if_absent`]: seeds an unbound path, and answers `false` over a bound one
+    /// without writing; through `OpenOnly` too (a local write opens no connection).
+    #[tokio::test(flavor = "current_thread")]
+    async fn put_if_absent_seeds_once_and_never_writes_over_a_binding() {
+        let (handle, me) = peer_over(Arc::new(ColdBodiesStore::new()));
+        let path = format!("/{me}/app/test/seed");
+        assert_eq!(
+            handle.put_if_absent(path.clone(), record(1), 0).await,
+            Ok(true)
+        );
+        assert_eq!(
+            handle
+                .open_only()
+                .put_if_absent(path.clone(), record(2), 0)
+                .await,
+            Ok(false)
+        );
+        assert_eq!(
+            handle.load_at(&path).await.unwrap().unwrap().content_hash,
+            record(1).content_hash,
+            "the seed stands"
+        );
+        handle
+            .put_waiting(path.clone(), record(3), 0)
+            .await
+            .expect("an awaited write");
+        assert_eq!(
+            handle.load_at(&path).await.unwrap().unwrap().content_hash,
+            record(3).content_hash
+        );
+    }
+
+    /// [`DispatchHandle::children`]: one level, a directory-shaped child named with no hash, its
+    /// path rooted, with or without the trailing slash.
+    #[tokio::test(flavor = "current_thread")]
+    async fn children_names_a_directory_shaped_child_and_roots_every_path() {
+        let (handle, me) = peer_over(Arc::new(ColdBodiesStore::new()));
+        handle
+            .put(format!("/{me}/app/t/page"), record(1))
+            .await
+            .unwrap();
+        handle
+            .put(format!("/{me}/app/t/section/deep"), record(2))
+            .await
+            .unwrap();
+        for prefix in [format!("/{me}/app/t"), format!("/{me}/app/t/")] {
+            let mut kids = handle.children(prefix).await.expect("listed");
+            kids.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(
+                kids,
+                vec![
+                    Child {
+                        path: format!("/{me}/app/t/page"),
+                        hash: Some(record(1).content_hash),
+                        has_children: false,
+                    },
+                    Child {
+                        path: format!("/{me}/app/t/section"),
+                        hash: None,
+                        has_children: true,
+                    },
+                ]
+            );
+        }
+    }
+
+    /// The composition reads answer on the handle: every binding carries its manifest, and the
+    /// pattern listing is the same set.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_handler_listings_answer_on_the_handle() {
+        let (handle, _) = peer_over(Arc::new(ColdBodiesStore::new()));
+        let bindings = handle.discover_handler_bindings().await.expect("bindings");
+        assert!(
+            bindings.iter().any(|(b, _)| b == "system/tree"),
+            "{bindings:?}"
+        );
+        let handlers = handle.discover_handlers().await.expect("handlers");
+        assert_eq!(handlers.len(), bindings.len());
+    }
+
+    /// ⛔ An open-only handle refuses a connect, having sent nothing: the refusal is the kernel's
+    /// *nothing was attempted* (`503 no_open_connection`), never a failure to reach.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_only_handle_refuses_a_connect_as_nothing_attempted() {
+        let (handle, _) = peer_over(Arc::new(ColdBodiesStore::new()));
+        let refused = handle
+            .open_only()
+            .connect_to("ws://127.0.0.1:9/".into())
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.status(), Some(entity_handler::STATUS_UNAVAILABLE));
+        assert_eq!(
+            refused.code(),
+            Some(entity_handler::CODE_NO_OPEN_CONNECTION)
+        );
+        assert!(!refused.is_unreachable());
     }
 }

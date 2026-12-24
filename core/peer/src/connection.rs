@@ -2606,7 +2606,10 @@ fn lifetime_agrees(cached: Option<u64>, due: Option<u64>, now_ms: u64) -> bool {
 fn handshake_mint_expiry(now_ms: u64, matched: &MatchedPolicy) -> Option<u64> {
     // §4.4: the matched entry's `ttl_ms`, `default` included — with none, no
     // `expires_at`. `matched.exact` no longer asks anything here (go R-30q-1).
-    let from_ttl = matched.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+    // ⛔ **An unrepresentable bound drops out** (core `-N` Am. 1 §10, R-A5): a
+    // `ttl_ms` that overflows the clock sets no lifetime. Saturating made
+    // `u64::MAX` an instant nobody chose (go `-10-b` §5 item 3).
+    let from_ttl = matched.ttl_ms.and_then(|ttl| now_ms.checked_add(ttl));
     // ⛔ **THE ENTRY'S OWN `expires_at` CAPS THIS MINT WHILE THE ENTRY IS LIVE,
     // AND ONLY THEN, AND ONLY WHEN `ttl_ms` SET A LIFETIME TO CAP** (B C-9 as
     // ruled 2026-10-13; go `-10-13-e` §1, `-10-14-a` §4).
@@ -5824,7 +5827,7 @@ async fn deliver_result(
         entity_entity::Entity,
         HashMap<entity_hash::Hash, entity_entity::Entity>,
     )>,
-    // Core `-I` I1: the dispatch whose result this is was marked, so a remote
+    // `SDK-OPERATIONS` §4.1.4 (open-only): the dispatch whose result this is was marked, so a remote
     // delivery is carried by an open session or not made.
     open_connection_only: bool,
 ) {
@@ -5956,11 +5959,11 @@ async fn deliver_result(
             ),
         }
 
-        // ⛔ Core `-I` I1: a marked dispatch's delivery dials nothing.
+        // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): a marked dispatch's delivery dials nothing.
         let reached = if open_connection_only {
             shared.remote.open_session(&remote_peer_id).ok_or_else(|| {
                 PeerError::ConnectionError(format!(
-                    "{}: no session is open with {} (core -I)",
+                    "{}: no session is open with {} (SDK-OPERATIONS §4.1.4)",
                     entity_handler::CODE_NO_OPEN_CONNECTION,
                     remote_peer_id
                 ))
@@ -6267,14 +6270,54 @@ fn delivery_leg(
 /// The bound on WHAT may be asked for is the requester's, judged before
 /// anything is consumed (`install` and `resume` in `system/continuation`,
 /// `bound_deliver_to`); this mints what was already bounded.
+///
+/// ⛔ **Core `-N` rule 4's time half: the token lives within the least
+/// `max_delegation_ttl` of the capability's chain** (§6.2 *Mints at a caller's
+/// request*; `-N` Am. 1 §10.7), resolved through the dispatch's `included`
+/// and then the store (`mint_caveats_for`). Rule 4's refusal is the
+/// requester's, judged before the delete (`resume`'s
+/// `refused_by_mint_caveats`); a chain that denies or does not resolve here
+/// still clamps by what it gave, as the handshake's mint does. The depth
+/// half moves nothing: the token is minted `no_delegation`,
+/// `max_delegation_depth: 0` (INBOX §5.2), below any carry.
 #[allow(clippy::result_large_err)]
 async fn mint_result_deliver_token(
     shared: &Arc<PeerShared>,
     servicing: entity_hash::Hash,
     dt: &entity_handler::DeliverySpec,
     capability: Option<&entity_entity::Entity>,
+    included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
     road: &str,
 ) -> Result<Option<crate::remote::DeliverToParams>, entity_handler::HandlerResult> {
+    // One clock read for the clamp, before the token's own `created_at` is
+    // read: the bound `now + ttl` is then no later than `created_at + ttl`.
+    let now_ms = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let carry = match capability
+        .and_then(|cap| entity_capability::CapabilityToken::from_entity(cap).ok())
+    {
+        Some(presented) => {
+            match entity_handler::mint_caveats_for(
+                &presented,
+                included,
+                shared.content_store.as_ref(),
+                now_ms,
+            )
+            .await
+            {
+                Ok(Ok(carry) | Err(carry)) => carry,
+                Err(e) => {
+                    return Err(entity_handler::store_refusal_result(
+                        &e,
+                        &format!("{road}: the dispatch capability's chain"),
+                    ))
+                }
+            }
+        }
+        None => entity_capability::MintCarry::default(),
+    };
     let window_end = match capability {
         Some(cap) => entity_handler::load_earliest_chain_expiry(
             &cap.content_hash,
@@ -6289,6 +6332,7 @@ async fn mint_result_deliver_token(
         })?,
         None => None,
     };
+    let window_end = carry.clamp_expiry(now_ms, window_end);
     let minted = match crate::remote::generate_result_deliver_token(
         &shared.keypair,
         servicing,
@@ -7615,6 +7659,37 @@ pub fn make_execute_fn_under(
     )
 }
 
+/// A future built by [`in_own_frame`], boxed.
+#[cfg(not(target_arch = "wasm32"))]
+type OwnFrame<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type OwnFrame<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+/// ⛔ **Build a large future in a frame of its own, and hand back only the box**
+/// (`K-85`, `K-86`). A future built inline is a temporary of the poll frame that
+/// builds it, at its full size, and an unoptimized build gives every such
+/// temporary its own slot for as long as that frame is on the stack: a dispatch
+/// that builds ten children carries all ten, nested as deep as dispatches nest.
+/// Built here, the temporary lives in this function's frame, which returns
+/// before anything is polled. Gate: `a_two_peer_run_fits_a_test_threads_stack.rs`,
+/// which a debug build runs on a named 2 MiB stack (`make test-stack`).
+#[inline(never)]
+#[cfg(not(target_arch = "wasm32"))]
+fn in_own_frame<'a, T, F>(make: impl FnOnce() -> F) -> OwnFrame<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+#[inline(never)]
+#[cfg(target_arch = "wasm32")]
+fn in_own_frame<'a, T, F>(make: impl FnOnce() -> F) -> OwnFrame<'a, T>
+where
+    F: std::future::Future<Output = T> + 'a,
+{
+    Box::pin(make())
+}
+
 /// [`make_execute_fn_under`], for a context whose own dispatch carried core
 /// `-I` I1's mark: `inherited_open_connection_only` is that mark, and every
 /// dispatch through the returned `execute_fn` runs under it **whatever options
@@ -7638,7 +7713,7 @@ fn make_execute_fn_marked(
               operation: String,
               params: entity_entity::Entity,
               opts: ExecuteOptions| {
-            // ⛔ Core `-I` I1: inherited, never cleared — see
+            // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): inherited, never cleared — see
             // `make_execute_fn_marked`.
             let open_connection_only = inherited_open_connection_only || opts.open_connection_only;
             let shared = shared.clone();
@@ -7669,7 +7744,11 @@ fn make_execute_fn_marked(
                 // what it writes is kept before its result is handed out, and a
                 // commit that failed is §3.3's `507`/`500` — nothing landed. A
                 // sub-dispatch joins its caller's scope; a spawned task is its own root.
-                let (out, kept) = entity_store::scope::run(async move {
+                // ⛔ K-85/K-86: the scoped body is built and boxed in a frame
+                // of its own (`in_own_frame`). Built inline, its full size was a
+                // temporary of this poll frame AND of `scope::run`'s, on every
+                // dispatch, which a debug build's 2 MiB test thread outgrew.
+                let (out, kept) = entity_store::scope::run(in_own_frame(move || async move {
                 let local_pid = shared.keypair.peer_id();
 
                 // ⛔ **The address is decided BEFORE local-versus-outbound**
@@ -7706,6 +7785,10 @@ fn make_execute_fn_marked(
 
                 // --- Remote dispatch: send EXECUTE to remote peer ---
                 if is_remote {
+                    // ⛔ K-86: the remote half is its own boxed future, built in
+                    // a frame of its own (`in_own_frame`), so a remote call's
+                    // stack holds only this half's children.
+                    return in_own_frame(move || async move {
                     let remote_peer_id = crate::remote::extract_peer_id_from_uri(&handler_path)
                         .ok_or_else(|| {
                             HandlerError::Internal(format!(
@@ -7771,7 +7854,7 @@ fn make_execute_fn_marked(
                     // nothing sent).
                     #[allow(clippy::disallowed_methods)]
                     let (dispatch_cap, mut chain_bundle) = match opts.capability.as_ref() {
-                        Some(cap) => match entity_store::load_for_sync_walk(
+                        Some(cap) => match in_own_frame(|| entity_store::load_for_sync_walk(
                             shared.content_store.as_ref(),
                             &included,
                             |resolve| {
@@ -7786,7 +7869,7 @@ fn make_execute_fn_marked(
                                     |p| shared.location_index.get(p),
                                 )
                             },
-                        )
+                        ))
                         .await
                         {
                             Err(e) => {
@@ -7844,8 +7927,9 @@ fn make_execute_fn_marked(
                     let bare_handler = entity_entity::EntityUri::strip_peer_prefix(
                         entity_entity::EntityUri::extract_handler_path(&handler_path),
                     );
-                    let authorized = match outbound_sub_dispatch_authorized(
-                        &OutboundGate::from(shared.as_ref()),
+                    let outbound_gate = OutboundGate::from(shared.as_ref());
+                    let authorized = match in_own_frame(|| outbound_sub_dispatch_authorized(
+                        &outbound_gate,
                         &ceiling,
                         opts.capability.as_ref(),
                         &included,
@@ -7854,7 +7938,7 @@ fn make_execute_fn_marked(
                         &remote_peer_id,
                         opts.resource.as_ref(),
                         local_pid.as_str(),
-                    )
+                    ))
                     .await
                     {
                         Ok(authorized) => authorized,
@@ -7887,15 +7971,15 @@ fn make_execute_fn_marked(
                         ));
                     }
 
-                    // ⛔ **Core `-I` I1 / `EXTENSION-NETWORK` §10.4: a marked
-                    // dispatch takes rung 1 and never dials.** The session
-                    // open in either direction carries it, or it is `503
-                    // no_open_connection`: no dial, no traversal, no wait on
-                    // another caller's establishment, and **no status write**
-                    // (N3: nothing about the target was observed). After the
-                    // PD-2 gate above, as an unmarked dispatch's dial is: the
-                    // mark decides how the target is reached, not whether this
-                    // peer may ask it.
+                    // ⛔ **An open-only dispatch takes `EXTENSION-NETWORK` §10's
+                    // first rung and never dials** (`SDK-OPERATIONS` §4.1.4).
+                    // The session open in either direction carries it, or it is
+                    // `503 no_open_connection` (§12.6): no dial, no traversal,
+                    // no wait on another caller's establishment, and **no
+                    // status write** (nothing about the target was observed).
+                    // After the PD-2 gate above, as an unmarked dispatch's dial
+                    // is: the option decides how the target is reached, not
+                    // whether this peer may ask it.
                     let conn: std::sync::Arc<dyn crate::remote::RemoteEndpoint> =
                         if open_connection_only {
                             match shared.remote.open_session(&remote_peer_id) {
@@ -7906,44 +7990,8 @@ fn make_execute_fn_marked(
                                     ))
                                 }
                             }
-                        } else if let Some(dial) = opts.dial_address.as_ref() {
-                            // ⛔ **`-D` Am. 4 §9.3: a session already open with
-                            // the target, in either direction, carries it; with
-                            // none, one is begun AT THE ADDRESS GIVEN, and
-                            // nothing is written from it.** `connect_and_pool`
-                            // writes no transport profile (only the session's
-                            // own records) and pools under the identity the
-                            // handshake proved, never the one asked for.
-                            match shared.remote.open_session(&remote_peer_id) {
-                                Some(open) => open,
-                                None => {
-                                    let url = crate::remote::dial_address_url(dial).map_err(
-                                        |e| {
-                                            HandlerError::Internal(format!(
-                                                "dial_address for {remote_peer_id}: {e}"
-                                            ))
-                                        },
-                                    )?;
-                                    // The address must answer as the target:
-                                    // judged in the handshake (§4.7), so a
-                                    // listener answering as someone else learns
-                                    // nothing and receives no dispatch.
-                                    crate::remote::connect_and_pool_to(
-                                        &shared,
-                                        &url,
-                                        &remote_peer_id,
-                                    )
-                                    .await
-                                    .map_err(|e| {
-                                        HandlerError::Internal(format!(
-                                            "remote connection to {} at {}: {}",
-                                            remote_peer_id, url, e
-                                        ))
-                                    })?
-                                }
-                            }
                         } else {
-                        crate::remote::get_or_connect(
+                        in_own_frame(|| crate::remote::get_or_connect(
                             &shared.remote,
                             &remote_peer_id,
                             &shared.keypair,
@@ -7956,7 +8004,7 @@ fn make_execute_fn_marked(
                             // dialed, give its reader a reentry dispatch context
                             // so deliveries the remote pushes back reach us.
                             Some(shared.clone()),
-                        )
+                        ))
                         .await
                         .map_err(|e| {
                             HandlerError::Internal(format!(
@@ -7977,13 +8025,14 @@ fn make_execute_fn_marked(
                     // The token is granted to the remote — the servicing peer — so it
                     // is minted after the handshake names it (INBOX §5.1).
                     let deliver_to_params = match opts.deliver_to {
-                        Some(ref dt) => match mint_result_deliver_token(
+                        Some(ref dt) => match in_own_frame(|| mint_result_deliver_token(
                             &shared,
                             conn.remote_identity_hash(),
                             dt,
                             opts.capability.as_ref(),
+                            &included,
                             "remote dispatch",
-                        )
+                        ))
                         .await
                         {
                             Ok(minted) => minted,
@@ -8023,7 +8072,7 @@ fn make_execute_fn_marked(
                         },
                     };
 
-                    let resp = match crate::remote::send_execute(
+                    let resp = match in_own_frame(|| crate::remote::send_execute(
                         conn.as_ref(),
                         &shared.keypair,
                         &handler_path,
@@ -8034,7 +8083,7 @@ fn make_execute_fn_marked(
                         dispatch_cap,
                         &chain_bundle,
                         wire_bounds.as_ref(),
-                    )
+                    ))
                     .await
                     {
                         Ok(r) => r,
@@ -8068,8 +8117,8 @@ fn make_execute_fn_marked(
                                 &e.to_string(),
                             )
                             .await;
-                            // ⛔ **G-08j-2 (core 0.8.4.12 §6.8, §6.11(c),
-                            // §6.12; NETWORK §10.4): a failed send answers the
+                            // ⛔ **G-08j-2 (core §6.11(c), §6.12;
+                            // `SDK-OPERATIONS` §4.1.4): a failed send answers the
                             // TRANSPORT'S code, marked or not, and resends
                             // nothing.** The marked road answered `503
                             // no_open_connection` — *"No frame was sent"*, false
@@ -8079,7 +8128,7 @@ fn make_execute_fn_marked(
                             // `connection_broken` the outcome is unknown … a
                             // caller resends only as a new request"* — and a
                             // marked caller's resend is a new dispatch that
-                            // reaches step 1a and dials nothing. The demotion
+                            // reaches §10's first rung and dials nothing. The demotion
                             // above is unchanged.
                             return Ok(entity_handler::send_failed_result(
                                 matches!(e, PeerError::RecvTimeout(_)),
@@ -8152,7 +8201,7 @@ fn make_execute_fn_marked(
                         "internal dispatch: remote completed"
                     );
 
-                    return Ok(entity_handler::HandlerResult {
+                    Ok(entity_handler::HandlerResult {
                         status: resp.status,
                         result: resp.result,
                         // PROPOSAL §2: thread envelope.included from the
@@ -8160,7 +8209,8 @@ fn make_execute_fn_marked(
                         // internal callers see the same subtree an external
                         // caller would have seen.
                         included: resp.included,
-                    });
+                    })
+                }).await;
                 }
 
                 // --- Local dispatch ---
@@ -8185,12 +8235,12 @@ fn make_execute_fn_marked(
                 // this aligns the local path so internal callers (SDK
                 // `dispatch_execute`, recursive sub-dispatch) see the same
                 // 4xx-bearing HandlerResult an external caller would.
-                let resolved = match entity_handler::load_resolved_handler(
+                let resolved = match in_own_frame(|| entity_handler::load_resolved_handler(
                     &qualified,
                     shared.content_store.as_ref(),
                     shared.location_index.as_ref(),
                     &shared.handler_registry,
-                )
+                ))
                 .await
                 {
                     Ok(Some(r)) => r,
@@ -8454,15 +8504,16 @@ fn make_execute_fn_marked(
                 // deputy for anything IT sub-dispatches, so this is the §5.2
                 // resource ceiling one level down (D1).
                 let child_bare = entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern);
-                let (child_handler_grant, child_grant_hash, child_refusal) = match load_local_handler_grant(
+                let own_public_key = shared.keypair.public_key_bytes();
+                let (child_handler_grant, child_grant_hash, child_refusal) = match in_own_frame(|| load_local_handler_grant(
                     child_bare,
                     shared.location_index.as_ref(),
                     shared.content_store.as_ref(),
                     local_pid.as_str(),
                     shared.identity_hash,
                     shared.keypair.key_type(),
-                    &shared.keypair.public_key_bytes(),
-                )
+                    &own_public_key,
+                ))
                 .await
                 {
                     Ok(loaded) => loaded,
@@ -8522,7 +8573,7 @@ fn make_execute_fn_marked(
                 let delivery_ceiling_grant = child_handler_grant.clone();
 
                 // Build child context — params entity passed directly (already parsed)
-                // ⛔ Core `-I` I1: the child's own sub-dispatches run under
+                // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): the child's own sub-dispatches run under
                 // this dispatch's mark, whatever options the child passes.
                 let child_execute_fn = make_execute_fn_marked(
                     shared.clone(),
@@ -8595,7 +8646,7 @@ fn make_execute_fn_marked(
                 // dropping a failed capability WIDENS the access it was armed
                 // to bound (measured: `rz_level2_sub_dispatch_gap` 403 → 200).
                 if let Some(cap_entity) = opts.capability.as_ref() {
-                    let verdict = match standing_principal_verifies(&shared, cap_entity, &included)
+                    let verdict = match in_own_frame(|| standing_principal_verifies(&shared, cap_entity, &included))
                         .await
                     {
                         Ok(v) => v,
@@ -8682,109 +8733,115 @@ fn make_execute_fn_marked(
                     }
                 }
 
-                let mut builder = HandlerContext::builder(execute, params)
-                    .pattern(resolved.pattern.clone())
-                    .suffix(resolved.suffix.clone())
-                    .request_id(request_id.clone())
-                    .operation(operation.clone())
-                    .execute_fn(child_execute_fn)
-                    // EXTENSION-INBOX §3.2a step 5 on the in-process road: a
-                    // carried request deposited by a local `receive` (a Mode S
-                    // poller passing an entry to its own inbox, RELAY §3.2) is
-                    // executed by the same dispatcher as one from the wire.
-                    .admit_carried(crate::carried_admission::make_admit_carried_fn(
-                        shared.clone(),
-                    ))
-                    .included(child_included);
-                if let Some(g) = child_handler_grant {
-                    // §6.3 `serve_bound` for the CHILD — its own manifest's
-                    // `max_scope`, else its own grant (0.8.3.2 / 0.8.3.3).
-                    // `resolved` is the child's resolution, so `max_scope` is
-                    // read off the handler that is about to run, never
-                    // inherited from the dispatcher.
-                    builder = builder.serve_bound(
-                        entity_capability::ServeBound::from_manifest_or_declared(
-                            resolved.manifest.as_ref(),
-                            resolved.handler.as_ref().and_then(|h| h.max_scope()),
-                            &g,
-                        ),
-                    );
-                    builder = builder.handler_grant(g);
-                }
-                // ⛔ **A SUB-DISPATCH RUNS UNDER ITS OWN AUTHORITY, NEVER THE
-                // PROPAGATED CALLER CAPABILITY** (`-C` Amendment 6 row 64; §5.2
-                // state (b); §6.8: *"An implementation MUST NOT fall back to the
-                // propagated caller capability to authorize a sub-dispatch that
-                // the executing handler's own grant does not permit"*). This
-                // set the child's `caller_capability` to the chain INITIATOR's,
-                // unchanged down every hop, and every reader that took it as
-                // the capability the access runs under — compute's `eval`
-                // authority, `install`'s installation grant and `apply`'s
-                // dispatch capability, content's substitute consult, the
-                // registry's pin gate — acted with the caller's authority on
-                // paths the deputy's own grant does not cover: the
-                // confused-deputy door, *"wire-invisible"*. Fixed HERE, where
-                // the child is built, so no reader can get it back: the child's
-                // `caller_capability` is the sub-dispatch's authority — the
-                // capability the dispatching handler armed it with, else that
-                // handler's own grant (the ceiling §5.2's check just ran
-                // against). Only a peer-root dispatch keeps what its starter
-                // declared (§6.2 *"bounded by what they declare"*;
-                // `attenuation_floor`), and it is a root: nothing propagated
-                // reaches it. Attribution is `capability_hash` (history, the
-                // emit context), per dispatch, and never read this field. Gate:
-                // `core/peer/tests/a_sub_dispatch_runs_under_its_own_authority_never_the_propagated_capability.rs`.
-                let child_caller_capability = match &ceiling {
-                    DispatchCeiling::PeerRoot => principal_token
-                        .clone()
-                        .or_else(|| parent_caller_capability.clone()),
-                    DispatchCeiling::Handler(grant) => principal_token
-                        .clone()
-                        .or_else(|| grant.as_deref().cloned()),
-                };
-                if let Some(c) = child_caller_capability {
-                    builder = builder.caller_capability(c);
-                }
-                if let Some(t) = principal_token {
-                    builder = builder.principal_capability(t);
-                }
-                if let Some(cap_entity) = principal_named {
-                    builder = builder.capability_hash(cap_entity.content_hash);
-                }
-                // §6.8's third row: a peer-root dispatch is the peer acting as
-                // tree owner and takes NO Level-2 check. The ceiling is the one
-                // place that distinguishes it from a handler's sub-dispatch, so
-                // the bit is read from there rather than re-derived.
-                builder = builder.peer_root(matches!(ceiling, DispatchCeiling::PeerRoot));
-                // -F Am. 5 F17: the grant the check above ran against, for an
-                // access the callee makes on the dispatcher's own behalf.
-                if let (DispatchCeiling::Handler(Some(grant)), Some(h)) =
-                    (&ceiling, ceiling_grant_hash)
-                {
-                    builder = builder.dispatching_grant((**grant).clone(), h);
-                }
-                if let Some(rt) = resource_target {
-                    builder = builder.resource_target(rt);
-                }
-                if let Some(a) = author {
-                    builder = builder.author(a);
-                }
-                if let Some(hgh) = child_grant_hash {
-                    builder = builder.handler_grant_hash(hgh);
-                }
-                if let Some(b) = child_bounds {
-                    builder = builder.bounds(b);
-                }
-                // Standing-model O1: the reactive-delivery-trigger classification
-                // is declared per-dispatch by the caller (e.g. the inbox route)
-                // and threaded onto the child context here — never inherited from
-                // the parent, mirroring `is_external`. A bare internal dispatch
-                // leaves it false.
-                builder = builder.reactive_trigger(opts.reactive_trigger);
-                // Core `-I` I1, for a road the child reaches a session by other
-                // than its `execute_fn` (a seam, a fresh root it starts).
-                builder = builder.open_connection_only(open_connection_only);
-                let ctx = builder.build();
+                // ⛔ K-85/K-86: the context is built in a frame of its own. Each
+                // `builder = builder.x(..)` below is a temporary the size of the
+                // whole builder, and inline they were all slots of this poll frame.
+                #[allow(clippy::redundant_closure_call)]
+                let ctx = (|| {
+                    let mut builder = HandlerContext::builder(execute, params)
+                        .pattern(resolved.pattern.clone())
+                        .suffix(resolved.suffix.clone())
+                        .request_id(request_id.clone())
+                        .operation(operation.clone())
+                        .execute_fn(child_execute_fn)
+                        // EXTENSION-INBOX §3.2a step 5 on the in-process road: a
+                        // carried request deposited by a local `receive` (a Mode S
+                        // poller passing an entry to its own inbox, RELAY §3.2) is
+                        // executed by the same dispatcher as one from the wire.
+                        .admit_carried(crate::carried_admission::make_admit_carried_fn(
+                            shared.clone(),
+                        ))
+                        .included(child_included);
+                    if let Some(g) = child_handler_grant {
+                        // §6.3 `serve_bound` for the CHILD — its own manifest's
+                        // `max_scope`, else its own grant (0.8.3.2 / 0.8.3.3).
+                        // `resolved` is the child's resolution, so `max_scope` is
+                        // read off the handler that is about to run, never
+                        // inherited from the dispatcher.
+                        builder = builder.serve_bound(
+                            entity_capability::ServeBound::from_manifest_or_declared(
+                                resolved.manifest.as_ref(),
+                                resolved.handler.as_ref().and_then(|h| h.max_scope()),
+                                &g,
+                            ),
+                        );
+                        builder = builder.handler_grant(g);
+                    }
+                    // ⛔ **A SUB-DISPATCH RUNS UNDER ITS OWN AUTHORITY, NEVER THE
+                    // PROPAGATED CALLER CAPABILITY** (`-C` Amendment 6 row 64; §5.2
+                    // state (b); §6.8: *"An implementation MUST NOT fall back to the
+                    // propagated caller capability to authorize a sub-dispatch that
+                    // the executing handler's own grant does not permit"*). This
+                    // set the child's `caller_capability` to the chain INITIATOR's,
+                    // unchanged down every hop, and every reader that took it as
+                    // the capability the access runs under — compute's `eval`
+                    // authority, `install`'s installation grant and `apply`'s
+                    // dispatch capability, content's substitute consult, the
+                    // registry's pin gate — acted with the caller's authority on
+                    // paths the deputy's own grant does not cover: the
+                    // confused-deputy door, *"wire-invisible"*. Fixed HERE, where
+                    // the child is built, so no reader can get it back: the child's
+                    // `caller_capability` is the sub-dispatch's authority — the
+                    // capability the dispatching handler armed it with, else that
+                    // handler's own grant (the ceiling §5.2's check just ran
+                    // against). Only a peer-root dispatch keeps what its starter
+                    // declared (§6.2 *"bounded by what they declare"*;
+                    // `attenuation_floor`), and it is a root: nothing propagated
+                    // reaches it. Attribution is `capability_hash` (history, the
+                    // emit context), per dispatch, and never read this field. Gate:
+                    // `core/peer/tests/a_sub_dispatch_runs_under_its_own_authority_never_the_propagated_capability.rs`.
+                    let child_caller_capability = match &ceiling {
+                        DispatchCeiling::PeerRoot => principal_token
+                            .clone()
+                            .or_else(|| parent_caller_capability.clone()),
+                        DispatchCeiling::Handler(grant) => principal_token
+                            .clone()
+                            .or_else(|| grant.as_deref().cloned()),
+                    };
+                    if let Some(c) = child_caller_capability {
+                        builder = builder.caller_capability(c);
+                    }
+                    if let Some(t) = principal_token {
+                        builder = builder.principal_capability(t);
+                    }
+                    if let Some(cap_entity) = principal_named {
+                        builder = builder.capability_hash(cap_entity.content_hash);
+                    }
+                    // §6.8's third row: a peer-root dispatch is the peer acting as
+                    // tree owner and takes NO Level-2 check. The ceiling is the one
+                    // place that distinguishes it from a handler's sub-dispatch, so
+                    // the bit is read from there rather than re-derived.
+                    builder = builder.peer_root(matches!(ceiling, DispatchCeiling::PeerRoot));
+                    // -F Am. 5 F17: the grant the check above ran against, for an
+                    // access the callee makes on the dispatcher's own behalf.
+                    if let (DispatchCeiling::Handler(Some(grant)), Some(h)) =
+                        (&ceiling, ceiling_grant_hash)
+                    {
+                        builder = builder.dispatching_grant((**grant).clone(), h);
+                    }
+                    if let Some(rt) = resource_target {
+                        builder = builder.resource_target(rt);
+                    }
+                    if let Some(a) = author {
+                        builder = builder.author(a);
+                    }
+                    if let Some(hgh) = child_grant_hash {
+                        builder = builder.handler_grant_hash(hgh);
+                    }
+                    if let Some(b) = child_bounds {
+                        builder = builder.bounds(b);
+                    }
+                    // Standing-model O1: the reactive-delivery-trigger classification
+                    // is declared per-dispatch by the caller (e.g. the inbox route)
+                    // and threaded onto the child context here — never inherited from
+                    // the parent, mirroring `is_external`. A bare internal dispatch
+                    // leaves it false.
+                    builder = builder.reactive_trigger(opts.reactive_trigger);
+                    // The open-only option (§4.1.4), for a road the child reaches a session by other
+                    // than its `execute_fn` (a seam, a fresh root it starts).
+                    builder = builder.open_connection_only(open_connection_only);
+                    builder.build()
+                })();
 
                 // EXTENSION-INBOX §4.3 (v5.6, PROPOSAL-CONTENT-INGEST-PASS-THROUGH
                 // D1): handler-initiated sub-dispatch with deliver_to
@@ -8814,13 +8871,14 @@ fn make_execute_fn_marked(
                     ) {
                         None
                     } else {
-                        match mint_result_deliver_token(
+                        match in_own_frame(|| mint_result_deliver_token(
                             &shared,
                             shared.identity_hash,
                             requested,
                             opts.capability.as_ref(),
+                            &included,
                             "internal dispatch",
-                        )
+                        ))
                         .await
                         {
                             Ok(Some(p)) => {
@@ -8848,7 +8906,7 @@ fn make_execute_fn_marked(
                     // process_async_delivery re-dispatches via it. The ctx already
                     // owns its own execute_fn for any sub-dispatch the handler
                     // initiates; this one is for the delivery routing.
-                    // ⛔ Core `-I` I1: the delivery of this dispatch's own
+                    // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): the delivery of this dispatch's own
                     // result is this dispatch's sub-request, so it keeps the
                     // mark (a standing continuation firing later would not).
                     let delivery_execute_fn = make_execute_fn_marked(
@@ -8872,7 +8930,7 @@ fn make_execute_fn_marked(
                         "internal dispatch: deliver_to set, spawning async delivery (D1)"
                     );
 
-                    crate::runtime::spawn(async move {
+                    crate::runtime::spawn(in_own_frame(move || async move {
                         process_async_delivery(
                             ctx,
                             &dt,
@@ -8894,7 +8952,7 @@ fn make_execute_fn_marked(
                             delivery_auth,
                         )
                         .await;
-                    });
+                    }));
 
                     // Return 202 Accepted synchronously. The handler runs in the
                     // spawned task; its result routes to deliver_to.uri via inbox.
@@ -8942,7 +9000,7 @@ fn make_execute_fn_marked(
                     None => {
                         #[cfg(feature = "compute")]
                         {
-                            dispatch_tree_only_handler(&resolved, &ctx, shared.clone()).await
+                            in_own_frame(|| dispatch_tree_only_handler(&resolved, &ctx, shared.clone())).await
                         }
                         #[cfg(not(feature = "compute"))]
                         {
@@ -9005,7 +9063,7 @@ fn make_execute_fn_marked(
                     ),
                 }
                 result
-            }).await;
+            })).await;
                 match kept {
                     Ok(()) => out,
                     Err(e) => Ok(entity_handler::store_refusal_result(
@@ -11647,6 +11705,24 @@ mod revision_15_and_b_c9_tests {
             handshake_mint_expiry(now, &entry(Some(two_days), None, false, true)),
             Some(now + two_days),
             "`default`'s `ttl_ms` is the lifetime, not capped by a value of this peer's"
+        );
+    }
+
+    /// ⛔ **R-A5: a `ttl_ms` the clock cannot add drops out, and sets no
+    /// lifetime** (core `-N` Am. 1 §10). Saturated, it was `u64::MAX`, an
+    /// expiry the entry never set. Red with `saturating_add` put back.
+    #[test]
+    fn a_handshake_lifetime_that_overflows_the_clock_sets_none() {
+        let now = 1_000_000_u64;
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(Some(u64::MAX), None, true, true)),
+            None,
+            "an overflowing ttl_ms sets no expires_at"
+        );
+        assert_eq!(
+            handshake_mint_expiry(now, &entry(Some(u64::MAX - now), None, true, true)),
+            Some(u64::MAX),
+            "control: a lifetime the clock can add is kept, to the last millisecond"
         );
     }
 }

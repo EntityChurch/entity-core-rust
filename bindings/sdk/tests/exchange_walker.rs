@@ -6,8 +6,8 @@
 //! bytes, which is what lets [`the_walker_never_reads_a_witness`] mean something.
 //!
 //! Not here, and why: *a timer pass cannot dial when the link drops mid-pass*.
-//! That is the kernel's (`open_connection_only`, core `-I`, `EXTENSION-NETWORK`
-//! §10.4, `K-82`); the walker hands every timer ask `DialMode::OpenOnly` and that
+//! That is the kernel's (`open_connection_only`, `SDK-OPERATIONS` §4.1.4,
+//! `K-82`); the walker hands every timer ask `DialMode::OpenOnly` and that
 //! is all it can do ([`a_timer_never_dials`]). The gate belongs with the first
 //! real source, at the kernel mode.
 

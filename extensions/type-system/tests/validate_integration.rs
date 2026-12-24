@@ -954,7 +954,8 @@ fn violation_field_4_a_fieldless_named_type_holds_a_bare_record() {
 /// ⛔ **§9.5 (d) at the top level, with (e): an entity of a fieldless type
 /// whose data is not a map is `valid: false`, and no member failed, so
 /// `field` is `""`.** The same slot rule as a member's, one level up. Control:
-/// `{}` data.
+/// `{}` data. This is **VIOLATION-FIELD-8** (`-M` Amendment 2 §10.2, §10.5;
+/// go's `type.validate_fieldless_own_type_non_map_data_names_the_empty_field`).
 #[test]
 fn a_fieldless_types_data_is_a_map_and_a_failure_in_no_member_names_the_empty_field() {
     let (h, exec) = handler_with(vec![(
@@ -1016,4 +1017,349 @@ fn a_narrowing_violation_names_the_fields_member() {
         (Some(true), vec![]),
         "control: a child that narrows"
     );
+}
+
+// ── -M Amendment 2 §10.2–§10.4: VIOLATION-FIELD-5…8 ─────────────────────────
+//
+// The rows go's oracle `b65b3431` drives on the wire (`type.validate_*`), each
+// with its control, and the in-process shapes the wire cannot carry (§4.10(d)
+// bounds a received frame's nesting below a 65-record `array_of` value). Every
+// failing arm asserts the PAIR: `valid`, and the one `structural` violation's
+// `field`.
+
+/// The `system/type` definition, so a `system/type` entity's own data passes
+/// phase 1 and only the narrowing walk can fail it.
+fn system_type_def() -> (&'static str, Value) {
+    (
+        "system/type",
+        cbor_map! { "name" => text("system/type"), "fields" => Value::Map(vec![]) },
+    )
+}
+
+/// `prefix0` with no `extends` (a record, or `base` when given), then
+/// `prefix1 … prefix{n}`, each extending the one before.
+fn extends_chain(prefix: &str, n: usize, base: Option<&str>) -> Vec<(String, Value)> {
+    let mut defs = Vec::new();
+    let first = format!("{prefix}0");
+    defs.push((
+        first.clone(),
+        match base {
+            Some(b) => cbor_map! { "name" => text(&first), "extends" => text(b) },
+            None => cbor_map! { "name" => text(&first) },
+        },
+    ));
+    for i in 1..=n {
+        let name = format!("{prefix}{i}");
+        defs.push((
+            name.clone(),
+            cbor_map! { "name" => text(&name), "extends" => text(format!("{prefix}{}", i - 1)) },
+        ));
+    }
+    defs
+}
+
+fn owned_handler(defs: Vec<(String, Value)>) -> (TypeHandler, entity_handler::ExecuteFn) {
+    handler_with(defs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect())
+}
+
+/// ⛔ **VIOLATION-FIELD-5 (§10.2, R-M3): a `system/type` entity whose
+/// `extends` names a type the peer does not hold → `valid: false`, `field`
+/// `extends`** — the failure is at the top-level member `extends`; (f)'s
+/// `fields` needs a parent that resolves. This peer named `""`.
+///
+/// §10.2's row names *"a parent that does not resolve, or whose chain
+/// cycles"*, and §10.3 makes a 65th `extends` link a level too many, so all
+/// three walk faults are driven. ⚠ **The stored cycle is go `-10-b` §5
+/// defect 1** (it overflowed go's stack and ended the peer): a cycle `cy1 ↔
+/// cy2` in the STORE, met by the walk, answers — the wire row drives none.
+/// Controls: a held parent the narrowing satisfies, and a 64-link chain.
+#[test]
+fn violation_field_5_an_unresolved_parent_in_the_narrowing_walk_names_extends() {
+    let mut defs = extends_chain("app/vf5-l", 64, None);
+    defs.push((
+        "app/vf5-parent".into(),
+        cbor_map! {
+            "name" => text("app/vf5-parent"),
+            "fields" => Value::Map(vec![(text("a"), cbor_map! { "type_ref" => text("primitive/uint") })])
+        },
+    ));
+    defs.push((
+        "app/vf5-cy1".into(),
+        cbor_map! { "name" => text("app/vf5-cy1"), "extends" => text("app/vf5-cy2") },
+    ));
+    defs.push((
+        "app/vf5-cy2".into(),
+        cbor_map! { "name" => text("app/vf5-cy2"), "extends" => text("app/vf5-cy1") },
+    ));
+    let (st, st_def) = system_type_def();
+    defs.push((st.into(), st_def));
+    let (h, exec) = owned_handler(defs);
+    let child = |extends: &str| {
+        cbor_map! { "name" => text("app/vf5-child"), "extends" => text(extends) }
+    };
+    for (case, extends) in [
+        (
+            "extends names a type the peer does not hold",
+            "app/vf5-absent",
+        ),
+        ("a stored cycle (go -10-b §5 defect 1)", "app/vf5-cy1"),
+        ("the child extends itself", "app/vf5-child"),
+        ("65 links (the child's own, then 64)", "app/vf5-l64"),
+    ] {
+        assert_eq!(
+            verdict(&h, &exec, "system/type", child(extends)),
+            (Some(false), structural_on("extends")),
+            "{case}: -M Am. 2 §10.2 — a walk fault names `extends`"
+        );
+    }
+    assert_eq!(
+        verdict(&h, &exec, "system/type", child("app/vf5-l63")),
+        (Some(true), vec![]),
+        "control: 64 links is within §10.3's 64 levels"
+    );
+    assert_eq!(
+        verdict(
+            &h,
+            &exec,
+            "system/type",
+            cbor_map! {
+                "name" => text("app/vf5-child"),
+                "extends" => text("app/vf5-parent"),
+                "fields" => Value::Map(vec![(text("b"), cbor_map! { "type_ref" => text("primitive/string") })])
+            }
+        ),
+        (Some(true), vec![]),
+        "control: extends names a held type the narrowing satisfies"
+    );
+}
+
+/// ⛔ **VIOLATION-FIELD-6 on the road go's wire row drives (§10.3): a member
+/// whose type is 65 `extends` links above `primitive/uint`, holding `7`, is
+/// `valid: false`, `field` `m`; 63 and 64 links are `valid: true`.** A level
+/// is *"an `extends` link followed, or a `type_ref` followed into a nested
+/// value"*; this peer counted no `extends` link at all, so 65 passed.
+///
+/// And the count runs along ONE path: `k` links above a RECORD, then the
+/// descent into it, is `k + 1` levels — 64 links then a record is a 65th
+/// level. The entity's own type's links count too, and a failure there is
+/// inside no member, so `field` is `""` (§9.5 (e)).
+#[test]
+fn violation_field_6_extends_links_are_levels_and_the_65th_fails_closed() {
+    let mut defs = extends_chain("app/vf6-p", 65, Some("primitive/uint"));
+    defs.extend(extends_chain("app/vf6-r", 65, None));
+    for target in [
+        "app/vf6-p62",
+        "app/vf6-p63",
+        "app/vf6-p64",
+        "app/vf6-r62",
+        "app/vf6-r63",
+        "app/vf6-r64",
+    ] {
+        defs.push(outer_with_m(&format!("{target}-outer"), target));
+    }
+    let (h, exec) = owned_handler(defs);
+    // `app/vf6-p{i}` is i + 1 links above primitive/uint (p0 extends it).
+    for (outer, expect) in [
+        ("app/vf6-p62-outer", (Some(true), vec![])),
+        ("app/vf6-p63-outer", (Some(true), vec![])),
+        ("app/vf6-p64-outer", (Some(false), structural_on("m"))),
+    ] {
+        assert_eq!(
+            verdict(&h, &exec, outer, cbor_map! { "m" => integer(7) }),
+            expect,
+            "{outer}: §10.3 — each extends link is a level; 64 pass, a 65th fails"
+        );
+    }
+    // `app/vf6-r{k}` is k links above the record r0, then the descent into it.
+    for (outer, expect) in [
+        ("app/vf6-r62-outer", (Some(true), vec![])),
+        ("app/vf6-r63-outer", (Some(true), vec![])),
+        ("app/vf6-r64-outer", (Some(false), structural_on("m"))),
+    ] {
+        assert_eq!(
+            verdict(&h, &exec, outer, cbor_map! { "m" => cbor_map! {} }),
+            expect,
+            "{outer}: k links above a record, then the descent, is k + 1 levels"
+        );
+    }
+    assert_eq!(
+        verdict(&h, &exec, "app/vf6-r64", cbor_map! {}),
+        (Some(true), vec![]),
+        "control: the entity's own type 64 links deep — the top record is no descent"
+    );
+    assert_eq!(
+        verdict(&h, &exec, "app/vf6-r65", cbor_map! {}),
+        (Some(false), structural_on("")),
+        "the entity's own type 65 links deep: inside no member, so `field` is \"\""
+    );
+}
+
+/// ⛔ **VIOLATION-FIELD-6 as §10.5 words it, in process: a member declared
+/// with a type that nests itself through `array_of`, holding a value nested
+/// 65 records deep → `valid: false`, `field` `m`; 63 and 64 → `valid: true`.**
+/// Only the `type_ref` into each record is a level; the array element is not.
+/// This peer counted every element and every member as a level, so a record
+/// cost two and 63 records failed (go `-10-b` §5 defect 5, ours too).
+///
+/// In process because the wire cannot carry it: §4.10(d) bounds a received
+/// frame's nesting at a recommended 64, and 63 records through `array_of` is
+/// ~126 CBOR heads (go `-10-b` §3 item 3).
+#[test]
+fn violation_field_6_a_self_nesting_array_of_type_descends_exactly_64_records() {
+    let (h, exec) = handler_with(vec![
+        (
+            "app/vf6-node",
+            cbor_map! {
+                "name" => text("app/vf6-node"),
+                "fields" => Value::Map(vec![(
+                    text("c"),
+                    cbor_map! {
+                        "array_of" => cbor_map! { "type_ref" => text("app/vf6-node") },
+                        "optional" => Value::Bool(true)
+                    },
+                )])
+            },
+        ),
+        (
+            "app/vf6-arr",
+            cbor_map! {
+                "name" => text("app/vf6-arr"),
+                "fields" => Value::Map(vec![(text("m"), cbor_map! { "type_ref" => text("app/vf6-node") })])
+            },
+        ),
+    ]);
+    // n records, each the one element of its parent's `c`.
+    let nested = |n: usize| {
+        let mut v = cbor_map! {};
+        for _ in 1..n {
+            v = Value::Map(vec![(text("c"), Value::Array(vec![v]))]);
+        }
+        v
+    };
+    for (n, expect) in [
+        (1, (Some(true), vec![])),
+        (63, (Some(true), vec![])),
+        (64, (Some(true), vec![])),
+        (65, (Some(false), structural_on("m"))),
+        (66, (Some(false), structural_on("m"))),
+    ] {
+        assert_eq!(
+            verdict(
+                &h,
+                &exec,
+                "app/vf6-arr",
+                Value::Map(vec![(text("m"), nested(n))])
+            ),
+            expect,
+            "{n} records through array_of: §10.3 counts the type_ref into each record, \
+             never the array element"
+        );
+    }
+}
+
+/// ⛔ **VIOLATION-FIELD-7 (§10.4, R-M8): a `map_of`'s KEYS are descended
+/// into** — a text key under `key_type: primitive/uint` is `valid: false`,
+/// `field` `m`. They were never read (`grep key_type
+/// extensions/type-system/src/` was empty). NTS §7.3's key arm defaults the
+/// key type to `primitive/string`, so an integer key under no `key_type` is
+/// a violation too, and a `key_type` that does not resolve is not satisfied
+/// (§9.5 (b)). Controls: an unsigned key, a text key under the default, `{}`.
+#[test]
+fn violation_field_7_a_map_of_key_of_the_wrong_type_is_a_violation() {
+    fn map_m<'a>(name: &'a str, key_type: Option<&str>) -> (&'a str, Value) {
+        let mut spec = vec![(
+            text("map_of"),
+            cbor_map! { "type_ref" => text("primitive/bool") },
+        )];
+        if let Some(k) = key_type {
+            spec.push((text("key_type"), text(k)));
+        }
+        (
+            name,
+            cbor_map! {
+                "name" => text(name),
+                "fields" => Value::Map(vec![(text("m"), Value::Map(spec))])
+            },
+        )
+    }
+    let (h, exec) = handler_with(vec![
+        map_m("app/vf7", Some("primitive/uint")),
+        map_m("app/vf7-default", None),
+        map_m("app/vf7-unresolved", Some("app/vf7-absent")),
+        map_m("app/vf7-extended", Some("app/vf7-bytes")),
+        (
+            "app/vf7-bytes",
+            cbor_map! { "name" => text("app/vf7-bytes"), "extends" => text("primitive/bytes") },
+        ),
+    ]);
+    let m = |k: Value, v: Value| Value::Map(vec![(text("m"), Value::Map(vec![(k, v)]))]);
+    let t = Value::Bool(true);
+    for (case, ty, data, expect) in [
+        (
+            "a text key under key_type uint",
+            "app/vf7",
+            m(text("k"), t.clone()),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "control: an unsigned-integer key",
+            "app/vf7",
+            m(integer(3), t.clone()),
+            (Some(true), vec![]),
+        ),
+        (
+            "a negative-integer key under uint",
+            "app/vf7",
+            m(integer(-3), t.clone()),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "the value is still checked",
+            "app/vf7",
+            m(integer(1), text("no")),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "default key type: an integer key",
+            "app/vf7-default",
+            m(integer(3), t.clone()),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "control: default key type, a text key",
+            "app/vf7-default",
+            m(text("k"), t.clone()),
+            (Some(true), vec![]),
+        ),
+        (
+            "a key_type that does not resolve",
+            "app/vf7-unresolved",
+            m(text("k"), t.clone()),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "control: key_type extends bytes, a byte key",
+            "app/vf7-extended",
+            m(Value::Bytes(vec![1, 2]), t.clone()),
+            (Some(true), vec![]),
+        ),
+        (
+            "key_type extends bytes, a text key",
+            "app/vf7-extended",
+            m(text("k"), t.clone()),
+            (Some(false), structural_on("m")),
+        ),
+        (
+            "control: an empty map",
+            "app/vf7",
+            Value::Map(vec![(text("m"), Value::Map(vec![]))]),
+            (Some(true), vec![]),
+        ),
+    ] {
+        assert_eq!(
+            verdict(&h, &exec, ty, data),
+            expect,
+            "{case}: -M Am. 2 §10.4"
+        );
+    }
 }

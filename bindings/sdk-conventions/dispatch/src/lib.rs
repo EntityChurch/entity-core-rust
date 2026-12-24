@@ -29,5 +29,7 @@
 //! [`fence::begin`] and [`fence::end`].
 
 pub mod dispatch_handle;
+/// ⭐ Why a dispatch did not answer, typed (`CR-09g-5`): a caller branches on the variant, never the text.
+pub mod error;
 pub mod fence;
 pub mod remote_read;

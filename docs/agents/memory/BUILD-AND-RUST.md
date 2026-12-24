@@ -410,6 +410,24 @@ returned its §4.10(g) refusal after the inner read had already filled the buffe
 (`cargo test -p <crate>`); a panic inside a dependency there is a contract we broke, not noise. Fixed by rolling
 the buffer back (`buf.set_filled(before)`) before the `Err`.
 
+## ⛔ A host runs our code UNOPTIMIZED, and `--release` hides what only a debug build costs (ratified 2026-12-10)
+
+**Second time, different shape** (the entry above is the first): K-85/K-86 (browser-rust `-09-l`). Their two-peer
+tests aborted with `has overflowed its stack` at our `dev` while every row of ours was green. `881a7769` and
+`59b05bc6` each added awaits to `make_execute_fn_marked`, and an unoptimized build gives every future built inline,
+and every `builder = builder.x(..)` temporary, its own slot in the poll frame: **~560 KiB per nested dispatch**
+(gdb, frame `sp` deltas: the body 273 K, `scope::run` 155 K, the outer block 129 K), and a folder run nests two.
+
+**Fix shape:** `connection.rs::in_own_frame` builds a large future in a frame of its own and keeps only the box; the
+handler context is built in an immediately-called closure. **Measure, don't guess:** run the overflowing binary under
+host `gdb` and rank frames by `sp` delta (`~/.cache/scratch/k86/frames.py` was the script: walk `newest_frame().older()`
+reading `sp`). Named locals were all small; the cost is anonymous temporaries.
+
+**Enforcement:** `make test` now runs `make test-stack` after the release suite:
+`a_two_peer_run_fits_a_test_threads_stack.rs`, unoptimized, on a **named** 2 MiB thread (so `RUST_MIN_STACK` cannot
+hide it). Red at `f8ede7da` (measured), green after. ⚠ The row's own harness frames are ~1.3 MiB (unboxed test
+futures, on purpose: a host awaits a run in place), so its headroom is the kernel's and SDK's, not a constant.
+
 
 ## ⚠ `Cargo.lock` is not committed, so a green `make lint` is the lockfile's (browser-rust K-84, 2026-12-09)
 
