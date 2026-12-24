@@ -109,9 +109,16 @@ pub const TLS13_BINDING_LEN: usize = 32;
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| {
+        // ⚠ rustls 0.23.48 deprecates `ring::default_provider` for having *"no
+        // support for post-quantum algorithms"* — its key exchange, which is the
+        // one part replaced above. Its random source and key provider are
+        // private, so this call is the only road to them (browser-rust K-84: a
+        // fresh resolve lints red without the allow).
+        #[allow(deprecated)]
+        let ring = rustls::crypto::ring::default_provider();
         Arc::new(CryptoProvider {
             kx_groups: vec![kx::X25519MLKEM768],
-            ..rustls::crypto::ring::default_provider()
+            ..ring
         })
     }))
 }

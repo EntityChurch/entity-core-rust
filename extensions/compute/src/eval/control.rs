@@ -191,6 +191,10 @@ pub(super) fn eval_lambda(
     let closure = ClosureValue { params, body, env };
     // ⛔ §4.8 rule 3: a closure built in a frame with authority is supplied
     // code, and joins the evaluation's authorized set by its content hash.
-    ctx.authorize_closure(&closure.to_entity().content_hash);
+    // §4.2: and a closure this evaluation built is one it created, with the
+    // kind of the frame that built it.
+    let closure_hash = closure.to_entity().content_hash;
+    ctx.authorize_closure(&closure_hash);
+    ctx.record_created(closure_hash);
     ComputeValue::Closure(closure)
 }

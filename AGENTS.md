@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.12, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.14, replacing `entity-core-rs`. It
 **implements** the spec. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -274,11 +274,9 @@ member's controller, ROLE's two certs). Verify it as its party's (`verify_attest
 single-sig for a peer, QUORUM's registered verifier for a quorum, item 26). Gate
 `liveness_is_not_validity.rs`; build the positive row on signed fixtures.
 
-⛔ **A RECORD IS BOUND ONLY WHEN ITS LIFETIME IS KNOWN HERE, ELSE THE REVOKE IS REFUSED** — S-7
-rev 10; else **`404
-target_unresolved`**, nothing recorded. **A handshake mint takes its entry's `ttl_ms` (`default`
-too), else none; the floor alone sets none** (§4.4; rev 10's *"a stranger's expires"* was
-withdrawn; go R-30q-1). **Carrying persists nothing.** ⚠ **A rule that stops
+⛔ **A REVOKE RECORDS A MARKER FOR ANY HASH IT NAMES** (S-7 rev 12 deleted rev 9/10's lifetime
+predicate and its `404 target_unresolved`; `resources` bound it). **A handshake mint takes its entry's `ttl_ms` (`default`
+too), else none; the floor alone sets none** (§4.4). **Carrying persists nothing.** ⚠ **A rule that stops
 PERSISTING something breaks every reader that resolved it from the store, each failing closed
 while naming something else.** Gates: `rev10_scoped_expiry_and_seam_root.rs`,
 `rev9_lifetime_and_carriage.rs`, `frame_never_defaults_to_the_verifier.rs`. **Read
@@ -371,13 +369,13 @@ R-1.)* Two rows drove `hop_authorized` and stayed green with the call deleted fr
 the next hop refused with the same pair. Drive the real entry point; assert what only your site
 produces.
 ⛔ **AN ORDER IS A PASS STRUCTURE, NOT A COMMENT — AND AN ORDER ROW MUST FAIL TWO STEPS.**
-*(Ratified: §5.2's ladder, where this tree had the `handlers` check above `resolve_handler`, the
-`once` step above operation-existence, and a receive boundary that was **entry**-major so the
-SENDER chose the code.)* A row failing one step passes under every ordering; drive an input that
-fails two and assert one answer. ⚠ **Both admission/resolution codes are `400`/`404` — assert
+*(Ratified: `handlers` above `resolve_handler`; `once` above operation-existence; an **entry**-major
+boundary, so the SENDER chose the code; a chain link **decoded whole before the passes**, CHAIN-PASS-3
+— record defects, let each pass judge.)* A row failing one step passes under every ordering; drive an
+input that fails two and assert one answer. ⚠ **Both admission/resolution codes are `400`/`404` — assert
 the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
-revocation → handler grant → operation-existence → the handler (`once` gone, `0.8.3.40`). Gates:
+revocation → handler grant → operation-existence → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
 ⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 11 shapes, rows all on the
 wired road.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
@@ -406,11 +404,12 @@ OPEN**; closing both is the over-enforcement direction of one ruling. ⚠ **Rule
 two days: cite the draft and the ruling, never the row that was green on the day.**
 `WIRE-AND-ENCODING.md`.
 - **A handler-level path check is §6.8 ROW 1 or ROW 2, and the CALL SITE decides which — never a
-  shared helper, never the dispatcher.** Row 1 (serving a principal) `ctx.check_caller_path`; row
-  2 (own behalf) `ctx.check_own_behalf_path`; a peer-root dispatch takes **no** check. ⚠
-  **`ctx.principal_capability` is row 1's authority, `ctx.caller_capability` is attribution.** ⚠
-  **A `get` with no `resource` is checked on its PREFIX, and answers what `targets: [""]`
-  answers** (D-10). `AUTHORIZATION-AND-CAPABILITY.md`.
+  shared helper, never the dispatcher.** Row 1 (a principal) `ctx.check_caller_path`; row 2 (own
+  behalf) `ctx.check_own_behalf_path`; peer-root: **no** check. ⛔ **An op that bounds by
+  `act_authority` judges its path by `ctx.check_act_path`** — a row-1 check in front made the
+  own-behalf bound unreachable, twice (G-09b-6). ⚠ **`ctx.principal_capability` is row 1's
+  authority, `caller_capability` attribution.** ⚠ **A `get` with no `resource` is checked on its
+  PREFIX** (D-10). `AUTHORIZATION-AND-CAPABILITY.md`.
 - **The two 403 codes split by WHOSE authority failed** (§6.6 item 2): `permission_denied` is the
   handler's own grant — and its **one** declared absence is a COMPILED handler whose grant scope
   is empty; `capability_denied` is the caller's. No runnable body is `501`, after both, never

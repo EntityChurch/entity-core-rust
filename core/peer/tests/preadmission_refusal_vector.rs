@@ -43,7 +43,7 @@
 //! | (a) framing | a WHOLE frame whose payload is not an envelope | `400 invalid_request` | **survives** |
 //! | (a') truncated | a length prefix whose payload never arrives | `400 invalid_request` | closes |
 //! | (b) root type | a well-formed envelope rooted at a third type | `400 invalid_request` | **survives** |
-//! | (c) oversize | a length prefix past `DEFAULT_MAX_FRAME_SIZE` | `413 payload_too_large` | closes |
+//! | (c) oversize | a length prefix past `DEFAULT_MAX_FRAME_SIZE` | `413 payload_too_large` | **survives** (body skipped) |
 //!
 //! **The close is not a style choice and it is not §4.11's `[MUST]` either — it
 //! tracks whether the STREAM is still synchronized.** (a) and (b) read a whole
@@ -545,8 +545,8 @@ async fn an_oversize_frame_on_an_established_connection_is_answered_413() {
 
     let got = answer_within(&mut dialed, 5).await.expect(
         "§4.10(a) + §4.11: an oversize frame on an ESTABLISHED session MUST be \
-         answered with a coded frame before the close. Nothing came back, which is \
-         the bare close — and note that the handshake-phase rows stay green against \
+         answered with a coded frame. Nothing came back, which is the bare close \
+         or the drop — and note that the handshake-phase rows stay green against \
          it, because they are a different emission site",
     );
     handshake.abort();
@@ -556,6 +556,38 @@ async fn an_oversize_frame_on_an_established_connection_is_answered_413() {
             status: 413,
             code: "payload_too_large".to_string()
         },
+    );
+}
+
+/// ⛔ **Arm (c) SURVIVES: an oversize frame on an established session is
+/// answered `413` and the session CONTINUES** (§4.11; go `-09-b` G-09b-2, go's
+/// `session_layer.core_preadmission_multiplex_inflight_survives` (c)).
+///
+/// The length prefix completed, so the stream is re-synchronizable by skipping
+/// the body; §4.11 makes the close a choice and forbids it while an admitted
+/// request is in flight. This tree closed here (the table above said *"closes"*,
+/// on the reading that the unread body desyncs the stream) and all three kernels
+/// did, until go's row. The input delivers the whole body — one byte past the
+/// maximum — so the control EXECUTE after it lands on a real boundary.
+#[tokio::test]
+async fn an_oversize_frame_is_answered_413_and_the_session_continues() {
+    let over = entity_wire::DEFAULT_MAX_FRAME_SIZE + 1;
+    let mut raw = over.to_be_bytes().to_vec();
+    raw.resize(4 + over as usize, 0);
+
+    let (refusal, survived) = established_refusal_raw(raw).await;
+    assert_eq!(
+        refusal,
+        Some(Coded {
+            status: 413,
+            code: "payload_too_large".to_string()
+        }),
+        "§4.10(a): the oversize frame is answered `413 payload_too_large`"
+    );
+    assert!(
+        survived,
+        "§4.11: the prefix completed, so the peer skips the body and continues — \
+         closing here ends every admitted request in flight on the connection"
     );
 }
 
@@ -680,6 +712,14 @@ async fn a_frame_cut_by_the_transport_on_an_established_session_is_answered_400(
 /// (`core/protocol`'s `signed_responses_3a`, and the discard-counter row in
 /// `core/peer`'s `a_miskeyed_included_map_…`).
 async fn established_refusal(payload: Vec<u8>) -> (Option<Coded>, bool) {
+    let mut raw = (payload.len() as u32).to_be_bytes().to_vec();
+    raw.extend_from_slice(&payload);
+    established_refusal_raw(raw).await
+}
+
+/// [`established_refusal`] over RAW bytes — the length prefix is the row's, so
+/// a row can promise a size the peer refuses and still deliver the body.
+async fn established_refusal_raw(raw: Vec<u8>) -> (Option<Coded>, bool) {
     use tokio::io::AsyncWriteExt as _;
 
     let (mut dialed, grant, client, server_pid, handshake) = established_session_with_grant().await;
@@ -694,7 +734,8 @@ async fn established_refusal(payload: Vec<u8>) -> (Option<Coded>, bool) {
         dialed.writer.flush().await.expect("flush");
     }
 
-    write_frame_raw(&mut dialed, &payload).await;
+    dialed.writer.write_all(&raw).await.expect("raw bytes");
+    dialed.writer.flush().await.expect("flush");
     let refusal = answer_within(&mut dialed, 5).await;
 
     // ⭐ **Arm (f), the arm nothing else implies.** The refusal must not take the

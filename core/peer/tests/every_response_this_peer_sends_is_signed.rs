@@ -157,20 +157,29 @@ fn empty_params() -> entity_entity::Entity {
 async fn a_served_response_and_a_dispatcher_refusal_are_both_signed_and_name_their_request() {
     let link = linked(160, 161).await;
 
-    // The refusal class: an authored EXECUTE whose `audience` names another
-    // peer — refused `400` at the address gate, which is the earliest refusal
-    // a decoded EXECUTE can get.
+    // The refusal class: an authored EXECUTE whose `uri` names another peer's
+    // namespace — refused `400` at the address gate, which is the earliest
+    // refusal a decoded EXECUTE can get.
+    //
+    // ⚠ **Re-taken (core `-M` M2): this fixture named another peer in
+    // `audience`**, and a conformant caller now verifies the answer to such a
+    // request only under a key deriving to that `audience` — so the server's
+    // own refusal of it is DISCARDED by our caller and never reaches this row.
+    // The subject here is the refusal's signature and name, not the audience
+    // rung (`session_audience_and_authorship.rs` row 2 is), so the refusal is
+    // drawn from rung 2 instead, with `audience` the server.
     let bad = remote::build_authenticated_execute(
         &link.client,
         link.remote.capability(),
         link.remote.auth_included(),
         &HashMap::new(),
         "sw-refusal",
-        &format!("/{}/system/tree", link.server_pid),
-        // Somebody else's peer-id.
-        &IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([162u8; 32]))
-            .peer_id()
-            .to_string(),
+        // Somebody else's namespace.
+        &format!(
+            "/{}/system/tree",
+            IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([162u8; 32])).peer_id()
+        ),
+        &link.server_pid,
         "get",
         &empty_params(),
         None,

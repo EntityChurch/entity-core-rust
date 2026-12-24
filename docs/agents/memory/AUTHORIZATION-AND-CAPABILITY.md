@@ -2376,3 +2376,78 @@ reading: each is a presented token verified through root trust at every use
 stored entry by `minted_under` without root trust owes its home to the list in the same edit.
 **Enforcement:** `connection.rs`'s `f14_the_naming_reads_stored_authority_and_names_what_it_can`, red
 under both the whole-namespace walk and F9's fail-closed.
+
+## ⛔ A row-1 check in FRONT of an own-behalf bound makes the bound unreachable (G-09b-6, 2026-12-09)
+
+**Symptom.** A handler's own-behalf `system/capability` `configure` or `revoke` (a sub-dispatch with no principal,
+its grant as `dispatching_grant`) answered `403 capability_denied`, whatever it asked for.
+
+**Mechanism.** F2's path check ran `check_caller_path` (§6.8 row 1) on every non-peer-root act (at `revoke`, on every
+act). Row 1 with no principal is `NoPrincipal`, so S-15's own-behalf bound below it, which reads the dispatching grant
+through `act_authority`, never ran. go had the same shape at both sites, and we had it at IDENTITY `configure` the
+round before. That makes two shapes, so it is ratified (AGENTS.md's §6.8 bullet).
+
+**Fix and enforcement.** `HandlerContext::check_act_path` decides the row from `act_authority()`: a caller is row 1;
+the peer's own act takes no check; own behalf is row 1 run on the **dispatching** grant under this handler's serve
+bound; absent refuses. ⚠ **`revoke` keeps refusing the peer's own act** (`-F` Am. 3 F13: it reads no own-act state;
+the peer withdraws by `write_revocation_marker_async`), so its call site refuses `PeerOwnAct` before `check_act_path`.
+Admitting it here was the first draft of this fix, and `f13_a_null_capability_is_no_authority_at_revoke_or_configure`
+went red; a helper that decides the row still has to meet each site's own ruling. ⚠ **And `peer_root` never outranks a
+presented principal:** `configure`'s old `if !ctx.peer_root` guard skipped F2 for a peer-root dispatch presenting a
+capability, and `b466_configure_at_an_in_process_principals_request_is_minted_under_it`'s fixture leaned on it (its X held
+no `configure`). Row `core/peer/tests/an_own_behalf_configure_or_revoke_is_judged_on_the_dispatching_grant.rs`,
+red under each site's mutation back to row 1. ⚠ **The tree's own-behalf admission now reads the dispatching grant
+too** (A-466-2, ruled by arch 2026-12-09): `authorize_path` calls `check_act_path`. Judged on `system/tree`'s own grant,
+which covers every path, any handler could read any path by sub-dispatching a `get` naming no `resource`. Row
+`a466_2_the_trees_own_behalf_access_is_judged_on_the_dispatching_grant.rs`. ⚠ **A test ceiling built with
+`make_execute_fn` (no hash) is now refused by the tree**: the callee gets no dispatching grant without it. Build test
+ceilings with `make_execute_fn_under`, as the real dispatcher does.
+
+**Relocated from AGENTS.md's §6.8 bullet (D-10):** a `get` with no `resource` is checked on its PREFIX, and answers
+what `targets: [""]` answers.
+
+## ⛔ `resume` re-dispatched under the continuation handler's whole-store grant (G-09b-7, 2026-12-09)
+
+**Symptom.** A client holding only `system/continuation` `resume` on a suspended path resumed a `system/tree` `put`
+at an app path it had no grant for, and the write landed (`200`).
+
+**Mechanism.** `handle_resume` dispatched with no `ExecuteOptions::capability`, so the in-process dispatcher ran the
+target as §6.8 row 2 under the continuation handler's default grant (`/*/*`). §3.7 v1.27: the reconstructed EXECUTE
+runs under the **resumer's** capability.
+
+**Fix and enforcement.** `ContinuationHandler::resumer_capability` arms the dispatch with the act's authority entity
+(a caller's capability, or a sub-dispatcher's own grant), which the dispatcher verifies and judges row 1 against, as
+it does `advance`'s `dispatch_capability`. The peer's own act stays unarmed; no authority is refused before the
+suspended entity is consumed. Wire row `resume_dispatches_under_the_resumers_capability_not_the_handlers_grant`
+(`core/peer/src/lib.rs`), red under the `capability: None` mutation. ⚠ **Open:** `resume-request.bounds` (§2.6) is
+still dropped; the only `system/bounds` decoder is private to `connection.rs`.
+
+## A decoder that feeds an ordered pass structure records defects; it does not refuse (2026-12-09)
+
+**Symptom.** A refusal answers `403` (or the undefined `400 verification_failed`) where a later pass, or a deeper
+collection error, owes a different code. go's CHAIN-PASS-3 and KEYTYPE rows measured both here.
+
+**Mechanism.** A member was decoded whole ahead of the step that judges it: the chain-fields decoder failed a link at
+collection for a `granter`/`grantee` only pass 4 reads, and the request's leaf was decoded whole to read its grantee;
+`KeyType::from_label` knew three labels where §1.5 allocates eleven, so `ml-dsa-65` became `ProtocolError::Invalid`,
+which reaches the wire through the 400 catch-all. **Rule:** where passes are ordered, decode into a record of defects
+(`decode_chain_fields_deferring`, `LinkDefects`) and let each pass judge its own; keep the strict decoder for readers
+that only ask yes/no. Gate: `core/peer/tests/l_the_code_names_what_the_peer_cannot_do.rs` (each row fails two steps).
+
+⚠ **Owed:** `ProtocolError::Invalid` still reaches the wire as `400 verification_failed` from `decode_token` after the
+chain step, the pass-4 delegation decodes, `frame_of`, and the granter's `PeerData::from_entity`. A grant decode on an
+authorization path owes `403` (§3.3); sweep these four.
+
+## Compute's created-set is per frame kind, and the error CODE can be the oracle (2026-12-09)
+
+**Symptom.** Code read through `compute/lookup/tree` resolves, by hash, a scope or construct a frame with authority
+produced — a guessed low-entropy value confirmed by its hash (CX-10).
+
+**Mechanism.** One created-set for the whole evaluation. 3.41 §4.2: a frame without authority admits only what a frame
+without authority put. Each entry carries its `CreatedBy` frame kind, and `created_by_evaluation` is the one predicate
+Tier 1 reads in both frames. ⚠ **A right guess must not change the answer's CODE either**: a tree-read closure over an
+environment captured with authority loaded it and failed later with `not_found` where a wrong guess answered
+`scope_unreachable`. Assert the exact code when a resource must be unreachable. ⚠ **Entity-native dispatch puts four
+request bindings in scope, so a captured scope's hash differs on that road**: a row reusing explicit eval's hash there
+passed without the fix. Every road's row needs a control that proves the hash. Gates: `cx_10_*` in
+`extensions/compute/tests/code_that_arrives_as_data_runs_with_no_authority.rs`.

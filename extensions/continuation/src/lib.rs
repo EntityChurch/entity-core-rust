@@ -2990,6 +2990,9 @@ impl ContinuationHandler {
 
         // Decode resolution from request
         let resolution = decode_resume_request(&ctx.params.data)?;
+        // §2.6's `resume-request.bounds`, judged and decoded by the rules the
+        // receive path uses (`judge_bounds`, `Bounds::from_wire`).
+        let requested_bounds = decode_resume_bounds(&ctx.params.data)?;
 
         // ⛔ **`deliver_to` (§2.6, §3.7: `execute.deliver_to =
         // params.deliver_to`) is honoured, and bounded as `install` bounds it**
@@ -3016,6 +3019,22 @@ impl ContinuationHandler {
             }
         }
 
+        // ⛔ **Resume dispatches under the RESUMER's capability, never this
+        // handler's grant** (§3.7 v1.27 `[MUST]`; go `-09-b` G-09b-7). This
+        // handler holds the default grant over the whole store, and the
+        // re-dispatch below ran under it: any holder of `resume` on a
+        // suspended path dispatched its target with that authority. The
+        // dispatch is armed with the authority this act runs under (B-466),
+        // which the dispatcher verifies and judges row 1 against, as
+        // `advance`'s `dispatch_capability` is: a caller's presented
+        // capability, or a sub-dispatching handler's own grant. The peer's own
+        // act is unbounded; no authority refuses. Before the suspended entity
+        // is consumed, so a refused resume leaves it resumable.
+        let armed = match self.resumer_capability(ctx).await {
+            Ok(armed) => armed,
+            Err(refused) => return Ok(refused),
+        };
+
         // Merge resolution into params
         let merged_params = merge_resolution(&suspended.params, &resolution)?;
 
@@ -3031,19 +3050,23 @@ impl ContinuationHandler {
         // The authority ends here: release its retention (companion item 20).
         self.retentions.release_bound_at(&path);
 
-        // Dispatch to the suspended target. §3.7: resume is an operator-
-        // authorized *fresh* dispatch — it MUST root `chain_depth` at 0, else a
-        // chain resumed after a `chain_depth_exceeded` suspension re-suspends
-        // immediately. Fresh operator intent = fresh root, exactly as a fresh
-        // external trigger roots (§5). Explicit rather than relying on the
-        // resume EXECUTE carrying empty bounds — defends the seam if resume is
-        // itself reached from within a chain.
+        // Dispatch to the suspended target. ⛔ §3.7: `bounds =
+        // root_chain_depth_0(params.bounds or peer_defaults)` — the request's
+        // `bounds` when it carries one (§2.6), which this dropped, so a resume
+        // asking for `{budget: 1}` ran with the peer's whole budget (G-09e-10).
+        // Resume is an operator-authorized *fresh* dispatch: it MUST root
+        // `chain_depth` at 0 whatever the request says, else a chain resumed
+        // after a `chain_depth_exceeded` suspension re-suspends immediately.
+        // Fresh operator intent = fresh root, exactly as a fresh external
+        // trigger roots (§5). Explicit rather than relying on the resume
+        // EXECUTE carrying empty bounds — defends the seam if resume is itself
+        // reached from within a chain.
+        let mut bounds = requested_bounds.unwrap_or_default();
+        bounds.chain_depth = Some(0);
         let opts = ExecuteOptions {
             resource: suspended.resource.clone(),
-            bounds: Some(Bounds {
-                chain_depth: Some(0),
-                ..Default::default()
-            }),
+            capability: armed,
+            bounds: Some(bounds),
             deliver_to,
             ..Default::default()
         };
@@ -3057,6 +3080,43 @@ impl ContinuationHandler {
         .await?;
 
         Ok(result)
+    }
+
+    /// The capability entity a resume's re-dispatch is armed with (§3.7): the
+    /// authority this act runs under ([`HandlerContext::act_authority`]),
+    /// resolved from the request's `included`, else the store. `None` is the
+    /// peer's own act. A refusal is `403 capability_denied`, or the store's
+    /// own refusal when the entity is held and unreadable.
+    async fn resumer_capability(
+        &self,
+        ctx: &HandlerContext,
+    ) -> Result<Option<Entity>, HandlerResult> {
+        let authority = ctx.act_authority();
+        if authority.is_peer_own_act() {
+            return Ok(None);
+        }
+        let denied = || {
+            error_result(
+                STATUS_FORBIDDEN,
+                "capability_denied",
+                "resume dispatches under the resumer's capability, and this act presents \
+                 none it can name (EXTENSION-CONTINUATION §3.7 v1.27; B-466)",
+            )
+        };
+        let Some((_, Some(hash))) = authority.bounding() else {
+            return Err(denied());
+        };
+        if let Some(e) = ctx.included.get(&hash) {
+            return Ok(Some(e.clone()));
+        }
+        match self.content_store.load(&hash).await {
+            Ok(Some(e)) => Ok(Some(e)),
+            Ok(None) => Err(denied()),
+            Err(e) => Err(entity_handler::store_refusal_result(
+                &e,
+                "system/continuation:resume: the resumer's capability",
+            )),
+        }
     }
 }
 
@@ -3571,6 +3631,32 @@ fn decode_resume_deliver_to(params_data: &[u8]) -> Result<Option<DeliverySpec>, 
         .iter()
         .find(|(k, _)| k.as_text() == Some("deliver_to"))
         .and_then(|(_, v)| decode_deliver_to(v)))
+}
+
+/// §2.6's `resume-request.bounds`: absent → `None` (§3.7's `peer_defaults`);
+/// present → the `system/bounds` it carries, judged by core §3.11's member
+/// types and decoded by the one decoder ([`Bounds::from_wire`]). A value that
+/// is not a `system/bounds` is `400 invalid_params`, never read as absent: a
+/// bound the resumer asked for and we dropped would run the dispatch wider.
+fn decode_resume_bounds(params_data: &[u8]) -> Result<Option<Bounds>, HandlerError> {
+    let val: ciborium::Value = ciborium::from_reader(params_data)
+        .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
+    let map = val
+        .as_map()
+        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
+    let Some((_, v)) = map.iter().find(|(k, _)| k.as_text() == Some("bounds")) else {
+        return Ok(None);
+    };
+    entity_protocol::member_types::judge_bounds(v).map_err(|e| {
+        HandlerError::InvalidParams(format!(
+            "resume-request.bounds is not a system/bounds (EXTENSION-CONTINUATION §2.6): {e}"
+        ))
+    })?;
+    Bounds::from_wire(v).map(Some).ok_or_else(|| {
+        HandlerError::InvalidParams(
+            "resume-request.bounds is not a system/bounds (EXTENSION-CONTINUATION §2.6)".into(),
+        )
+    })
 }
 
 fn decode_resume_request(params_data: &[u8]) -> Result<Option<Vec<u8>>, HandlerError> {
@@ -7052,6 +7138,9 @@ mod tests {
             B466Arm::OwnBehalf => {
                 let (local, grant, hash) = b466_local_grant(&format!("{mine}/*"));
                 ctx.included.insert(local.content_hash, local);
+                // The grant's entity, as a dispatcher's store holds it: a
+                // resume arms its re-dispatch with it (§3.7).
+                ctx.included.insert(hash, grant.to_entity().unwrap());
                 ctx.dispatching_grant = Some((grant, hash));
             }
             B466Arm::PeerRoot => ctx.peer_root = true,
@@ -8904,6 +8993,8 @@ mod tests {
         );
         ctx.operation = "resume".to_string();
         ctx.execute_fn = Some(capturing_mock(captured.clone()));
+        // The operator's resume: the peer's own act (§3.7 arms no capability).
+        ctx.peer_root = true;
         // Ambient depth that MUST be ignored by resume.
         ctx.bounds = Some(Bounds {
             chain_depth: Some(99),

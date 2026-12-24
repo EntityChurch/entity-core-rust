@@ -65,6 +65,9 @@ members = [
     "cmd/webrtc-vectors",
     "bindings/ffi",
     "bindings/sdk",
+    # The application SDK over the L5 conventions (entity-browser-rust B-345): feed, chat,
+    # files and what they stand on. Ours, as bindings/* is.
+    "bindings/sdk-conventions/*",
     "bindings/shell",
     # Intentionally NOT in default-members — the `make godot` lane (which
     # `make check` depends on) clippies and tests it. Reason is memory, and it
@@ -104,6 +107,8 @@ members = [
 # `make test`: it would compile them natively to empty modules, which is
 # coverage that looks like coverage and is not.
 default-members = [
+    # The application SDK (entity-browser-rust B-345): tested and linted with everything else.
+    "bindings/sdk-conventions/*",
     "core/ecf",
     "core/hash",
     "core/entity",

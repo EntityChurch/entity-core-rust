@@ -1,0 +1,23 @@
+# The person's files handler (`B-189`): the one app-defined handler, in a package of its own so BOTH arms register
+# the same body — the app's library on the Direct arm, and `worker/` on the Worker arm, which must not depend on
+# the app library (`PLAN-2026-11-20-a` P8). Written against `entity_sdk::PeerContext` and nothing of the app's.
+[package]
+name = "entity-sdk-files-handler"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the person's files serve their own bytes (app/files:get-request), on either arm"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+entity-capability = { path = "../../../core/capability" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+entity-hash = { path = "../../../core/hash" }
+entity-content = { path = "../../../extensions/content" }
+# `decode_hash_record` / `value_to_u64`: the file record's `content` and `size` are decoded by theirs.
+entity-local-files = { path = "../../../extensions/local-files" }
+ciborium = "0.2"
+tracing = "0.1"

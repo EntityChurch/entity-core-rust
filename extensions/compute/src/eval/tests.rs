@@ -4115,3 +4115,47 @@ fn n4_holds_within_the_evaluation_that_created_the_closure_only() {
          binding by supplied or readable only, got {got:?}"
     );
 }
+
+/// ⛔ **COMPUTE 3.41 §4.8: the bindings of a closure in the authorized set
+/// ride it into a frame without authority** (N4), **and any other closure's
+/// environment a frame with authority captured is `scope_unreachable` there**
+/// (§4.2: in a frame without authority `created_by_evaluation` holds only for
+/// what such a frame put). Loaded in the evaluation that built the closure,
+/// below the evaluator: the only road that applies an authorized closure in a
+/// frame without authority is CX-11's, whose body half is held for a ruling,
+/// so the environment half is pinned here alone.
+#[test]
+fn an_authorized_closures_bindings_ride_it_into_a_frame_without_authority() {
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    let seven_h = cs.put(make_literal_int(7)).unwrap();
+    let body_h = cs.put(make_scope_lookup("x")).unwrap();
+    let lambda_h = cs.put(make_lambda(&[], body_h)).unwrap();
+    let make = make_let(&[("x", seven_h)], lambda_h);
+    let (included, pid) = test_ctx();
+    let cap = wildcard_test_cap();
+    let mut budget = Budget::default_budget();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let f = match evaluate(&make, &Scope::new(), &mut budget, &mut ctx) {
+        ComputeValue::Closure(c) => c,
+        other => panic!("expected a closure, got {other:?}"),
+    };
+
+    let rides = ctx.in_frame(false, |ctx| load_scope_kind_tagged(&f, ctx));
+    match rides.as_ref().map(|s| s.get("x")) {
+        Ok(Some(ComputeValue::Primitive(v))) => assert_eq!(v, &entity_ecf::integer(7)),
+        other => panic!("an authorized closure's binding rides it, got {other:?}"),
+    }
+
+    let other = ClosureValue {
+        params: vec![],
+        body: seven_h,
+        env: f.env,
+    };
+    let got = ctx.in_frame(false, |ctx| load_scope_kind_tagged(&other, ctx));
+    assert!(
+        matches!(got, Err(ComputeError::ScopeUnreachable(_))),
+        "a closure outside the authorized set loads, in a frame without authority, no \
+         environment a frame with authority captured, got {got:?}"
+    );
+}

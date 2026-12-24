@@ -418,7 +418,22 @@ fn policy_entry(pattern: &str, grants: &[GrantEntry]) -> Entity {
 async fn b466_configure_at_an_in_process_principals_request_is_minted_under_it() {
     let w = World::new(0xB3, vec![]);
     let other = Keypair::from_seed([0xC3; 32]).peer_id().to_string();
+    // X covers the path `configure` writes (F2) as well as what the entry grants.
     let x = w
+        .mine(vec![
+            entry("system/tree", &["app/*"], &["get"]),
+            entry(
+                "system/capability",
+                &["system/capability/policy/*"],
+                &["configure"],
+            ),
+        ])
+        .await;
+    // ⛔ G-09b-6: a principal that does not cover the policy path is refused there,
+    // even on the peer's own dispatch. This fixture once gave X no `configure` at
+    // all and passed, because `peer_root` skipped F2's path check whatever
+    // principal the dispatch presented.
+    let no_configure = w
         .mine(vec![entry("system/tree", &["app/*"], &["get"])])
         .await;
     let configure = |pattern: String, grants: Vec<GrantEntry>, cap: Option<Entity>| {
@@ -453,6 +468,22 @@ async fn b466_configure_at_an_in_process_principals_request_is_minted_under_it()
         policy_minted_under(&w, &other).await,
         Some(Some(x.content_hash)),
         "rule 3: the entry is minted under the presented capability"
+    );
+    let unwritten = Keypair::from_seed([0xC5; 32]).peer_id().to_string();
+    assert_eq!(
+        configure(
+            unwritten.clone(),
+            vec![entry("system/tree", &["app/x/*"], &["get"])],
+            Some(no_configure)
+        )
+        .await,
+        (403, "capability_denied".to_string()),
+        "F2: a presented capability that does not cover the policy path writes nothing"
+    );
+    assert_eq!(
+        policy_minted_under(&w, &unwritten).await,
+        None,
+        "nothing stored"
     );
     assert_eq!(
         configure(

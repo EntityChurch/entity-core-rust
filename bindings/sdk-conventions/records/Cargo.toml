@@ -1,0 +1,22 @@
+[package]
+name = "entity-sdk-records"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the records two hosts agree on that need the substrate's encoding: entity references, embeds, obtained entities"
+publish = false
+
+# `convention/` is the dependency-free half (path builders); this is the half that encodes.
+# No app, no window, no peer: a pure codec any host (the page, B, a CLI) links.
+[dependencies]
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+
+[dev-dependencies]
+ciborium = "0.2"
+
+[features]
+# The reference builders app-crate tests construct with (`with_seen`, `with_via`, `with_at`,
+# `Hint::new`). `cfg(test)` does not cross a crate; the app's dev-dependency turns this on.
+test-support = []

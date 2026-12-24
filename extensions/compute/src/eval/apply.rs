@@ -109,7 +109,7 @@ fn eval_apply_closure(
 
     // v3.19b eager LoadScope: a scope_unreachable from any binding aborts the
     // apply with the error as a value (status 200 at the dispatch boundary).
-    let mut new_scope = match ctx.in_frame(body_authority, |ctx| load_scope(&closure.env, ctx)) {
+    let mut new_scope = match ctx.in_frame(body_authority, |ctx| load_scope(&closure, ctx)) {
         Ok(s) => s,
         Err(err) => return EvalResult::Value(err.to_value()),
     };

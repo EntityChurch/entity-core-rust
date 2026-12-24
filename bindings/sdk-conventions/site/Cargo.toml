@@ -1,0 +1,23 @@
+[package]
+name = "entity-sdk-site"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the content-site convention's records: the site format, a location in a site, a name resolved to a verified page"
+publish = false
+
+# The records any host reads a content site with. No window, no peer, no renderer: Markdown and
+# document rendering stay with each host (the page's is `content_site::render`).
+[dependencies]
+ciborium = "0.2"
+entity-crypto = { path = "../../../core/crypto" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+entity-sdk-files = { path = "../files" }
+entity-sdk-records = { path = "../records" }
+
+[features]
+# `Location::site_root` and `site_format::INLINE_PAYLOAD_MAX`, which app-crate tests name.
+# `cfg(test)` does not cross a crate; the app's dev-dependency turns this on.
+test-support = []

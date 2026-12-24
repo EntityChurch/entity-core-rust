@@ -2058,3 +2058,11 @@ says nothing about the parent: it was a two-step input by construction, not by i
 step before reverting. If there is one, the row measures order, and the fix is its input (route it) or a ruling
 (route that). **Enforcement:** none mechanical. The A/B sweep (`CONFORMANCE-GATES.md`) is what surfaces it, and
 the peer's own refusal log names the step that answered.
+
+## A restored mutation can leave cargo running the MUTATED build (2026-12-09)
+
+**Symptom.** A row passes after a mutation is "restored", or stays red, while the source reads correct.
+
+**Mechanism.** Restoring with a copy-and-move (`shutil.copy` back) gives the file an mtime OLDER than the last build,
+so cargo's fingerprint keeps the mutated artifact. **Touch every restored file** (`os.utime`) before the next run, or
+use `scripts/mutate.sh`, which refuses a mutation whose text is not found exactly once.

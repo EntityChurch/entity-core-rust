@@ -301,6 +301,9 @@ pub(super) fn eval_construct(
     // V7 §1.4 (return-the-hash, explicit lookup/hash to follow).
     ctx.constructed_in_flight
         .insert(materialized.content_hash, in_flight_fields);
+    // §4.2: a construct this evaluation materialized is one it created, with
+    // the kind of the frame that materialized it.
+    ctx.record_created(materialized.content_hash);
     ComputeValue::Entity(materialized)
 }
 

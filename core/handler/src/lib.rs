@@ -228,6 +228,44 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// ⛔ **The one decoder of a `system/bounds` value** (core §3.11): a bare
+    /// CBOR map, its seven members each optional. Read by the receive path
+    /// (an EXECUTE's `bounds`) and by `system/continuation:resume` (§2.6's
+    /// `resume-request.bounds`), so the two cannot read one value two ways.
+    /// `None` when the value is not a map; a member of another type is
+    /// absent here — the receive boundary has already refused it (§5.2's
+    /// member types), and a reader outside that boundary judges it first
+    /// (`entity_protocol::member_types::judge_bounds`).
+    pub fn from_wire(value: &ciborium::Value) -> Option<Self> {
+        let map = value.as_map()?;
+        let mut bounds = Self::default();
+        let uint = |v: &ciborium::Value| v.as_integer().and_then(|i| u64::try_from(i).ok());
+        for (k, v) in map {
+            match k.as_text() {
+                Some("ttl") => bounds.ttl = uint(v),
+                Some("budget") => bounds.budget = uint(v),
+                Some("cascade_depth") => bounds.cascade_depth = uint(v),
+                // Causal continuation-advancement depth, inherited across the
+                // peer boundary (PROPOSAL-CONTINUATION-BOUNDS-PROPAGATION §4;
+                // the §3.11 wire field beside cascade_depth). The receiver
+                // initializes its local chain from this value.
+                Some("chain_depth") => bounds.chain_depth = uint(v),
+                Some("chain_id") => bounds.chain_id = v.as_text().map(str::to_string),
+                Some("parent_chain_id") => bounds.parent_chain_id = v.as_text().map(str::to_string),
+                Some("visited") => {
+                    if let Some(arr) = v.as_array() {
+                        bounds.visited = arr
+                            .iter()
+                            .filter_map(|x| x.as_text().map(|s| s.to_string()))
+                            .collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(bounds)
+    }
+
     /// Decrement TTL by 1. Returns Err if TTL was already 0 (ttl_exhausted).
     /// All other fields are inherited unchanged.
     pub fn decrement(&self) -> Result<Self, HandlerError> {
@@ -1095,6 +1133,45 @@ impl HandlerContext {
             local_peer_id,
             ceiling,
         )
+    }
+
+    /// ⛔ **The path check for an act whose row its AUTHORITY decides** (B-466;
+    /// go `-09-b` G-09b-6, go's `CheckActPath`): a caller's request is row 1
+    /// ([`Self::check_caller_path`]); the peer's own act takes no check (§6.8
+    /// row 3); a handler acting on its own behalf is judged on **the
+    /// dispatching handler's grant** — the authority the act runs under and the
+    /// one §6.2 bounds its mints by — under this handler's serve bound; no
+    /// authority refuses.
+    ///
+    /// For an operation that bounds what it writes by [`Self::act_authority`]
+    /// (capability `configure` and `revoke`): a row-1 check in front of that
+    /// bound refused every own-behalf act before the bound was read, so the
+    /// own-behalf arm was unreachable.
+    pub fn check_act_path(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+    ) -> Result<(), Row1Refusal> {
+        match self.act_authority() {
+            ActAuthority::PeerOwnAct => Ok(()),
+            ActAuthority::Caller { .. } => {
+                self.check_caller_path(operation, path, handler_pattern, local_peer_id)
+            }
+            // A handler grant is self-issued, `granter == local` (§6.8
+            // dispatch-time validation check 2), so its frame is local.
+            ActAuthority::OwnBehalf { grant, .. } => row1_check(
+                operation,
+                path,
+                Some(grant),
+                |_| Some(local_peer_id.to_string()),
+                handler_pattern,
+                local_peer_id,
+                self.serve_bound.as_ref(),
+            ),
+            ActAuthority::Absent => Err(Row1Refusal::NoPrincipal),
+        }
     }
 
     /// ⛔ **An entity this request SUPPLIED** (core `-L` §3 arm 1): carried in

@@ -1,0 +1,28 @@
+[package]
+name = "entity-sdk-chat"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — keeping a conversation current (APP-CONVENTION-CHAT): the kind, its declarations and its pass; for the page and for B"
+publish = false
+
+# ⭐ A kind's own package (`DESIGN-2026-12-08-j` §7 slice 2c, `B-341`): until 12-09 the conversation kind
+# sat in `files-host` only because its keep record was born beside the conversation's share.
+
+[dependencies]
+entity-sdk-convention = { path = "../convention" }
+entity-sdk-dispatch = { path = "../dispatch" }
+# `kept_current::{KeptKind, Status}`, `tree::PeerTreeSource`: the duty this kind plugs into, and the
+# shared live transport. One-way: exchange-host names no kind.
+entity-sdk-exchange = { path = "../exchange" }
+entity-sdk-port = { path = "../port" }
+# `share::{Share, Audience, ShareTarget}`: a conversation's share is a share, and the one-shot migration
+# seeds keeps from it (`conversation_shares`).
+entity-sdk-files = { path = "../files" }
+entity-entity = { path = "../../../core/entity" }
+# `exchange` (the one entry point, DX §6.0). Ungated.
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+tracing = "0.1"
+
+[dev-dependencies]
+entity-ecf = { path = "../../../core/ecf" }

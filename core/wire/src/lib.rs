@@ -133,6 +133,39 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     Ok(payload)
 }
 
+/// Discard the `len`-byte body of a frame [`read_frame`] refused as
+/// [`WireError::FrameTooLarge`], **without buffering it**, so the stream is back
+/// on a frame boundary.
+///
+/// §4.11: the oversize refusal's length prefix *completed*, so the stream can be
+/// kept synchronized and the close is the peer's choice — one it MUST NOT make
+/// while an admitted request is in flight. Skipping the body is what makes
+/// continuing possible; reading it into memory is what §4.10(a) forbids. Memory
+/// is one fixed chunk; the time is the sender's own connection's. A transport
+/// that ends inside the body is [`WireError::TruncatedFrame`], as in
+/// [`read_frame`].
+pub async fn skip_frame_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: u32,
+) -> Result<(), WireError> {
+    let mut chunk = [0u8; 8192];
+    let total = len as usize;
+    let mut skipped = 0usize;
+    while skipped < total {
+        let want = (total - skipped).min(chunk.len());
+        let n = read_or_ended(reader, &mut chunk[..want], true).await?;
+        if n == 0 {
+            return Err(WireError::TruncatedFrame {
+                phase: "payload",
+                read: skipped,
+                expected: total,
+            });
+        }
+        skipped += n;
+    }
+    Ok(())
+}
+
 /// One read, with the transport's end reported as **zero bytes** however the
 /// reader spells it — inside a started frame.
 ///
@@ -1821,6 +1854,29 @@ mod tests {
         let mut cursor = std::io::Cursor::new(buf);
         let result = read_frame(&mut cursor, 100).await;
         assert!(matches!(result, Err(WireError::FrameTooLarge { .. })));
+    }
+
+    /// §4.11: skipping a refused oversize body lands the reader on the next
+    /// frame boundary, and a body the transport cut is still a truncation.
+    #[tokio::test]
+    async fn skipping_an_oversize_body_resynchronizes_on_the_next_frame() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &vec![7u8; 20_000]).await.unwrap();
+        write_frame(&mut buf, b"next").await.unwrap();
+        let mut cursor = std::io::Cursor::new(buf.clone());
+        let size = match read_frame(&mut cursor, 100).await {
+            Err(WireError::FrameTooLarge { size, .. }) => size,
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        };
+        skip_frame_body(&mut cursor, size).await.unwrap();
+        assert_eq!(read_frame(&mut cursor, 100).await.unwrap(), b"next");
+
+        let mut cut = std::io::Cursor::new(buf[..4 + 10_000].to_vec());
+        let _ = read_frame(&mut cut, 100).await;
+        assert!(matches!(
+            skip_frame_body(&mut cut, size).await,
+            Err(WireError::TruncatedFrame { read: 10_000, .. })
+        ));
     }
 
     #[tokio::test]

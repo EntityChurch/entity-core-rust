@@ -1,0 +1,33 @@
+[package]
+name = "entity-sdk-published"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — reading another peer's published tree: the two-hop fetch, the signed root, the layout; for the page and for B"
+publish = false
+
+[dependencies]
+# `bytes` (the size caps) and `blob::chunk_hashes_of` (a blob's closure).
+entity-sdk-port = { path = "../port" }
+entity-sdk-files = { path = "../files" }
+# `DispatchHandle`: the floor's transport on B (`floor::TreeIo`).
+entity-sdk-dispatch = { path = "../dispatch" }
+# `app_paths::site_origin_path`: where the origin registry's record is (`origins`).
+entity-sdk-convention = { path = "../convention" }
+# `body_copy::HeldRead`, the port's read (`origins::origin_in_tree`). Ungated.
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+entity-crypto = { path = "../../../core/crypto" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+entity-tree = { path = "../../../core/tree" }
+# `published_root::{PublishedRootClient, ContentFetcher}`: the kernel walks and proves the signed root.
+entity-peer = { path = "../../../core/peer", default-features = false }
+ciborium = "0.2"
+tracing = "0.1"
+# B's byte source (`native::HttpBinSource`). Off by default: the page fetches with the browser's own
+# `fetch` (the app's `FetchBinSource`), and wasm must never link this.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+
+[features]
+native-http = ["dep:reqwest"]

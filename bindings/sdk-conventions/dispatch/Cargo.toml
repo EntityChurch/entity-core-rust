@@ -1,0 +1,52 @@
+# ⭐⭐ **The arm-agnostic dispatch floor** — a package of its own because the thing that keeps a folder
+# current was already written against `DispatchHandle` and nothing else (`DESIGN-2026-11-27-a` §1: of 265
+# functions in the files/share cluster, **78 take `&DispatchHandle`, 154 take nothing, and zero take both
+# a handle and the `Peers` façade**). So the cut that lets a NON-WINDOW host — `backend/`, i.e. B — run
+# that body is here, not at the façade.
+#
+# Three consumers: the app library on the Direct arm, `worker/` on the Worker arm, and `backend/` natively.
+# Written against `entity_sdk::PeerContext` and the worker proxy, and **nothing of the app's** — the
+# `files-handler/` rule, applied to a package both arms *call* rather than one both arms *register*.
+#
+# ⛔ **No spawner lives here** (§4). `fence` carries the numbering and the barrier; `spawn_tracked` stays
+# with the host, because which runtime exists is the host's fact and the app library's native arm is a
+# stand-in that polls once and gives up.
+[package]
+name = "entity-sdk-dispatch"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the arm-agnostic dispatch handle every multi-step flow is written against"
+publish = false
+
+[features]
+# ⛔ **The test rigs, exposed deliberately.** `#[cfg(test)]` items are invisible to another crate, and
+# `DispatchHandle::keep`'s forced failure is asserted by a test in the APP library (an upload that cannot
+# save). Enabled by the app's dev-dependency only, never by a shipped build — the shape
+# `ShareSync::sync_awaited` already uses for `probes`.
+test-rig = []
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["content"] }
+entity-capability = { path = "../../../core/capability" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+tracing = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `delay_ms`' native arm. `time` only — this crate owns no runtime.
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+entity-wasm-worker-proxy = { path = "../../../bindings/wasm-worker-proxy" }
+entity-wasm-worker-protocol = { path = "../../../bindings/wasm-worker-protocol", features = ["conversions"] }
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window"] }
+
+# The moved `remote_read` tests build a `TYPE_TREE_LISTING` by hand to assert
+# `listing_keys`' refusals. Test-only: nothing shipped here mints a listing.
+[dev-dependencies]
+entity-types = { path = "../../../core/types" }
+ciborium = "0.2"

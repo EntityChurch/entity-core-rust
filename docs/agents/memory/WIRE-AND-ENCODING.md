@@ -1210,3 +1210,36 @@ an in-memory reader that ends with `Ok(0)`.
 **Fix and enforcement.** `read_or_ended` (`core/wire/src/lib.rs`): inside a started frame, an `UnexpectedEof` error is
 the end. `core/wire/tests/a_frame_cut_by_an_eof_error_is_truncated.rs` drives a reader that ends with the error (red
 before, two controls). ⚠ **A new binding owes a row per end-of-stream spelling**, not only per frame shape.
+
+## ⛔ An oversize frame's prefix COMPLETED, so the close was a choice we were not allowed (G-09b-2, 2026-12-09)
+
+**Symptom.** go's `session_layer.core_preadmission_multiplex_inflight_survives` (c) FAIL at all three kernels: an
+oversize frame with a request in flight was answered `413` and then the connection was reset.
+
+**Mechanism.** The responder loop grouped the oversize arm with the truncated arm as *"the two that desync the
+stream"* and closed after the `413`; the vector's own table said *"closes"*. But §4.11 forces the close only where
+the length prefix never completed. An oversize prefix **did** complete; the stream desyncs only if nobody reads the
+body, and §4.11 forbids closing while an admitted request is in flight. The dialer's demux had the same shape: any
+`read_frame` error `break`s, ending every response in flight.
+
+**Fix and enforcement.** `entity_wire::skip_frame_body` discards the declared body in one fixed chunk. The responder
+answers `413` first, then skips, then `continue`s; the dialer's demux skips and continues. Row
+`an_oversize_frame_is_answered_413_and_the_session_continues` (`core/peer/tests/preadmission_refusal_vector.rs`, red
+under the `continue` → `return` mutation); unit `skipping_an_oversize_body_resynchronizes_on_the_next_frame`. ⚠ The
+dialer half has no row: no endpoint API can make a counterpart send an oversize frame.
+
+## ⛔ §7.3's varint bound is stated in TWO decoders, and go's row reached one (G-09b-3, 2026-12-09)
+
+**Symptom.** go's `format_agility.varint_format_code_one_encoding_at_three_sites`: a nine-byte **minimal** format code
+answered `400 invalid_request` where §1.2 gives `400 unsupported_content_hash_format`.
+
+**Mechanism.** §7.3 makes only a varint of *more than nine bytes* (or with a final `0x00`) malformed. The hash reader
+stopped at five bytes (u32), and the `peer_id` reader (`entity_crypto::read_varint_u8`) at two, so each called a
+well-formed wide code malformed. go's row drove the hash; nothing drove the `peer_id`, where a wide `key_type` is
+§1.5's `400 unsupported_key_type`.
+
+**Fix and enforcement.** Both read nine bytes. A wide hash code reports `UnsupportedAlgorithm(0xFE)`, and a wide
+peer-id code `CryptoError::UnsupportedKeyType(0xFF)`. ⚠ Each sentinel is a code every peer refuses on its axis
+(`0xFE` would NOT do for `key_type`: it is the experimental type we implement). `authenticate` and
+`undecodable_peers_value` read that variant as *decodes*. Rows: `a_nine_byte_format_code_is_unrun_and_a_ten_byte_one_does_not_decode`
+(`entity-hash`), `a_wide_minimal_varint_in_a_peer_id_is_unsupported_key_type_not_structure` (`connect.rs`).

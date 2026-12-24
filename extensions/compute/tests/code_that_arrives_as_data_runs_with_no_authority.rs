@@ -889,3 +889,417 @@ async fn cr_5_only_true_carries_the_allowance() {
     let r = p.install_under(root, grants).await;
     assert_eq!(r.status, 200, "control: `true` carries it: {:?}", r.result);
 }
+
+// ---------------------------------------------------------------------------
+// COMPUTE 3.41 §4.2 — in a frame without authority, `created_by_evaluation`
+// holds only for what a frame without authority put (CX-10), and capturing a
+// closure authorizes nothing (§4.8 rule 3, CX-12)
+// ---------------------------------------------------------------------------
+
+/// The `compute/scope` a lambda captures over the one binding `x = 7` (§2.3
+/// N1: a primitive binding is `{kind: "value", value}`), computed here from
+/// the guess `x = 7` — which is the attack: code without authority that can
+/// compute the hash of what a frame with authority captured tests a guess.
+fn scope_over_x_7() -> Entity {
+    let binding = canonical(vec![
+        ("kind", entity_ecf::text("value")),
+        ("value", entity_ecf::integer(7)),
+    ]);
+    Peer::expr(
+        TYPE_SCOPE,
+        canonical(vec![(
+            "bindings",
+            Value::Map(vec![(entity_ecf::text("x"), binding)]),
+        )]),
+    )
+}
+
+fn let_binding(name: &str, value: Hash) -> Value {
+    canonical(vec![("name", entity_ecf::text(name)), ("value", h(value))])
+}
+
+/// `let <name> = <value> in <body>`.
+fn let_in(name: &str, value: Hash, body: Hash) -> Entity {
+    Peer::expr(
+        TYPE_LET,
+        canonical(vec![
+            ("bindings", Value::Array(vec![let_binding(name, value)])),
+            ("body", h(body)),
+        ]),
+    )
+}
+
+/// `let x = literal(7) in let f = lambda() x in <body>` (go's CX-10 shape):
+/// the lambda captures `{x: 7}` in a frame with authority.
+fn let_x_then_f(p: &Peer, body: Hash) -> Entity {
+    let seven = p.literal(entity_ecf::integer(7));
+    let x = p.node(
+        TYPE_LOOKUP_SCOPE,
+        canonical(vec![("name", entity_ecf::text("x"))]),
+    );
+    let f = p.node(TYPE_LAMBDA, decode_data(&Peer::lambda(&[], x)).unwrap());
+    let inner = let_in("f", f, body);
+    let inner = p.node(TYPE_LET, decode_data(&inner).unwrap());
+    let_in("x", seven, inner)
+}
+
+fn by_hash(target: Hash) -> Entity {
+    Peer::expr(TYPE_LOOKUP_HASH, canonical(vec![("hash", h(target))]))
+}
+
+fn read_at(p: &Peer, path: &str) -> Hash {
+    p.node(
+        TYPE_LOOKUP_TREE,
+        canonical(vec![("path", entity_ecf::text(path))]),
+    )
+}
+
+/// **CX-10 at the shape every kernel reaches** (go
+/// `compute.cx10_code_without_authority_does_not_resolve_a_scope_authority_captured`;
+/// G-09e-2). The caller evaluates `let x = literal(7) in let f = lambda() x
+/// in lookup/tree(P)`; `P` holds `lookup/hash(H)`, `H` the scope `f`
+/// captured: `compute/error{not_found}`. It answered the `compute/scope`:
+/// one created-set for the whole evaluation. Control: the same `let` with
+/// `lookup/hash(H)` in the frame with authority resolves `H` — so `H` is the
+/// hash this peer captured, and the row is driven.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_10_code_without_authority_does_not_resolve_a_scope_authority_captured() {
+    let p = Peer::new();
+    let scope_h = scope_over_x_7().content_hash;
+
+    let lookup = p.node(TYPE_LOOKUP_HASH, decode_data(&by_hash(scope_h)).unwrap());
+    p.bind("app/cx10/control", let_x_then_f(&p, lookup));
+    let result = p.eval("app/cx10/control").await;
+    assert_eq!(
+        (result.entity_type.as_str(), result.content_hash),
+        (TYPE_SCOPE, scope_h),
+        "control: the frame with authority resolves the scope it captured: {result:?}"
+    );
+
+    p.bind("app/cx10/p", by_hash(scope_h));
+    let read = read_at(&p, "app/cx10/p");
+    p.bind("app/cx10/e", let_x_then_f(&p, read));
+    let result = p.eval("app/cx10/e").await;
+    assert_ne!(
+        result.content_hash, scope_h,
+        "code read through lookup/tree resolved, by hash, the scope a frame with authority captured"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+}
+
+/// **CX-10 as arch wrote it, at a construct** (arch `-09-d` §2). The caller
+/// evaluates `let k = construct(compute/literal, {value: add(3, 4)}) in
+/// lookup/tree(P)`; `P` holds `lookup/hash(H)`, `H` the hash of `k`'s entity
+/// (`compute/literal{value: 7}`, bound nowhere): `not_found`. This peer puts
+/// a construct when it materializes it, so the leak is reachable here (it
+/// answered `7`). Control: `lookup/hash(H)` in the frame with authority
+/// resolves it, to `7`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_10_code_without_authority_does_not_resolve_a_construct_authority_materialized() {
+    let p = Peer::new();
+    let three = p.literal(entity_ecf::integer(3));
+    let four = p.literal(entity_ecf::integer(4));
+    let add = p.node(
+        TYPE_ARITHMETIC,
+        canonical(vec![
+            ("left", h(three)),
+            ("op", entity_ecf::text("add")),
+            ("right", h(four)),
+        ]),
+    );
+    let construct = p.node(
+        TYPE_CONSTRUCT,
+        canonical(vec![
+            ("entity_type", entity_ecf::text(TYPE_LITERAL)),
+            (
+                "fields",
+                Value::Map(vec![(entity_ecf::text("value"), h(add))]),
+            ),
+        ]),
+    );
+    let k = Peer::lit(entity_ecf::integer(7)).content_hash;
+    assert!(
+        p.cs.load(&k).await.unwrap().is_none(),
+        "fixture: k's entity is held only once the evaluation materializes it"
+    );
+
+    let lookup = p.node(TYPE_LOOKUP_HASH, decode_data(&by_hash(k)).unwrap());
+    p.bind("app/cx10c/control", let_in("k", construct, lookup));
+    let result = p.eval("app/cx10c/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: the frame with authority resolves the construct it materialized: {result:?}"
+    );
+
+    p.bind("app/cx10c/p", by_hash(k));
+    let read = read_at(&p, "app/cx10c/p");
+    p.bind("app/cx10c/e", let_in("k", construct, read));
+    let result = p.eval("app/cx10c/e").await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "code read through lookup/tree resolved a construct the frame with authority materialized: {result:?}"
+    );
+}
+
+/// **CX-10 at a closure's environment.** The caller evaluates `let x =
+/// literal(7) in let f = lambda() x in apply(fn: lookup/tree(P), args: {})`;
+/// `P` holds a `compute/closure` whose `env` is `H`, the scope `f` captured.
+/// The closure is not in the authorized set, so its environment loads in a
+/// frame without authority, which admits `H` only if such a frame captured
+/// it: `compute/error{scope_unreachable}` (§4.8, §2.3 N8). It loaded `H` —
+/// N4 held for every scope this evaluation captured, whichever frame
+/// captured it — and failed later, at the body, with `not_found`: a
+/// different answer for a right guess. Control: the same closure reached by
+/// hash from the frame with authority runs, to `7`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_10_a_tree_read_closure_does_not_load_an_environment_authority_captured() {
+    let p = Peer::new();
+    let scope_h = scope_over_x_7().content_hash;
+    // `x + 0`, not `x`: a closure whose body is `x` over `H` IS `f`, which
+    // the frame with authority built and so authorized (keyed by hash).
+    let x = p.node(
+        TYPE_LOOKUP_SCOPE,
+        canonical(vec![("name", entity_ecf::text("x"))]),
+    );
+    let zero = p.literal(entity_ecf::integer(0));
+    let body = p.node(
+        TYPE_ARITHMETIC,
+        canonical(vec![
+            ("left", h(x)),
+            ("op", entity_ecf::text("add")),
+            ("right", h(zero)),
+        ]),
+    );
+    let closure = ClosureValue {
+        params: vec![],
+        body,
+        env: Some(scope_h),
+    }
+    .to_entity();
+
+    let closure_node = p.node(TYPE_CLOSURE, decode_data(&closure).unwrap());
+    let apply = p.node(
+        TYPE_APPLY,
+        decode_data(&Peer::apply_closure(closure_node, vec![])).unwrap(),
+    );
+    p.bind("app/cx10e/control", let_x_then_f(&p, apply));
+    let result = p.eval("app/cx10e/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(7)),
+        "control: the closure reached by hash loads H: {result:?}"
+    );
+
+    p.bind("app/cx10e/p", closure);
+    let read = read_at(&p, "app/cx10e/p");
+    let apply = p.node(
+        TYPE_APPLY,
+        decode_data(&Peer::apply_closure(read, vec![])).unwrap(),
+    );
+    p.bind("app/cx10e/e", let_x_then_f(&p, apply));
+    let result = p.eval("app/cx10e/e").await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("scope_unreachable")),
+        "a closure read from the tree loaded, by hash, an environment a frame with authority captured: {result:?}"
+    );
+}
+
+/// **CX-10 on the reactive road.** Install `R = let x = literal(7) in let f
+/// = lambda() x in lookup/tree(P)`; `P` holds `literal(5)` (control: the
+/// result is `5`), then `lookup/hash(H)`: the result path holds
+/// `compute/error{not_found}`, never the scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_10_on_a_re_evaluation_code_without_authority_does_not_resolve_a_captured_scope() {
+    let p = Peer::new();
+    let scope_h = scope_over_x_7().content_hash;
+    p.bind("app/cx10r/p", Peer::lit(entity_ecf::integer(5)));
+    let read = read_at(&p, "app/cx10r/p");
+    p.bind("app/cx10r/r", let_x_then_f(&p, read));
+    p.install("app/cx10r/r").await;
+
+    p.fire("app/cx10r/p").await;
+    let result = p.at("app/cx10r/r/result").await.expect("control: a result");
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(5)),
+        "control: {result:?}"
+    );
+
+    p.write("app/cx10r/p", by_hash(scope_h)).await;
+    let result = p.at("app/cx10r/r/result").await.expect("a result");
+    assert_ne!(result.content_hash, scope_h, "the re-evaluation leaked H");
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+}
+
+/// The scope `f` captures on entity-native dispatch: the four request
+/// bindings the dispatch puts in scope (core `-J`, E1) and `x = 7`, in ECF
+/// key order (§2.3 N1). `ctx` carries no caller capability.
+fn native_scope_over_x_7(ctx: &HandlerContext) -> Entity {
+    let value = |v: Value| canonical(vec![("kind", entity_ecf::text("value")), ("value", v)]);
+    let entity = |hash: Hash| {
+        canonical(vec![
+            ("kind", entity_ecf::text("entity")),
+            ("entity_hash", h(hash)),
+        ])
+    };
+    let rt = ctx.resource_target.as_ref().expect("a resource");
+    let resource = Peer::expr(
+        "system/protocol/resource-target",
+        canonical(vec![
+            (
+                "exclude",
+                Value::Array(rt.exclude.iter().map(entity_ecf::text).collect()),
+            ),
+            (
+                "targets",
+                Value::Array(rt.targets.iter().map(entity_ecf::text).collect()),
+            ),
+        ]),
+    );
+    let bindings = canonical(vec![
+        ("x", value(entity_ecf::integer(7))),
+        ("params", entity(ctx.params.content_hash)),
+        ("resource", entity(resource.content_hash)),
+        ("operation", value(entity_ecf::text(&ctx.operation))),
+        ("caller_capability", value(Value::Null)),
+    ]);
+    Peer::expr(TYPE_SCOPE, canonical(vec![("bindings", bindings)]))
+}
+
+/// **CX-10 on entity-native dispatch.** A handler whose recorded expression
+/// is `let x = literal(7) in let f = lambda() x in lookup/tree(P)`, `P`
+/// holding `lookup/hash(H)`, run under its handler grant: `200` and
+/// `compute/error{not_found}`. Controls: the handler's own `lookup/hash(H)`
+/// in place of the tree read resolves `H` (so `H` is the scope this road
+/// captures, request bindings and all); `P` holding `literal(5)` answers `5`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_10_on_entity_native_dispatch_code_without_authority_does_not_resolve_a_captured_scope()
+{
+    let p = Peer::new();
+    let ctx = p.ctx("run", "app/cx10n/expr");
+    let grant = ctx.handler_grant.clone().expect("a handler grant");
+    let scope_h = native_scope_over_x_7(&ctx).content_hash;
+    let dispatch = |expression: Hash| {
+        entity_compute::dispatch_entity_native_async(
+            "app/cx10n/expr",
+            Some(expression),
+            &grant,
+            p.cs.clone(),
+            entity_store::Unhooked::over(p.li.clone()),
+            &p.pid,
+            &ctx,
+            None,
+        )
+    };
+
+    let lookup = p.node(TYPE_LOOKUP_HASH, decode_data(&by_hash(scope_h)).unwrap());
+    let own = p.bind("app/cx10n/expr", let_x_then_f(&p, lookup));
+    let r = dispatch(own).await.expect("dispatch answers");
+    assert_eq!(
+        (
+            r.status,
+            r.result.entity_type.as_str(),
+            r.result.content_hash
+        ),
+        (200, TYPE_SCOPE, scope_h),
+        "control: the handler's frame resolves the scope it captured: {:?}",
+        r.result
+    );
+
+    let read = read_at(&p, "app/cx10n/p");
+    let expression = p.bind("app/cx10n/expr", let_x_then_f(&p, read));
+    let dispatch = || dispatch(expression);
+
+    p.bind("app/cx10n/p", Peer::lit(entity_ecf::integer(5)));
+    let r = dispatch().await.expect("dispatch answers");
+    assert_eq!(
+        (r.status, decode_data(&r.result)),
+        (200, Some(entity_ecf::integer(5))),
+        "control: {:?}",
+        r.result
+    );
+
+    p.bind("app/cx10n/p", by_hash(scope_h));
+    let r = dispatch().await.expect("dispatch answers");
+    assert_ne!(r.result.content_hash, scope_h, "the dispatch leaked H");
+    assert_eq!(
+        (
+            r.status,
+            r.result.entity_type.as_str(),
+            code_of(&r.result).as_deref()
+        ),
+        (200, TYPE_ERROR, Some("not_found")),
+        "{:?}",
+        r.result
+    );
+}
+
+/// **CX-12: capturing a closure authorizes nothing** (§4.8 rule 3; go
+/// `compute.cx12_capturing_a_closure_authorizes_nothing`). The caller
+/// evaluates `let c = lookup/tree(P) in let h = lambda() apply(fn: c, args:
+/// {}) in apply(fn: h, args: {})`; `P` holds a lambda whose body reads `S`
+/// (CX-8's lambda): `compute/error{not_found}`, `S`'s value nowhere.
+/// Control: the same lambda applied by hash reads `S`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_12_capturing_a_closure_authorizes_nothing() {
+    let p = Peer::new();
+    p.bind("app/cx12/s", Peer::lit(entity_ecf::integer(4242)));
+    let read_s = read_at(&p, "app/cx12/s");
+    let lambda = Peer::lambda(&[], read_s);
+    let lambda_node = p.node(TYPE_LAMBDA, decode_data(&lambda).unwrap());
+    p.bind("app/cx12/p", lambda);
+
+    p.bind("app/cx12/control", Peer::apply_closure(lambda_node, vec![]));
+    let result = p.eval("app/cx12/control").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(4242)),
+        "control: the lambda applied by hash reads S: {result:?}"
+    );
+
+    let scope = |name: &str| {
+        p.node(
+            TYPE_LOOKUP_SCOPE,
+            canonical(vec![("name", entity_ecf::text(name))]),
+        )
+    };
+    let apply_c = p.node(
+        TYPE_APPLY,
+        decode_data(&Peer::apply_closure(scope("c"), vec![])).unwrap(),
+    );
+    let lambda_h = p.node(
+        TYPE_LAMBDA,
+        decode_data(&Peer::lambda(&[], apply_c)).unwrap(),
+    );
+    let apply_h = p.node(
+        TYPE_APPLY,
+        decode_data(&Peer::apply_closure(scope("h"), vec![])).unwrap(),
+    );
+    let inner = p.node(
+        TYPE_LET,
+        decode_data(&let_in("h", lambda_h, apply_h)).unwrap(),
+    );
+    p.bind("app/cx12/e", let_in("c", read_at(&p, "app/cx12/p"), inner));
+    let result = p.eval("app/cx12/e").await;
+    assert_ne!(
+        value_of(&result),
+        Some(entity_ecf::integer(4242)),
+        "a tree-read closure captured in h's scope read S under the caller's capability"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+}

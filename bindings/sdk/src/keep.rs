@@ -1,0 +1,558 @@
+//! ⭐⭐ **Keep what a peer declared current — DX §6.6's keep loop** (`entity-browser-rust` `B-323`,
+//! lifted into the SDK on the operator's ruling of 2026-12-09: *"more and more of the main functionality
+//! accessible to core-rust"*).
+//!
+//! One duty runs every kept subject through [`crate::exchange::ensure_current`]'s callers at the
+//! triggers DX §6.6 names, **whatever window is open**. What it owns, and what it leaves:
+//!
+//! | | whose |
+//! |---|---|
+//! | **when** a pass runs (start-up, a changed declaration, a kept peer's link opening, the self-spaced timer) | this duty |
+//! | that two passes never overlap | this duty |
+//! | what each subject's last pass came to ([`Status`], with `looked`) | this duty |
+//! | **which records declare** a kind, and **how** one subject of it is kept (sources, model, held copy) | **the kind's** [`KeptKind`] |
+//! | the clock, the spawner, and the port a kind reads through | the host's |
+//!
+//! ⭐ **It knows no kind and no application.** DX §6.6: *intent is a durable declaration with a
+//! withdrawal act*; each kind says which records already declare it ([`KeptKind::declared`]), read where
+//! they are written and withdrawn by the act that removes them. The peers kept in reach are
+//! [`reach_set`] of that population, never the open windows (`AP77`).
+//!
+//! ⭐ **The port is the host's, by family** ([`PortFamily`]): the duty needs only [`KeepHost`] (its peer,
+//! a local prefix watch, whether a link is open); a kind gets the host's whole port, borrowed for the
+//! call, so a duty held for the life of a peer can be driven through a port built per tick.
+//!
+//! ⚠ **A timer pass is never a dial** (DX §6.0, §19-4, §20-4): it runs with [`Trigger::Timer`], and the
+//! entry point asks every source in `OpenOnly`. A kind kept over HTTP then looks at nothing and says so
+//! (`looked: false`): the reader's idle cost is zero.
+//!
+//! **Self-spacing**: the next timer pass is measured from the END of the last pass, so a long pass never
+//! stacks a second one. A pass that changed something or left work tightens the interval; a quiet one
+//! backs it off.
+//!
+//! ⭐ **A connection event** (DX §6.6): when the kernel's liveness record says a link to a kept subject's
+//! peer opened, the subjects kept from THAT peer get a pass with [`Trigger::ConnectionEvent`] at the
+//! next look, over the link that just opened, instead of waiting for the timer. It leaves the timer's
+//! spacing alone; a full pass covers every subject, so it takes any connection event still waiting. The
+//! first look only records which links are open: the start-up pass runs anyway.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use crate::exchange::{LocalBoxFuture, Trigger};
+
+/// A local prefix watch: dirty when anything under its prefixes changed since the last
+/// [`take_dirty`](Self::take_dirty). **Starts dirty**, so the first look is a start-up pass. Dropping
+/// it unsubscribes.
+pub trait Watch {
+    fn take_dirty(&self) -> bool;
+}
+
+/// ⭐ **What the duty needs from the peer it runs on**, and nothing more: a kind's pass gets the host's
+/// whole port ([`PortFamily::Port`]).
+pub trait KeepHost {
+    /// The peer whose tree holds the declarations.
+    fn peer_id(&self) -> String;
+    /// A local watch over `prefixes` of this peer's own tree. Starts dirty.
+    fn watch(&self, prefixes: &[String]) -> Box<dyn Watch>;
+    /// Whether a link to `remote` is open now: the kernel's liveness record (`system/peer/status`).
+    fn link_open(&self, remote: &str) -> bool;
+}
+
+/// ⭐ **The host's port, by the lifetime of one borrow.** A host names its port type once
+/// (`type Port<'p> = dyn MyPort + 'p`), so the duty is held for the life of a peer while every call
+/// borrows a port built for it.
+pub trait PortFamily {
+    type Port<'p>: KeepHost + ?Sized;
+}
+
+/// The prefix the kernel writes `me`'s liveness records under: a watch on it is how a connection event
+/// reaches a duty.
+pub fn liveness_prefix(me: &str) -> String {
+    format!("/{me}/{}/", entity_peer::peer_status::TYPE_PEER_STATUS)
+}
+
+/// One thing this peer keeps current: which kind, the kind's own id for it, and the peer it is kept
+/// from. `id` is the kind's to spell and to read back (a feed's is the author; a folder's
+/// `{folder}/{member}`); nothing else parses it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeptSubject {
+    pub kind: &'static str,
+    pub id: String,
+    /// The peer whose tree holds what we keep.
+    pub peer: String,
+}
+
+impl KeptSubject {
+    pub fn new(kind: &'static str, id: impl Into<String>, peer: impl Into<String>) -> Self {
+        KeptSubject {
+            kind,
+            id: id.into(),
+            peer: peer.into(),
+        }
+    }
+}
+
+/// A kept subject and the declaration that keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Kept {
+    pub subject: KeptSubject,
+    /// The record that declared it, in this peer's tree: what withdrawing removes.
+    pub declared_at: String,
+}
+
+impl Kept {
+    /// The peer this subject is kept from: whose tree holds what we keep.
+    pub fn peer(&self) -> &str {
+        &self.subject.peer
+    }
+}
+
+/// The peers `kept` names: the population a reach policy keeps dialable (design §6), and nothing else.
+pub fn reach_set(kept: &[Kept]) -> BTreeSet<String> {
+    kept.iter().map(|k| k.peer().to_string()).collect()
+}
+
+/// A watch over every declaration prefix: dirty when what is kept may have changed. **Starts dirty**
+/// ([`Watch`]'s contract), so the first look is a start-up pass.
+pub struct Declarations {
+    watch: Box<dyn Watch>,
+}
+
+impl Declarations {
+    /// Over `prefixes`: every prefix the kinds read their declarations from.
+    pub fn new<H: KeepHost + ?Sized>(port: &H, prefixes: &[String]) -> Self {
+        Declarations {
+            watch: port.watch(prefixes),
+        }
+    }
+
+    /// Whether a declaration changed since the last call.
+    pub fn take_changed(&self) -> bool {
+        self.watch.take_dirty()
+    }
+}
+
+/// The tightest timer interval: after a pass that changed something or left work.
+const MIN_INTERVAL_MS: f64 = 30_000.0;
+/// The interval a first timer pass waits after start-up.
+const START_INTERVAL_MS: f64 = 120_000.0;
+/// The loosest: a reader whose kept set has been quiet for a while.
+const MAX_INTERVAL_MS: f64 = 30.0 * 60_000.0;
+/// ⭐ **How many kept subjects one pass works on at once** (`entity-browser-rust` B-324 4f). The subjects are independent,
+/// and run one after another a pass waited on every unreachable author in turn: a followed peer with
+/// no known address costs the dispatch ladder's ~9 s (`remote_read`'s establish retries, which exist
+/// for a peer met by name), so fifty follows made a start-up pass take minutes before the reachable
+/// ones were current. Bounded, so fifty follows do not open fifty fetches at once.
+const PARALLEL: usize = 4;
+
+/// What one kept subject's last pass came to (design §5.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    /// Why that pass ran.
+    pub trigger: Trigger,
+    /// ⛔ DX §6.6: `false` is *could not look*, which is never *current*.
+    pub looked: bool,
+    /// The held copy changed.
+    pub changed: bool,
+    /// The pass left work (a truncated walk, DX §19-3): the next is not backed off.
+    pub work_left: bool,
+    /// What happened, in the words the host's ledger uses: whose fact it is.
+    pub outcome: String,
+    /// When the pass started (the host's clock).
+    pub at: f64,
+}
+
+/// ⭐⭐ **One kind of kept subject: which records declare it, and how one subject is kept.**
+/// Implemented once, in the kind's own package, over the host's port family; every host runs the same impl.
+/// This is where a kind is distinct (its declarations, its layout, its `Model`, how it is held); when
+/// a pass runs, whether it may dial and how the walk is ordered are shared and are not a kind's.
+pub trait KeptKind<F: PortFamily> {
+    /// The kind's name: the `kind` of every [`KeptSubject`] it declares.
+    fn kind(&self) -> &'static str;
+    /// Every prefix [`declared`](Self::declared) reads under `me`, for the duty's one watch
+    /// (`Trigger::DeclarationChanged`).
+    fn declaration_prefixes(&self, me: &str) -> Vec<String>;
+    /// ⭐ The subjects of this kind the port's own tree declares (the population, `AP77`). A row under
+    /// a prefix that is not a declaration is skipped and does not hide the others.
+    fn declared<'p>(&self, port: &'p F::Port<'p>) -> Vec<Kept>;
+    /// One pass for `kept`, capturing what it needs now: the future borrows nothing. `None` when this
+    /// kind is kept by a duty of its own (folders: `KeptSync`) or has no pass yet; the subject is still
+    /// in the kept set, so it is still in reach.
+    fn pass<'p>(
+        &self,
+        port: &'p F::Port<'p>,
+        kept: &Kept,
+        trigger: Trigger,
+        now: f64,
+    ) -> Option<LocalBoxFuture<'static, Status>>;
+}
+
+/// ⭐ **The kept set**, sorted: every kind's declarations in `port`'s own tree.
+pub fn kept_set<'p, F: PortFamily>(
+    port: &'p F::Port<'p>,
+    kinds: &[Rc<dyn KeptKind<F>>],
+) -> Vec<Kept> {
+    let mut out: Vec<Kept> = kinds.iter().flat_map(|k| k.declared(port)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every prefix `kinds` read their declarations from under `me`, sorted and deduplicated.
+pub fn declaration_prefixes<F: PortFamily>(kinds: &[Rc<dyn KeptKind<F>>], me: &str) -> Vec<String> {
+    let mut out: Vec<String> = kinds
+        .iter()
+        .flat_map(|k| k.declaration_prefixes(me))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// ⭐⭐ **The duty.** Hold one per peer; call [`Self::plan`] from the host's clock.
+pub struct KeptCurrent<F: PortFamily> {
+    kinds: Vec<Rc<dyn KeptKind<F>>>,
+    declarations: Declarations,
+    /// A pass that may dial is due, and why: `Startup` until the first one, then
+    /// `DeclarationChanged`. `None`: the next pass is the timer's.
+    due: Option<Trigger>,
+    /// When the timer's next pass is due; `None` until a pass has ended.
+    next_timer_at: Option<f64>,
+    interval_ms: f64,
+    running: Rc<Cell<bool>>,
+    /// Set by a full pass when it ends; the next [`Self::plan`] reads it with its clock.
+    ended: Rc<Cell<Option<bool>>>,
+    status: Rc<RefCell<BTreeMap<KeptSubject, Status>>>,
+    /// A watch on this peer's liveness records: dirty when a link may have opened or closed.
+    links: Box<dyn Watch>,
+    /// The kept peers whose link was open at the last look; `None` before the first, which only records.
+    open: Option<BTreeSet<String>>,
+    /// Kept peers whose link opened since the last pass that covered them.
+    opened: BTreeSet<String>,
+}
+
+impl<F: PortFamily> KeptCurrent<F> {
+    /// The duty over `kinds` on `port`'s peer, watching every prefix their declarations are read from.
+    /// The watch starts dirty, so the first look is the start-up pass.
+    pub fn new<'p>(port: &'p F::Port<'p>, kinds: Vec<Rc<dyn KeptKind<F>>>) -> Self {
+        let declarations = Declarations::new(port, &declaration_prefixes(&kinds, &port.peer_id()));
+        KeptCurrent {
+            kinds,
+            declarations,
+            due: Some(Trigger::Startup),
+            next_timer_at: None,
+            interval_ms: START_INTERVAL_MS,
+            running: Rc::new(Cell::new(false)),
+            ended: Rc::new(Cell::new(None)),
+            status: Rc::default(),
+            links: port.watch(&[liveness_prefix(&port.peer_id())]),
+            open: None,
+            opened: BTreeSet::new(),
+        }
+    }
+
+    /// ⭐ **What is due at `now`**, as one future that borrows nothing, or `None`.
+    /// The kept set is read only when a pass is due, so a host can tick this every
+    /// frame. The caller spawns the future; a native test awaits it.
+    pub fn plan<'p>(
+        &mut self,
+        port: &'p F::Port<'p>,
+        now: f64,
+    ) -> Option<LocalBoxFuture<'static, ()>> {
+        if let Some(busy) = self.ended.take() {
+            self.interval_ms = if busy {
+                MIN_INTERVAL_MS
+            } else {
+                (self.interval_ms * 2.0).min(MAX_INTERVAL_MS)
+            };
+            self.next_timer_at = Some(now + self.interval_ms);
+        }
+        let declared = self.declarations.take_changed();
+        if declared {
+            // The first look keeps `Startup`.
+            self.due.get_or_insert(Trigger::DeclarationChanged);
+        }
+        if self.links.take_dirty() || (declared && self.open.is_some()) {
+            // A newly declared peer whose link is already open is recorded, not raised: the
+            // declaration's own pass reaches it.
+            self.look_at_links(port, !declared);
+        }
+        if self.running.get() {
+            return None;
+        }
+        let trigger = match self.due.take() {
+            Some(t) => t,
+            None if self.next_timer_at.is_some_and(|at| now >= at) => {
+                self.next_timer_at = None;
+                Trigger::Timer
+            }
+            None if !self.opened.is_empty() => Trigger::ConnectionEvent,
+            None => return None,
+        };
+        // A full pass covers every subject, so it takes any connection event still waiting.
+        let waiting = std::mem::take(&mut self.opened);
+        let only = (trigger == Trigger::ConnectionEvent).then_some(waiting);
+        let full = only.is_none();
+        let kept = kept_set::<F>(port, &self.kinds);
+        // A subject no longer kept has no status: what is shown is what is kept.
+        self.status
+            .borrow_mut()
+            .retain(|s, _| kept.iter().any(|k| &k.subject == s));
+        let jobs: Vec<(KeptSubject, LocalBoxFuture<'static, Status>)> = kept
+            .iter()
+            .filter(|k| only.as_ref().is_none_or(|peers| peers.contains(k.peer())))
+            .filter_map(|k| {
+                let kind = self
+                    .kinds
+                    .iter()
+                    .find(|kind| kind.kind() == k.subject.kind)?;
+                kind.pass(port, k, trigger, now)
+                    .map(|f| (k.subject.clone(), f))
+            })
+            .collect();
+        tracing::debug!(
+            ?trigger,
+            kept = kept.len(),
+            passes = jobs.len(),
+            "kept-current: a pass"
+        );
+        let (running, ended, status) = (
+            self.running.clone(),
+            self.ended.clone(),
+            self.status.clone(),
+        );
+        running.set(true);
+        Some(Box::pin(async move {
+            use futures_util::stream::{self, StreamExt};
+            let busy = Rc::new(Cell::new(false));
+            // Each subject's status lands as it finishes, so a surface sees a fast one at once.
+            stream::iter(
+                jobs.into_iter()
+                    .map(|(subject, job)| async move { (subject, job.await) }),
+            )
+            .buffer_unordered(PARALLEL)
+            .for_each(|(subject, s)| {
+                busy.set(busy.get() || s.changed || s.work_left);
+                status.borrow_mut().insert(subject, s);
+                std::future::ready(())
+            })
+            .await;
+            running.set(false);
+            // A connection event's pass covers some subjects only: the timer's spacing is the full passes'.
+            if full {
+                ended.set(Some(busy.get()));
+            }
+        }))
+    }
+
+    /// ⭐ **A connection event** (DX §6.6): a kept peer whose link was not open at the last look and is
+    /// now is queued for a [`Trigger::ConnectionEvent`] pass, when `raise`. The first look only records.
+    fn look_at_links<'p>(&mut self, port: &'p F::Port<'p>, raise: bool) {
+        let open: BTreeSet<String> = reach_set(&kept_set::<F>(port, &self.kinds))
+            .into_iter()
+            .filter(|p| port.link_open(p))
+            .collect();
+        if let (true, Some(before)) = (raise, &self.open) {
+            for peer in open.difference(before) {
+                tracing::info!(%peer, "kept-current: a kept peer's link opened; a pass over it");
+                self.opened.insert(peer.clone());
+            }
+        }
+        self.open = Some(open);
+    }
+
+    /// The kinds this duty keeps, in the order the host gave them.
+    pub fn kinds(&self) -> Vec<&'static str> {
+        self.kinds.iter().map(|k| k.kind()).collect()
+    }
+
+    /// The kept set now, over `port`.
+    pub fn kept<'p>(&self, port: &'p F::Port<'p>) -> Vec<Kept> {
+        kept_set::<F>(port, &self.kinds)
+    }
+
+    /// Every kept subject's last pass, for a surface (design §5.4).
+    pub fn status(&self) -> BTreeMap<KeptSubject, Status> {
+        self.status.borrow().clone()
+    }
+
+    /// When the timer's next pass is due, if a pass has ended.
+    pub fn next_timer_at(&self) -> Option<f64> {
+        self.next_timer_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every watch the duty holds, by its prefixes: the test dirties the one it means.
+    type Watches = Rc<RefCell<Vec<(Vec<String>, Rc<Cell<bool>>)>>>;
+
+    struct FlagWatch(Rc<Cell<bool>>);
+
+    impl Watch for FlagWatch {
+        fn take_dirty(&self) -> bool {
+            self.0.replace(false)
+        }
+    }
+
+    /// A port with nothing in its tree but the links the test opens.
+    struct FakePort {
+        watches: Watches,
+        open: RefCell<BTreeSet<String>>,
+    }
+
+    impl FakePort {
+        fn new() -> Self {
+            FakePort {
+                watches: Rc::default(),
+                open: RefCell::default(),
+            }
+        }
+        /// The kernel's liveness record for `peer` says `connected`, and the record's watch rings.
+        fn link_opens(&self, peer: &str) {
+            self.open.borrow_mut().insert(peer.to_string());
+            self.ring(&liveness_prefix("ME"));
+        }
+        fn ring(&self, prefix: &str) {
+            for (prefixes, dirty) in self.watches.borrow().iter() {
+                if prefixes.iter().any(|p| p == prefix) {
+                    dirty.set(true);
+                }
+            }
+        }
+    }
+
+    impl KeepHost for FakePort {
+        fn peer_id(&self) -> String {
+            "ME".into()
+        }
+        fn watch(&self, prefixes: &[String]) -> Box<dyn Watch> {
+            let dirty = Rc::new(Cell::new(true));
+            self.watches
+                .borrow_mut()
+                .push((prefixes.to_vec(), dirty.clone()));
+            Box::new(FlagWatch(dirty))
+        }
+        fn link_open(&self, remote: &str) -> bool {
+            self.open.borrow().contains(remote)
+        }
+    }
+
+    struct Fake;
+    impl PortFamily for Fake {
+        type Port<'p> = FakePort;
+    }
+
+    /// One subject kept from each of `peers`; every pass it runs is logged as `(peer, trigger)`.
+    struct LoggingKind {
+        peers: Vec<&'static str>,
+        log: Rc<RefCell<Vec<(String, Trigger)>>>,
+    }
+
+    impl KeptKind<Fake> for LoggingKind {
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn declaration_prefixes(&self, me: &str) -> Vec<String> {
+            vec![format!("/{me}/test-keeps/")]
+        }
+        fn declared(&self, _: &FakePort) -> Vec<Kept> {
+            self.peers
+                .iter()
+                .map(|p| Kept {
+                    subject: KeptSubject::new("test", *p, *p),
+                    declared_at: format!("/ME/test-keeps/{p}"),
+                })
+                .collect()
+        }
+        fn pass(
+            &self,
+            _: &FakePort,
+            kept: &Kept,
+            trigger: Trigger,
+            now: f64,
+        ) -> Option<LocalBoxFuture<'static, Status>> {
+            self.log
+                .borrow_mut()
+                .push((kept.peer().to_string(), trigger));
+            Some(Box::pin(std::future::ready(Status {
+                trigger,
+                looked: true,
+                changed: false,
+                work_left: false,
+                outcome: "current".into(),
+                at: now,
+            })))
+        }
+    }
+
+    /// ⭐⭐ **`B-342` (1): a kept peer's link opening runs a pass over that peer's subjects, with
+    /// `Trigger::ConnectionEvent`, and leaves the timer alone** (DX §6.6). A link open at start-up is only
+    /// recorded (the start-up pass reaches it); a link that opens later is one pass over its own
+    /// subjects, not the other peer's; the timer is where it was; a second ring with nothing new opened
+    /// runs nothing. Falsifier: `look_at_links` not queuing the peer (the timer, minutes away, is then
+    /// the next pass). B's end-to-end form: `entity-browser-rust` `backend/tests/b_keeps_a_conversation.rs`.
+    #[tokio::test]
+    async fn a_kept_peers_link_opening_runs_a_pass_over_it_and_leaves_the_timer() {
+        let port = FakePort::new();
+        port.open.borrow_mut().insert("ALREADY".into());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let kind = LoggingKind {
+            peers: vec!["ALREADY", "LATER", "NEVER"],
+            log: log.clone(),
+        };
+        let mut duty = KeptCurrent::<Fake>::new(&port, vec![Rc::new(kind)]);
+
+        duty.plan(&port, 0.0)
+            .expect("the start-up pass is due")
+            .await;
+        assert!(
+            log.borrow().iter().all(|(_, t)| *t == Trigger::Startup),
+            "{:?}",
+            log.borrow()
+        );
+        assert_eq!(log.borrow().len(), 3);
+        assert!(
+            duty.plan(&port, 1.0).is_none(),
+            "a link open at start-up is recorded, not raised"
+        );
+        let timer = duty
+            .next_timer_at()
+            .expect("the timer is set when the start-up pass ends");
+
+        log.borrow_mut().clear();
+        port.link_opens("LATER");
+        duty.plan(&port, 2.0)
+            .expect("a kept peer's link opened")
+            .await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("LATER".to_string(), Trigger::ConnectionEvent)],
+            "one pass, over that peer only"
+        );
+        assert_eq!(
+            duty.status()[&KeptSubject::new("test", "LATER", "LATER")].trigger,
+            Trigger::ConnectionEvent
+        );
+        assert_eq!(
+            duty.status()[&KeptSubject::new("test", "NEVER", "NEVER")].trigger,
+            Trigger::Startup
+        );
+        assert!(duty.plan(&port, 3.0).is_none(), "nothing else is due");
+        assert_eq!(
+            duty.next_timer_at(),
+            Some(timer),
+            "a connection event's pass leaves the timer where it was"
+        );
+
+        port.ring(&liveness_prefix("ME"));
+        assert!(
+            duty.plan(&port, 4.0).is_none(),
+            "a liveness change that opens no kept link runs nothing"
+        );
+    }
+}

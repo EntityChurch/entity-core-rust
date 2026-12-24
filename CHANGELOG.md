@@ -13,13 +13,13 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
-The round below implements core `-F`, `-G`, `-H` and `-I` and the `EXTENSION-COMPUTE` proposal *a reactive
-re-evaluation verifies the authority it runs under*, which have since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.12,
-`EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40, and proposals that have not yet folded: core `-E` DRAFT 2 (its E1
-withdrawn by Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-J` DRAFT 1 (*an entity-native handler runs the
-expression `register` recorded*), core `-K` DRAFT 1 (*a caveat binds delegation from its carrier, the chain step runs its
-passes in one order*), and the `EXTENSION-COMPUTE` drafts *code that arrives as data runs with no authority* and *the
-content-store allowance is `true`, and `install` admits what it allows*.
+The round below implements core `-F`, `-G`, `-H`, `-I`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
+reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
+content-store allowance is `true`, and `install` admits what it allows*, which have since folded as
+`ENTITY-CORE-PROTOCOL` 0.8.4.12 and 0.8.4.13, `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40 and 3.41. It also
+implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by Amendment 2), `-A` R4 and R8,
+`-38-D` D1–D3, core `-L` DRAFT 1 (*the code names what the peer cannot do*), core `-M` DRAFT 1 (*what a reader verifies
+with travels to it, and two results are named*), and `-C` Amendment 5 rows 57, 59 and 60.
 
 ### Changed in ways that can break an existing caller
 
@@ -32,7 +32,48 @@ takes the handler's recorded expression hash, and `entity_handler::write_revocat
 revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
-`system/protocol/error` are now exactly their core blocks.
+`system/protocol/error` are now exactly their core blocks. `system/continuation:resume` now runs the resumed
+request under the resumer's capability, so a resume its caller's capability does not cover is refused. Two more public structs
+gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `entity_peer::remote::PendingEntry`
+(`audience`). `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
+published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
+so entities it called valid can now be invalid.
+
+- **`system/tree:put` answers the hash now bound at the path.** A successful `put` answers `200` with a `system/hash`
+  entity whose data is that hash as a byte string: the written entity's content hash, or the zero hash after a removal.
+  That is the value a following conditional `put` names in `expected_hash`. It used to answer a
+  `system/tree/put-result` record (`{content_hash}`, or `{removed: true}`) that no specification defines; read the
+  result as `TYPE_HASH` (core `-M` M4).
+- **`system/type:validate` checks each member against its declared type.** Primitives are checked by CBOR major type;
+  records (fields included through `extends`), arrays, maps and unions are descended. A failure inside a member is
+  reported under the top-level member's name, never a dotted path. Before, only a member's presence was checked, so a
+  string where a record is declared answered `valid: true` (core `-M` M3). Descent is bounded and fails closed: a
+  nested type that does not resolve, an `extends` cycle, or nesting deeper than 64 levels is a violation.
+- **A response to a request addressed to another peer is accepted only under that peer's key.** When a request's
+  `audience` is not the session's peer, the caller accepts a response only if it verifies under a carried
+  `system/peer` whose derived `peer_id` is that `audience`; the session peer's own answer to such a request is
+  discarded and counted, and no longer ends the wait (core `-M` M2). `entity_protocol::verify_response_for_audience`
+  is the check.
+- **A response this peer sends to a second author, or under `deliver_to`, carries this peer's `system/peer`** in
+  `included`, so the author can verify it without having met this peer (core `-M` M2). Every other response is byte for
+  byte unchanged.
+- **New refusal codes on the request path** (core `-L`):
+  - a `params` whose `content_hash` is under a hash format this peer does not run is refused `400
+    unsupported_content_hash_format` at member types, after every other member is type-checked (was `400
+    invalid_request`);
+  - an `author`, or a single-signature capability `granter`, whose `key_type` this peer cannot verify (for example
+    `ml-dsa-65`) is refused `400 unsupported_key_type` (was `400 verification_failed`, a code no specification
+    defines). In a multi-granter, such a signer is not counted.
+- **A capability chain link whose `granter` or `grantee` does not decode is refused where the chain verifier looks it
+  up**, so an address elsewhere in the chain under an unrun format answers `400 unsupported_content_hash_format` first
+  (was `403 capability_denied`). An unrepresentable time in a link is refused in the structural pass, after the chain is
+  collected (`-K` CHAIN-PASS-3, `-C` row 60).
+- **`system/continuation:resume` honours `resume-request.bounds`** (for example `{budget: 1}` bounds the resumed
+  evaluation), with `chain_depth` rooted at 0. A `bounds` that is not a `system/bounds` is refused `400
+  invalid_params`, and the continuation stays suspended (`EXTENSION-CONTINUATION` §2.6, §3.7).
+- **Published types:** `system/handler` declares `expression` (core `-J`, folded at 0.8.4.13), and
+  `system/deletion-marker` and `system/continuation/abandon-request` are published with `fields: {}` as their homes
+  write it, so their content hashes change (`-C` row 57).
 
 - **A dispatch can be marked `open_connection_only`, and then it opens no connection.** Set
   `ExecuteOptions::open_connection_only` where a dispatch starts (`Peer::execute_with_options`, the SDK's
@@ -212,9 +253,23 @@ revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a de
   the marker is an ordinary binding. Live deletion is `put` with a null entity.
 - **Behaviour:** a request whose author, or a chain link whose granter, uses a key type this peer cannot
   verify is `400 unsupported_key_type` (it was `401 authentication_failed` and `403 capability_denied`).
+- **Security, behaviour:** `system/continuation:resume` dispatches the resumed request under the capability the
+  resumer presented (or, for a handler resuming on its own behalf, that handler's grant), as `EXTENSION-CONTINUATION`
+  §3.7 requires. It ran under the continuation handler's own grant, which covers the whole store, so holding `resume`
+  on a suspended path was enough to run its target. A resume whose authority does not cover the target is refused
+  `403 capability_denied`, and one with no authority at all is refused before the suspended continuation is consumed.
+  The peer's own resume is unchanged.
 
 ### Added
 
+- **`entity_sdk::keep`, DX §6.6's keep loop in the SDK:** `KeptCurrent`, `KeptKind`,
+  `KeepHost` and their companions keep a declared set of subjects current, one pass at a time, on start-up, a changed
+  declaration, a kept peer's link opening and a self-spaced timer. The `entity-sdk-*` convention crates under
+  `bindings/sdk-conventions/` build on it.
+- **API for the checks this round adds:** `entity_protocol::member_types::{member_types_verdict, MemberTypesRefusal}`
+  (the member-types verdict with its code) and `judge_bounds`, `entity_protocol::verify_response_for_audience`,
+  `entity_crypto::key_type_code_of_label` (every label in core §1.5's table), `entity_handler::Bounds::from_wire` (the
+  one `system/bounds` decoder), and `entity_types::TypeDefBuilder::empty_fields`.
 - **`PublishedRootClient` separates the proof from the walk, and takes a floor the caller holds.**
   `fetch_verified_root` verifies the publisher's signed root and applies no `seq` floor, returning a
   `VerifiedRoot` (its hash, data and `seq`); `resolve_in` walks a root already verified. `with_floor`
@@ -242,9 +297,29 @@ revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a de
   it.
 - **SDK: `PeerContext::network()`** (feature `network`), typed `maintain_peer` and `release_peer` for
   `system/network`'s kept links.
+- **`ContentFetcher::content_declared`**, a provided method: each fetch the `PublishedRootClient` walk makes is told
+  the node that declared the hash (the signed root for the trie root, the node above for every other node and the
+  leaf), so a fetcher that cannot serve one can report where the published tree was cut. It defaults to `content`.
+- **`SubscribeOptions::open_connection_only` and `WireExecuteOptions.open_connection_only`** (worker protocol 20): a
+  subscribe, and a dispatch made through the browser worker, can carry the open-only mark, so a subscription made on
+  a timer opens no connection. A version-19 worker would drop the mark and dial, hence the protocol bump.
+- **`HandlerContext::check_act_path`**: a path check whose authority is the one the act runs under (a caller's
+  capability, the dispatching handler's grant for an act on its own behalf, none for the peer's own act).
 
 ### Fixed
 
+- **Security: code read through `compute/lookup/tree` no longer resolves, by hash, what a frame with authority
+  produced** — a scope it captured, a construct it materialized, a closure it built, a value a `store` it ran wrote. A
+  guessed hash could confirm a value the code had no authority to read; it now answers `compute/error{not_found}`, and
+  a closure read from the tree whose environment was captured with authority answers `scope_unreachable`
+  (`EXTENSION-COMPUTE` 3.41 §4.2, §4.8).
+- **Security: a handler that reaches the tree on its own behalf is bounded by its own grant.** Its access is judged on
+  the grant of the handler that sub-dispatched, never on `system/tree`'s own grant, which covers every path. Before, a
+  sub-dispatched `get` naming no `resource` could read any path; it is now refused `403 capability_denied` where the
+  acting handler's grant does not reach (core §6.8 row 2).
+- **A relay's next-hop connection answers `connect:renew` for the grant its dial carried**, so the counterpart's
+  authority over the relay no longer lapses with nothing to renew it (core `-M` M1). An initiator's `authenticate`
+  already carried the grant's token and signature, and the dialing end already served `renew` elsewhere.
 - **Security:** an `included` entity in a received envelope is now checked against the hash computed
   from its own bytes. `decode_envelope` and `decode_content_envelope` compared each `included` key only
   with the `content_hash` the entry carries, so an entry labelled with its key over other bytes was
@@ -259,6 +334,19 @@ revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a de
 - Over `tls13`, a frame cut by the end of the transport (no `CLOSE`, no `close_notify`) is answered `400
   invalid_request`, as over `ecs` and `plain`; the session ended with no answer. A TLS stream reports that end as an
   error rather than as zero bytes, and it was read as the clean end between frames.
+- An inbound frame larger than the maximum is answered `413 payload_too_large` and the connection continues: its
+  body is skipped without being buffered. The connection was closed, which ended every request in flight on it. A
+  connection this peer dialed likewise skips such a frame instead of ending.
+- A `content_hash` or `included` key whose format code is a minimal varint of up to nine bytes is a format this peer
+  does not run, `400 unsupported_content_hash_format`. Only five bytes were read, and a longer code was answered
+  `400 invalid_request`. A `peer_id` whose `key_type` or `hash_type` is such a varint (three to nine bytes) is
+  likewise `400 unsupported_key_type` at `authenticate`, where it was `400 invalid_request`.
+- A handler's own-behalf `system/capability` `configure` or `revoke` is judged on that handler's grant. Both were
+  refused `403 capability_denied` whatever they asked. A `revoke` that presents no capability is still refused, the
+  peer's own included: the peer withdraws a token by writing its marker directly.
+- **Security:** an in-process `system/capability` `configure` that presented a capability on the peer's own dispatch
+  was not checked against the policy path it writes, so a capability holding no `configure` grant could write a policy
+  entry. The presented capability now has to cover that path, as on the wire.
 - Re-encoding a decoded capability token no longer drops `delegation_caveats` members it did not read, which widened
   the link; it fails instead.
 - A blob whose declared `total_size` disagrees with its chunks, or one carrying an empty chunk, is no

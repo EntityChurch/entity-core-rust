@@ -16,6 +16,7 @@ pub mod compare;
 pub mod constraint;
 pub mod format;
 pub mod narrowing;
+mod structural;
 pub mod type_pattern;
 pub mod validate;
 

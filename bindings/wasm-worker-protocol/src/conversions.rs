@@ -132,6 +132,7 @@ impl From<&ExecuteOptions> for WireExecuteOptions {
             resource_targets,
             resource_exclude,
             capability: opts.capability.as_ref().map(WireEntity::from),
+            open_connection_only: opts.open_connection_only,
         }
     }
 }
@@ -153,6 +154,7 @@ impl TryFrom<WireExecuteOptions> for ExecuteOptions {
         Ok(ExecuteOptions {
             resource,
             capability,
+            open_connection_only: w.open_connection_only,
             ..Default::default()
         })
     }

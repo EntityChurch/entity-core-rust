@@ -198,16 +198,51 @@ fn judge_resource(v: &ciborium::Value) -> Result<(), String> {
 /// ⚠ **Only fields typed `core/entity` get the wrapper**; `resource`, `bounds`
 /// and `deliver_to` are bare maps (`AGENTS.md`). Judging `params` as a bare map,
 /// or any of those three as a wrapper, is the same defect twice.
-fn judge_params(execute_data: &[u8]) -> Result<(), String> {
+///
+/// ⛔ **A `content_hash` under a format this peer does not run is `Ok(Some(code))`,
+/// not a refusal here** (core `-L` L1, PARAMS-FMT-1): it cannot be bound, so it
+/// is never *"a hash that does not bind"*, and its `400
+/// unsupported_content_hash_format` waits until every member has been typed
+/// (*malformed wins*, PARAMS-FMT-2). ⚠ The receive boundary does not reach it:
+/// that tests the root's and each `included` value's `content_hash`, and
+/// `params` is inside the root's `data`. So the wrapper is judged here member
+/// by member — `type` and `data` first, the hash's bytes after — and a
+/// `params` that is malformed AND under an unrun format is malformed.
+fn judge_params(execute_data: &[u8]) -> Result<Option<u8>, String> {
     let raw = entity_wire::cbor_map_field_raw(execute_data, "params")
         .ok_or_else(|| "`params` is not readable as a CBOR item (§3.2)".to_string())?;
-    let entity = entity_wire::decode_entity(raw)
-        .map_err(|e| format!("`params` is not an entity — §3.2 declares it `core/entity` ({e})"))?;
+    let not_an_entity = |e: &dyn std::fmt::Display| {
+        format!("`params` is not an entity — §3.2 declares it `core/entity` ({e})")
+    };
+    let (entity_type, data) =
+        entity_wire::decode_entity_parts(raw).map_err(|e| not_an_entity(&e))?;
+    let hash_bytes = match entity_wire::cbor_map_field_raw(raw, "content_hash")
+        .map(ciborium::from_reader::<ciborium::Value, _>)
+    {
+        Some(Ok(ciborium::Value::Bytes(b))) => b,
+        _ => {
+            return Err(not_an_entity(
+                &"`content_hash` is absent or not a byte string",
+            ))
+        }
+    };
+    let content_hash = match Hash::from_bytes(&hash_bytes) {
+        Ok(h) => h,
+        Err(
+            entity_hash::HashError::UnsupportedAlgorithm(code)
+            | entity_hash::HashError::ReservedFormat(code),
+        ) => return Ok(Some(code)),
+        Err(e) => return Err(not_an_entity(&e)),
+    };
     // ⛔ **Hash input is only `{type, data}`**, never the carried `content_hash`
     // itself (§7.1) — which is what `Entity::validate` recomputes, under the
-    // carried hash's own format code. The receive boundary has already refused
-    // a format this peer does not run.
-    entity.validate().map_err(|_| {
+    // carried hash's own format code.
+    let entity = Entity {
+        entity_type,
+        data,
+        content_hash,
+    };
+    entity.validate().map(|()| None).map_err(|_| {
         "`params.content_hash` does not bind its `{type, data}` — a `params` whose hash does \
          not bind is refused at member types (§5.2, §3.4, §1.8)"
             .to_string()
@@ -216,8 +251,10 @@ fn judge_params(execute_data: &[u8]) -> Result<(), String> {
 
 /// `system/bounds` — core §3.11's seven fields, each judged against its
 /// declared primitive. Every one is `optional: true`, so this judges types and
-/// not presence.
-fn judge_bounds(v: &ciborium::Value) -> Result<(), String> {
+/// not presence. Public so a `system/bounds` read outside the receive
+/// boundary (`system/continuation:resume`'s `resume-request.bounds`) is
+/// judged by this one statement of the rule.
+pub fn judge_bounds(v: &ciborium::Value) -> Result<(), String> {
     let map = map_of(v, "bounds")?;
     for name in ["ttl", "budget", "cascade_depth", "chain_depth"] {
         if let Some(x) = get(map, name) {
@@ -257,13 +294,67 @@ fn judge_deliver_to(v: &ciborium::Value) -> Result<(), String> {
     Ok(())
 }
 
-/// ⛔ **§5.2's member-types step over one EXECUTE root.** `None` admits;
-/// `Some(message)` is **`400 invalid_request`**, named (§3.3).
+/// A refusal by §5.2's member-types step. Every one names its envelope (§3.3);
+/// the variant selects the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberTypesRefusal {
+    /// A declared member that does not have its declared type, or a required
+    /// one absent: **`400 invalid_request`**.
+    Invalid(String),
+    /// ⛔ **`params.content_hash` under a format this peer does not run, every
+    /// member well-typed: `400 unsupported_content_hash_format`** (core `-L`
+    /// L1, PARAMS-FMT-1; §1.2). It cannot be bound, so it is never read as a
+    /// hash that does not bind. Carries the format code.
+    UnsupportedParamsFormat(u8),
+}
+
+impl MemberTypesRefusal {
+    /// A message naming what was refused, for the response's `message`.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(m) => m.clone(),
+            Self::UnsupportedParamsFormat(code) => format!(
+                "`params.content_hash` is under content_hash_format {code:#04x}, which this peer \
+                 does not run: it cannot be bound (§5.2 member types, §1.2; core -L L1)"
+            ),
+        }
+    }
+}
+
+/// ⛔ **§5.2's member-types step over one EXECUTE root.** `Ok` admits.
+///
+/// ⛔ **Malformed wins `[MUST]`** (core `-L` L1, PARAMS-FMT-2): every member's
+/// type, and every required member's presence, is judged before a `params`
+/// under an unrun format is refused — so the code never depends on which
+/// formats a peer runs.
 ///
 /// ⚠ **It takes the ROOT ENTITY, not pre-decoded fields**, deliberately: the
 /// whole point is to judge members a field decoder silently drops. A caller
 /// that handed this `ExecuteFields` would be asking the defect to judge itself.
+pub fn member_types_verdict(execute: &Entity) -> Result<(), MemberTypesRefusal> {
+    match judge_members(execute) {
+        Some(message) => Err(MemberTypesRefusal::Invalid(message)),
+        None => match judge_params(&execute.data) {
+            Ok(Some(code)) => Err(MemberTypesRefusal::UnsupportedParamsFormat(code)),
+            // A malformed `params` was refused by `judge_members`; a `params`
+            // that binds is admitted.
+            _ => Ok(()),
+        },
+    }
+}
+
+/// [`member_types_verdict`]'s message, for a caller that reads no code.
+///
+/// ⚠ **The code is the verdict's**: a `Some` here is `400 invalid_request`
+/// only for [`MemberTypesRefusal::Invalid`]. A wire site calls
+/// [`member_types_verdict`].
 pub fn member_types_refusal(execute: &Entity) -> Option<String> {
+    member_types_verdict(execute).err().map(|r| r.message())
+}
+
+/// Every member's type and every required member's presence; `Some(message)`
+/// is `400 invalid_request`. A `params` under an unrun format passes here.
+fn judge_members(execute: &Entity) -> Option<String> {
     let value: ciborium::Value = match ciborium::from_reader(execute.data.as_slice()) {
         Ok(v) => v,
         // Not reachable from the wire — the receive boundary refuses bytes that
@@ -306,6 +397,7 @@ pub fn member_types_refusal(execute: &Entity) -> Option<String> {
             "operation" => (!is_text(v))
                 .then(|| "`operation` is not a text string (§3.2, §4.7 step 1a)".to_string()),
             "resource" => judge_resource(v).err(),
+            // Under an unrun format: judged after every member (L1).
             "params" => judge_params(&execute.data).err(),
             "bounds" => judge_bounds(v).err(),
             "deliver_to" => judge_deliver_to(v).err(),
@@ -623,6 +715,55 @@ mod tests {
         assert_eq!(
             member_types_refusal(&with("params", entity_wire::encode_entity(&payload))),
             None
+        );
+    }
+
+    /// ⛔ **Core `-L` L1: a `params` under a format this peer does not run is
+    /// its own refusal, and MALFORMED WINS — across members and inside the
+    /// `params` wrapper itself.** The wire rows (PARAMS-FMT-1/-2) are
+    /// `core/peer/tests/l_the_code_names_what_the_peer_cannot_do.rs`; this one
+    /// reaches the wrapper's own order, which a well-formed fixture cannot.
+    #[test]
+    fn a_params_under_an_unrun_format_is_named_only_when_nothing_is_malformed() {
+        // `0x02` with a 64-byte digest: a code this peer does not run.
+        let unrun = Hash::new(0x02, [0x5a; 64]).to_bytes();
+        let wrapper = |with_type: bool| {
+            let mut w = Vec::new();
+            w.push(if with_type { 0xA3 } else { 0xA2 });
+            entity_ecf::encode_cbor_text(&mut w, "data");
+            w.push(0xa0);
+            if with_type {
+                entity_ecf::encode_cbor_text(&mut w, "type");
+                entity_ecf::encode_cbor_text(&mut w, "primitive/any");
+            }
+            entity_ecf::encode_cbor_text(&mut w, "content_hash");
+            entity_ecf::encode_cbor_bstr(&mut w, &unrun);
+            w
+        };
+        assert_eq!(
+            member_types_verdict(&with("params", wrapper(true))),
+            Err(MemberTypesRefusal::UnsupportedParamsFormat(0x02)),
+            "PARAMS-FMT-1: well-formed, under an unrun format"
+        );
+        assert!(
+            matches!(
+                member_types_verdict(&with("params", wrapper(false))),
+                Err(MemberTypesRefusal::Invalid(_))
+            ),
+            "a `params` with no `type` is malformed, whatever format its hash is under"
+        );
+        let mut entries: Vec<(&'static str, Vec<u8>)> = good()
+            .into_iter()
+            .filter(|(k, _)| *k != "params" && *k != "uri")
+            .collect();
+        entries.push(("params", wrapper(true)));
+        entries.push(("uri", cbor(&ciborium::Value::Integer(7.into()))));
+        assert!(
+            matches!(
+                member_types_verdict(&exec(&entries)),
+                Err(MemberTypesRefusal::Invalid(_))
+            ),
+            "PARAMS-FMT-2: `uri: 7` is judged first (malformed wins)"
         );
     }
 

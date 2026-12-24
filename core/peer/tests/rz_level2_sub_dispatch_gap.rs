@@ -126,7 +126,14 @@ async fn sub_dispatch(
         nonce: None,
     };
 
-    let execute_fn = entity_peer::connection::make_execute_fn(
+    // ⚠ RE-TAKEN under `A-466-2` (arch `-09-d` §3): the ceiling goes in WITH
+    // its hash, as the dispatcher builds every handler's sub-dispatch
+    // (`make_execute_fn_under`), because the tree now judges a no-principal
+    // access (§6.8 row 2) on that dispatching grant. Without the hash the callee
+    // is handed no grant, and the tree refuses it as no authority.
+    let ceiling = token(ceiling);
+    let ceiling_hash = ceiling.to_entity().unwrap().content_hash;
+    let execute_fn = entity_peer::connection::make_execute_fn_under(
         shared.clone(),
         Some(identity),
         std::collections::HashMap::new(),
@@ -135,7 +142,8 @@ async fn sub_dispatch(
         // shape, so nothing but `opts.capability` could supply a principal.
         // That separation is the point — the propagated field is attribution.
         None,
-        entity_peer::connection::DispatchCeiling::Handler(Some(Box::new(token(ceiling)))),
+        entity_peer::connection::DispatchCeiling::Handler(Some(Box::new(ceiling))),
+        Some(ceiling_hash),
     );
 
     let params = Entity::new(
@@ -217,9 +225,10 @@ fn named(path: &str) -> Option<ResourceTarget> {
 ///
 /// Mutation to re-run if this row is ever in doubt: drop the
 /// `opts.capability` → `principal_capability` threading in `make_execute_fn`.
-/// The access then has no principal, falls to row 2, and the tree handler's
-/// own wide grant allows it — `200`, and this row reddens while the control
-/// below stays green.
+/// The access then has no principal, falls to row 2, and the dispatching grant
+/// (the ceiling, which covers everything here; the tree's own grant before
+/// `A-466-2`) allows it — `200`, and this row reddens while the control below
+/// stays green.
 #[tokio::test]
 async fn a_standing_principal_that_covers_nothing_refuses_the_path_it_was_armed_for() {
     let status = sub_dispatch(
@@ -263,10 +272,11 @@ async fn a_standing_principal_that_covers_nothing_refuses_the_path_it_was_armed_
 /// no subject; and `authorize_path`'s only early return is now `ctx.peer_root`.
 ///
 /// This row drives the shape with **no principal at all** (`opts.capability`
-/// absent), because that is the one the access site cannot catch: with no
-/// principal the access is §6.8 **row 2**, the tree handler's own grant is wide
-/// by construction, and the seam is the only thing standing between a deputy
-/// and any path in the store.
+/// absent): with no principal the access is §6.8 **row 2**. It was written when
+/// the tree judged row 2 on its OWN grant, wide by construction, so the seam
+/// was the only thing standing between a deputy and any path in the store;
+/// under `A-466-2` the tree judges it on the dispatching grant too, so the
+/// control below is admitted by both, and the refusals by the seam first.
 ///
 /// Mutation: restore `if let Some(ref rt) = resource_target` around the §5.2
 /// check. This row goes `200` — the deputy's grant covering nothing is never

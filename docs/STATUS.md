@@ -13,7 +13,7 @@ _Updated: 2026-12-03 · last release: 0.10.0 (2026-09-21) · next: 0.11.0, prepa
 ## Where it is
 
 entity-core-rust is the Rust reference implementation of the Entity Core
-Protocol (`ENTITY-CORE-PROTOCOL` 0.8.4.12) — a clean, ground-up implementation, one of three independent
+Protocol (`ENTITY-CORE-PROTOCOL` 0.8.4.14) — a clean, ground-up implementation, one of three independent
 references alongside the Go (oracle) and Python peers. Downstream, the
 entity-browser and Godot apps consume its crates as an external dependency — a
 Cargo git dependency pinned to a release tag, or a path dependency on a sibling

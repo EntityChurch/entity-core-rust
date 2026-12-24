@@ -171,6 +171,33 @@ pub const fn key_type_is_allocated(code: u8) -> bool {
     matches!(code, 0x01 | 0x02 | 0x03 | 0xF0..=0xFE)
 }
 
+/// The binary `key_type` code §1.5's *two-layer surface* gives a
+/// `system/peer.data.key_type` string, or `None` for a string §1.5 lists for
+/// no code.
+///
+/// Transcribed from §1.5's string surface, which lists eleven codes, reserved
+/// ones included — **not** from [`KeyType::from_label`], which answers *does
+/// THIS peer implement it* for three. A refusal that names the key type this
+/// peer does not verify (`-L` L2: an `author` or a single-sig `granter` whose
+/// `key_type` is ML-DSA-65) reads its code here, so `ml-dsa-65` is reported as
+/// `0x03` rather than as a label nobody recognised.
+pub fn key_type_code_of_label(label: &str) -> Option<u8> {
+    Some(match label {
+        "ed25519" => 0x01,
+        "ed448" => 0x02,
+        "ml-dsa-65" => 0x03,
+        "slh-dsa-sha2-128s" => 0x04,
+        "ml-dsa-44" => 0x05,
+        "ml-dsa-87" => 0x06,
+        "falcon-512" => 0x07,
+        "slh-dsa-sha2-192s" => 0x08,
+        "secp256k1" => 0x09,
+        "p-256" => 0x0A,
+        "experimental-test" => 0xFE,
+        _ => return None,
+    })
+}
+
 /// §5.2's `has_declared_form` `[MUST]` (`0.8.3.24`) — *"true exactly for the
 /// codes in §1.5's canonical-form table of the protocol version implemented —
 /// **reserved codes included**, since the table fixes their form in advance."*
@@ -411,8 +438,8 @@ fn push_varint_u8(out: &mut Vec<u8>, v: u8) {
 }
 
 /// LEB128 multicodec varint decoder for u8 values. Returns `(value,
-/// bytes_consumed)`. Rejects 3+ byte sequences (overflow beyond u8),
-/// truncated continuations, **and non-minimal encodings**.
+/// bytes_consumed)`. Rejects more than nine bytes, truncated continuations,
+/// **and non-minimal encodings**; a value past `u8` is below.
 ///
 /// ⛔ **One encoding per varint `[MUST]` (Y-2, post-`0.8.3.25` §3).** *"A
 /// varint of more than one byte whose final byte is `0x00` … is malformed. In
@@ -427,44 +454,49 @@ fn push_varint_u8(out: &mut Vec<u8>, v: u8) {
 /// in the **decoder** rather than at the `peer_id` field: a non-minimal varint
 /// that any call site decodes is a second name for an identity, wherever it
 /// was read.
+///
+/// ⛔ **Nine bytes decode; a code above `0xFF` is a KEY-TYPE fact, not
+/// structure** (§7.3 *One encoding*: only *"more than nine bytes"* is
+/// malformed; §7.4 `decode_peer_id` refuses only a malformed varint or an
+/// empty digest). A minimal varint naming a code no version allocates is §1.5's
+/// `400 unsupported_key_type`. This refused every varint of three bytes or more
+/// as `InvalidPeerId` — `400 invalid_request` at `authenticate` — the same
+/// five-byte-cap shape as the hash reader (go `-09-b` G-09b-3, its peer-id
+/// twin; go's `ErrPeerIDCodeOutOfRange`). [`DecodedPeerId`] carries `u8`
+/// codes, so such a value is reported as `UnsupportedKeyType(0xFF)`: `0xFF` is
+/// Reserved on both axes, refused by every peer, as the value it stands in for
+/// is.
 fn read_varint_u8(bytes: &[u8]) -> Result<(u8, usize), CryptoError> {
     if bytes.is_empty() {
         return Err(CryptoError::InvalidPeerId("varint: empty input".into()));
     }
-    let b0 = bytes[0];
-    if b0 < 0x80 {
-        return Ok((b0, 1));
+    let mut value: u64 = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if i == 9 {
+            return Err(CryptoError::InvalidPeerId(
+                "varint: more than nine bytes (§7.3)".into(),
+            ));
+        }
+        value |= ((b & 0x7F) as u64) << (7 * i);
+        if b & 0x80 == 0 {
+            // Y-2 minimality: a continuation byte that contributes nothing is
+            // a second encoding of a value that already had one.
+            if i > 0 && b == 0x00 {
+                return Err(CryptoError::InvalidPeerId(
+                    "varint: non-minimal encoding (final byte 0x00) — one encoding per \
+                     varint (Y-2)"
+                        .into(),
+                ));
+            }
+            return match u8::try_from(value) {
+                Ok(v) => Ok((v, i + 1)),
+                Err(_) => Err(CryptoError::UnsupportedKeyType(0xFF)),
+            };
+        }
     }
-    if bytes.len() < 2 {
-        return Err(CryptoError::InvalidPeerId(
-            "varint: truncated continuation".into(),
-        ));
-    }
-    let b1 = bytes[1];
-    if b1 & 0x80 != 0 {
-        return Err(CryptoError::InvalidPeerId(
-            "varint: value exceeds u8 (3+ byte sequence)".into(),
-        ));
-    }
-    // Y-2 minimality: a continuation byte that contributes nothing is a second
-    // encoding of a value that already had one. Stated as Y-2 states it — the
-    // *final* byte is `0x00` — rather than as "the value fits in one byte", so
-    // the rule reads the same here as in a 9-byte u64 decoder.
-    if b1 == 0x00 {
-        return Err(CryptoError::InvalidPeerId(
-            "varint: non-minimal encoding (final byte 0x00) — one encoding per \
-             varint (Y-2)"
-                .into(),
-        ));
-    }
-    let value = ((b0 & 0x7F) as u16) | ((b1 as u16) << 7);
-    if value > 255 {
-        return Err(CryptoError::InvalidPeerId(format!(
-            "varint: value {} exceeds u8",
-            value
-        )));
-    }
-    Ok((value as u8, 2))
+    Err(CryptoError::InvalidPeerId(
+        "varint: truncated continuation".into(),
+    ))
 }
 
 /// The point a 32-byte Ed25519 encoding names, **only if the encoding is the

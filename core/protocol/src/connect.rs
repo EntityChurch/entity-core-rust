@@ -1390,10 +1390,15 @@ impl Connection {
         // down already said *"a guarantee that holds by coincidence of ordering
         // reads exactly like one that holds by construction"*, and it was
         // describing this line.
-        let decoded_pid = claimed_pid.decode().map_err(|_| {
-            ProtocolError::InvalidRequest(
+        // ⚠ A code past `0xFF` DECODES (§7.4) and is a key-type fact, which
+        // `decode` reports as `UnsupportedKeyType` — step 7's code, not step 4's.
+        let decoded_pid = claimed_pid.decode().map_err(|e| match e {
+            entity_crypto::CryptoError::UnsupportedKeyType(b) => {
+                ProtocolError::UnsupportedKeyType(b)
+            }
+            _ => ProtocolError::InvalidRequest(
                 "authenticate.peer_id does not decode as a peer-id (§4.7 step 4)",
-            )
+            ),
         })?;
 
         // ⭐ **The whole FORM, not just the `key_type` — `authenticate.peer_id`
@@ -3445,6 +3450,56 @@ mod connect_refusal_order_tests {
              varints and non-emptiness, not the form), so it is a peer-id-shaped value \
              in a form §1.5 does not admit — never `invalid_request`"
         );
+    }
+
+    /// §7.3 *One encoding* at a `peer_id` field: a MINIMAL varint of up to
+    /// nine bytes decodes, so a `key_type` or `hash_type` past `0xFF` is a
+    /// key-type fact (`400 unsupported_key_type`); ten bytes, or a final
+    /// `0x00`, do not decode (`400 invalid_request`). This peer refused every
+    /// varint of three bytes or more as structure (go `-09-b` G-09b-3's
+    /// peer-id twin; go's `ErrPeerIDCodeOutOfRange`).
+    #[test]
+    fn a_wide_minimal_varint_in_a_peer_id_is_unsupported_key_type_not_structure() {
+        let remote = kp(4);
+        let digest = remote.peer_id().decode().unwrap().digest;
+        let raw = |prefix: &[u8]| bs58::encode([prefix, &digest[..]].concat()).into_string();
+        let nine = [&[0x80u8; 8][..], &[0x01]].concat();
+        let ten = [&[0x80u8; 9][..], &[0x01]].concat();
+        for (label, pid, want) in [
+            (
+                "key_type 0x4000, three bytes",
+                raw(&[0x80, 0x80, 0x01, 0x00]),
+                "unsupported_key_type",
+            ),
+            (
+                "key_type nine bytes",
+                raw(&[&nine[..], &[0x00]].concat()),
+                "unsupported_key_type",
+            ),
+            (
+                "hash_type nine bytes",
+                raw(&[&[0x01][..], &nine[..]].concat()),
+                "unsupported_key_type",
+            ),
+            (
+                "key_type ten bytes",
+                raw(&[&ten[..], &[0x00]].concat()),
+                "invalid_request",
+            ),
+            (
+                "key_type 81 00, not minimal",
+                raw(&[0x81, 0x00, 0x00]),
+                "invalid_request",
+            ),
+        ] {
+            let mut r = RawAuth::good(&remote);
+            r.peer_id = pid;
+            assert_eq!(
+                auth_pair(&r, &remote).unwrap_err(),
+                (400, want.to_string()),
+                "{label}"
+            );
+        }
     }
 
     /// §4.7 step 4 — **`authenticate.timestamp` is a required unsigned

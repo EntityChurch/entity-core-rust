@@ -47,6 +47,8 @@ pub use response::{
     // what a discarded response was discarded for.
     sign_response,
     verify_response,
+    // -M M2: the caller's key, chosen by the request's `audience`.
+    verify_response_for_audience,
     ParsedResponse,
     ResponseRejection,
 };

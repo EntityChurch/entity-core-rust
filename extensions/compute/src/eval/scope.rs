@@ -84,8 +84,9 @@ pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<
     let entity = Entity::new(TYPE_SCOPE, data_bytes).expect("scope entity");
     let hash = entity.content_hash;
     ctx.encountered.insert(hash, entity.clone());
-    // N4 holds for this scope within this evaluation (`load_scope`).
-    ctx.created_scopes.insert(hash);
+    // N4 holds for this scope within this evaluation (`load_scope`), as the
+    // kind of frame that captured it allows (§4.2).
+    ctx.record_created_scope(hash);
     let _ = ctx.content_store.put(entity);
     Some(hash)
 }
@@ -149,7 +150,7 @@ fn kind_value_binding(value: Value) -> Value {
 // Load (§4.3, v3.19b §2.3 N4 + N6 + N8)
 // ---------------------------------------------------------------------------
 
-/// Load a scope from a `compute/scope` entity hash.
+/// Load the environment of `closure` (its `env`, a `compute/scope` hash).
 ///
 /// **Eager (v3.19b close-out).** All bindings are resolved at apply time; the
 /// first `kind:"entity"` binding whose hash doesn't resolve aborts the load
@@ -158,7 +159,9 @@ fn kind_value_binding(value: Value) -> Value {
 ///
 /// ⛔ **N4 holds only for a scope THIS evaluation captured**
 /// (`EvalContext::created_scopes`; core `-L`, A-67 DRAFT 3 §12.3 and
-/// Amendment 2 §14.1). Such a closure is an entity the peer computed from
+/// Amendment 2 §14.1) — **and in a frame without authority only for one such
+/// a frame captured, or the environment of a closure in the authorized set**
+/// (COMPUTE 3.41 §4.2, §4.8; [`EvalContext::scope_created_for`]). Such a closure is an entity the peer computed from
 /// values this evaluation admitted, so its environment and its bindings
 /// resolve content-store-direct (N6). **Any other environment was reached by
 /// a hash the request names** (a pre-computed closure as an argument, SA-1),
@@ -172,15 +175,15 @@ fn kind_value_binding(value: Value) -> Value {
 /// scope here, so a closure over a missing environment ran as if it closed
 /// over nothing.
 pub(crate) fn load_scope(
-    env_hash: &Option<Hash>,
+    closure: &ClosureValue,
     ctx: &mut EvalContext<'_>,
 ) -> Result<Scope, ComputeError> {
-    let hash = match env_hash {
+    let hash = match &closure.env {
         Some(h) => h,
         None => return Ok(Scope::new()),
     };
 
-    let created = ctx.created_scopes.contains(hash);
+    let created = ctx.scope_created_for(&closure.to_entity().content_hash, hash);
     let reached = if created {
         resolve_scope_entity(hash, ctx)
     } else {

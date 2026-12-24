@@ -41,6 +41,9 @@ ciborium.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 web-time.workspace = true
+# `keep`: a pass works on a bounded number of kept subjects at once (`buffer_unordered`).
+# Already in the lock, through the kernel's own graph.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [features]
 # Pass-through feature flags mirror entity-peer's extension flags 1:1.

@@ -1333,7 +1333,14 @@ pub fn undecodable_peers_value(grants: &[GrantEntry]) -> Option<String> {
         .iter()
         .filter_map(|g| g.peers.as_ref())
         .flat_map(|p| p.include.iter().chain(p.exclude.iter()))
-        .find(|v| v.as_str() != "*" && entity_crypto::PeerId::from(v.as_str()).decode().is_err())
+        .find(|v| {
+            v.as_str() != "*"
+                // A code past `0xFF` decodes (§7.4): an unadmitted form, not this defect.
+                && matches!(
+                    entity_crypto::PeerId::from(v.as_str()).decode(),
+                    Err(e) if !matches!(e, entity_crypto::CryptoError::UnsupportedKeyType(_))
+                )
+        })
         .cloned()
 }
 

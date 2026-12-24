@@ -1,0 +1,36 @@
+[package]
+name = "entity-sdk-feed"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — reading a feed (APP-CONVENTION-FEED): its records, the reader, the live, published and mirror legs; for the page and for B"
+publish = false
+
+[dependencies]
+entity-sdk-convention = { path = "../convention" }
+entity-sdk-dispatch = { path = "../dispatch" }
+# `kept_current::Status`: what one kept feed's pass came to, for the duty.
+entity-sdk-exchange = { path = "../exchange" }
+# The port's `Renewing` (the live leg's one renew), and `blob::reassemble_blob` (a body's blob).
+entity-sdk-port = { path = "../port" }
+entity-sdk-files = { path = "../files" }
+entity-sdk-published = { path = "../published" }
+entity-sdk-records = { path = "../records" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+entity-crypto = { path = "../../../core/crypto" }
+entity-types = { path = "../../../core/types" }
+entity-revision = { path = "../../../extensions/revision" }
+ciborium = "0.2"
+# `exchange` (the one entry point, DX §6.0) and `body_copy::HeldRead` (the port's reads). Ungated.
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+tracing = "0.1"
+
+[dev-dependencies]
+# The reference builders the record tests construct with (`cfg(test)` does not cross a crate).
+entity-sdk-records = { path = "../records", features = ["test-support"] }
+
+[features]
+# `read::Tree`, the in-memory `FeedSource` the app's feed tests read through.
+test-support = []

@@ -676,6 +676,17 @@ pub trait ContentFetcher: Send + Sync {
     fn manifest(&self) -> Result<Vec<u8>, String>;
     /// `CONTENT_GET {hash}` → entity ECF bytes (verified by the caller).
     fn content(&self, hash: &Hash) -> Result<Vec<u8>, String>;
+    /// [`Self::content`], told **the node that declared `hash`** —
+    /// `EXTENSION-TREE` §3.8 R3's `declared_by`: the signed root for the trie
+    /// root, the trie node above for every other node and the leaf (arch
+    /// `-08-t` BR-08t-1). The walk decoded that node to learn `hash`, so it
+    /// hands it over and a fetcher reporting a miss can name the cut; a
+    /// consumer holding only the child cannot locate it. Defaults to
+    /// [`Self::content`].
+    fn content_declared(&self, hash: &Hash, declared_by: Option<&Hash>) -> Result<Vec<u8>, String> {
+        let _ = declared_by;
+        self.content(hash)
+    }
     /// The published-root's `system/signature` entity ECF, if served. May be
     /// fetched host-trusted (a forged signature simply fails verification).
     fn signature_for(&self, target: &Hash) -> Result<Option<Vec<u8>>, String>;
@@ -709,15 +720,25 @@ struct VerifyingFetch<'a> {
     fetcher: &'a dyn ContentFetcher,
     /// Set once any fetched node's bytes failed to hash to its own address.
     mismatch: std::cell::Cell<bool>,
+    /// The node that declared the next read (R3's `declared_by`): the signed
+    /// root before the first, then the last node read and verified. A `get`
+    /// walk is one root-to-leaf path, so that node is the parent of the next.
+    declaring: std::cell::Cell<Option<Hash>>,
 }
 
 impl VerifyingFetch<'_> {
     /// The node at `hash`, fetched and hash-verified; `None` when it was not
     /// served or did not verify (the latter latched in `mismatch`).
     fn read(&self, hash: &Hash) -> Option<Entity> {
-        let bytes = self.fetcher.content(hash).ok()?;
+        let bytes = self
+            .fetcher
+            .content_declared(hash, self.declaring.get().as_ref())
+            .ok()?;
         match verify_content(&bytes, hash) {
-            Ok(entity) => Some(entity),
+            Ok(entity) => {
+                self.declaring.set(Some(*hash));
+                Some(entity)
+            }
             Err(_) => {
                 self.mismatch.set(true);
                 None
@@ -831,17 +852,23 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
     /// floor seeded).
     pub fn fetch_root(&self) -> Result<PublishedRootData, PublishedRootError> {
         let root = self.fetch_verified_root()?;
+        self.apply_floor(&root.data)?;
+        Ok(root.data)
+    }
+
+    /// Refuse a root below [`Self::floor`], else raise the floor to it.
+    fn apply_floor(&self, data: &PublishedRootData) -> Result<(), PublishedRootError> {
         let mut cached = self.cached_seq.lock().unwrap();
         if let Some(prev) = *cached {
-            if root.data.seq < prev {
+            if data.seq < prev {
                 return Err(PublishedRootError::SeqRollback {
                     cached: prev,
-                    received: root.data.seq,
+                    received: data.seq,
                 });
             }
         }
-        *cached = Some(root.data.seq);
-        Ok(root.data)
+        *cached = Some(data.seq);
+        Ok(())
     }
 
     /// Resolve `relative_key` by walking the HAMT from the verified signed root.
@@ -850,8 +877,9 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
     ///
     /// [`Self::fetch_root`] (the floor enforced), then [`Self::resolve_in`].
     pub fn resolve(&self, relative_key: &str) -> Result<Option<Entity>, PublishedRootError> {
-        let root = self.fetch_root()?;
-        self.walk(root.root_hash, relative_key)
+        let root = self.fetch_verified_root()?;
+        self.apply_floor(&root.data)?;
+        self.walk(&root, relative_key)
     }
 
     /// Resolve `relative_key` under `root`, a root this client already proved
@@ -869,20 +897,23 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
         root: &VerifiedRoot,
         relative_key: &str,
     ) -> Result<Option<Entity>, PublishedRootError> {
-        self.walk(root.data.root_hash, relative_key)
+        self.walk(root, relative_key)
     }
 
-    /// The one walk under both resolves.
+    /// The one walk under both resolves. Every fetch names its declaring node
+    /// ([`ContentFetcher::content_declared`]): the signed root declares the
+    /// trie root.
     fn walk(
         &self,
-        trie_root: Hash,
+        root: &VerifiedRoot,
         relative_key: &str,
     ) -> Result<Option<Entity>, PublishedRootError> {
         let reader = VerifyingFetch {
             fetcher: &self.fetcher,
             mismatch: std::cell::Cell::new(false),
+            declaring: std::cell::Cell::new(Some(root.hash)),
         };
-        let leaf = match trie_get_with(&|h| reader.read(h), trie_root, relative_key) {
+        let leaf = match trie_get_with(&|h| reader.read(h), root.data.root_hash, relative_key) {
             Some(h) => h,
             // Checked BEFORE reporting an absence, not after: the walk stops at
             // the unverifiable node, so "not found" is exactly what a tampered
@@ -892,7 +923,7 @@ impl<F: ContentFetcher> PublishedRootClient<F> {
         };
         let bytes = self
             .fetcher
-            .content(&leaf)
+            .content_declared(&leaf, reader.declaring.get().as_ref())
             .map_err(PublishedRootError::Fetch)?;
         Ok(Some(verify_content(&bytes, &leaf)?))
     }
@@ -1517,6 +1548,95 @@ mod tests {
             keypair.key_type(),
             Some(peer_id.to_string()),
         )
+    }
+
+    /// [`StoreFetcher`] recording every `(hash, declared_by)` it is asked.
+    struct RecordingFetcher {
+        inner: StoreFetcher,
+        asked: Mutex<Vec<(Hash, Option<Hash>)>>,
+    }
+
+    impl ContentFetcher for RecordingFetcher {
+        fn manifest(&self) -> Result<Vec<u8>, String> {
+            self.inner.manifest()
+        }
+        fn content(&self, hash: &Hash) -> Result<Vec<u8>, String> {
+            self.content_declared(hash, None)
+        }
+        fn content_declared(
+            &self,
+            hash: &Hash,
+            declared_by: Option<&Hash>,
+        ) -> Result<Vec<u8>, String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((*hash, declared_by.copied()));
+            self.inner.content(hash)
+        }
+        fn signature_for(&self, target: &Hash) -> Result<Option<Vec<u8>>, String> {
+            self.inner.signature_for(target)
+        }
+    }
+
+    /// ⛔ **Every fetch the walk pumps names the node that declared it**
+    /// (`EXTENSION-TREE` §3.8 R3; arch `-08-t` BR-08t-1, ruled for every
+    /// producer): the signed root for the trie root, then each node the walk
+    /// decoded for the next, the leaf included. The fetcher was handed the
+    /// child alone, so a miss downstream (browser-rust's `IncompleteWalk`)
+    /// could report `missing` and never `declared_by`. Enough bindings that
+    /// the walk descends, so a reader that names the trie root for every
+    /// node fails here.
+    #[tokio::test]
+    async fn every_fetch_the_walk_pumps_names_the_node_that_declared_it() {
+        let mut bindings = BTreeMap::new();
+        for i in 0..400 {
+            bindings.insert(
+                format!("system/k{i}"),
+                leaf_entity(&format!("v{i}")).content_hash,
+            );
+        }
+        let want = leaf_entity("v137");
+        let (store, li, kp, pid, head) = build_published(bindings).await;
+        store.put(want.clone()).unwrap();
+        let client = PublishedRootClient::new(
+            RecordingFetcher {
+                inner: StoreFetcher::new(store, li, pid.clone(), head),
+                asked: Mutex::new(Vec::new()),
+            },
+            kp.public_key_bytes(),
+            kp.key_type(),
+            Some(pid),
+        );
+        let root = client.fetch_verified_root().unwrap();
+        assert_eq!(
+            client.resolve_in(&root, "system/k137").unwrap(),
+            Some(want.clone())
+        );
+
+        let asked = client.fetcher.asked.lock().unwrap().clone();
+        assert!(
+            asked.len() >= 3,
+            "the walk descended: {} fetches",
+            asked.len()
+        );
+        assert_eq!(
+            asked[0],
+            (root.data().root_hash, Some(root.hash())),
+            "the signed root declares the trie root"
+        );
+        for pair in asked.windows(2) {
+            assert_eq!(
+                pair[1].1,
+                Some(pair[0].0),
+                "each fetch is declared by the node read before it"
+            );
+        }
+        assert_eq!(
+            asked.last().unwrap().0,
+            want.content_hash,
+            "the leaf is fetched last"
+        );
     }
 
     #[tokio::test]

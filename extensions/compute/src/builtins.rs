@@ -1019,6 +1019,8 @@ fn dispatch_store(
                 .to_value()
         }
     };
+    // §4.2: a value a `store` this evaluation ran wrote is one it created.
+    ctx.record_created(hash);
 
     tree.bind(&qualified, hash)
 }
@@ -1097,7 +1099,7 @@ pub(crate) fn apply_closure_to_value(
         // v3.19b: use the shared kind-tagged eager load_scope. The prior duplicate
         // in this module silently round-tripped every binding as Primitive(v) and
         // is what caused the `v319_n5_closure_field` cross-impl regression.
-        let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
+        let mut scope = match crate::eval::load_scope_kind_tagged(closure, ctx) {
             Ok(s) => s,
             Err(err) => return err.to_value(),
         };
@@ -1131,7 +1133,7 @@ fn apply_closure_to_two_values(
     // ⛔ K3 (§4.8 rule 3), as `apply_closure_to_value`: `fold`'s closure.
     let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
     ctx.in_frame(body_authority, |ctx| {
-        let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
+        let mut scope = match crate::eval::load_scope_kind_tagged(closure, ctx) {
             Ok(s) => s,
             Err(err) => return err.to_value(),
         };

@@ -107,18 +107,33 @@ struct Linked {
     client: entity_crypto::IdentityKeypair,
     server_pid: String,
     remote: remote::RemoteConnection,
+    /// Every frame the server SENT, by `request_id` — the instrument below
+    /// the caller's own §3.3 test (row 2).
+    sent: SentFrames,
     _server_handle: tokio::task::JoinHandle<()>,
 }
+
+type SentFrames = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
 
 async fn linked(server_seed: u8, client_seed: u8) -> Linked {
     use transport::Connector as _;
     use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
     let registry = MemoryTransportRegistry::new();
 
+    let sent: SentFrames = Default::default();
+    let record = sent.clone();
     let server = PeerBuilder::new()
         .identity_keypair(entity_crypto::IdentityKeypair::Ed25519(
             entity_crypto::Keypair::from_seed([server_seed; 32]),
         ))
+        .with_wire_hook("test/sent", move |ev| {
+            if ev.direction == entity_peer::WireDirection::Send {
+                record
+                    .lock()
+                    .unwrap()
+                    .insert(ev.request_id.clone(), ev.frame_bytes.clone());
+            }
+        })
         .build()
         .unwrap();
     let server_pid = server.peer_id().to_string();
@@ -146,6 +161,7 @@ async fn linked(server_seed: u8, client_seed: u8) -> Linked {
         client,
         server_pid,
         remote,
+        sent,
         _server_handle: server_handle,
     }
 }
@@ -273,6 +289,15 @@ async fn row1_a_request_naming_this_peer_as_its_audience_is_served() {
 /// point: the signature verifies, the capability chain verifies, the author is
 /// the session's peer. The only thing wrong with it is that it was addressed to
 /// somebody else — and before rung 3 existed this answered `200`.
+///
+/// ⛔ **Re-taken for core `-M` M2: the instrument moved BELOW our caller.**
+/// The answer to a request whose `audience` is another peer is verified only
+/// under a key deriving to that `audience` (P-8), so the server's own refusal —
+/// signed by the session's peer, which is not the `audience` — is discarded by
+/// our conformant caller and ends nothing. What the server SAID is read at its
+/// wire boundary (a `Send` hook), and the caller's discard is asserted beside
+/// it: both halves, or this row would pass with the rung deleted (an absence at
+/// the caller holds under either rule).
 #[tokio::test]
 async fn row2_a_request_addressed_to_another_peer_is_400_invalid_request() {
     let link = linked(103, 104).await;
@@ -305,8 +330,51 @@ async fn row2_a_request_addressed_to_another_peer_is_400_invalid_request() {
     )
     .expect("build execute");
 
+    use remote::RemoteEndpoint as _;
+    let discarded = link.remote.discarded_responses();
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        link.remote.dispatch_raw(
+            "aud-row2".to_string(),
+            entity_wire::encode_envelope(&envelope),
+        ),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "-M M2 (P-8): the answer to a request for another peer verifies only under a key \
+         deriving to its `audience`; the server's own refusal must end nothing here, got \
+         {:?}",
+        waited.map(|r| r.map(|p| p.status))
+    );
     assert_eq!(
-        drive(&link, "aud-row2", envelope).await,
+        link.remote.discarded_responses(),
+        discarded + 1,
+        "§3.3: the caller discarded exactly that one response, and counted it"
+    );
+    let frame = link
+        .sent
+        .lock()
+        .unwrap()
+        .get("aud-row2")
+        .cloned()
+        .expect("the server answered the request (its Send boundary saw it)");
+    let sent = entity_wire::decode_envelope(&frame).expect("the answer decodes");
+    let parsed = entity_protocol::parse_execute_response(&sent).expect("a response");
+    let code = ciborium::from_reader::<ciborium::Value, _>(parsed.result.data.as_slice())
+        .ok()
+        .and_then(|v| {
+            v.as_map()?
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("code"))
+                .and_then(|(_, v)| v.as_text().map(String::from))
+        })
+        .unwrap_or_else(|| "<no code>".to_string());
+    assert_eq!(
+        Answer::Refused {
+            status: parsed.status,
+            code
+        },
         Answer::Refused {
             status: 400,
             code: "invalid_request".to_string()

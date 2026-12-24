@@ -732,6 +732,7 @@ async fn handle_execute_post(
                             crate::connection::no_name_for_undecoded_frame(),
                             // `http` negotiates nothing (no §4.0 session): home.
                             entity_hash::default_hash_format(),
+                            crate::connection::responder_identity_of_unread_frame(),
                         ),
                     ))))
                     .unwrap_or_else(|_| {
@@ -757,11 +758,20 @@ async fn handle_execute_post(
         .await;
 
     let signer = shared.clone();
-    let response_envelope = {
+    let (response_envelope, identity) = {
         let mut guard = session_entry.lock().await;
         guard.touched = Instant::now();
         let SessionEntry { conn, .. } = &mut *guard;
-        dispatch_session_envelope(&envelope, conn, shared).await
+        let response = dispatch_session_envelope(&envelope, conn, shared).await;
+        // -M M2, from this transport's own state: no session has run here
+        // (`A-R14-2`), so every authored request is carried and the caller has
+        // no session key to verify the answer under.
+        let session = crate::connection::AuthenticatedSession::of(conn);
+        let identity = crate::connection::responder_identity_for(
+            &envelope,
+            session.as_ref().map(|s| s.facts()).as_ref(),
+        );
+        (response, identity)
     };
 
     // ⛔ **§3a on the `http` binding too — a response verifies by its own bytes
@@ -780,6 +790,7 @@ async fn handle_execute_post(
         // `http` negotiates nothing (no §4.0 session), so there is no active
         // format to follow: the home, as before §4.5a was threaded here.
         entity_hash::default_hash_format(),
+        identity,
     );
     let response_bytes = encode_envelope(&response_envelope);
 

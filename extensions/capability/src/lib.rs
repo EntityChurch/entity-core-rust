@@ -1017,33 +1017,35 @@ impl CapabilityHandler {
         // owner's included. **Order:** classification's `400`s and the grants'
         // shape `400`s above (the caller's own bytes, judged before authority,
         // the reason F2 gives for classification), this `403`, then S-15
-        // rule 1's `scope_exceeds_authority`. §6.8 ROW 1, as
-        // at `revoke`; a peer-root dispatch takes no check.
+        // rule 1's `scope_exceeds_authority`. Judged under the act's
+        // authority, as at `revoke` (`check_act_path`): row 1 for a caller,
+        // the dispatching grant for a handler's own behalf, no check for the
+        // peer's own act. ⛔ This was row 1 for every non-peer-root act, so a
+        // handler's own-behalf `configure` was refused here before S-15's bound
+        // below read its grant (go `-09-b` G-09b-6).
         let path = format!(
             "/{}/system/capability/policy/{}",
             self.local_peer_id, peer_pattern
         );
-        if !ctx.peer_root {
-            if let Err(denial) =
-                ctx.check_caller_path("configure", &path, &ctx.pattern, &self.local_peer_id)
-            {
-                tracing::debug!(
-                    path = %path,
-                    refusal = ?denial,
-                    "configure refused at §6.8 row 1 (F2, -41-C)"
-                );
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    error_entity(
-                        "capability_denied",
-                        &format!(
-                            "a configure writes `{path}` and the presented capability \
-                             does not cover it (§6.2, F2): {}",
-                            denial.message()
-                        ),
+        if let Err(denial) =
+            ctx.check_act_path("configure", &path, &ctx.pattern, &self.local_peer_id)
+        {
+            tracing::debug!(
+                path = %path,
+                refusal = ?denial,
+                "configure refused at its path (F2, -41-C)"
+            );
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity(
+                    "capability_denied",
+                    &format!(
+                        "a configure writes `{path}` and the authority it runs under \
+                         does not cover it (§6.2, F2): {}",
+                        denial.message()
                     ),
-                ));
-            }
+                ),
+            ));
         }
 
         // ⛔ **S-15 — THE ENTRY IS BOUNDED BY THE CALLER'S TOKEN IN SCOPE, TIME
@@ -1394,13 +1396,23 @@ impl CapabilityHandler {
         // covering `system/capability:revoke` on *any* resource revoked
         // *anything*. The check has to be here, where the target is decoded.
         //
-        // §6.8 **ROW 1**: the access serves a principal, so it is the caller's
-        // capability **and** this handler's serve bound, both — never a bare
-        // scope test. See `AGENTS.md` on the two rows and why the call site
-        // decides.
-        if let Err(denial) =
-            ctx.check_caller_path("revoke", &rev_path, &ctx.pattern, &self.local_peer_id)
-        {
+        // §6.8 **ROW 1** for a caller: its capability **and** this handler's
+        // serve bound, both — never a bare scope test. ⛔ Judged under the act's
+        // authority (`check_act_path`): this was row 1 for every act, so a
+        // handler's own-behalf `revoke` was refused `NoPrincipal` before its
+        // grant was read (go `-09-b` G-09b-6).
+        //
+        // ⚠ **Except the peer's own act, which `revoke` still refuses** (`-F`
+        // Am. 3 F13): the peer's own withdrawal is a peer-level marker write
+        // (`write_revocation_marker_async`), so `revoke` reads no own-act state
+        // and a null capability is no authority here. Gate:
+        // `f13_a_null_capability_is_no_authority_at_revoke_or_configure`.
+        let checked = if ctx.act_authority().is_peer_own_act() {
+            Err(entity_handler::Row1Refusal::NoPrincipal)
+        } else {
+            ctx.check_act_path("revoke", &rev_path, &ctx.pattern, &self.local_peer_id)
+        };
+        if let Err(denial) = checked {
             // ⚠ **The REFUSAL VARIANT is logged, and it earned its place.**
             // `Row1Refusal` has five variants precisely so a log line can say
             // which half of §6.8 row 1 said no — two of them

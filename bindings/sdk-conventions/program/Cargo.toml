@@ -1,0 +1,17 @@
+[package]
+name = "entity-sdk-program"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the compute-program convention's host half: descriptor, shapes, input, controls, the bundle format"
+publish = false
+
+# What any host needs to mount a transferable EXTENSION-COMPUTE program: decode its descriptor,
+# admit it by shape, read its shape entities and drive its inputs. No window, no peer: the
+# materialize-and-tick loop over a peer stays with each host (the page's is `program_host::host`).
+[dependencies]
+ciborium = "0.2"
+serde_json = "1"
+tracing = "0.1"
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }

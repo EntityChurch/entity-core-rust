@@ -1,0 +1,48 @@
+[package]
+name = "entity-sdk-files"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the folder loop (APP-CONVENTION-FILES Am. 10) as a package, for the page and for B"
+publish = false
+
+[features]
+# ⛔ `#[cfg(test)]` does not cross a crate: the app's tests read a counter the
+# moved fetch path bumps (`file_offer::fetched_so_far`). The app's
+# dev-dependency enables this; nothing else may (`dispatch/`'s precedent).
+test-rig = []
+
+[dependencies]
+entity-sdk-convention = { path = "../convention" }
+entity-sdk-port = { path = "../port" }
+# `kept`: a folder and a conversation are kinds of kept subject. One-way: exchange-host names no kind.
+entity-sdk-exchange = { path = "../exchange" }
+entity-sdk-dispatch = { path = "../dispatch" }
+entity-sdk-files-handler = { path = "../files-handler" }
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["revision", "content", "subscription"] }
+entity-capability = { path = "../../../core/capability" }
+entity-crypto = { path = "../../../core/crypto" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-handler = { path = "../../../core/handler" }
+entity-types = { path = "../../../core/types" }
+entity-revision = { path = "../../../extensions/revision" }
+entity-registry = { path = "../../../extensions/registry" }
+entity-signaling = { path = "../../../extensions/signaling" }
+ciborium = "0.2"
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+entity-store = { path = "../../../core/store" }
+# `port::link_open_in_tree`: the kernel's liveness record, `system/peer/status` (FILES A13-1, `B-320`).
+entity-peer = { path = "../../../core/peer", default-features = false }
+# `blob::chunk_hashes_of` reads the blob wire shape through the content extension.
+entity-content = { path = "../../../extensions/content" }
+tracing = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `share::now_epoch_ms`: the wall clock on the page.
+js-sys = "0.3"
+
+[dev-dependencies]
+# `spawn`'s gate runs a current-thread runtime with a `LocalSet`, B's model.
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+entity-sdk-dispatch = { path = "../dispatch", features = ["test-rig"] }

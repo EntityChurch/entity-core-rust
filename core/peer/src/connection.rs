@@ -90,12 +90,40 @@ use entity_wire::{
 /// `response_framing_under_the_active_format`, G-22d-1). Read it off the
 /// `Connection` / `AuthenticatedSession`, never `default_hash_format()`; the one
 /// home caller is `http`, which negotiates nothing.
+///
+/// ⛔ **`identity` is core `-M` M2, and it is a REQUIRED parameter so every
+/// road decides it** (`PROPOSAL-POST-0.8.4-M` DRAFT 1 §4, §3.3 *The responder's
+/// identity*): *"A response whose responder is not the session's peer carries
+/// the responder's `system/peer` in `included` `[MUST]` — when the request's
+/// `author` is not the session's peer, or `deliver_to` is present."* Computed
+/// once per request by [`responder_identity_for`]; a frame nothing could be
+/// read from takes [`responder_identity_of_unread_frame`].
+///
+/// ⚠ **The carried entry changes nothing the signature covers.** The one
+/// signature targets the response ROOT, and `included` is outside it (§3.3
+/// *The one signature covers the whole response*); the `system/peer` proves
+/// itself by derivation — its `peer_id_of` (§7.4) is the request's `audience`
+/// — so a caller trusts nothing it did not derive.
 pub(crate) fn sign_outbound_response(
     shared: &PeerShared,
-    resp: Envelope,
+    mut resp: Envelope,
     request: Option<entity_hash::Hash>,
     format: u8,
+    identity: ResponderIdentity,
 ) -> Envelope {
+    if identity == ResponderIdentity::Carried
+        && resp.root.entity_type == entity_types::TYPE_EXECUTE_RESPONSE
+    {
+        // §4.5a item 1a: the identity entity at the floor, whatever `format`
+        // is — the bytes `signature.signer` names on every connection.
+        match shared.keypair.peer_entity() {
+            Ok(own) => resp.include(own),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "-M M2: could not build this peer's system/peer; the response goes without it"
+            ),
+        }
+    }
     match entity_protocol::sign_response(
         &shared.keypair,
         shared.identity_hash,
@@ -109,6 +137,73 @@ pub(crate) fn sign_outbound_response(
             resp
         }
     }
+}
+
+/// ⛔ **Core `-M` M2 at the responder: does this response carry this peer's
+/// `system/peer`?** One of two answers, decided from the responder's own state
+/// (*"The responder decides this from its own state"*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponderIdentity {
+    /// The caller verifies under the key its session established at
+    /// `authenticate`: nothing is carried, and the response's bytes are what
+    /// they were before M2 (its alternative M2-c, *every response carries it*,
+    /// is rejected).
+    Established,
+    /// The request's `author` is not the session's peer, or it names
+    /// `deliver_to`: whoever reads the answer may never have met this peer, so
+    /// the identity it verifies under travels with it.
+    Carried,
+}
+
+/// [`ResponderIdentity`] for a request this peer is answering.
+///
+/// ⭐ **"Not the session's peer" is [`entity_protocol::carried::is_carried`] —
+/// §4.2a's ONE predicate**, so the response carries the identity exactly when
+/// the request ran as carried (`AGENTS.md`: *every predicate the spec names is
+/// called through one function*). With no session (the `http` binding, which
+/// runs none) every authored request is carried, and the caller has no session
+/// key to verify under.
+///
+/// ⚠ **Read off the root's raw members, not a full decode**: a refusal at
+/// §5.2's member-types step is a response too, and a request whose `execute`
+/// fields do not decode still names its `author`. An `author` that is present
+/// and does not decode as a hash is not the session's peer, so it is carried —
+/// the direction in which carrying adds bytes and no trust.
+pub(crate) fn responder_identity_for(
+    envelope: &Envelope,
+    session: Option<&entity_protocol::carried::SessionFacts<'_>>,
+) -> ResponderIdentity {
+    if envelope.root.entity_type != entity_types::TYPE_EXECUTE {
+        return ResponderIdentity::Established;
+    }
+    let data = envelope.root.data.as_slice();
+    if entity_wire::cbor_map_field_raw(data, "deliver_to").is_some() {
+        return ResponderIdentity::Carried;
+    }
+    let Some(raw) = entity_wire::cbor_map_field_raw(data, "author") else {
+        // A connect EXECUTE — the session's own operation (§4.2a).
+        return ResponderIdentity::Established;
+    };
+    let author = ciborium::from_reader::<ciborium::Value, _>(raw)
+        .ok()
+        .and_then(|v| {
+            v.as_bytes()
+                .and_then(|b| entity_hash::Hash::from_bytes(b).ok())
+        });
+    match author {
+        Some(a) if !entity_protocol::carried::is_carried(a, session) => {
+            ResponderIdentity::Established
+        }
+        _ => ResponderIdentity::Carried,
+    }
+}
+
+/// [`ResponderIdentity`] for a frame whose root did not decode: no `author`
+/// was read, so nothing is carried. Such a refusal names no request
+/// ([`no_name_for_undecoded_frame`]) and ends nothing, so no caller verifies it
+/// to end a wait. A function rather than a literal, for the reason that one is.
+pub(crate) fn responder_identity_of_unread_frame() -> ResponderIdentity {
+    ResponderIdentity::Established
 }
 
 /// ⛔ **THE `request` VALUE A RESPONDER MAY ISSUE — the ENVELOPE's name, and
@@ -222,10 +317,11 @@ fn send_preadmission_refusal(
     code: &str,
     message: &str,
     format: u8,
+    identity: ResponderIdentity,
 ) {
     if let Ok(resp) = build_error_response(request_id, status, code, message) {
         // §3a: a refusal is a response, and is signed like any other.
-        let signed = sign_outbound_response(shared, resp, request, format);
+        let signed = sign_outbound_response(shared, resp, request, format, identity);
         let _ = resp_tx.send(encode_envelope(&signed));
     }
 }
@@ -273,7 +369,17 @@ async fn write_preadmission_refusal(
         // reader-level paths go found unsigned**: a counterpart mid-handshake
         // that discards it learns nothing until its own deadline, which is
         // exactly the silence §4.11 exists to remove.
-        .map(|resp| encode_envelope(&sign_outbound_response(shared, resp, request, format)));
+        // Every caller of this answers a frame that did not decode, or an
+        // `authenticate` (no `author`): nothing to carry (-M M2).
+        .map(|resp| {
+            encode_envelope(&sign_outbound_response(
+                shared,
+                resp,
+                request,
+                format,
+                responder_identity_of_unread_frame(),
+            ))
+        });
     crate::preauth::close_refused(writer, reader, slot, decided, frame.as_deref()).await;
 }
 
@@ -623,6 +729,8 @@ pub async fn handle_connection(
                 $refusal,
                 established_name(&auth_envelope),
                 conn.active_hash_format,
+                // No session yet, and an `authenticate` carries no `author`.
+                responder_identity_for(&auth_envelope, None),
             );
             let frame = encode_envelope(&signed);
             crate::preauth::close_refused($writer, &mut reader, &slot, decided, Some(&frame)).await;
@@ -686,19 +794,30 @@ pub async fn handle_connection(
     // connect EXECUTE at all, reading the URI's authority) **and before step
     // 2's `501`**. Refused the way this section refuses an `authenticate`:
     // answered with a signed response naming it, then drained and closed.
-    if let Some(msg) = entity_protocol::member_types::member_types_refusal(&auth_envelope.root) {
+    // ⛔ **One step, one verdict on both roads** (core `-L` L1): a `params`
+    // under an unrun format is `unsupported_content_hash_format` here too.
+    if let Err(verdict) = entity_protocol::member_types::member_types_verdict(&auth_envelope.root) {
+        let msg = verdict.message();
         tracing::warn!(
             error = %msg,
             "member types refused a member of the pre-establishment authenticate              (§4.7 step 1a; D-1)"
         );
-        let refusal = build_error_response(
-            // D-8: the empty string where no `request_id` was read.
-            &entity_wire::cbor_map_get_text(&auth_envelope.root.data, "request_id")
-                .unwrap_or_default(),
-            STATUS_BAD_REQUEST,
-            "invalid_request",
-            &msg,
-        )
+        // D-8: the empty string where no `request_id` was read.
+        let request_id = entity_wire::cbor_map_get_text(&auth_envelope.root.data, "request_id")
+            .unwrap_or_default();
+        let refusal = match verdict {
+            entity_protocol::member_types::MemberTypesRefusal::Invalid(_) => {
+                build_error_response(&request_id, STATUS_BAD_REQUEST, "invalid_request", &msg)
+            }
+            entity_protocol::member_types::MemberTypesRefusal::UnsupportedParamsFormat(_) => {
+                build_error_response(
+                    &request_id,
+                    STATUS_BAD_REQUEST,
+                    "unsupported_content_hash_format",
+                    &msg,
+                )
+            }
+        }
         .unwrap_or_else(|_| Envelope::new(auth_envelope.root.clone()));
         refuse_and_close!(&mut writer, refusal);
         return Err(PeerError::ConnectionError(format!(
@@ -762,6 +881,7 @@ pub async fn handle_connection(
         auth_response,
         established_name(&auth_envelope),
         conn.active_hash_format,
+        responder_identity_for(&auth_envelope, None),
     );
     let auth_frame = encode_envelope(&auth_response);
     write_frame(&mut writer, &auth_frame)
@@ -1043,11 +1163,10 @@ pub async fn handle_connection(
                 tracing::debug!(remote_peer = %remote_peer_id, "remote disconnected (EOF)");
                 return Ok(()); // Clean disconnect
             }
-            // ⛔ **§4.11 pre-admission refusal, the two arms that DESYNC the
-            // stream** (0.8.2.25). Both owe a coded frame before the close;
-            // what they cannot have is the `continue` the decode arm below
-            // gets, because in each case the bytes the length prefix promised
-            // were never consumed and the next read would land mid-frame.
+            // ⛔ **§4.11 pre-admission refusal at the frame read** (0.8.2.25).
+            // Each owes a coded frame. The truncated arm desyncs the stream and
+            // so closes; the oversize arm's prefix completed, so it skips the
+            // body and continues (its own arm, below).
             //
             // Until 0.8.2.25 both of these were a bare `Err` — a **bare
             // close**, which §4.11 names as one of the class's two distinct
@@ -1091,6 +1210,50 @@ pub async fn handle_connection(
                 ended_with_no_byte.store(true, std::sync::atomic::Ordering::Release);
                 return Ok(());
             }
+            // ⛔ **Oversize: answer `413`, skip the body, CONTINUE** (§4.11; go
+            // `-09-b` G-09b-2). The length prefix completed, so the stream is
+            // re-synchronizable and the close is a choice — one §4.11 forbids
+            // while an admitted request is in flight, and continuing is *"the
+            // only disposition that is conformant on every connection."* This
+            // arm used to close, on the reading that an unread body desyncs the
+            // stream; it does only if nobody reads it, and `skip_frame_body`
+            // reads it into one fixed chunk, never a buffer of its size.
+            //
+            // Answer FIRST, then skip: the caller learns at the prefix, and a
+            // body the transport cuts afterwards has already had its one answer,
+            // so that end is quiet.
+            Err(e @ entity_wire::WireError::FrameTooLarge { size, .. }) => {
+                let (status, code) = preadmission_disposition(&e);
+                tracing::warn!(
+                    remote_peer = %remote_peer_id,
+                    error = %e,
+                    status, code,
+                    "pre-admission refusal at the length prefix (§4.10(a), §4.11): \
+                     skipping the body and continuing"
+                );
+                send_preadmission_refusal(
+                    &resp_tx,
+                    &shared,
+                    None,
+                    "",
+                    status,
+                    code,
+                    &e.to_string(),
+                    active_format,
+                    responder_identity_of_unread_frame(),
+                );
+                match entity_wire::skip_frame_body(&mut reader, size).await {
+                    Ok(()) => continue,
+                    Err(skip) => {
+                        tracing::debug!(
+                            remote_peer = %remote_peer_id,
+                            error = %skip,
+                            "the oversize body ended before its length; the refusal was sent"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             // a2-end — the transport ended mid-frame, no `CLOSE`: §4.11's
             // framing arm, coded `400 invalid_request`, then the close.
             Err(e) => {
@@ -1101,10 +1264,9 @@ pub async fn handle_connection(
                     status, code,
                     "pre-admission refusal at the frame read (§4.11)"
                 );
-                // Uncorrelated by construction, for BOTH arms. The oversize arm
-                // refuses at the length prefix, so the body — and the
-                // `request_id` inside it — was never read; the truncated arm
-                // never got a whole body to look in. §4.11 provides for exactly
+                // Uncorrelated by construction: the truncated arm never got a
+                // whole body to look in (nor does the oversize arm above, which
+                // refuses at the prefix). §4.11 provides for exactly
                 // this with its *"otherwise a best-effort coded frame carrying no
                 // correlation"*.
                 send_preadmission_refusal(
@@ -1118,6 +1280,7 @@ pub async fn handle_connection(
                     code,
                     &e.to_string(),
                     active_format,
+                    responder_identity_of_unread_frame(),
                 );
                 return Ok(());
             }
@@ -1271,6 +1434,7 @@ pub async fn handle_connection(
                         "hash_mismatch",
                         &e.to_string(),
                         active_format,
+                        responder_identity_of_unread_frame(),
                     );
                     continue;
                 }
@@ -1341,6 +1505,7 @@ pub async fn handle_connection(
                     code,
                     &format!("frame is not admissible ECF: {e}"),
                     active_format,
+                    responder_identity_of_unread_frame(),
                 );
                 continue;
             }
@@ -1377,9 +1542,12 @@ pub async fn handle_connection(
                             // no longer decides whether an unsigned, unnamed
                             // response is heard. `is_secure` is not consulted
                             // here at all.
-                            match entity_protocol::verify_response(
+                            // -M M2: the key chosen by the request's `audience`.
+                            match entity_protocol::verify_response_for_audience(
                                 &envelope,
                                 &responder,
+                                remote_peer_id.as_str(),
+                                entry.audience.as_deref(),
                                 entry.request,
                             ) {
                                 Ok(()) => {
@@ -1501,6 +1669,7 @@ pub async fn handle_connection(
                     envelope.root.entity_type
                 ),
                 active_format,
+                responder_identity_for(&envelope, Some(&authenticated_session.facts())),
             );
             continue;
         }
@@ -1611,8 +1780,15 @@ pub async fn handle_connection(
             // citation here is the draft and the ruling, not the row that was
             // green on the day.
             let request = established_name(&envelope);
-            let response_envelope =
-                sign_outbound_response(&shared_task, response_envelope, request, active_format);
+            // -M M2: carried, or answered by `deliver_to` → our identity travels.
+            let identity = responder_identity_for(&envelope, Some(&session_task.facts()));
+            let response_envelope = sign_outbound_response(
+                &shared_task,
+                response_envelope,
+                request,
+                active_format,
+                identity,
+            );
             let response_frame = encode_envelope(&response_envelope);
             // §2.1 #5 wire-send hook. Fires before pushing the frame onto
             // the writer channel — the envelope is in scope so request_id
@@ -3536,14 +3712,32 @@ async fn dispatch_request_unsaved(
     // ⚠ **Named, because every refusal from member types on names its
     // envelope** (§3.3) — `build_error_response` does that; the unnamed
     // refusals are the receive boundary's, above this function.
-    if let Some(msg) = entity_protocol::member_types::member_types_refusal(&envelope.root) {
+    //
+    // ⛔ **And a `params` under a format this peer does not run is `400
+    // unsupported_content_hash_format` HERE, after every member is typed**
+    // (core `-L` L1, PARAMS-FMT-1/-2) — it answered `invalid_request`, telling
+    // an honest caller its bytes were wrong.
+    if let Err(refusal) = entity_protocol::member_types::member_types_verdict(&envelope.root) {
+        let msg = refusal.message();
         tracing::warn!(
             request_id = %request_id,
             error = %msg,
             "member types refused a declared member of execute.data (§5.2 step 1; §4.7 step 1a)"
         );
-        return build_error_response(&request_id, STATUS_BAD_REQUEST, "invalid_request", &msg)
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        let refused = match refusal {
+            entity_protocol::member_types::MemberTypesRefusal::Invalid(_) => {
+                build_error_response(&request_id, STATUS_BAD_REQUEST, "invalid_request", &msg)
+            }
+            entity_protocol::member_types::MemberTypesRefusal::UnsupportedParamsFormat(_) => {
+                build_error_response(
+                    &request_id,
+                    STATUS_BAD_REQUEST,
+                    "unsupported_content_hash_format",
+                    &msg,
+                )
+            }
+        };
+        return refused.unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
     // RT-6 (§4.6, bucket-B): a second `authenticate` on an established session.
@@ -9061,67 +9255,14 @@ pub fn extract_bounds(execute: &entity_entity::Entity) -> Option<entity_handler:
                     let data_bytes = bv.as_bytes()?;
                     let data_value: ciborium::Value =
                         ciborium::from_reader(data_bytes.as_slice()).ok()?;
-                    return decode_bounds_data(&data_value);
+                    return entity_handler::Bounds::from_wire(&data_value);
                 }
             }
             // Fallback: maybe bounds is encoded directly as a map (not inline entity)
-            return decode_bounds_data(v);
+            return entity_handler::Bounds::from_wire(v);
         }
     }
     None
-}
-
-fn decode_bounds_data(value: &ciborium::Value) -> Option<entity_handler::Bounds> {
-    let map = value.as_map()?;
-    let mut bounds = entity_handler::Bounds::default();
-    for (k, v) in map {
-        match k.as_text() {
-            Some("ttl") => {
-                if let Some(i) = v.as_integer() {
-                    bounds.ttl = u64::try_from(i).ok();
-                }
-            }
-            Some("budget") => {
-                if let Some(i) = v.as_integer() {
-                    bounds.budget = u64::try_from(i).ok();
-                }
-            }
-            Some("cascade_depth") => {
-                if let Some(i) = v.as_integer() {
-                    bounds.cascade_depth = u64::try_from(i).ok();
-                }
-            }
-            Some("chain_depth") => {
-                // Causal continuation-advancement depth, inherited across the
-                // peer boundary (PROPOSAL-CONTINUATION-BOUNDS-PROPAGATION §4;
-                // the §3.11 wire field beside cascade_depth). The receiver
-                // initializes its local chain from this value.
-                if let Some(i) = v.as_integer() {
-                    bounds.chain_depth = u64::try_from(i).ok();
-                }
-            }
-            Some("chain_id") => {
-                if let Some(s) = v.as_text() {
-                    bounds.chain_id = Some(s.to_string());
-                }
-            }
-            Some("parent_chain_id") => {
-                if let Some(s) = v.as_text() {
-                    bounds.parent_chain_id = Some(s.to_string());
-                }
-            }
-            Some("visited") => {
-                if let Some(arr) = v.as_array() {
-                    bounds.visited = arr
-                        .iter()
-                        .filter_map(|x| x.as_text().map(|s| s.to_string()))
-                        .collect();
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(bounds)
 }
 
 /// Extract deliver_to from an EXECUTE entity's data (§3.2).

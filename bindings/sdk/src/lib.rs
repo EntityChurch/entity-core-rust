@@ -79,6 +79,11 @@ pub mod identity_bundle;
 /// attempt. Pure; no feature (`entity-browser-rust` `B-321`).
 pub mod exchange;
 
+/// ⭐ **Keep what a peer declared current** — DX §6.6's keep loop over [`exchange`]: the duty
+/// (`KeptCurrent`), the slot a kind plugs into (`KeptKind`), and the little it needs from its host
+/// (`KeepHost`). Knows no kind and no application. No feature (`entity-browser-rust` `B-345`).
+pub mod keep;
+
 /// Typed wrapper for `system/network`'s kept links (`maintain-peer`,
 /// `release-peer`, `EXTENSION-NETWORK` §4.1–§4.2). Reached via
 /// `PeerContext::network()`.

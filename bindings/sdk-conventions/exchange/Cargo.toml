@@ -1,0 +1,27 @@
+[package]
+name = "entity-sdk-exchange"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — what this peer keeps current, and the duty that keeps it (DX §6.0), for the page and for B"
+publish = false
+
+[dependencies]
+# The port: every kind reads its declarations through it (`DESIGN-2026-12-08-j`).
+entity-sdk-port = { path = "../port" }
+# `tree`: the live transport reads through the dispatch floor's remote reads (step 2).
+entity-sdk-dispatch = { path = "../dispatch" }
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+# `exchange::{Trigger, LocalBoxFuture}`: the duty speaks the entry point's vocabulary
+# (slice 3b). The module is ungated, so no feature is needed.
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+tracing = "0.1"
+# `buffer_unordered`: a pass works on its kept subjects concurrently, bounded (`PARALLEL`). Already in
+# the graph through the kernel.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The duty's own tests: a fake port lists nothing, and a pass is awaited on one thread.
+entity-store = { path = "../../../core/store" }
+tokio = { version = "1", features = ["rt", "macros"] }

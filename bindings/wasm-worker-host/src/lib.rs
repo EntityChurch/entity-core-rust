@@ -1822,7 +1822,7 @@ async fn handle_execute(
     params: WireEntity,
     opts: WireExecuteOptions,
 ) -> Response {
-    // `resource_*` and (v18) `capability` cross; the other ExecuteOptions
+    // `resource_*`, (v18) `capability` and (v20) `open_connection_only` cross; the other ExecuteOptions
     // fields are not modeled (`conversions.rs`, `WireExecuteOptions`).
     let sdk_params = match entity_entity::Entity::try_from(params) {
         Ok(e) => e,

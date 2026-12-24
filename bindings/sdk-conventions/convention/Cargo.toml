@@ -1,0 +1,11 @@
+[package]
+name = "entity-sdk-convention"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the app's tree addresses (app/entity-browser/…), for every host that writes them"
+publish = false
+
+# ⛔ **No dependencies, and keep it that way.** This is the convention: pure path
+# builders. Anything that needs the SDK belongs in the host that calls them.
+[dependencies]

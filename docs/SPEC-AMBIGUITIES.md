@@ -8102,7 +8102,9 @@ signature, so the placement is not observable there).
 ## `A-CX-1` — what a frame without authority admits as *created by this evaluation*
 
 **Spec:** `EXTENSION-COMPUTE` DRAFT (B-474) §4.8: *"Tier 1 admits only entities this evaluation created."*
-**Status:** interim, 2026-12-08.
+**Status:** **resolved by the fold**, `EXTENSION-COMPUTE` 3.41 §4.2 (arch `-09-d` §2): `created_by_evaluation` is what
+this evaluation's own steps put, and in a frame without authority only what a frame without authority put. All three
+readings leaked; ours is built per frame kind (`EvalContext`'s `CreatedBy`), rows `cx_10_*`.
 
 **Interim choice.** The scopes this evaluation captured and the entities it constructed. go counts every content-store
 `put` the evaluation made. Ours is narrower and fails closed; no CX row separates them.
@@ -8121,7 +8123,7 @@ allowance, and only the CBOR value `true` carries it (C1).
 ## `A-466-1` — the peer's own act at `request` and ROLE's RL2, which attenuate
 
 **Spec:** core §5.2 (authority *"supplied explicitly, never inferred"*), §6.2 *Mints at a caller's request* and its
-*"bounded by what they declare"*. **Status:** interim, 2026-12-08 (B-466).
+*"bounded by what they declare"*. **Status:** **confirmed** by arch (`-09-d` §3), no text change.
 
 **Ambiguity.** `request` and ROLE's assign/define/re-derive attenuate from an authority. Under the peer's own act there
 is no caller's capability to attenuate from.
@@ -8133,8 +8135,104 @@ attribution field (`caller_capability`), which is what both sites read before.
 
 ## `A-466-2` — whose grant is *the executing handler's own* for the tree's `-L` admission, row 2
 
-**Spec:** core §6.8 row 2. **Status:** interim, 2026-12-08 (B-466).
+**Spec:** core §6.8 row 2. **Status:** **RESOLVED** 2026-12-09 by arch's ruling (`-09-d` §3): the dispatching
+handler's grant. §6.8 row 2 names the grant of the handler acting, never the one serving the sub-dispatch; judging by
+`system/tree`'s grant is the confused deputy row 2 forbids. Built: `authorize_path` → `check_act_path`. Row
+`a466_2_the_trees_own_behalf_access_is_judged_on_the_dispatching_grant.rs`.
 
-**Interim choice.** `core/tree`'s admission under row 2 judges `system/tree`'s own grant (`authorize_path`), where it
-used to read a no-principal dispatch as the peer's own act and admit what the store held. The dispatching handler's
-grant (`dispatching_grant`) is the other reading; recommended to arch for a ruling.
+**Interim choice (superseded).** `core/tree`'s admission under row 2 judged `system/tree`'s own grant, which covers
+every path, so a handler could read any path by sub-dispatching a `get` that names no `resource`.
+
+## `A-L-1` — a `key_type` string §1.5's table lists for no code
+
+**Spec:** core §1.5 *Where this binds*, as `-L` L2 rewrites it (*"a `key_type` it does not verify"*); §7.4.
+**Status:** interim, 2026-12-09.
+
+**Ambiguity.** L2 speaks of an allocated `key_type` this peer does not verify. A string the table lists for no code at
+all is not addressed: is it `400 unsupported_key_type`, or malformed (`400 invalid_request`)?
+
+**Interim choice.** `400 unsupported_key_type`, as go answers (its `!ktOK` branch); the diagnostic byte is `0xFF`
+(reserved, never allocated). Routed to arch in `-09-e`'s report.
+
+## `A-M2-1` — §3.3's acceptance key *"on a session"* for a forwarded answer
+
+**Spec:** core §3.3 as `-M` M2 amends it: *"on a session, the key the session established; otherwise the key of a
+carried `system/peer` whose derived `peer_id` (§7.4) is the request's `audience`"*; `-M`'s P-8 line.
+**Status:** interim, 2026-12-09.
+
+**Ambiguity.** A forwarded answer also arrives on a session (the carrier's). Read literally it is verified under the
+carrier's key, which contradicts P-8 (*"accepted only under a key whose derived `peer_id` is the request's
+`audience`"*) and *The responder's identity*.
+
+**Interim choice.** The key is chosen by `audience`: the session's key when `audience` is absent or is the session's
+peer, otherwise a carried `system/peer` deriving to it (`verify_response_for_audience`). Consequence: the session
+peer's refusal of a request addressed to another peer is discarded and ends nothing. Recommended to arch: *"for a
+request whose `audience` is the session's peer"* in place of *"on a session"*.
+
+## `A-M2-2` — which response *"delivered by `deliver_to`"* M2 binds
+
+**Spec:** core §3.2 (a `deliver_to` result is delivered *"as an EXECUTE … instead of returning an
+EXECUTE_RESPONSE"*); §3.3 *The responder's identity* as `-M` M2 amends it. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** §3.2 says the result travels as an EXECUTE (whose own carriage INBOX defines); §3.3 calls it a response.
+M2's *"or `deliver_to` is present"* can bind the delivery, the session's `202`, or both.
+
+**Interim choice.** Every response to a request naming `deliver_to` carries the responder's `system/peer`, the `202`
+and refusals included. Routed to arch.
+
+## `A-M2-3` — what the carried responder identity must be
+
+**Spec:** `-M` M2; core §4.7 (the identity entity is the floor-format `system/peer`). **Status:** interim, 2026-12-09.
+
+**Ambiguity.** M2 does not say whether the carried entry must be the identity entity (floor hash), nor what a caller
+does with several candidates.
+
+**Interim choice.** We carry our floor-format identity entity. A caller accepts any carried `system/peer` that derives
+to `audience`, whose hash is the signature's `signer`, and under which the signature verifies; candidates are tried
+in turn, none selected by map order. When the request's `author` cannot be read, nothing is carried.
+
+## `A-M1-1` — *"a grant whose token covers nothing, as its `authenticate` would"*
+
+**Spec:** core §4.4 as `-M` M1 amends it (`renew` at a peer whose floor and policy give the other end nothing).
+**Status:** interim, 2026-12-09.
+
+**Ambiguity.** §4.4 says a peer that serves nothing grants nothing. Our dialer omits `grant` from `authenticate` when
+assembly yields nothing, while `renew` mints a token covering nothing. Should `authenticate` carry an empty-scope
+grant, or none?
+
+**Interim choice.** Unchanged: no `grant` in `authenticate`; `renew` answers an empty-scope grant. Also interim: a
+response-only link (a relay's next hop) serves `renew` and nothing else, counted against the total §4.10(h) bound,
+since a dialer observed no source to count against.
+
+## `A-M3-1` — what `validate`'s type check does where `-M` M3 and NTS §7.3 are silent
+
+**Spec:** core §3.10 as `-M` M3 amends it; `ENTITY-NATIVE-TYPE-SYSTEM` §7.3 (nested descent a MAY).
+**Status:** interim, 2026-12-09.
+
+**Ambiguity.** VIOLATION-FIELD-1 needs descent; §7.3 makes it a MAY, and go has asked arch whether §3.10 requires it.
+Several edges are unstated, and **one moves `valid`, the compared value**: a nested `type_ref` that does not resolve.
+
+**Interim choice.** Descent is required. An unresolved nested `type_ref` is a violation, as an unresolved top-level type
+is (**go answers `valid: true`**). Nesting deeper than 64 levels is a violation (go passes beyond 32). Not checked, as
+at go: a type with neither fields nor `extends`, `map_of` keys against `key_type`, an unresolved `type_param`. A failure
+of the whole data is reported with `field: ""`. Routed to arch: rule the unresolved nested type, since only `valid` is
+compared and two kernels now disagree on it.
+
+## `A-CX-3` — *"a closure it built"* in 3.41 §4.2, and arch's CX-10 control
+
+**Spec:** `EXTENSION-COMPUTE` 3.41 §4.2; arch's CX-10 row (B-474 Am. 1 §9.5). **Status:** interim, 2026-12-09.
+
+**Ambiguity.** (1) 3.41 lists *"a closure it built"* among what the evaluation put, but we do not put a closure in the
+content store when it is built. (2) Arch's CX-10 control (a frame without authority constructing, then resolving)
+cannot be reached here, as go found: a `let` read from the tree cannot resolve its own construct node there.
+
+**Interim choice.** (1) A closure is recorded with its frame kind when built and resolves once materialized. (2) We row
+go's CX-10 shape, with a control in the frame with authority. CX-11 is held, as arch asks.
+
+## `A-CN-1` — a malformed `resume-request.bounds`
+
+**Spec:** `EXTENSION-CONTINUATION` §2.6, §3.7. **Status:** interim, 2026-12-09.
+
+**Ambiguity.** §3.7 applies `params.bounds`; nothing says what a `bounds` that is not a `system/bounds` answers.
+
+**Interim choice.** `400 invalid_params` before the suspended entity is consumed, so it stays suspended (as go).

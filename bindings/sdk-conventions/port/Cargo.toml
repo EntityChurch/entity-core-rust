@@ -1,0 +1,33 @@
+[package]
+name = "entity-sdk-port"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — what a package needs from the peer it runs on: the port, the spawner, the byte source; the page and B each implement it once"
+publish = false
+
+# ⭐ The bottom package (`DESIGN-2026-12-08-j`): every other package is written against this, and
+# this names none of them. The page implements the port over `Peers`; B over its `PeerContext`.
+
+[dependencies]
+# `supersession`: where the re-key record lives, and its codec.
+entity-sdk-convention = { path = "../convention" }
+entity-entity = { path = "../../../core/entity" }
+entity-ecf = { path = "../../../core/ecf" }
+ciborium = "0.2"
+# `HostPeer::hash_at`: a held copy's witness.
+entity-hash = { path = "../../../core/hash" }
+entity-sdk-dispatch = { path = "../dispatch" }
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["subscription"] }
+entity-store = { path = "../../../core/store" }
+# `port::link_open_in_tree`: the kernel's liveness record, `system/peer/status` (FILES A13-1, `B-320`).
+entity-peer = { path = "../../../core/peer", default-features = false }
+tracing = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `spawn`: the page's spawner.
+wasm-bindgen-futures = "0.4"
+
+[dev-dependencies]
+# `spawn`'s gate runs a current-thread runtime with a `LocalSet`, B's model.
+tokio = { version = "1", features = ["rt", "macros", "time"] }

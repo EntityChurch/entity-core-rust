@@ -6661,15 +6661,23 @@ mod tests {
         let mirror_path = format!("/{foreign}/app/mirror/x");
 
         // The §6.9 default scope: "all resources" must mean all resources.
-        let default_scope = connection::make_execute_fn(
+        //
+        // ⚠ RE-TAKEN under `A-466-2` (arch `-09-d` §3): the tree judges a
+        // no-principal access on the DISPATCHING grant, which reaches it only
+        // with its hash — `make_execute_fn_under`, as the dispatcher builds every
+        // handler's sub-dispatch. `make_execute_fn` hands the callee no grant,
+        // and the tree now refuses that as no authority, where it used to admit
+        // it on its own grant.
+        let default_grant = token(entity_capability::unrestricted_handler_scope());
+        let default_grant_hash = default_grant.to_entity().unwrap().content_hash;
+        let default_scope = connection::make_execute_fn_under(
             shared.clone(),
             Some(identity),
             std::collections::HashMap::new(),
             None,
             None,
-            connection::DispatchCeiling::Handler(Some(Box::new(token(
-                entity_capability::unrestricted_handler_scope(),
-            )))),
+            connection::DispatchCeiling::Handler(Some(Box::new(default_grant))),
+            Some(default_grant_hash),
         );
         let mirrored = default_scope(
             "system/tree".into(),
@@ -9312,6 +9320,361 @@ mod tests {
             resp.status, 403,
             "AT-4/O1: administrative advance with no relevant capability must fail closed, got {}: {:?}",
             resp.status, resp.result
+        );
+    }
+
+    /// One wire `resume` of a suspended `system/tree:put` at an app path, by a
+    /// client whose default grant covers `system/continuation:resume` plus
+    /// `extra` — `(status, code, whether the put's path is bound after)`.
+    #[cfg(feature = "continuation")]
+    async fn resume_a_suspended_put_over_the_wire(
+        seed: u8,
+        extra: Vec<entity_capability::GrantEntry>,
+    ) -> (u32, String, bool) {
+        use entity_capability::{GrantEntry, IdScope, PathScope};
+        use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+
+        let mut grants = vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/continuation".into()]),
+            resources: PathScope::new(vec!["*".into()]),
+            operations: IdScope::new(vec!["resume".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }];
+        grants.extend(extra);
+        let registry = MemoryTransportRegistry::new();
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([seed; 32]))
+            .with_seed_policy(vec![("default".to_string(), grants)])
+            .build()
+            .unwrap();
+        let server_pid = server.peer_id().to_string();
+        let susp_path = format!("/{server_pid}/system/continuation/resume-authority");
+        let written = format!("/{server_pid}/app/resumed/x");
+        let text = entity_entity::Entity::new(
+            "primitive/text",
+            entity_ecf::to_ecf(&entity_ecf::text("resumed")),
+        )
+        .unwrap();
+        let body = entity_ecf::Value::Map(vec![
+            (
+                entity_ecf::text("content_hash"),
+                entity_ecf::Value::Bytes(text.content_hash.to_bytes()),
+            ),
+            (entity_ecf::text("data"), entity_ecf::text("resumed")),
+            (entity_ecf::text("type"), entity_ecf::text("primitive/text")),
+        ]);
+        let suspended = entity_entity::Entity::new(
+            "system/continuation/suspended",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("operation"), entity_ecf::text("put")),
+                (
+                    entity_ecf::text("params"),
+                    entity_ecf::Value::Map(vec![(entity_ecf::text("entity"), body)]),
+                ),
+                (
+                    entity_ecf::text("reason"),
+                    entity_ecf::text("bounds_exceeded"),
+                ),
+                (
+                    entity_ecf::text("resource"),
+                    entity_ecf::Value::Map(vec![(
+                        entity_ecf::text("targets"),
+                        entity_ecf::Value::Array(vec![entity_ecf::text(&written)]),
+                    )]),
+                ),
+                (entity_ecf::text("target"), entity_ecf::text("system/tree")),
+            ])),
+        )
+        .unwrap();
+        server
+            .tree()
+            .put_async(&susp_path, suspended)
+            .await
+            .expect("fixture: plant the suspended continuation");
+
+        let listener = MemoryListener::bind(server_pid.clone(), registry.clone()).unwrap();
+        let shared = server.shared();
+        let shared_clone = shared.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = server::run(listener, shared_clone).await;
+        });
+        tokio::task::yield_now().await;
+
+        let client = matrix_id(entity_crypto::KeyType::Ed25519, seed.wrapping_add(1));
+        let conn = MemoryConnector::new(registry.clone())
+            .connect(&format!("memory://{}", server_pid))
+            .await
+            .unwrap();
+        let remote = remote::perform_connect(conn, &client, entity_hash::HASH_ALGORITHM_SHA256)
+            .await
+            .unwrap();
+        let params = entity_entity::Entity::new(
+            "system/continuation/resume-request",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        let resp = remote::send_execute(
+            &remote,
+            &client,
+            &format!("/{server_pid}/system/continuation"),
+            "resume",
+            &params,
+            Some(&entity_capability::ResourceTarget {
+                targets: vec![susp_path],
+                exclude: vec![],
+            }),
+            None,
+            None,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        server_handle.abort();
+        let code = entity_handler::decode_error_entity(&resp.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        let bound = shared.location_index.get(&written).is_some();
+        (resp.status, code, bound)
+    }
+
+    /// ⛔ **`resume` dispatches under the RESUMER's capability, never the
+    /// continuation handler's grant** (EXTENSION-CONTINUATION §3.7 v1.27
+    /// `[MUST]`; go `-09-b` G-09b-7). The handler holds the default grant over
+    /// the whole store, and the re-dispatch ran under it: a client holding
+    /// only `resume` on a suspended path had its target — here a tree `put`
+    /// at an app path — run with the handler's authority. Before the fix row
+    /// (a) answered `(200, "", true)`: the write landed.
+    #[cfg(feature = "continuation")]
+    #[tokio::test]
+    async fn resume_dispatches_under_the_resumers_capability_not_the_handlers_grant() {
+        use entity_capability::{GrantEntry, IdScope, PathScope};
+
+        let (status, code, bound) = resume_a_suspended_put_over_the_wire(0x54, vec![]).await;
+        assert_eq!(
+            (status, bound),
+            (403, false),
+            "(a) a resumer whose capability does not cover the reconstructed target is \
+             refused (§3.7), and nothing is written; got {status} {code:?}"
+        );
+        assert_eq!(
+            code, "capability_denied",
+            "(a) the caller's authority failed"
+        );
+
+        let put = GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec!["app/resumed/*".into()]),
+            operations: IdScope::new(vec!["put".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let (status, code, bound) = resume_a_suspended_put_over_the_wire(0x56, vec![put]).await;
+        assert_eq!(
+            (status, bound),
+            (200, true),
+            "(b) control: a resumer whose capability covers the target resumes it; got \
+             {status} {code:?}"
+        );
+    }
+
+    /// One wire `resume` of a suspended compute `eval` of `add(1, 2)` (bound
+    /// at an app path, its operands bound beside it), the resume request
+    /// carrying `bounds` when given — `(status, code, value, whether the
+    /// suspended entity is still bound after)`.
+    #[cfg(all(feature = "continuation", feature = "compute"))]
+    async fn resume_a_suspended_eval_over_the_wire(
+        seed: u8,
+        bounds: Option<entity_ecf::Value>,
+    ) -> (u32, String, Option<entity_ecf::Value>, bool) {
+        use entity_capability::{GrantEntry, IdScope, PathScope};
+        use entity_ecf::{text, Value};
+        use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+
+        let entry = |handler: &str, ops: &[&str], resources: &str| GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec![handler.into()]),
+            resources: PathScope::new(vec![resources.into()]),
+            operations: IdScope::new(ops.iter().map(|o| o.to_string()).collect()),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let grants = vec![
+            entry("system/continuation", &["resume"], "*"),
+            entry("system/compute", &["eval"], "app/rb/*"),
+            entry("system/tree", &["get"], "app/rb/*"),
+        ];
+        let registry = MemoryTransportRegistry::new();
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([seed; 32]))
+            .with_seed_policy(vec![("default".to_string(), grants)])
+            .build()
+            .unwrap();
+        let server_pid = server.peer_id().to_string();
+        let susp_path = format!("/{server_pid}/system/continuation/resume-bounds");
+        let expr_path = format!("/{server_pid}/app/rb/expr");
+
+        let literal = |n: i64| {
+            entity_entity::Entity::new(
+                "compute/literal",
+                entity_ecf::to_ecf(&Value::Map(vec![(text("value"), entity_ecf::integer(n))])),
+            )
+            .unwrap()
+        };
+        let (one, two) = (literal(1), literal(2));
+        let add = entity_entity::Entity::new(
+            "compute/arithmetic",
+            entity_ecf::to_ecf(&Value::Map(vec![
+                (text("op"), text("add")),
+                (text("left"), Value::Bytes(one.content_hash.to_bytes())),
+                (text("right"), Value::Bytes(two.content_hash.to_bytes())),
+            ])),
+        )
+        .unwrap();
+        for (path, e) in [
+            (format!("/{server_pid}/app/rb/one"), one),
+            (format!("/{server_pid}/app/rb/two"), two),
+            (expr_path.clone(), add),
+        ] {
+            server
+                .tree()
+                .put_async(&path, e)
+                .await
+                .expect("fixture: bind the program");
+        }
+        let suspended = entity_entity::Entity::new(
+            "system/continuation/suspended",
+            entity_ecf::to_ecf(&Value::Map(vec![
+                (text("operation"), text("eval")),
+                (text("params"), Value::Map(vec![])),
+                (text("reason"), text("bounds_exceeded")),
+                (
+                    text("resource"),
+                    Value::Map(vec![(
+                        text("targets"),
+                        Value::Array(vec![text(&expr_path)]),
+                    )]),
+                ),
+                (text("target"), text("system/compute")),
+            ])),
+        )
+        .unwrap();
+        server
+            .tree()
+            .put_async(&susp_path, suspended)
+            .await
+            .expect("fixture: plant the suspended continuation");
+
+        let listener = MemoryListener::bind(server_pid.clone(), registry.clone()).unwrap();
+        let shared = server.shared();
+        let shared_clone = shared.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = server::run(listener, shared_clone).await;
+        });
+        tokio::task::yield_now().await;
+
+        let client = matrix_id(entity_crypto::KeyType::Ed25519, seed.wrapping_add(1));
+        let conn = MemoryConnector::new(registry.clone())
+            .connect(&format!("memory://{}", server_pid))
+            .await
+            .unwrap();
+        let remote = remote::perform_connect(conn, &client, entity_hash::HASH_ALGORITHM_SHA256)
+            .await
+            .unwrap();
+        let request = match bounds {
+            Some(b) => Value::Map(vec![(text("bounds"), b)]),
+            None => Value::Map(vec![]),
+        };
+        let params = entity_entity::Entity::new(
+            "system/continuation/resume-request",
+            entity_ecf::to_ecf(&request),
+        )
+        .unwrap();
+        let resp = remote::send_execute(
+            &remote,
+            &client,
+            &format!("/{server_pid}/system/continuation"),
+            "resume",
+            &params,
+            Some(&entity_capability::ResourceTarget {
+                targets: vec![susp_path.clone()],
+                exclude: vec![],
+            }),
+            None,
+            None,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        server_handle.abort();
+        // `system/error` or `compute/error` (an error VALUE at 200, F10): the
+        // pair is `(type, code)`, and the value is a `compute/result`'s.
+        let member = |name: &str| {
+            ciborium::from_reader::<Value, _>(resp.result.data.as_slice())
+                .ok()
+                .and_then(|d| {
+                    d.as_map()?
+                        .iter()
+                        .find(|(k, _)| k.as_text() == Some(name))
+                        .map(|(_, v)| v.clone())
+                })
+        };
+        let code = match member("code") {
+            Some(Value::Text(c)) => format!("{}:{c}", resp.result.entity_type),
+            _ => String::new(),
+        };
+        let value = member("value");
+        let still_suspended = shared.location_index.get(&susp_path).is_some();
+        (resp.status, code, value, still_suspended)
+    }
+
+    /// ⛔ **`resume` dispatches under the REQUEST's `bounds`** (EXTENSION-
+    /// CONTINUATION §3.7: `bounds = root_chain_depth_0(params.bounds or
+    /// peer_defaults)`, §2.6 `resume-request.bounds`; go
+    /// `continuations.resume_dispatches_under_the_requests_bounds`,
+    /// G-09e-10). A suspended compute `eval` of `add(1, 2)`: resumed with no
+    /// `bounds` → `3` (control); with `{budget: 1}` → `compute/error
+    /// budget_exhausted` (COMPUTE §5.2 reads `bounds.budget`). The request's
+    /// `bounds` was dropped, so the second answered `3` too. A `bounds` that
+    /// is not a `system/bounds` is `400 invalid_params`, and the suspended
+    /// continuation stays resumable.
+    #[cfg(all(feature = "continuation", feature = "compute"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_dispatches_under_the_requests_bounds() {
+        use entity_ecf::{text, Value};
+
+        let (status, code, value, _) = resume_a_suspended_eval_over_the_wire(0x5a, None).await;
+        assert_eq!(
+            (status, value),
+            (200, Some(entity_ecf::integer(3))),
+            "control: a resume with no bounds runs the eval; got {status} {code:?}"
+        );
+
+        let budget_1 = Value::Map(vec![(text("budget"), entity_ecf::integer(1))]);
+        let (status, code, value, _) =
+            resume_a_suspended_eval_over_the_wire(0x5c, Some(budget_1)).await;
+        assert_eq!(
+            (status, code.as_str()),
+            (200, "compute/error:budget_exhausted"),
+            "resume with bounds {{budget: 1}} ran the eval with the peer's budget (value \
+             {value:?}): the request's bounds did not reach the resumed dispatch"
+        );
+
+        let malformed = Value::Map(vec![(text("budget"), text("one"))]);
+        let (status, code, _, still_suspended) =
+            resume_a_suspended_eval_over_the_wire(0x5e, Some(malformed)).await;
+        assert_eq!(
+            (status, code.as_str(), still_suspended),
+            (400, "system/protocol/error:invalid_params", true),
+            "a resume-request.bounds that is not a system/bounds is refused before the \
+             suspended continuation is consumed"
         );
     }
 

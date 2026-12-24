@@ -153,15 +153,18 @@ async fn a_sha384_home_negotiated_down_frames_its_responses_under_the_active_for
         link.active_hash_format(),
     )
     .unwrap();
-    // A refusal: `audience` names somebody else — refused at the address gate.
+    // A refusal: the `uri` names somebody else's namespace — refused at the
+    // address gate. ⚠ Re-taken (core `-M` M2): it named another peer in
+    // `audience`, whose refusal by `served` a conformant caller now discards
+    // (only a key deriving to the `audience` answers it).
     let refused = remote::build_authenticated_execute(
         &client,
         link.capability(),
         link.auth_included(),
         &HashMap::new(),
         "af-refused",
-        &format!("/{}/system/tree", served.pid),
-        &kp(0xA3).peer_id().to_string(),
+        &format!("/{}/system/tree", kp(0xA3).peer_id()),
+        &served.pid,
         "get",
         &tree_get_params(),
         None,

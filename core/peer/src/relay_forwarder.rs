@@ -1269,4 +1269,145 @@ mod tests {
         let (auth, _, _) = the_authenticate_a_relay_hop_sends(false).await;
         assert_eq!(grant_of(&auth), None);
     }
+
+    /// ⛔ **Core `-M` M1 on the relay road: the hop that received the relay's
+    /// `authenticate.grant` can renew it, on the session the relay dialed**
+    /// (*"Either end serves `renew` for the grant it issued"*). The relay's
+    /// next-hop link is response-only (`reentry` `None`), and its reader
+    /// dropped every inbound EXECUTE but a ping — so the hop's `renew` was
+    /// never answered and the grant lapsed with nothing to renew it.
+    ///
+    /// Driven through the real `forward` (the dial it makes is the one under
+    /// test) against a real hop peer, which asks over the session it accepted.
+    /// **Mutation:** pass `None` for `renew_from` at the reader → this times out.
+    #[tokio::test]
+    async fn m1_the_hop_renews_the_grant_the_relay_s_dial_carried() {
+        use crate::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+
+        let registry = MemoryTransportRegistry::new();
+        // The hop: a real peer, accepting.
+        let hop_seed = [0xe4; 32];
+        let hop = crate::PeerBuilder::new()
+            .keypair(entity_crypto::Keypair::from_seed(hop_seed))
+            .build()
+            .unwrap();
+        let hop_shared = hop.shared();
+        hop.start_engines(&hop_shared);
+        let hop_pid = hop_shared.peer_id.to_string();
+        let hop_identity = hop_shared.keypair.peer_entity().unwrap();
+        let listener = MemoryListener::bind(hop_pid.clone(), registry.clone()).unwrap();
+        let serving = hop_shared.clone();
+        tokio::spawn(async move {
+            let _ = crate::server::run(listener, serving).await;
+        });
+        tokio::task::yield_now().await;
+
+        // The relay, bound, with the hop's profile published.
+        let relay_seed = [0xe5; 32];
+        let relay = crate::PeerBuilder::new()
+            .keypair(entity_crypto::Keypair::from_seed(relay_seed))
+            .build()
+            .unwrap();
+        let shared = relay.shared();
+        let relay_pid = shared.peer_id.to_string();
+        let profile = crate::transport_profile::TcpProfileData::for_local_listener(
+            &hop_pid,
+            format!("memory://{hop_pid}"),
+            1_000,
+        );
+        let hash = shared.content_store.put(profile.to_entity()).unwrap();
+        shared.pipeline.set(
+            &format!(
+                "/{relay_pid}/system/peer/transport/{}/primary",
+                hop_identity.content_hash.to_hex()
+            ),
+            hash,
+        );
+        let forwarder = PeerRelayForwarder::new(
+            IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed(relay_seed)),
+            shared.content_store.clone(),
+            shared.pipeline.clone(),
+            Arc::new(MemoryConnector::new(registry.clone())),
+            relay_pid.clone(),
+            entity_hash::HASH_ALGORITHM_SHA256,
+            shared.identity_hash,
+        );
+        forwarder.bind_shared(&shared);
+        let inner = Entity::new(entity_types::TYPE_ENVELOPE, vec![0x80]).unwrap();
+        // The hop refuses the forward itself (it runs no relay grant for us);
+        // what the row needs is the session the dial opened.
+        let _ = forwarder
+            .forward(ForwardCtx {
+                open_connection_only: false,
+                destination: &hop_pid,
+                next_hop: &hop_pid,
+                is_terminal: false,
+                ttl_hops: 3,
+                onward_route: &[],
+                expires_at: None,
+                inner: &inner,
+                handler_grant: None,
+                carried_inbox: None,
+            })
+            .await;
+
+        let mut ep = None;
+        for _ in 0..100 {
+            ep = hop_shared.remote.open_session(&relay_pid);
+            if ep
+                .as_ref()
+                .is_some_and(|e| e.originating_capability().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ep = ep.expect("the hop holds the session the relay opened");
+        assert!(
+            ep.originating_capability().is_some(),
+            "fixture: the relay's dial carried a grant the hop holds (g25r4)"
+        );
+
+        let params = Entity::new_with_format(
+            "primitive/any",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .unwrap();
+        let root = entity_protocol::build_connect_execute(
+            "m1-renew",
+            "renew",
+            &params,
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .unwrap();
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ep.dispatch_raw(
+                "m1-renew".to_string(),
+                entity_wire::encode_envelope(&entity_entity::Envelope::new(root)),
+            ),
+        )
+        .await
+        .expect("-M M1: the relay serves `renew` for the grant its dial carried — unanswered")
+        .expect("a response");
+        assert_eq!(answered.status, 200, "renewed");
+        assert_eq!(answered.result.entity_type, entity_types::TYPE_CAP_GRANT);
+        let grant: ciborium::Value =
+            ciborium::from_reader(answered.result.data.as_slice()).unwrap();
+        let token = grant
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("token")))
+            .and_then(|(_, v)| v.as_bytes())
+            .and_then(|b| entity_hash::Hash::from_bytes(b).ok())
+            .expect("`result.data.token`");
+        let mut bundle: std::collections::BTreeMap<_, _> =
+            answered.included.clone().into_iter().collect();
+        bundle.insert(hop_identity.content_hash, hop_identity.clone());
+        assert!(
+            entity_protocol::minted_for(&token, &bundle, &relay_pid, &hop_identity.content_hash),
+            "the renewed grant verifies as the relay's, for the hop, from the response's \
+             `included`"
+        );
+    }
 }

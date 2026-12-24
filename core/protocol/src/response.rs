@@ -545,6 +545,92 @@ pub fn verify_response(
     }
 }
 
+/// ⛔ **§3.3's caller test with the key chosen by the request's `audience`**
+/// (core `PROPOSAL-POST-0.8.4-M` DRAFT 1, M2, the caller half).
+///
+/// > *"its signature verifies under the identity key of the peer the request
+/// > was sent to — on a session, the key the session established; otherwise
+/// > the key of a carried `system/peer` whose derived `peer_id` (§7.4) is the
+/// > request's `audience`"*
+///
+/// - **`audience` absent** (a connect EXECUTE, the session's own operation) or
+///   **the session's peer** (`session_peer_id`): the session's key, which is
+///   [`verify_response`] exactly as before — nothing carried is consulted.
+/// - **Any other `audience`** — a request this caller sent for another peer,
+///   whose answer is forwarded back on this session: **only** a `system/peer`
+///   carried in the response's `included` whose `peer_id_of` (§7.4) is
+///   `audience`. The session's own key decides nothing here (*P-8: a response
+///   is accepted only under a key whose derived `peer_id` is the request's
+///   `audience`*), so the carrier cannot answer in the author's place.
+///
+/// ⛔ **NOTHING IS SELECTED BEFORE THE VERIFY RUNS** (`AGENTS.md`'s F160
+/// question). Every carried `system/peer` that derives to `audience` is tried
+/// and any one that verifies accepts; one key can sit under two content hashes
+/// (a further data member), and a decoy sorting first in `included` must not
+/// decide the answer. An entry that derives to anything else, or does not
+/// verify, decides nothing — *"an extra entry that does not verify decides
+/// nothing"* (-M §2 item 2).
+///
+/// On failure the first candidate's rejection is returned for the diagnostic;
+/// with no candidate at all it is [`ResponseRejection::BadSignature`] (no
+/// signature by the peer asked verifies), or `Unsigned` when the response
+/// carries neither a signature nor `request`.
+pub fn verify_response_for_audience(
+    envelope: &Envelope,
+    session_identity: &Entity,
+    session_peer_id: &str,
+    audience: Option<&str>,
+    request: Hash,
+) -> Result<(), ResponseRejection> {
+    let audience = match audience {
+        Some(a) if a != session_peer_id => a,
+        _ => return verify_response(envelope, session_identity, request),
+    };
+    let mut first_failure = None;
+    for candidate in envelope
+        .included
+        .values()
+        .filter(|e| e.entity_type == entity_types::TYPE_PEER)
+        .filter(|e| peer_id_of(e).as_deref() == Some(audience))
+    {
+        match verify_response(envelope, candidate, request) {
+            Ok(()) => return Ok(()),
+            Err(why) => {
+                first_failure.get_or_insert(why);
+            }
+        }
+    }
+    match first_failure {
+        Some(why) => Err(why),
+        // No candidate: no signature by the peer asked can verify — `Unsigned`
+        // when the response carries neither a signature over its root nor a
+        // name, as `verify_response` reads it.
+        None => {
+            let signed = envelope.included.values().any(|e| {
+                e.entity_type == entity_entity::TYPE_SIGNATURE
+                    && entity_types::SignatureData::from_entity(e)
+                        .is_ok_and(|sd| sd.target == envelope.root.content_hash)
+            });
+            if !signed && extract_response_request(envelope).is_none() {
+                Err(ResponseRejection::Unsigned)
+            } else {
+                Err(ResponseRejection::BadSignature)
+            }
+        }
+    }
+}
+
+/// §7.4's `peer_id_of`: the `peer_id` a `system/peer` derives to, `None` for an
+/// entity that does not decode or names a `key_type` §1.5 does not allocate.
+/// *"A `system/peer`'s `peer_id` is derived, never read."*
+fn peer_id_of(peer: &Entity) -> Option<String> {
+    let data = entity_types::PeerData::from_entity(peer).ok()?;
+    let key_type = entity_crypto::KeyType::from_label(&data.key_type).ok()?;
+    entity_crypto::PeerId::from_public_key_with_key_type(&data.public_key, key_type)
+        .ok()
+        .map(|p| p.as_str().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -39,14 +39,15 @@
 //!   No endpoint is exempt: *what counts as open* is the transport's to say,
 //!   never the walker's.
 //!
-//! ⚠ **`OpenOnly` is enforced by the SOURCE today, not by dispatch.** A source
-//! checks for an open link and reports [`NotAttempted::NoOpenLink`] instead of
-//! asking. That is a check before a dispatch, and a link can drop between the
-//! two or in the middle of a pass that makes many requests; the kernel then
-//! dials. DX §19-4 requires the mode at dispatch (the `open_connection_only`
-//! mark, core `-I`, `EXTENSION-NETWORK` §10.4, `K-82`). When it lands a peer
-//! source passes the mode down instead of checking, and nothing here changes.
-//! A URL source has no kernel under it and keeps its own check (see
+//! ⭐ **A peer source enforces `OpenOnly` at dispatch, never by a check alone.**
+//! Under [`DialMode::OpenOnly`] its dispatches carry the kernel's
+//! `ExecuteOptions::open_connection_only` mark (core `-I`, `EXTENSION-NETWORK`
+//! §10.4, `K-82`; inherited by every sub-dispatch, never on the wire), and a
+//! marked dispatch that finds no session fails `503 no_open_connection`, which
+//! the source reports as [`NotAttempted::NoOpenLink`]. A check for an open link
+//! before asking is a fast path only: DX §19-4 says a check followed by an
+//! ordinary dispatch does not meet the rule, because the link can drop between
+//! the two. A URL source has no kernel under it and keeps its own check (see
 //! [`DialMode::OpenOnly`]).
 //!
 //! ## Futures
@@ -233,8 +234,8 @@ pub enum DialMode {
     /// [`NotAttempted::NoOpenLink`]. **What counts as held is the
     /// transport's**, and a transport that cannot tell holds nothing: an HTTP
     /// fetch cannot see whether a pooled connection exists, so under `OpenOnly`
-    /// a URL source is not asked. (See the module's ⚠ on where a peer source's
-    /// check is enforced.)
+    /// a URL source is not asked. A peer source marks its dispatches (see the
+    /// module's ⭐ on enforcement at dispatch).
     OpenOnly,
 }
 

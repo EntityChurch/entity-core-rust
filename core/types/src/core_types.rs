@@ -146,7 +146,10 @@ fn system_peer_id() -> TypeDefinition {
 /// The `data` field for `fields: {}` is the CBOR empty map (`0xa0`),
 /// per ECF's standard treatment of zero-field types.
 fn system_deletion_marker() -> TypeDefinition {
-    TypeDefBuilder::new("system/deletion-marker").build()
+    // NTS §4.9 writes `fields: {}`; `-C` row 57.
+    TypeDefBuilder::new("system/deletion-marker")
+        .empty_fields()
+        .build()
 }
 
 // ============================================================================
@@ -1003,13 +1006,10 @@ fn system_handler() -> TypeDefinition {
             opt_arr(t("system/capability/grant-entry")),
         )
         .field("expression_path", opt("system/tree/path"))
-        // ⚠ **`expression` is NOT declared here, deliberately, until core `-J`
-        // folds.** `register` stores it (J1: the hash bound at
-        // `expression_path`, `extensions/handler-ops`), and dispatch reads it;
-        // the published descriptor stays the landed `0.8.4` shape until the
-        // fold adds `expression: {type_ref: "system/hash", optional: true}`
-        // (go: *"Store system/handler.expression, and do not publish it in
-        // system/type/system/handler until -J folds"*).
+        // Core `-J` J1, folded at 0.8.4.13 (§3.7): the hash bound at
+        // `expression_path` when `register` ran (`extensions/handler-ops`).
+        // Dispatch runs only that expression (§6.1).
+        .field("expression", opt("system/hash"))
         .build()
 }
 
@@ -1145,13 +1145,6 @@ fn system_tree_put_request() -> TypeDefinition {
         .field("entity", FieldSpec::optional("core/entity"))
         .field("expected_hash", opt("system/hash"))
         .field("tree_id", opt("primitive/string"))
-        .build()
-}
-
-fn system_tree_put_result() -> TypeDefinition {
-    TypeDefBuilder::new("system/tree/put-result")
-        .field("content_hash", opt("system/hash"))
-        .field("removed", opt("primitive/bool"))
         .build()
 }
 
@@ -1780,7 +1773,10 @@ fn system_continuation_resume_request() -> TypeDefinition {
 }
 
 fn system_continuation_abandon_request() -> TypeDefinition {
-    TypeDefBuilder::new("system/continuation/abandon-request").build()
+    // CONTINUATION §2.6 writes `fields: {}`; `-C` row 57.
+    TypeDefBuilder::new("system/continuation/abandon-request")
+        .empty_fields()
+        .build()
 }
 
 fn system_continuation_advance_result() -> TypeDefinition {
@@ -3034,7 +3030,8 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_tree_listing(),
         system_tree_get_request(),
         system_tree_put_request(),
-        system_tree_put_result(),
+        // `put`'s result is a `system/hash` entity (core §6.3, `-M` M4); the
+        // `system/tree/put-result` record it replaced was defined by no spec.
         system_tree_snapshot_request(),
         system_tree_snapshot(),
         system_tree_diff_request(),

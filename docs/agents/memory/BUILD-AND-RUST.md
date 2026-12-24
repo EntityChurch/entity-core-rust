@@ -410,3 +410,17 @@ returned its §4.10(g) refusal after the inner read had already filled the buffe
 (`cargo test -p <crate>`); a panic inside a dependency there is a contract we broke, not noise. Fixed by rolling
 the buffer back (`buf.set_filled(before)`) before the `Err`.
 
+
+## ⚠ `Cargo.lock` is not committed, so a green `make lint` is the lockfile's (browser-rust K-84, 2026-12-09)
+
+**Symptom.** A clean checkout (`git archive`) failed `make lint` with `use of deprecated function
+rustls::crypto::ring::default_provider`, and this checkout lints `rc 0` on the same commit.
+
+**Mechanism.** `.gitignore` lists `Cargo.lock`, so a fresh resolve takes the newest semver-compatible release.
+`rustls` 0.23.48 deprecated the `ring` provider, and `-D warnings` makes a deprecation an error. Our on-disk lock held
+0.23.45.
+
+**Fix and enforcement.** `core/peer/src/tls13/mod.rs`'s `provider()` takes the call under a scoped
+`#[allow(deprecated)]`, because it replaces the one part the note is about (`kx_groups`). To reproduce a fresh-resolve
+red: a scratch worktree, copy the lock, `cargo update --offline -p <crate> --precise <ver>`, then `cargo clippy
+-D warnings`. ⚠ No gate resolves fresh; the next upstream deprecation will reach a new clone first.

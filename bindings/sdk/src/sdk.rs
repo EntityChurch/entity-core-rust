@@ -5494,27 +5494,25 @@ pub(crate) fn cascade_of_partial_result(
     })
 }
 
-/// Parse content hash from a tree put result: `{"content_hash": <bytes>}`.
+/// The hash a tree `put` answers (core §6.3, `-M` M4): a `system/hash` entity
+/// whose `data` is the bound hash as a byte string, never a map carrying it.
 fn parse_content_hash(result: &Entity) -> Result<Hash, SdkError> {
+    if result.entity_type != entity_types::TYPE_HASH {
+        return Err(SdkError::TreeError(format!(
+            "put result is a {}, not a {}",
+            result.entity_type,
+            entity_types::TYPE_HASH
+        )));
+    }
     let value: ciborium::Value = ciborium::from_reader(result.data.as_slice())
         .map_err(|e| SdkError::TreeError(format!("parse put result: {}", e)))?;
-    let map = match &value {
-        ciborium::Value::Map(m) => m,
-        _ => return Err(SdkError::TreeError("put result is not a map".into())),
-    };
-    for (k, v) in map {
-        if let ciborium::Value::Text(key) = k {
-            if key == "content_hash" {
-                if let ciborium::Value::Bytes(bytes) = v {
-                    return Hash::from_bytes(bytes)
-                        .map_err(|e| SdkError::TreeError(format!("invalid hash: {}", e)));
-                }
-            }
-        }
+    match value {
+        ciborium::Value::Bytes(bytes) => Hash::from_bytes(&bytes)
+            .map_err(|e| SdkError::TreeError(format!("invalid hash: {}", e))),
+        _ => Err(SdkError::TreeError(
+            "put result data is not a byte string".into(),
+        )),
     }
-    Err(SdkError::TreeError(
-        "put result missing content_hash".into(),
-    ))
 }
 
 /// Decode a `system/tree` listing (`TYPE_TREE_LISTING`:

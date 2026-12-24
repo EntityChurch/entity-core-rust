@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 // off-wasm.
 
 use entity_capability::{CapabilityToken, Granter};
-use entity_crypto::KeyType;
 use entity_entity::{Entity, Envelope};
 use entity_hash::{invariant_signature_path, Hash};
 use entity_types::{PeerData, TYPE_CAP_TOKEN, TYPE_PEER};
@@ -405,23 +404,20 @@ pub fn verify_request_judging(
     let author_identity =
         PeerData::from_entity(author_entity).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
 
-    // ⚠ **An unallocated `key_type` keeps its `400`, and it is checked here
-    // rather than inferred from the predicate's `false`.**
-    // `any_signature_verifies` answers one bit, so an unverifiable key type
-    // and a forged signature would collapse into one `401` — where
-    // `verify_peer_data_sig` separated them (`Invalid` → `400`,
-    // `InvalidSignature` → the `401` mapping below). The predicate is
-    // fail-closed either way; this keeps the two remedies apart, which is the
-    // same rule F159 itself turns on.
-    let author_key_type = KeyType::from_label(&author_identity.key_type)
-        .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-    // ⛔ **A key type this peer does not VERIFY is `400 unsupported_key_type`,
-    // here, where a signature under it must verify** (§7.3, §1.5; post-0.8.4
-    // -C row 4). The predicate below would answer `false` and the caller would
-    // read a forged signature (`401`) into a key this peer cannot check.
-    if !author_key_type.supports_signing() {
-        return Err(ProtocolError::UnsupportedKeyType(author_key_type.byte()));
-    }
+    // ⛔ **An `author` whose `key_type` this peer does not VERIFY is `400
+    // unsupported_key_type`, after it resolves and before its signature is
+    // checked** (core `-L` L2, KEYTYPE-AUTHOR-1; §7.3, §1.5; post-0.8.4 -C
+    // row 4). Checked here rather than inferred from the predicate's `false`:
+    // `any_signature_verifies` answers one bit, and a forged signature (`401`)
+    // and a key this peer cannot check are two remedies.
+    //
+    // ⚠ **ML-DSA-65 answered `400 verification_failed` here** — a code §3.3
+    // does not define. Its label is allocated (§1.5) and not one
+    // `KeyType::from_label` knows, so the decode's `Invalid` reached the wire
+    // with the 400 catch-all and the arm below never ran. The test is now
+    // `verifiable_key_type`, the one predicate `keep` and the signature
+    // readers already use: every label it does not verify takes this code.
+    refuse_unverifiable_key_type(&author_identity)?;
 
     if !entity_handler::any_signature_verifies(
         envelope.included.values(),
@@ -495,7 +491,6 @@ pub fn verify_request_judging(
     // ahead of the grantee, as `400 invalid` — the wrong code at the wrong
     // step. A leaf of another type is not decoded as a token below; the chain
     // step refuses it before the decode is needed.
-    let leaf_is_token = cap_entity.entity_type == TYPE_CAP_TOKEN;
 
     // ⛔ **`-41-C` G10/G11 and `-41-B` G4: the leaf's `grantee` is judged
     // first, from the leaf's own bytes, in one order** — absent or does not
@@ -507,27 +502,27 @@ pub fn verify_request_judging(
     // whose decode error answered `400 verification_failed` — a code §3.3 does
     // not define (R-18-2) — for all four inputs.
     leaf_grantee_verdict(&cap_entity.data, &author_hash)?;
-    let leaf_unrun = match decode_capability_chain_fields(&cap_entity.data) {
+    // ⛔ **Collection's reading of the leaf — its `parent` — and nothing
+    // more** (CHAIN-PASS-3): a leaf whose `granter` does not decode is judged
+    // where pass 4 looks it up, so an unrun address elsewhere in the chain is
+    // pass 2's `400` first. This decoded the leaf whole and answered `403`.
+    match decode_chain_fields_deferring(&cap_entity.data) {
         Err(ProtocolError::UnsupportedContentHashFormat(code)) => {
             return Err(ProtocolError::UnsupportedContentHashFormat(code))
         }
         Err(_) => return Err(ProtocolError::MissingEntity("capability in chain")),
-        Ok(f) => f.unrun_address.is_some(),
-    };
+        Ok(_) => {}
+    }
 
-    // Decode full capability token. ⚠ **Not yet when the leaf holds an
-    // unrun-format address** (`-41-B` G4 arm (f), a leaf `granter` under
-    // `0x02`): the token decoder refuses it as `400 invalid`, ahead of the
-    // chain step that owes the named `400` in `-41-C` G11's order. The chain
-    // step below refuses that leaf, so the deferred decode is never reached.
+    // ⛔ **The full token is decoded only once the chain step has run**
+    // (CHAIN-PASS-3; `-41-B` G4 arm (f)). The token decoder refuses a leaf the
+    // passes judge — an unrun-format address (pass 2's `400`), a granter that
+    // does not decode (pass 4's `403`) — as `400 invalid`, ahead of the chain
+    // step that owes them. Before the chain it is read for nothing:
+    // `leaf_grantee_verdict` has shown its grantee is `author`.
     let decode_token = || {
         CapabilityToken::from_entity(cap_entity)
             .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))
-    };
-    let cap_token = if leaf_unrun || !leaf_is_token {
-        None
-    } else {
-        Some(decode_token()?)
     };
 
     // ⛔ **THE LEAF'S GRANTEE IS MATCHED BEFORE IT IS RESOLVED `[MUST]`**
@@ -549,12 +544,11 @@ pub fn verify_request_judging(
     // grantee's identity and `403` when it carried it. py measured it
     // (`SA-PY-81`) and arch ruled the match first.
     //
-    // A decode that produced no well-formed hash never reaches here
-    // (`CapabilityToken::from_entity` fails first); `is_zero` is the *absent*
-    // spelling the wire can still carry.
-    // Deferred: `leaf_grantee_verdict` has already shown the leaf's grantee
-    // is `author`.
-    let leaf_grantee = cap_token.as_ref().map_or(author_hash, |t| t.grantee);
+    // A grantee that is no well-formed hash never reaches here
+    // (`leaf_grantee_verdict` refuses it); `is_zero` is the *absent* spelling
+    // the wire can still carry. That verdict has shown the leaf's grantee is
+    // `author`.
+    let leaf_grantee = author_hash;
     if leaf_grantee.is_zero() {
         return Err(normalize(ProtocolError::UnresolvableGrantee));
     }
@@ -596,10 +590,7 @@ pub fn verify_request_judging(
         VerifiedRequest {
             author_hash,
             capability_hash,
-            capability: match cap_token {
-                Some(t) => t,
-                None => decode_token()?,
-            },
+            capability: decode_token()?,
             request_id: execute_data.request_id,
             uri: execute_data.uri,
             operation: execute_data.operation,
@@ -896,7 +887,11 @@ where
     // (`-41-C` G11) and no caller ever reads the link's placeholder
     // `granter`/`grantee`. The request's chain step alone defers it past
     // `minted_under`, through [`collect_chain_deferring_unrun_addresses`].
-    let chain = collect_chain_deferring_unrun_addresses(leaf_hash, resolve)?;
+    let chain = collect_chain_deferring_unrun_addresses(
+        leaf_hash,
+        resolve,
+        decode_capability_chain_fields,
+    )?;
     match first_unrun_address(&chain) {
         Some(code) => Err(ChainWalkError::UnsupportedContentHashFormat(code)),
         None => Ok(chain),
@@ -911,9 +906,15 @@ fn first_unrun_address(chain: &[(Entity, CapabilityChainFields)]) -> Option<u8> 
 
 /// [`collect_authority_chain`] without its unrun-address refusal: **only for a
 /// caller that runs the test itself, at its place in `-41-C` G11's order.**
+///
+/// `decode` reads each link: [`decode_capability_chain_fields`] refuses a link
+/// any member of which does not decode (`Unreachable`), as every reader but
+/// the chain step does; [`decode_chain_fields_deferring`] refuses only what
+/// collection judges (its `parent`), for the chain step's own walk.
 fn collect_chain_deferring_unrun_addresses<F>(
     leaf_hash: &Hash,
     resolve: F,
+    decode: fn(&[u8]) -> Result<CapabilityChainFields, ProtocolError>,
 ) -> Result<Vec<(Entity, CapabilityChainFields)>, ChainWalkError>
 where
     F: Fn(&Hash) -> Option<Entity>,
@@ -930,7 +931,7 @@ where
             Some(e) => e,
             None => return Err(ChainWalkError::Unreachable),
         };
-        let fields = match decode_capability_chain_fields(&entity.data) {
+        let fields = match decode(&entity.data) {
             Ok(f) => f,
             Err(ProtocolError::UnsupportedContentHashFormat(code)) => {
                 return Err(ChainWalkError::UnsupportedContentHashFormat(code))
@@ -1726,15 +1727,22 @@ fn chain_structure(
 
     // 1. Collect the full chain. Reachability errors fire here, before any
     //    per-level validation runs. Fields are decoded once during the walk.
-    let chain =
-        collect_chain_deferring_unrun_addresses(capability_hash, |h| included.get(h).cloned())
-            .map_err(|e| match e {
-                ChainWalkError::TooDeep => ProtocolError::ChainTooDeep,
-                ChainWalkError::Unreachable => ProtocolError::MissingEntity("capability in chain"),
-                ChainWalkError::UnsupportedContentHashFormat(code) => {
-                    ProtocolError::UnsupportedContentHashFormat(code)
-                }
-            })?;
+    //
+    //    ⛔ **Collection reads each link's `parent` and refuses nothing else**
+    //    (CHAIN-PASS-3; `LinkDefects`): a granter or grantee that does not
+    //    decode, and an unrepresentable time, are judged by the passes below.
+    let chain = collect_chain_deferring_unrun_addresses(
+        capability_hash,
+        |h| included.get(h).cloned(),
+        decode_chain_fields_deferring,
+    )
+    .map_err(|e| match e {
+        ChainWalkError::TooDeep => ProtocolError::ChainTooDeep,
+        ChainWalkError::Unreachable => ProtocolError::MissingEntity("capability in chain"),
+        ChainWalkError::UnsupportedContentHashFormat(code) => {
+            ProtocolError::UnsupportedContentHashFormat(code)
+        }
+    })?;
 
     // 1b. V7 §5.5 v7.66 cap-chain format-code freeze (Reading A). All
     //     chain links MUST share the same `content_hash_format` for the
@@ -1892,6 +1900,17 @@ fn chain_structure(
             )));
         }
 
+        // ⛔ **A temporal member not representable as `primitive/uint` makes
+        //    the link malformed (§5.6 *Ingest*), refused HERE, in pass 1**
+        //    (`-C` row 60), not at collection: collection reads `parent`
+        //    alone (CHAIN-PASS-3).
+        if let Some(defect) = &fields.deferred.time {
+            return Err(ProtocolError::CapabilityInvalid(format!(
+                "chain link {}: {defect}",
+                entity.content_hash
+            )));
+        }
+
         // ⛔ **2e. S-13's CARRIER refusal is GONE** (core `-K` K1). It denied a
         //     link for an unknown key in its OWN `delegation_caveats`. §5.7:
         //     *"an unknown key in a link's caveats denies every link delegated
@@ -1931,8 +1950,11 @@ fn chain_structure(
         // identity is absent, is not a `system/peer` or derives no peer-id is
         // not this peer either.
         Granter::Single(granter_id) => {
-            let granter_peer_id = included
-                .get(granter_id)
+            // A granter that does not decode resolves to nothing: this is
+            // where the root's is looked up (CHAIN-PASS-3).
+            let granter_peer_id = (!root_fields.deferred.granter)
+                .then(|| included.get(granter_id))
+                .flatten()
                 .and_then(|e| PeerData::from_entity(e).ok())
                 .and_then(|p| p.canonical_peer_id());
             if granter_peer_id.as_deref() != Some(local_peer_id) {
@@ -2007,6 +2029,12 @@ fn chain_structure(
         let granter_identity = match &fields.granter {
             // ---------- Single-sig path (V7 §5.5) ----------
             Granter::Single(granter_id) => {
+                // ⛔ **A granter that does not decode fails HERE, where it is
+                // looked up** (CHAIN-PASS-3): `403 capability_denied`, after
+                // pass 2's `400` for an unrun address anywhere in the chain.
+                if fields.deferred.granter {
+                    return Err(ProtocolError::MissingEntity("granter identity"));
+                }
                 let granter_entity = included
                     .get(granter_id)
                     .ok_or(ProtocolError::MissingEntity("granter identity"))?;
@@ -2030,15 +2058,15 @@ fn chain_structure(
                 // path. ⚠ `status_code_vocabulary.rs` could not see either: it
                 // scanned call-site carriers, and `wire_error_code`'s own map is
                 // a fifth. The scan now reads it (its `enum_codes` half).
-                let granter_key_type = KeyType::from_label(&granter_identity.key_type)
-                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-                // ⛔ **A link granted under a key type this peer does not
-                // verify is `400 unsupported_key_type`** (§7.3; post-0.8.4 -C
-                // row 4, go `-06-a` §2), never the `capability_denied` a
-                // non-verifying signature earns below: the remedy differs.
-                if !granter_key_type.supports_signing() {
-                    return Err(ProtocolError::UnsupportedKeyType(granter_key_type.byte()));
-                }
+                // ⛔ **A single-sig link granted under a key type this peer
+                // does not verify is `400 unsupported_key_type`** (core `-L`
+                // L2, KEYTYPE-GRANTER-1; §7.3; post-0.8.4 -C row 4), never the
+                // `capability_denied` a non-verifying signature earns below:
+                // the remedy differs. ⚠ ML-DSA-65 answered `400
+                // verification_failed` here, as at the author. A multi-granter's
+                // signer under one is NOT refused: M4's count skips it (the
+                // signature readers verify nothing under it), KEYTYPE-MULTI-1.
+                refuse_unverifiable_key_type(&granter_identity)?;
                 if !entity_handler::any_signature_verifies(
                     included.values(),
                     &current_hash,
@@ -2145,7 +2173,11 @@ fn chain_structure(
         // child's signature step resolved and its linkage compared. On the
         // request path the leaf was judged before the chain (`verify_request`);
         // this is the leaf test for a caller of this function directly.
-        match included.get(&fields.grantee) {
+        // A grantee that does not decode resolves to nothing (CHAIN-PASS-3).
+        match (!fields.deferred.grantee)
+            .then(|| included.get(&fields.grantee))
+            .flatten()
+        {
             Some(g) if g.entity_type == TYPE_PEER => {}
             _ => return Err(ProtocolError::UnresolvableGrantee),
         }
@@ -2163,7 +2195,8 @@ fn chain_structure(
                 ));
             };
             let (parent_entity, parent_fields) = &chain[i + 1];
-            if parent_fields.grantee != *granter_id {
+            // A parent grantee that does not decode names no granter.
+            if parent_fields.deferred.grantee || parent_fields.grantee != *granter_id {
                 return Err(ProtocolError::GranteeMismatch);
             }
             let child_token = CapabilityToken::from_entity(entity)
@@ -2513,6 +2546,49 @@ pub struct CapabilityChainFields {
     /// refuses the chain once collection completes and only the request's
     /// chain step defers the test to its place in the order.
     pub(crate) unrun_address: Option<u8>,
+    /// ⛔ **What collection does not judge, recorded for the pass that does**
+    /// (§5.2 *The order*; core `-K` K2, CHAIN-PASS-3). Collection reads a
+    /// link's `parent` and nothing else; the rest of a link is judged in
+    /// §5.5's passes. Decoding the link whole at collection refused a link
+    /// whose granter does not decode as `ChainUnreachable` (`403`), ahead of
+    /// pass 2's `400` for an unrun-format address elsewhere in the chain. See
+    /// [`LinkDefects`]. Only the chain step's own walk reads these
+    /// ([`decode_chain_fields_deferring`]); every other reader gets
+    /// [`decode_capability_chain_fields`], which refuses such a link whole.
+    pub(crate) deferred: LinkDefects,
+}
+
+/// A chain link's members that do not decode, each judged where §5.2's order
+/// puts it rather than at collection (core `-K` K2; CHAIN-PASS-3).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinkDefects {
+    /// A single-sig `granter` that does not decode (`h'80'`), or none at all:
+    /// refused where it is looked up — pass 3 for the root, pass 4's signature
+    /// test for any other link — `403 capability_denied`. `granter` holds a
+    /// placeholder no pass reads.
+    pub(crate) granter: bool,
+    /// A `grantee` that does not decode, or none at all: refused where it is
+    /// looked up — pass 4's grantee test (`401 unresolvable_grantee`) or its
+    /// child's linkage (`403 capability_denied`). `grantee` holds a
+    /// placeholder no pass reads.
+    pub(crate) grantee: bool,
+    /// A temporal member not representable as `primitive/uint` (§5.6
+    /// *Ingest*): pass 1, `403 capability_denied` (`-C` row 60).
+    pub(crate) time: Option<String>,
+}
+
+impl LinkDefects {
+    /// The first deferred defect, as [`decode_capability_chain_fields`]
+    /// refuses the link whole.
+    fn first(&self) -> Option<String> {
+        if self.granter {
+            return Some("granter is absent or is not a system/hash".into());
+        }
+        if self.grantee {
+            return Some("grantee is absent or is not a system/hash".into());
+        }
+        self.time.clone()
+    }
 }
 
 /// The format code of a `system/hash` bstr that decodes under a format this
@@ -2600,6 +2676,30 @@ fn leaf_grantee_verdict(leaf_data: &[u8], author: &Hash) -> Result<(), ProtocolE
     Ok(())
 }
 
+/// The code [`refuse_unverifiable_key_type`] reports for a `key_type` string
+/// §1.5 lists for no code. `0xFF` is reserved for protocol use and is never
+/// allocated (§1.5), so it names no algorithm.
+const NO_LISTED_KEY_TYPE: u8 = 0xFF;
+
+/// ⛔ **Core `-L` L2 — `verifies_key_type`, where a verdict rests on verifying
+/// one identity alone: the request's `author` (§5.2 step 2) and a single-sig
+/// `granter` (§5.5's per-link signature test).** `400 unsupported_key_type`
+/// (§1.5, §7.3) for every `key_type` this peer does not verify: an allocated
+/// one whose verification is not stated (ML-DSA-65), a reserved one, the
+/// experimental-test type, and a string §1.5 lists for no code.
+///
+/// ⚠ **One predicate: [`entity_handler::verifiable_key_type`]**, the one the
+/// signature readers verify under. A multi-granter's count (M4) does not call
+/// this: a signer there is uncounted, never refused (§1.5, as `-L` states it).
+fn refuse_unverifiable_key_type(identity: &PeerData) -> Result<(), ProtocolError> {
+    if entity_handler::verifiable_key_type(&identity.key_type).is_some() {
+        return Ok(());
+    }
+    Err(ProtocolError::UnsupportedKeyType(
+        entity_crypto::key_type_code_of_label(&identity.key_type).unwrap_or(NO_LISTED_KEY_TYPE),
+    ))
+}
+
 /// A token's millisecond field as §5.6 *Ingest* reads it: absent or `null` is
 /// `None`; a `primitive/uint` is its value; anything else is malformed.
 fn representable_ms(v: &ciborium::Value, field: &str) -> Result<Option<u64>, ProtocolError> {
@@ -2671,9 +2771,27 @@ fn decode_multi_granter_shape(
     }
 }
 
+/// A link's chain fields, **refusing a link any member of which does not
+/// decode** — every reader but the chain step's own walk (a persisted chain,
+/// the revocation walk, `collect_authority_chain`'s callers), whose posture
+/// for such a link is *not a usable link*.
 pub(crate) fn decode_capability_chain_fields(
     data: &[u8],
 ) -> Result<CapabilityChainFields, ProtocolError> {
+    let fields = decode_chain_fields_deferring(data)?;
+    match fields.deferred.first() {
+        Some(defect) => Err(ProtocolError::Invalid(defect)),
+        None => Ok(fields),
+    }
+}
+
+/// ⛔ **A link's chain fields as COLLECTION reads them — its `parent`, and
+/// nothing else refused** (§5.2 *The order*; core `-K` K2, CHAIN-PASS-3).
+/// A `parent` that does not decode, or is under a format this peer does not
+/// run, is collection's own refusal and is returned here; a link that does not
+/// decode as a map has no `parent` to read. Every other member that does not
+/// decode is recorded in [`LinkDefects`] for the pass §5.5 judges it in.
+fn decode_chain_fields_deferring(data: &[u8]) -> Result<CapabilityChainFields, ProtocolError> {
     let value: ciborium::Value =
         ciborium::from_reader(data).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
     let map = value
@@ -2688,6 +2806,7 @@ pub(crate) fn decode_capability_chain_fields(
     let mut not_before = None;
     let mut expires_at = None;
     let mut unrun_address = None;
+    let mut deferred = LinkDefects::default();
 
     for (k, v) in map {
         match k.as_text() {
@@ -2705,10 +2824,20 @@ pub(crate) fn decode_capability_chain_fields(
                     });
                     continue;
                 }
-                granter = Some(
-                    entity_capability::decode_granter(v)
-                        .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
-                );
+                // ⛔ **A single-sig `granter` that does not decode is refused
+                // where it is LOOKED UP** (pass 3 or 4, `403`), never at
+                // collection (CHAIN-PASS-3): §5.2 judges a hash that does not
+                // decode as the chain step's `403` *"for an address inside the
+                // chain"*, and an unrun-format address elsewhere in the chain
+                // is pass 2's `400`, which comes first. A multi-granter (a map)
+                // is decoded as before: M3 judges its shape in pass 1.
+                match entity_capability::decode_granter(v) {
+                    Ok(g) => granter = Some(g),
+                    Err(e) if v.as_map().is_some() => {
+                        return Err(ProtocolError::Invalid(e.to_string()))
+                    }
+                    Err(_) => deferred.granter = true,
+                }
             }
             Some("grantee") => {
                 if let Some(b) = v.as_bytes() {
@@ -2781,27 +2910,56 @@ pub(crate) fn decode_capability_chain_fields(
             // persisted chain that is not held. One reading with
             // `CapabilityToken::from_entity`'s `decode_temporal_field`.
             // Absent or `null` stays absent (`created_at`: 0, as before).
+            //
+            // ⛔ **The chain step judges it in pass 1, after collection** (`-C`
+            // row 60; core `-K` K2): it is deferred here, so a deeper link's
+            // `parent` under an unrun format is collection's `400` first.
             Some("created_at") => {
-                created_at = representable_ms(v, "created_at")?.unwrap_or(0);
+                created_at = deferring_time(representable_ms(v, "created_at"), &mut deferred.time)
+                    .unwrap_or(0);
             }
             Some("not_before") => {
-                not_before = representable_ms(v, "not_before")?;
+                not_before = deferring_time(representable_ms(v, "not_before"), &mut deferred.time);
             }
             Some("expires_at") => {
-                expires_at = representable_ms(v, "expires_at")?;
+                expires_at = deferring_time(representable_ms(v, "expires_at"), &mut deferred.time);
             }
             _ => {}
         }
     }
 
+    // A granter or grantee that is absent is one that does not decode: it is
+    // refused where it is looked up, as one that is not a hash is.
+    let granter = granter.unwrap_or_else(|| {
+        deferred.granter = true;
+        Granter::Single(Hash::zero())
+    });
+    let grantee = grantee.unwrap_or_else(|| {
+        deferred.grantee = true;
+        Hash::zero()
+    });
+
     Ok(CapabilityChainFields {
         created_at,
-        granter: granter.ok_or(ProtocolError::MissingField("granter"))?,
-        grantee: grantee.ok_or(ProtocolError::MissingField("grantee"))?,
+        granter,
+        grantee,
         parent,
         not_before,
         expires_at,
         minted_under,
         unrun_address,
+        deferred,
+    })
+}
+
+/// A temporal member's value, or `None` with its defect recorded for pass 1
+/// (the first one, if several).
+fn deferring_time(
+    read: Result<Option<u64>, ProtocolError>,
+    defect: &mut Option<String>,
+) -> Option<u64> {
+    read.unwrap_or_else(|e| {
+        defect.get_or_insert_with(|| e.to_string());
+        None
     })
 }

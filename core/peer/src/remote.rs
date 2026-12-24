@@ -382,8 +382,33 @@ pub type Pending = Arc<Mutex<HashMap<String, PendingEntry>>>;
 pub struct PendingEntry {
     /// The content hash of the EXECUTE this awaiter sent.
     pub request: entity_hash::Hash,
+    /// ⛔ **The `audience` of the EXECUTE this awaiter sent — whose key the
+    /// answer is verified under** (core `-M` M2, the caller half). `None` for a
+    /// connect EXECUTE (no `audience`) and the session's peer for every request
+    /// this peer authors to it: both verify under the key the session
+    /// established. Any other value is a request for another peer, whose
+    /// answer comes back forwarded and verifies only under a carried
+    /// `system/peer` deriving to it ([`entity_protocol::verify_response_for_audience`]).
+    pub audience: Option<String>,
     /// The awaiter.
     pub tx: oneshot::Sender<entity_protocol::ParsedResponse>,
+}
+
+/// What a [`PendingEntry`] remembers of the frame it sent: the envelope's name
+/// (§3.3) and its root's `audience` (-M M2).
+///
+/// A frame whose envelope does not decode is not one we built, so the zero
+/// hash here can match no response's `request` — the fail-closed direction.
+fn request_name_and_audience(frame: &[u8]) -> (entity_hash::Hash, Option<String>) {
+    match entity_wire::decode_envelope(frame) {
+        Ok(e) => (
+            entity_wire::envelope_name(&e),
+            entity_protocol::decode_execute_fields(&e.root.data)
+                .ok()
+                .and_then(|f| f.audience),
+        ),
+        Err(_) => (entity_hash::Hash::zero(), None),
+    }
 }
 
 /// Construct an empty [`Pending`] demux table.
@@ -656,11 +681,16 @@ impl RemoteEndpoint for RemoteConnection {
                 // A frame whose envelope does not decode is not one we built, so
                 // the zero hash here can match no response's `request` — the
                 // fail-closed direction, unchanged.
-                let request = entity_wire::decode_envelope(&frame)
-                    .map(|e| entity_wire::envelope_name(&e))
-                    .unwrap_or_else(|_| entity_hash::Hash::zero());
+                let (request, audience) = request_name_and_audience(&frame);
                 let mut p = self.pending.lock().unwrap();
-                p.insert(request_id.clone(), PendingEntry { request, tx });
+                p.insert(
+                    request_id.clone(),
+                    PendingEntry {
+                        request,
+                        audience,
+                        tx,
+                    },
+                );
             }
 
             // The reader owns the read half; once it has ended, nothing will
@@ -1004,11 +1034,16 @@ impl RemoteEndpoint for InboundReentryEndpoint {
                 // A frame whose envelope does not decode is not one we built, so
                 // the zero hash here can match no response's `request` — the
                 // fail-closed direction, unchanged.
-                let request = entity_wire::decode_envelope(&frame)
-                    .map(|e| entity_wire::envelope_name(&e))
-                    .unwrap_or_else(|_| entity_hash::Hash::zero());
+                let (request, audience) = request_name_and_audience(&frame);
                 let mut p = self.pending.lock().unwrap();
-                p.insert(request_id.clone(), PendingEntry { request, tx });
+                p.insert(
+                    request_id.clone(),
+                    PendingEntry {
+                        request,
+                        audience,
+                        tx,
+                    },
+                );
             }
 
             // The accept loop that would route our response is finished. Same
@@ -3661,6 +3696,8 @@ async fn perform_connect_granting_unbounded(
         remote_peer_id.clone(),
         writer.clone(),
         reentry,
+        // -M M1: a response-only dialer's grant is renewable on this link.
+        grant_from,
         Some(crate::connection::AuthenticatedSession {
             remote_peer_id: entity_crypto::PeerId::from(remote_peer_id.as_str()),
             remote_identity_hash,
@@ -3945,6 +3982,16 @@ fn spawn_reader_loop(
     // now pings. See the `ping` arm in the body for what that cost.
     writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
     reentry: Option<Arc<crate::PeerShared>>,
+    // ⛔ **The peer a response-only dialer minted its `authenticate.grant`
+    // from, which serves `connect:renew` and nothing else** (core `-M` M1:
+    // *"Either end serves `renew` for the grant it issued … at the initiator,
+    // the grant its `authenticate` would carry now"*). The relay forwarder's
+    // next-hop dial sends a grant (`grant_from`) and keeps `reentry` `None` so
+    // the link is never a way back into this peer; without this its grant
+    // could not be renewed, and the next hop's authority lapsed with nothing to
+    // renew it. Read only when `reentry` is `None` (with one, the dispatch
+    // below serves `renew` like any connect operation).
+    renew_from: Option<Arc<crate::PeerShared>>,
     // ⭐ **§4.2a's authenticated session identity, for `connect:renew`** (§4.4).
     //
     // ⚠ **The DIALER owes `renew` too, and that is the non-obvious half.**
@@ -3985,6 +4032,27 @@ fn spawn_reader_loop(
         loop {
             let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
                 Ok(f) => f,
+                // ⛔ **An oversize frame does not end the demux** (§4.11; go
+                // `-09-b` G-09b-2, the dialer's road). Its prefix completed, so
+                // skipping the body keeps the stream on a boundary, and ending
+                // this task would fail every response in flight. No coded frame
+                // goes back, for the reason the decode arm below gives.
+                Err(e @ entity_wire::WireError::FrameTooLarge { size, .. }) => {
+                    tracing::warn!(
+                        remote_peer = %remote_peer_id,
+                        error = %e,
+                        "reader: oversize frame refused; skipping its body (§4.11 arm (f))"
+                    );
+                    if let Err(skip) = entity_wire::skip_frame_body(&mut reader, size).await {
+                        tracing::debug!(
+                            remote_peer = %remote_peer_id,
+                            error = %skip,
+                            "reader: oversize body cut, terminating reader task"
+                        );
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     tracing::debug!(
                         remote_peer = %remote_peer_id,
@@ -4087,6 +4155,50 @@ fn spawn_reader_loop(
                     let bare = entity_entity::EntityUri::strip_peer_prefix(
                         entity_entity::EntityUri::extract_handler_path(&fields.uri),
                     );
+                    // -M M1: a response-only dialer still serves `renew` for
+                    // the grant its `authenticate` carried — through the one
+                    // dispatch arm (§4.10(h) counted there), signed like every
+                    // response.
+                    if let (true, None, Some(sh)) = (
+                        fields.operation == "renew" && bare == entity_protocol::CONNECT_PATH,
+                        reentry.as_ref(),
+                        renew_from.as_ref(),
+                    ) {
+                        let sh = sh.clone();
+                        let writer = writer.clone();
+                        let peer = remote_peer_id.clone();
+                        let session_task = session.clone();
+                        crate::runtime::spawn(async move {
+                            let response = crate::connection::dispatch_request_on_session(
+                                &envelope,
+                                sh.clone(),
+                                Some(peer.as_str()),
+                                session_task.as_ref(),
+                            )
+                            .await;
+                            let identity = crate::connection::responder_identity_for(
+                                &envelope,
+                                session_task.as_ref().map(|s| s.facts()).as_ref(),
+                            );
+                            let response = crate::connection::sign_outbound_response(
+                                &sh,
+                                response,
+                                crate::connection::established_name(&envelope),
+                                active_format,
+                                identity,
+                            );
+                            let mut w = writer.lock().await;
+                            if let Err(e) = write_frame(&mut *w, &encode_envelope(&response)).await
+                            {
+                                tracing::debug!(
+                                    remote_peer = %peer,
+                                    error = %e,
+                                    "-M M1: failed to write the renew answer over the dialed connection"
+                                );
+                            }
+                        });
+                        continue;
+                    }
                     if fields.operation == "ping" && bare == entity_protocol::CONNECT_PATH {
                         let pong =
                             crate::connection::build_pong_response(&envelope, &fields.request_id);
@@ -4094,6 +4206,11 @@ fn spawn_reader_loop(
                         let peer = remote_peer_id.clone();
                         let pong_shared = reentry.clone();
                         let pong_request = crate::connection::established_name(&envelope);
+                        // A connect EXECUTE carries no `author`: nothing to carry (-M M2).
+                        let pong_identity = crate::connection::responder_identity_for(
+                            &envelope,
+                            session.as_ref().map(|s| s.facts()).as_ref(),
+                        );
                         crate::runtime::spawn(async move {
                             // §3a: a pong is an EXECUTE_RESPONSE like any
                             // other. ⚠ Only signable where this dialer has a
@@ -4108,6 +4225,7 @@ fn spawn_reader_loop(
                                     pong,
                                     pong_request,
                                     active_format,
+                                    pong_identity,
                                 ),
                                 None => pong,
                             };
@@ -4151,11 +4269,18 @@ fn spawn_reader_loop(
                             // accept path would pass every single-direction
                             // row and fail go's PASS 7 multi-peer suite, where
                             // this direction is what carries a relayed request.
+                            // -M M2: a request carried to us over the dialed
+                            // session, or naming `deliver_to`, carries our identity.
+                            let identity = crate::connection::responder_identity_for(
+                                &envelope,
+                                session_task.as_ref().map(|s| s.facts()).as_ref(),
+                            );
                             let response = crate::connection::sign_outbound_response(
                                 &shared_for_sign,
                                 response,
                                 crate::connection::established_name(&envelope),
                                 active_format,
+                                identity,
                             );
                             let resp_frame = encode_envelope(&response);
                             let mut w = writer.lock().await;
@@ -4222,9 +4347,15 @@ fn spawn_reader_loop(
                     // would hand an on-path party exactly the denial it was
                     // reaching for — so the entry is put BACK and the reader
                     // keeps reading.
-                    match entity_protocol::verify_response(
+                    // ⛔ **-M M2: the key is chosen by the request's
+                    // `audience`** — the session's for a request to the
+                    // session's peer, a carried `system/peer` deriving to the
+                    // audience for one this session carried onward.
+                    match entity_protocol::verify_response_for_audience(
                         &envelope,
                         &responder_identity,
+                        &remote_peer_id,
+                        entry.audience.as_deref(),
                         entry.request,
                     ) {
                         Ok(()) => {
@@ -6473,6 +6604,7 @@ pub(crate) mod tests {
             reader_ended.clone(),
             "memory:test".to_string(),
             writer.clone(),
+            None,
             None,
             // An in-memory fixture with no handshake behind it: there is no
             // authenticated session, and `renew` is not answerable on one.

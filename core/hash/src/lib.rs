@@ -336,15 +336,17 @@ impl Hash {
     /// named code and every other to its malformed code, so this is the one
     /// place the order is decided.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HashError> {
-        let (format_value, consumed) = read_varint_u32(bytes)?;
+        let (format_value, consumed) = read_varint_u64(bytes)?;
         if bytes.len() == consumed {
             return Err(HashError::InvalidFormat(
                 "a format code with no digest does not decode".into(),
             ));
         }
-        if format_value == HASH_ALGORITHM_RESERVED_FF as u32 {
+        if format_value == HASH_ALGORITHM_RESERVED_FF as u64 {
             return Err(HashError::ReservedFormat(HASH_ALGORITHM_RESERVED_FF));
         }
+        // A code past one byte is one we do not run; the variant's `u8` cannot
+        // carry it, so it is reported under `0xFE` (unrun as well).
         let algorithm: u8 = format_value
             .try_into()
             .map_err(|_| HashError::UnsupportedAlgorithm(0xFE))?;
@@ -671,7 +673,7 @@ fn push_varint_u32(out: &mut Vec<u8>, mut value: u32) {
     out.push(value as u8);
 }
 
-/// LEB128 varint decoder for u32 (V7 §7.3 / v7.67 §5.4). Returns
+/// LEB128 varint decoder (V7 §7.3 / v7.67 §5.4). Returns
 /// `(value, bytes_consumed)`. Multi-byte capable even though no current
 /// allocation exceeds `0x7F`.
 ///
@@ -680,30 +682,33 @@ fn push_varint_u32(out: &mut Vec<u8>, mut value: u32) {
 /// `invalid_request`"* — a format code with two encodings gives one content
 /// hash two byte strings, and every map key, invariant pointer and tree path
 /// keyed on `Hash::to_bytes` then has two spellings for one entity.
-fn read_varint_u32(bytes: &[u8]) -> Result<(u32, usize), HashError> {
-    let mut value: u32 = 0;
-    let mut shift: u32 = 0;
-    let mut consumed: usize = 0;
-    for &b in bytes {
-        consumed += 1;
-        if shift >= 28 && (b & 0x80) != 0 {
-            return Err(HashError::InvalidFormat("varint exceeds u32".into()));
+///
+/// ⛔ **Nine bytes decode; ten do not** (§7.3 *One encoding*: *"of more than
+/// nine bytes, is malformed"*). A minimal nine-byte varint is a code no peer
+/// runs, which §1.2 answers `unsupported_content_hash_format`, never
+/// malformed. This stopped at five bytes (u32) and called the rest malformed,
+/// so a nine-byte code was `400 invalid_request` (go `-09-b` G-09b-3, go's
+/// `varint_format_code_one_encoding_at_three_sites`). Nine 7-bit groups are 63
+/// bits, so the value always fits a `u64`.
+fn read_varint_u64(bytes: &[u8]) -> Result<(u64, usize), HashError> {
+    let mut value: u64 = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if i == 9 {
+            return Err(HashError::InvalidFormat(
+                "varint of more than nine bytes (§7.3)".into(),
+            ));
         }
-        value |= ((b & 0x7F) as u32) << shift;
+        value |= ((b & 0x7F) as u64) << (7 * i);
         if (b & 0x80) == 0 {
             // Y-2: more than one byte and the final byte is `0x00` — the
             // continuation bytes before it contributed nothing, so this is a
             // second encoding of a value that already had one.
-            if consumed > 1 && b == 0x00 {
+            if i > 0 && b == 0x00 {
                 return Err(HashError::InvalidFormat(
                     "non-minimal varint (final byte 0x00) — one encoding per varint (Y-2)".into(),
                 ));
             }
-            return Ok((value, consumed));
-        }
-        shift += 7;
-        if consumed >= 5 {
-            return Err(HashError::InvalidFormat("varint exceeds 5 bytes".into()));
+            return Ok((value, i + 1));
         }
     }
     Err(HashError::InvalidFormat("truncated varint".into()))
@@ -994,6 +999,39 @@ mod tests {
             Hash::from_bytes(&wire),
             Err(HashError::UnsupportedAlgorithm(0x80))
         ));
+    }
+
+    /// §7.3 *One encoding*: a minimal nine-byte code decodes and is a code we
+    /// do not run; ten bytes, or a final `0x00`, do not decode (go's
+    /// `varint_format_code_one_encoding_at_three_sites` vectors). `80×9 02`
+    /// is the one a decoder shifting a 64-bit value reads as SHA-256, driven
+    /// at the 33-byte total too.
+    #[test]
+    fn a_nine_byte_format_code_is_unrun_and_a_ten_byte_one_does_not_decode() {
+        let digest = [0x5au8; 32];
+        let with = |prefix: &[u8], d: &[u8]| [prefix, d].concat();
+        let nine = [&[0x80u8; 8][..], &[0x01]].concat();
+        let ten_one = [&[0x80u8; 9][..], &[0x01]].concat();
+        let ten_two = [&[0x80u8; 9][..], &[0x02]].concat();
+
+        assert!(matches!(
+            Hash::from_bytes(&with(&nine, &digest)),
+            Err(HashError::UnsupportedAlgorithm(_))
+        ));
+        for malformed in [
+            with(&ten_one, &digest),
+            with(&ten_two, &digest),
+            with(&ten_two, &digest[..23]),
+            with(&[0x80, 0x00], &digest),
+        ] {
+            assert!(
+                matches!(
+                    Hash::from_bytes(&malformed),
+                    Err(HashError::InvalidFormat(_))
+                ),
+                "{malformed:02x?} does not decode"
+            );
+        }
     }
 
     #[test]

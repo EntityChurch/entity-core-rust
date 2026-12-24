@@ -1,0 +1,17 @@
+[package]
+name = "entity-sdk-duties"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the roster: what a peer keeps doing whatever window is open, the same list on the page and on B"
+publish = false
+
+# ⭐ Above the kinds (`DESIGN-2026-12-08-j` §3): it names each standard kind's package, and none of
+# them names it. A host holds one `Duties` per peer and ticks it from its own clock.
+
+[dependencies]
+entity-sdk-port = { path = "../port" }
+entity-sdk-exchange = { path = "../exchange" }
+entity-sdk-files = { path = "../files" }
+entity-sdk-feed = { path = "../feed" }
+entity-sdk-chat = { path = "../chat" }

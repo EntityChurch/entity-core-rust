@@ -52,10 +52,11 @@ use std::path::{Path, PathBuf};
 const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     (
         "core/handler/src/lib.rs",
-        1,
+        2,
         "`attenuation_floor`: the floor an attenuating operation reads — the act's authority, \
          or for the peer's own act the capability its root dispatch declared (§6.2 \"bounded \
-         by what they declare\").",
+         by what they declare\"). `check_act_path`: the path check whose row the act's \
+         authority decides (G-09b-6).",
     ),
     (
         "core/peer/src/signature_handler.rs",
@@ -68,12 +69,15 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/capability/src/lib.rs",
-        3,
+        4,
         "`request`'s floor (`attenuation_floor`, never the propagated `caller_capability`, \
          and an act at no authority refused) and `configure`'s rule 1–3 bound, which refuses \
-         a caller it cannot name. Rows \
+         a caller it cannot name; `revoke` refuses the peer's own act with no principal \
+         (-F Am. 3 F13) before `check_act_path`. Rows \
          `b466_request_is_bounded_by_the_acts_authority_not_the_propagated_capability`, \
-         `b466_configure_at_an_in_process_principals_request_is_minted_under_it`.",
+         `b466_configure_at_an_in_process_principals_request_is_minted_under_it`, \
+         `f13_a_null_capability_is_no_authority_at_revoke_or_configure`, \
+         `an_own_behalf_configure_or_revoke_is_judged_on_the_dispatching_grant`.",
     ),
     (
         "core/tree/src/lib.rs",
@@ -105,10 +109,12 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
     ),
     (
         "extensions/continuation/src/lib.rs",
-        1,
-        "`bound_deliver_to`, at `install` and `resume`. Rows \
+        2,
+        "`bound_deliver_to`, at `install` and `resume`; `resumer_capability`, the authority \
+         `resume`'s re-dispatch is armed with (§3.7). Rows \
          `b466_a_sub_dispatched_install_bounds_deliver_to_by_the_dispatching_grant`, \
-         `b466_resume_honours_deliver_to_and_bounds_it_by_the_acts_authority`.",
+         `b466_resume_honours_deliver_to_and_bounds_it_by_the_acts_authority`, \
+         `resume_dispatches_under_the_resumers_capability_not_the_handlers_grant`.",
     ),
 ];
 

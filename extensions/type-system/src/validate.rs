@@ -47,7 +47,7 @@ use entity_handler::{
 use entity_store::LocationIndex;
 use entity_types::{TYPE_VALIDATE_RES, TYPE_VIOLATION};
 
-use crate::{compare, narrowing};
+use crate::{compare, narrowing, structural};
 
 /// `system/type` handler — validate (R-T3 of EXTENSION-TYPE v1.1).
 pub struct TypeHandler {
@@ -171,17 +171,6 @@ impl TypeHandler {
         let mut violations: Vec<Violation> = Vec::new();
         let mut unevaluated_fields: Vec<String> = Vec::new();
 
-        // Phase 1: structural validation (minimal — type match + required
-        // field presence). Deep CBOR-type coercion checking belongs to
-        // ENTITY-NATIVE-TYPE-SYSTEM core (not this extension); the Rust
-        // kernel has no general structural validator yet — logged in
-        // docs/SPEC-AMBIGUITIES.md as an impl gap. The validator here
-        // covers what's locally derivable from a `system/type` entity.
-        let fields_map = type_def_data
-            .get("fields")
-            .and_then(|v| v.as_map().map(|m| m.to_vec()))
-            .unwrap_or_default();
-
         // The entity's data should be a map for fielded types.
         let entity_fields = entity_data.as_map().map(|m| m.to_vec()).unwrap_or_default();
         let present_keys: Vec<String> = entity_fields
@@ -189,33 +178,78 @@ impl TypeHandler {
             .filter_map(|(k, _)| k.as_text().map(String::from))
             .collect();
 
+        // Phase 1: structural (core §3.10 — *"a required field absent, or a
+        // field not of its declared type"*), over the type's fields merged
+        // through `extends`, descending what each member declares. ⛔ A
+        // failure inside a member is reported under that TOP-LEVEL member's
+        // name (`-M` M3); `structural` has the bounds and why each fails closed.
+        let graph = match structural::load_type_graph(&type_name, |name: String| async move {
+            self.resolve_type(&name).await
+        })
+        .await
+        {
+            Ok(graph) => graph,
+            Err(e) => {
+                return entity_handler::store_refusal_result(
+                    &e,
+                    "system/type:validate: a type definition a member declares",
+                )
+            }
+        };
+        let structural_violation = |field: &str, reason: String| Violation {
+            field: field.to_string(),
+            kind: "structural".to_string(),
+            constraint: None,
+            reason,
+        };
+        match structural::record_fields(&type_name, &graph) {
+            Ok(Some(_)) if !matches!(entity_data, Value::Map(_)) => {
+                violations.push(structural_violation(
+                    "",
+                    format!("declared {type_name}, a record, but the data is not a map"),
+                ));
+            }
+            Ok(Some(fields)) => {
+                for (field_name, spec) in &fields {
+                    let value = entity_fields
+                        .iter()
+                        .find(|(k, _)| k.as_text() == Some(field_name.as_str()))
+                        .map(|(_, v)| v);
+                    if let Err(reason) = structural::check_member(value, spec, &graph, 0) {
+                        violations.push(structural_violation(field_name, reason));
+                    }
+                }
+            }
+            // A type that is (or extends) a primitive: its `data` is that
+            // primitive, and there is no member to name.
+            Ok(None) => {
+                if let Err(reason) = structural::check_named(&entity_data, &type_name, &graph) {
+                    violations.push(structural_violation("", reason));
+                }
+            }
+            Err(reason) => violations.push(structural_violation("", reason)),
+        }
+
+        // Phase 2: constraint dispatch, over the type's own field specs.
+        let fields_map = type_def_data
+            .get("fields")
+            .and_then(|v| v.as_map().map(|m| m.to_vec()))
+            .unwrap_or_default();
         for (k, spec_v) in &fields_map {
             let field_name = match k.as_text() {
                 Some(s) => s.to_string(),
                 None => continue,
             };
-            let optional = spec_v
-                .get("optional")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let value = entity_fields
                 .iter()
                 .find(|(k2, _)| k2.as_text() == Some(field_name.as_str()))
                 .map(|(_, v)| v.clone());
 
-            if value.is_none() {
-                if !optional {
-                    violations.push(Violation {
-                        field: field_name.clone(),
-                        kind: "structural".to_string(),
-                        constraint: None,
-                        reason: "required field missing".to_string(),
-                    });
-                }
-                // Absent optional field: skip constraints (§2.3).
+            // Absent field: skip constraints (§2.3); a required one was
+            // reported by the structural pass.
+            let Some(value) = value else {
                 continue;
-            }
-            let value = value.unwrap();
+            };
 
             // Phase 2: constraint dispatch for this field.
             let constraints = spec_v

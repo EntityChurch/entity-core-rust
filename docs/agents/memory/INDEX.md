@@ -292,6 +292,15 @@ Moving it is not doing it.)*
 | **a stored installation keeps running after its token is revoked, and the spec says *"verify_request checks it"*** | `TESTING-AND-EVIDENCE.md` → *a rule every row reaches by INVOKING the op*, the ninth shape: trace the road the text names (`stored_authority_verifies` before a reactive re-run) |
 | **we reported an item "built" because a counterpart's instrument went green** | `TESTING-AND-EVIDENCE.md` → **"built" checked against an instrument covers only its rows**: list the counterpart's build sites, one commit each |
 | **a packet states or defends what one arm of our code does (a difference from a sibling)** | `TESTING-AND-EVIDENCE.md` → **a behaviour a packet defends owes a row first**: name the row, write it if absent |
+| **an oversize frame answered `413` and then the connection reset; a request in flight lost** | `WIRE-AND-ENCODING.md` → **an oversize frame's prefix COMPLETED**: skip the body (`skip_frame_body`) and continue, on both roads |
+| **a well-formed wide varint (a nine-byte format code, a three-byte `key_type`) answered `invalid_request`** | `WIRE-AND-ENCODING.md` → **§7.3's varint bound is stated in TWO decoders** |
+| **a handler's own-behalf `configure`/`revoke` refused `capability_denied` whatever it asked** | `AUTHORIZATION-AND-CAPABILITY.md` → **a row-1 check in FRONT of an own-behalf bound**: `ctx.check_act_path` |
+| **a `resume` ran its target with more authority than the resumer holds** | `AUTHORIZATION-AND-CAPABILITY.md` → **`resume` re-dispatched under the handler's grant**: `resumer_capability` |
+| **a clean checkout lints red where this one is green** | `BUILD-AND-RUST.md` → **`Cargo.lock` is not committed**: reproduce with `cargo update --precise` in a worktree |
+| **a refusal answers `403` or `400 verification_failed` where a later chain pass, or `unsupported_key_type`, is owed** | `AUTHORIZATION-AND-CAPABILITY.md` → **a decoder that feeds an ordered pass structure records defects**; four `Invalid` routes still owed |
+| **code read through the tree resolves, by hash, what a frame with authority produced** | `AUTHORIZATION-AND-CAPABILITY.md` → **compute's created-set is per frame kind, and the error CODE can be the oracle** |
+| **a row is red after a mutation was restored, and the source reads right** | `TESTING-AND-EVIDENCE.md` → **a restored mutation can leave cargo running the MUTATED build**: touch the file |
+| **an A/B shows new reds that every bisected commit passes in isolation** | `CONFORMANCE-GATES.md` → **ONE full check-set run per peer**: `-only` runs every check; fresh home per run |
 
 ## Adding to this directory
 

@@ -798,6 +798,10 @@ RAM on this box, and two release binaries are half a gigabyte. The parent arm bu
 it.** That is what lets one checkout serve both arms: start the new peer, stash, rebuild, start
 the baseline, pop.
 
+⚠ **`validate-complete.sh` refuses a `git archive` export** (2026-12-09): it reads the go tree's
+git state to prove the tree did not change under the run. Run it from a scratch `git clone` of go checked out at the
+oracle; go's own checkout stays untouched. `validate-peer` alone still builds from an export.
+
 ⚠ **`go build ./cmd/validate-peer` succeeds with no network** (module cache), where the
 `validate-complete.sh` image build does not. Offline is not a reason to ship a wire change
 unmeasured.
@@ -1017,3 +1021,15 @@ commit into a separate scratch dir (not the clone a gate run is fingerprinting),
 peer and at a go peer, `cross-bless`. ⚠ Cross-bless rust's wire emission against **go's wire emission**, not go's
 in-process one: `cv9a` differs against in-process by construction (its depth is never transmitted; the entry above).
 2026-12-08: 362/362 LOCKED, wire corpus `5a75c2a0…`, from the in-process corpus `39194adb…`. Reported to go.
+
+## ONE full check-set run per peer: a second run on the same peer reads as a regression (2026-12-09)
+
+**Symptom.** A/B with `validate-peer` shows rows red at the new arm that pass at the parent, and every bisected commit
+passes them in isolation.
+
+**Mechanism.** `-only` scores a subset but **runs every check**, so a targeted pass already took the peer through the
+whole sequence; the full run afterwards ran it twice on dirty state (two false reds this round:
+`compute.tier1_held_literal_bound_only_where_excluded_is_not_found`, `entity_native.en_pin_bound_after_register_403`).
+**Start a fresh peer home for every full run, on both arms.** And arm the multi-sig rows: `ENTITY_VALIDATE_PEER_KEY=
+<home>/peers/<name>/keypair`, else `keytype_multi_granter_*` SKIPs on posture. Under `timeout <s> entity peer start …`
+the peer stops itself — no `kill`, no task to stop.

@@ -172,7 +172,17 @@ pub struct EvalContext<'a> {
     /// *readable* (core `-L`; A-67 DRAFT 3 §12.3, Amendment 2 §14.1: *N4
     /// holds within one evaluation only*). Private so that nothing outside
     /// the evaluator can declare a scope its own.
-    pub(crate) created_scopes: HashSet<Hash>,
+    ///
+    /// ⛔ **Each entry keeps the KIND of frame that captured it** (COMPUTE
+    /// 3.41 §4.2, [`CreatedBy`]): in a frame without authority N4 holds only
+    /// for a scope such a frame captured, or for the environment of a closure
+    /// in the authorized set (its bindings ride it, §4.8).
+    pub(crate) created_scopes: HashMap<Hash, CreatedBy>,
+    /// ⛔ **The rest of §4.2's `created_by_evaluation`**: every construct this
+    /// evaluation materialized, closure it built, and value a `store` it ran
+    /// wrote, each with the kind of frame that put it ([`CreatedBy`]). Never
+    /// a write by a handler it dispatched: that write is the handler's.
+    created: HashMap<Hash, CreatedBy>,
     /// Where the evaluation lists the index to learn which paths bind a hash
     /// (A-67 §15.4's *bound at a path the principal may `get`*). `None`
     /// admits nothing by a binding: the lookup fails closed.
@@ -213,6 +223,29 @@ pub struct EvalContext<'a> {
     pub(crate) content_store_access: bool,
 }
 
+/// ⛔ **Which kinds of frame put an entity this evaluation created** (COMPUTE
+/// 3.41 §4.2): `created_by_evaluation` holds in a frame with authority for a
+/// put by either kind, and in a frame without authority **only for a put by a
+/// frame without authority**. Code read from the tree knows no hash it did not
+/// compute, and a hash a frame with authority produced is computable from a
+/// guess at its content (arch `-09-d` §2; row CX-10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CreatedBy(u8);
+
+impl CreatedBy {
+    const WITH_AUTHORITY: u8 = 1;
+    const WITHOUT_AUTHORITY: u8 = 2;
+
+    /// Whether a frame whose authority is `authority` may count this entry.
+    fn holds_in(self, authority: bool) -> bool {
+        if authority {
+            self.0 != 0
+        } else {
+            self.0 & Self::WITHOUT_AUTHORITY != 0
+        }
+    }
+}
+
 /// ⛔ **§4.2 Tier 0's allowance, C1: carried only by the value `true`** (compute
 /// proposal *the content-store allowance is `true`*). Any other value, an
 /// absent key, absent `allowances` or no entry carries nothing: an allowance
@@ -249,7 +282,8 @@ impl<'a> EvalContext<'a> {
             bodies: None,
             incomplete: None,
             tree: None,
-            created_scopes: HashSet::new(),
+            created_scopes: HashMap::new(),
+            created: HashMap::new(),
             listing: None,
             peer_own_act: false,
             bound_paths: std::cell::OnceCell::new(),
@@ -365,11 +399,55 @@ impl<'a> EvalContext<'a> {
         self.authority && self.authorized_closures.borrow().contains(closure)
     }
 
-    /// Whether THIS evaluation created `hash`: a scope it captured, an entity
-    /// it constructed. In a frame without authority Tier 1 admits only these
-    /// (§4.8).
+    /// The kind of the frame now running, as an entry records it.
+    fn frame_kind(&self) -> CreatedBy {
+        CreatedBy(if self.authority {
+            CreatedBy::WITH_AUTHORITY
+        } else {
+            CreatedBy::WITHOUT_AUTHORITY
+        })
+    }
+
+    /// Record that this frame put `hash`: a construct it materialized, a
+    /// closure it built, a value a `store` it ran wrote (§4.2).
+    pub(crate) fn record_created(&mut self, hash: Hash) {
+        let kind = self.frame_kind();
+        self.created.entry(hash).or_default().0 |= kind.0;
+    }
+
+    /// Record that this frame captured the scope `hash` (§4.2, §4.4).
+    pub(crate) fn record_created_scope(&mut self, hash: Hash) {
+        let kind = self.frame_kind();
+        self.created_scopes.entry(hash).or_default().0 |= kind.0;
+    }
+
+    /// ⛔ **§4.2's `created_by_evaluation(hash, ctx)`**: this evaluation's own
+    /// steps put `hash` — a scope it captured, a construct it materialized, a
+    /// closure it built, a value a `store` it ran wrote — and, in a frame
+    /// without authority, **a frame without authority put it**. The one
+    /// statement of the predicate: Tier 1 at both frames
+    /// ([`Self::held_admitted`], [`Self::resolve`]) reads it.
     fn created_by_evaluation(&self, hash: &Hash) -> bool {
-        self.created_scopes.contains(hash) || self.constructed_in_flight.contains_key(hash)
+        let by = CreatedBy(
+            self.created.get(hash).map_or(0, |c| c.0)
+                | self.created_scopes.get(hash).map_or(0, |c| c.0),
+        );
+        by.holds_in(self.authority)
+    }
+
+    /// ⛔ **Whether N4 holds for `env`, the environment of `closure`, in this
+    /// frame** (`load_scope`): a scope this evaluation captured, counted as
+    /// [`Self::created_by_evaluation`] counts it — and, in a frame without
+    /// authority, also the environment of a closure in the authorized set,
+    /// whose bindings ride it (§4.8: *the bindings of a closure in the
+    /// authorized set that it applies still resolve as N4 says*). Any other
+    /// closure's environment is admitted, or not, as a hash is.
+    pub(crate) fn scope_created_for(&self, closure: &Hash, env: &Hash) -> bool {
+        let Some(by) = self.created_scopes.get(env) else {
+            return false;
+        };
+        by.holds_in(self.authority)
+            || (!self.authority && self.authorized_closures.borrow().contains(closure))
     }
 
     /// ⛔ **Whether the evaluation may make an effect now** (a dispatch, a
@@ -428,7 +506,7 @@ impl<'a> EvalContext<'a> {
 
     /// ⛔ **A-67 Amendment 3 §15.4: whether a HELD hash is admitted** — the
     /// store's holding it admits it for no one. It is when this evaluation is
-    /// the peer's own act, when this evaluation captured it, or when it is
+    /// the peer's own act, when this evaluation created it (§4.2), or when it is
     /// bound at a path the evaluation's authority may `get` ([`Self::may_get`];
     /// the caller's capability on `eval`, the handler's grant on entity-native
     /// dispatch, the installation grant on a reactive re-evaluation). What the
@@ -440,7 +518,7 @@ impl<'a> EvalContext<'a> {
             // reads nothing; it admits what this evaluation created.
             return self.created_by_evaluation(hash);
         }
-        self.peer_own_act || self.created_scopes.contains(hash) || self.bound_readable(hash)
+        self.peer_own_act || self.created_by_evaluation(hash) || self.bound_readable(hash)
     }
 
     fn bound_readable(&self, hash: &Hash) -> bool {

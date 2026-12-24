@@ -227,19 +227,19 @@ impl TreeHandler {
         //   — a continuation's `dispatch_capability`, an installation grant.
         // - **No principal** → the access serves nobody: a deputy is using the
         //   tree as its mechanism for work of its own, which is **row 2**, *"the
-        //   executing handler's own grant, and only that."* The real bound on
-        //   that deputy is §5.2's resource dimension at the sub-dispatch seam,
-        //   which is where a deputy's reach is supposed to be checked — this row
-        //   is the floor under it, not a substitute for it.
+        //   executing handler's own grant, and only that."*
         //
-        // ⚠ **Row 2 here is WEAK and that is the spec's answer, not a gap we
-        // are papering over.** `ctx.handler_grant` at this site is the *tree
-        // handler's* grant, which is `/*/*` by construction because the tree
-        // handler's job is to touch any path — so row 2 passes nearly always.
-        // §6.8 is explicit that a deputy's own-behalf access is authorized by
-        // *its* grant, and the deputy's grant is not in this context; it is the
-        // `DispatchCeiling` one frame up. Stated here rather than left to be
-        // rediscovered, and routed.
+        // ⛔ **Row 2's grant is the DISPATCHING handler's, never the tree's**
+        // (arch `-09-d` §3, ruling `A-466-2`; go's `CheckActPath`). The handler
+        // acting is the one that sub-dispatched; the tree only serves it. This
+        // read `ctx.handler_grant` — the TREE's own grant, every path by
+        // construction — so any handler could borrow the tree's authority by
+        // sub-dispatching, the confused deputy row 2 forbids: a `get` naming
+        // no `resource` (which §5.2's resource dimension at the seam does not
+        // judge) read any path. `check_act_path` reads the grant the seam's
+        // check ran against (`dispatching_grant`) under this handler's serve
+        // bound, and refuses a dispatch with none. Row
+        // `core/peer/tests/a466_2_the_trees_own_behalf_access_is_judged_on_the_dispatching_grant.rs`.
         //
         // **This is not a shared-helper classification.** Every caller of this
         // function is a tree operation and every one of them is caller-serving;
@@ -251,11 +251,9 @@ impl TreeHandler {
         // (`extensions/content`'s ingest namespace gate, `extensions/registry`'s
         // resolver entitlement check, `core/peer/src/http_live/scope.rs`) are
         // deliberately NOT routed through here.
-        let refusal = if ctx.principal_capability.is_some() {
-            ctx.check_caller_path(base_permission, path, &ctx.pattern, &self.local_peer_id)
-        } else {
-            ctx.check_own_behalf_path(base_permission, path, &ctx.pattern, &self.local_peer_id)
-        };
+        // A principal is row 1 (`check_caller_path`); no principal is row 2 on
+        // the dispatching grant; the peer-root dispatch returned above.
+        let refusal = ctx.check_act_path(base_permission, path, &ctx.pattern, &self.local_peer_id);
         let Err(refusal) = refusal else {
             return Ok(());
         };
@@ -989,6 +987,19 @@ fn first_illegal_path_byte(path: &str) -> Option<u8> {
 // Snapshot reads are handled by domain handlers (transaction, revision)
 // that have prefix context for correct capability checking.)
 
+/// ⛔ **A hash the tree answers is a `system/hash` entity whose `data` is the
+/// 33-byte bstr, never a map that carries it** (core §6.3 `get` `mode:
+/// "hash"`; `put`'s result, `PROPOSAL-POST-0.8.4-M` M4). ONE constructor for
+/// both, so the two answers cannot drift: `put` answered a
+/// `system/tree/put-result` map (`{content_hash}`, or `{removed: true}`) that no
+/// specification defines, while `get` answered this shape for the same value.
+/// `put`'s result is what a following conditional `put` names in
+/// `expected_hash` (§3.9), `ZERO_HASH` after a removal.
+fn hash_result(hash: &Hash) -> Result<Entity, HandlerError> {
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Bytes(hash.to_bytes().to_vec()));
+    Entity::new(entity_types::TYPE_HASH, data).map_err(|e| HandlerError::Internal(e.to_string()))
+}
+
 fn build_partial_result(cr: CascadeResult) -> HandlerResult {
     use entity_ecf::{bool_val, text, Value};
     // ⛔ **A pre-write rejection is NOT a partial success, and 207 was the
@@ -1311,13 +1322,17 @@ impl Handler for TreeHandler {
     /// > were corrected before commit. **go: the same trap exists in
     /// > `entity-core-go`. The tree needs a serve bound, not authority.**"*
     ///
-    /// ⛔ **BUT THE OWN GRANT CANNOT BE EMPTY HERE, AND THAT IS A REAL
-    /// DIFFERENCE FROM GO AND KEYSTONE — measured, not reasoned.** With it
-    /// empty, `default_handler_grant_ceiling_reaches_a_foreign_namespace_path`
-    /// goes red: a deputy sub-dispatching `system/tree:put` with **no
-    /// principal** is §6.8 **row 2**, and row 2's authority is
-    /// `ctx.handler_grant` — *this handler's* grant. Empty ⇒ every deputy's
-    /// tree access refuses.
+    /// ⚠ **The reason this grant was measured as non-empty is WITHDRAWN**
+    /// (arch `-09-d` §3, `A-466-2`): it was that a deputy's no-principal tree
+    /// access (§6.8 row 2) read `ctx.handler_grant`, *this handler's* grant, so
+    /// an empty one refused every deputy. Row 2 now reads the DISPATCHING
+    /// handler's grant (`authorize_path` → `check_act_path`), and nothing in
+    /// this handler reads its own grant for a path. Whether it can now be empty,
+    /// as at go and keystone, is unmeasured; the text below is the history.
+    ///
+    /// *Was:* with it empty,
+    /// `default_handler_grant_ceiling_reaches_a_foreign_namespace_path` went
+    /// red, row 2's authority being `ctx.handler_grant`.
     ///
     /// ⚠ **keystone's and go's tables say `empty`, and they are right for
     /// their seats**: go's `-10-12-a` §2.3 states *"go's compiled built-ins
@@ -1488,12 +1503,7 @@ impl TreeHandler {
             // entity's `data` is that bstr — not go's `{content_hash}` map nor
             // py's `{hash}`.
             Some(entity) if page.hash_mode => {
-                let data = entity_ecf::to_ecf(&entity_ecf::Value::Bytes(
-                    entity.content_hash.to_bytes().to_vec(),
-                ));
-                let pointer = Entity::new(entity_types::TYPE_HASH, data)
-                    .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                Ok(HandlerResult::ok(pointer))
+                Ok(HandlerResult::ok(hash_result(&entity.content_hash)?))
             }
             Some(entity) => {
                 tracing::debug!(
@@ -1695,13 +1705,9 @@ impl TreeHandler {
                     if !cascade.is_complete() {
                         return Ok(build_partial_result(cascade));
                     }
-                    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
-                        entity_ecf::text("removed"),
-                        entity_ecf::bool_val(true),
-                    )]));
-                    let result = Entity::new(entity_types::TYPE_TREE_PUT_RESULT, data)
-                        .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    Ok(HandlerResult::ok(result))
+                    // `-M` M4: a removal leaves the path unbound, which §3.9
+                    // names `ZERO_HASH` — the value a CAS-create names next.
+                    Ok(HandlerResult::ok(hash_result(&Hash::zero())?))
                 }
                 Ok((None, _)) => {
                     tracing::debug!(path = %path, "tree put: path not bound for removal");
@@ -1944,13 +1950,8 @@ impl TreeHandler {
             // every bound keyed to the caller's grant. A party that needs a
             // signature later keeps it through `system/signature:keep`.
 
-            let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
-                entity_ecf::text("content_hash"),
-                entity_ecf::Value::Bytes(stored_hash.to_bytes().to_vec()),
-            )]));
-            let result = Entity::new(entity_types::TYPE_TREE_PUT_RESULT, data)
-                .map_err(|e| HandlerError::Internal(e.to_string()))?;
-            Ok(HandlerResult::ok(result))
+            // `-M` M4: the hash now bound at the path.
+            Ok(HandlerResult::ok(hash_result(&stored_hash)?))
         }
     }
 
@@ -4330,19 +4331,15 @@ mod tests {
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("docs/readme")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
-        assert_eq!(
-            result.result.entity_type,
-            entity_types::TYPE_TREE_PUT_RESULT
-        );
+        // `-M` M4: a `system/hash` entity, its data the bound hash as a bstr.
+        assert_eq!(result.result.entity_type, entity_types::TYPE_HASH);
 
         // Verify entity was stored
         let stored = tree.load(&qp("docs/readme")).await.unwrap().unwrap();
         assert_eq!(stored.content_hash, inner.content_hash);
 
-        // Verify response contains content_hash
         let val = decode_cbor(&result.result.data);
-        let map = val.as_map().unwrap();
-        let hash_bytes = cbor_map_get(map, "content_hash").as_bytes().unwrap();
+        let hash_bytes = val.as_bytes().expect("a bstr, never a map carrying it");
         let returned_hash = Hash::from_bytes(hash_bytes).unwrap();
         assert_eq!(returned_hash, inner.content_hash);
     }
@@ -4362,9 +4359,13 @@ mod tests {
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
 
+        // `-M` M4: a removal answers `ZERO_HASH`.
+        assert_eq!(result.result.entity_type, entity_types::TYPE_HASH);
         let val = decode_cbor(&result.result.data);
-        let map = val.as_map().unwrap();
-        assert_eq!(cbor_map_get(map, "removed").as_bool(), Some(true));
+        assert_eq!(
+            val.as_bytes().map(|b| b.as_slice()),
+            Some(Hash::zero().to_bytes().as_slice())
+        );
 
         // Verify binding is gone
         assert!(!tree.location_index.probe(&qp("docs/readme")).await.unwrap());

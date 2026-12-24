@@ -43,6 +43,13 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v20:** `WireExecuteOptions.open_connection_only: bool` (`#[serde(default)]`).
+/// Until v19 the mark (`ExecuteOptions::open_connection_only`, core `-I`,
+/// `EXTENSION-NETWORK` §10.4, `K-82`) was dropped at the proxy, so on the Worker
+/// arm a dispatch that must not open a connection could dial: `entity-browser-rust`'s
+/// timer passes (DX §19-4, its `B-343`). Bumped, not only defaulted, because a
+/// v19 worker would IGNORE the field and dial, which is the defect.
+///
 /// **v19:** `WireListingEntry` mirrors the SDK's `ListingEntry`:
 /// `content_hash: Option<WireHash>` and `has_children: bool`. Until v18 the
 /// host's `List` dropped every directory-shaped child (no hash of its own)
@@ -270,7 +277,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -416,6 +423,10 @@ pub struct WireExecuteOptions {
     /// v18. Absent = the worker's default principal, as before.
     #[serde(default)]
     pub capability: Option<WireEntity>,
+    /// The dispatch may use only a session already open with its target
+    /// (`ExecuteOptions.open_connection_only`), v20. Absent = may dial, as before.
+    #[serde(default)]
+    pub open_connection_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1996,6 +2007,43 @@ mod v18_wire_shape {
         let got = got.capability.expect("the capability crossed");
         assert_eq!(got.entity_type, "system/capability/token");
         assert_eq!(got.data, vec![0xa0]);
+    }
+}
+
+/// v20: the open-only mark crosses the proxy. Gated end to end by
+/// `entity-browser-rust` (`B-343`); like the modules above, wasm-only.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v20_wire_shape {
+    use super::*;
+    use ciborium::Value;
+    use wasm_bindgen_test::*;
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf).expect("encode");
+        buf
+    }
+
+    #[wasm_bindgen_test]
+    fn a_v19_execute_options_decodes_as_may_dial() {
+        let v19 = Value::Map(vec![
+            (Value::Text("resource_targets".into()), Value::Array(vec![])),
+            (Value::Text("resource_exclude".into()), Value::Array(vec![])),
+            (Value::Text("capability".into()), Value::Null),
+        ]);
+        let got: WireExecuteOptions = ciborium::from_reader(cbor(&v19).as_slice()).expect("decode");
+        assert!(!got.open_connection_only);
+    }
+
+    #[wasm_bindgen_test]
+    fn the_open_only_mark_survives_the_wire() {
+        let sent = WireExecuteOptions {
+            open_connection_only: true,
+            ..Default::default()
+        };
+        let got: WireExecuteOptions =
+            ciborium::from_reader(cbor(&sent).as_slice()).expect("decode");
+        assert!(got.open_connection_only);
     }
 }
 

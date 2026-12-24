@@ -95,7 +95,6 @@ pub const TYPE_CAP_POLICY_ENTRY: &str = "system/capability/policy-entry";
 // Tree
 pub const TYPE_TREE_GET_REQ: &str = "system/tree/get-request";
 pub const TYPE_TREE_PUT_REQ: &str = "system/tree/put-request";
-pub const TYPE_TREE_PUT_RESULT: &str = "system/tree/put-result";
 pub const TYPE_TREE_LISTING: &str = "system/tree/listing";
 pub const TYPE_TREE_LISTING_ENTRY: &str = "system/tree/listing-entry";
 pub const TYPE_TREE_PATH: &str = "system/tree/path";
@@ -463,6 +462,12 @@ pub struct TypeDefinition {
     pub type_params: Vec<String>,
     /// Type arguments (for instantiated generic types).
     pub type_args: BTreeMap<String, String>,
+    /// Whether the definition writes a `fields` member when it has no
+    /// fields, i.e. `fields: {}`. A member is published only as the type's
+    /// home writes it (core §9.5, `-C` row 57): absent and `{}` are two
+    /// content hashes, and `ENTITY-CBOR-ENCODING` §4.1 Rule 6 forbids
+    /// dropping a written `{}`. Ignored when `fields` is non-empty.
+    pub writes_empty_fields: bool,
 }
 
 impl TypeDefinition {
@@ -475,6 +480,7 @@ impl TypeDefinition {
             layout: Vec::new(),
             type_params: Vec::new(),
             type_args: BTreeMap::new(),
+            writes_empty_fields: false,
         }
     }
 
@@ -487,6 +493,7 @@ impl TypeDefinition {
             layout: Vec::new(),
             type_params: Vec::new(),
             type_args: BTreeMap::new(),
+            writes_empty_fields: false,
         }
     }
 
@@ -498,7 +505,7 @@ impl TypeDefinition {
             map_entries.push((entity_ecf::text("extends"), entity_ecf::text(extends)));
         }
 
-        if !self.fields.is_empty() {
+        if !self.fields.is_empty() || self.writes_empty_fields {
             let field_entries: Vec<(entity_ecf::Value, entity_ecf::Value)> = self
                 .fields
                 .iter()
@@ -818,6 +825,7 @@ pub struct TypeDefBuilder {
     extends: Option<String>,
     fields: BTreeMap<String, FieldSpec>,
     layout: Option<Vec<String>>,
+    writes_empty_fields: bool,
 }
 
 impl TypeDefBuilder {
@@ -827,7 +835,15 @@ impl TypeDefBuilder {
             extends: None,
             fields: BTreeMap::new(),
             layout: None,
+            writes_empty_fields: false,
         }
+    }
+
+    /// The home writes `fields: {}`: publish it so
+    /// ([`TypeDefinition::writes_empty_fields`]).
+    pub fn empty_fields(mut self) -> Self {
+        self.writes_empty_fields = true;
+        self
     }
 
     pub fn extends(mut self, parent: &str) -> Self {
@@ -854,6 +870,7 @@ impl TypeDefBuilder {
             layout,
             type_params: Vec::new(),
             type_args: BTreeMap::new(),
+            writes_empty_fields: self.writes_empty_fields,
         }
     }
 }
