@@ -14,7 +14,9 @@ use entity_local_files::BundleEntry;
 use entity_peer::PeerConfig;
 use entity_sdk::{PeerContext, PeerContextBuilder};
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
-use entity_sdk_repos::bundle::{version_entry, version_files, version_files_in, Content};
+use entity_sdk_repos::bundle::{
+    entry_in, version_bindings_in, version_entry, version_files, version_files_in, Content,
+};
 use entity_sdk_repos::create::RepoActError;
 use entity_sdk_repos::dir::{create_from_dir, sync_dir, Synced};
 use entity_sdk_repos::publish::plan;
@@ -69,6 +71,16 @@ impl Content for Served {
     fn load(&self, hash: Hash) -> impl Future<Output = Result<Option<Entity>, String>> {
         let e = self.0.get(&hash).cloned();
         async move { Ok(e) }
+    }
+}
+
+/// [`Served`], counting what was loaded.
+struct Counted<'a>(&'a Served, std::cell::Cell<usize>);
+
+impl Content for Counted<'_> {
+    fn load(&self, hash: Hash) -> impl Future<Output = Result<Option<Entity>, String>> {
+        self.1.set(self.1.get() + 1);
+        self.0.load(hash)
     }
 }
 
@@ -167,6 +179,33 @@ async fn a_publication_holds_the_named_repository_its_ref_and_a_closure_a_reader
             .expect("the publication reads it");
         assert_eq!(there, here, "a version reads the same from the publication");
     }
+    // ⭐ browser-rust `B-450`: a published version listed from its trie alone binds the paths the
+    // whole read does, each entry read later is the one the whole read has, and the listing reads
+    // exactly what the whole read does but the entries.
+    for v in [first.committed.version, second.committed.version] {
+        let counted = Counted(&served, std::cell::Cell::new(0));
+        let whole = version_files_in(&counted, &v).await.unwrap();
+        let whole_loads = counted.1.replace(0);
+        let listed = version_bindings_in(&counted, &v)
+            .await
+            .expect("the trie lists it");
+        assert_eq!(
+            listed.bindings.keys().collect::<Vec<_>>(),
+            whole.entries.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(listed.deleted, whole.deleted);
+        assert_eq!(
+            counted.1.get() + whole.entries.len(),
+            whole_loads,
+            "no entry is read to list"
+        );
+        for (rel, h) in &listed.bindings {
+            assert_eq!(
+                &entry_in(&served, h, rel).await.unwrap(),
+                &whole.entries[rel]
+            );
+        }
+    }
     // What changed between them, from the published versions alone: one file added.
     let (v1, v2) = (
         version_files_in(&served, &first.committed.version)
@@ -235,4 +274,67 @@ async fn naming_a_repository_that_is_not_here_is_refused() {
         matches!(err, RepoActError::NotFound(ref id) if id == "absent"),
         "{err:?}"
     );
+}
+
+/// ⭐ browser-rust `B-450`, over a trie of more than one level: 300 files across folders (a node holds
+/// 32 slots of at most 3), published, then listed from the trie alone. The listing binds every path
+/// the whole read does, reads more than one node (so a level's links were followed), and reads no
+/// entry; a deleted file is counted, never listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_published_version_of_many_files_is_listed_from_its_trie_alone() {
+    let ctx = peer(0x72);
+    let d = DispatchHandle::Direct(ctx.clone());
+    let src = scratch("many");
+    for i in 0..300 {
+        write(
+            &src,
+            &format!("dir{}/file{i}.txt", i % 7),
+            format!("file {i}\n").as_bytes(),
+        );
+    }
+    let r = repo("many", "repos/many/");
+    create_from_dir(&ctx, &r, &src, Some("Create"), 1_000)
+        .await
+        .expect("created");
+    std::fs::remove_file(src.join("dir0/file0.txt")).unwrap();
+    let Synced::Committed(second) = sync_dir(&ctx, &r, &src, Some("Remove one"), 2_000)
+        .await
+        .expect("synced")
+    else {
+        panic!("a changed directory is a new version");
+    };
+    let p = plan(&d, std::slice::from_ref(&r.id))
+        .await
+        .expect("planned");
+    let served = Served(
+        p.by_hash
+            .iter()
+            .map(|e| (e.content_hash, e.clone()))
+            .collect(),
+    );
+    let v = second.committed.version;
+    let counted = Counted(&served, std::cell::Cell::new(0));
+    let whole = version_files_in(&counted, &v).await.unwrap();
+    let whole_loads = counted.1.replace(0);
+    let listed = version_bindings_in(&counted, &v).await.unwrap();
+    assert_eq!(whole.entries.len(), 299);
+    assert_eq!(
+        listed.bindings.keys().collect::<Vec<_>>(),
+        whole.entries.keys().collect::<Vec<_>>()
+    );
+    assert!(!listed.bindings.contains_key("dir0/file0.txt"));
+    assert_eq!(listed.deleted, whole.deleted);
+    let nodes = counted.1.get() - 1; // the version entry, then the trie
+    assert!(nodes > 1, "a trie of one node walks no level: {nodes}");
+    assert_eq!(
+        counted.1.get() + whole.entries.len(),
+        whole_loads,
+        "no entry is read to list"
+    );
+    for (rel, h) in &listed.bindings {
+        assert_eq!(
+            &entry_in(&served, h, rel).await.unwrap(),
+            &whole.entries[rel]
+        );
+    }
 }

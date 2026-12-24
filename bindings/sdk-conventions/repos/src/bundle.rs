@@ -209,6 +209,87 @@ pub async fn version_entry(
         .ok_or_else(|| RepoActError::Bundle(format!("{} is not a version", version.to_hex())))
 }
 
+/// ⭐ **What `version` binds — each path and the hash of its entry — read from its trie alone**
+/// (browser-rust `B-450`): no entry is read, so a published version's folders are listed for the cost
+/// of its trie, its nodes read a level at a time and each level together. A file's entry is read
+/// when it is shown ([`entry_in`]). Measured before, on a published origin: a version of 1,571 files
+/// was ~1,700 requests one after another before its first folder drew; its trie is ~100 nodes,
+/// three levels deep.
+///
+/// What it does not check, that [`version_files_in`] does: that every binding is a well-formed
+/// file-bundle entry, and that the set computes the bundle's name. Each node is still the body of the
+/// hash that named it (a [`Content`] checks what it serves), so what is listed is what the version
+/// binds; a reader that needs the bundle whole, or its name, reads [`version_files_in`].
+pub async fn version_bindings_in(
+    src: &impl Content,
+    version: &Hash,
+) -> Result<VersionBindings, RepoActError> {
+    let root = version_entry(src, version).await?.root;
+    let marker = canonical_deletion_marker_hash();
+    let mut bindings = trie_bindings_by_level(src, root).await?;
+    let before = bindings.len();
+    bindings.retain(|_, h| *h != marker);
+    Ok(VersionBindings {
+        deleted: before - bindings.len(),
+        bindings,
+    })
+}
+
+/// A version's paths and the hash each entry is kept under ([`version_bindings_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionBindings {
+    /// Path → the hash of its file-bundle entry. Never a deletion marker.
+    pub bindings: BTreeMap<String, Hash>,
+    /// Deletion markers the trie carries, counted as [`VersionFiles::deleted`] counts them.
+    pub deleted: usize,
+}
+
+/// **The entry a version binds at `rel`**, under `hash` ([`VersionBindings::bindings`]), read by hash.
+pub async fn entry_in(
+    src: &impl Content,
+    hash: &Hash,
+    rel: &str,
+) -> Result<BundleEntry, RepoActError> {
+    let e = held(src, hash, rel).await?;
+    BundleEntry::from_entity(&e).map_err(|why| RepoActError::Bundle(format!("{rel}: {why}")))
+}
+
+/// Nodes asked at once while a trie is read a level at a time: a level of a large trie is a
+/// thousand nodes, and the source is somebody's origin.
+const NODES_AT_ONCE: usize = 64;
+
+/// [`trie_bindings`], each level's nodes read together ([`NODES_AT_ONCE`] at a time).
+async fn trie_bindings_by_level(
+    src: &impl Content,
+    root: Hash,
+) -> Result<BTreeMap<String, Hash>, RepoActError> {
+    let mut out = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut level = vec![root];
+    while !level.is_empty() {
+        level.retain(|h| seen.insert(*h));
+        let mut next = Vec::new();
+        for some in level.chunks(NODES_AT_ONCE) {
+            let read =
+                futures_util::future::join_all(some.iter().map(|h| held(src, h, "a trie node")))
+                    .await;
+            for (h, node) in some.iter().zip(read) {
+                let node = entity_tree::trie::SnapshotNodeData::from_cbor(&node?.data).ok_or_else(
+                    || RepoActError::Bundle(format!("{} is not a trie node", h.to_hex())),
+                )?;
+                for entry in node.data {
+                    match entry {
+                        entity_tree::trie::Entry::Bucket(b) => out.extend(b),
+                        entity_tree::trie::Entry::Link(sub) => next.push(sub),
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    Ok(out)
+}
+
 /// The `(relative path, hash)` bindings of the trie at `root`, every node read from `src`.
 pub(crate) async fn trie_bindings(
     src: &impl Content,

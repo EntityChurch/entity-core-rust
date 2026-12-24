@@ -30,6 +30,8 @@ entity-sdk-file-bundle = { path = "../file-bundle" }
 entity-local-files = { path = "../../../extensions/local-files" }
 # Reading a version's trie back (`bundle::version_files`).
 entity-tree = { path = "../../../core/tree" }
+# `bundle::version_bindings_in`: a trie's level read together (browser-rust `B-450`).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Reading a publisher live (`read`, `live`): the transport every kept kind shares, the remote read, and
 # a file's bytes through the file (CONTENT §4.1, `serve`).
 entity-sdk-exchange = { path = "../exchange" }

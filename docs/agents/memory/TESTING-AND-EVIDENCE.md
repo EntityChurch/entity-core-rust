@@ -2746,3 +2746,13 @@ Gate: `core/peer/tests/an_entity_native_caller_behalf_act_is_ceilinged_by_the_se
 notification, so `hash` present on a *deletion* (§2.2: absent) was invisible until go added a row that removes the
 binding. **A message whose members differ by event is rowed once per event.** Gate:
 `a_deletion_notification_carries_previous_hash_only.rs`.
+
+## ⛔ Two arms in ONE test function under ONE mutation: the first arm's panic hides whether the second is red (2026-12-22, A15-2)
+
+*(An instance of the ratified* a mutation that does not apply reports "PASS" *rule, by structure.)* `HFS-25`'s A15-2
+arm has two halves, a planted pair and a deletion that leaves only the pair. Written as one function, the mutation
+reddened the first half, and the panic ended the run, so the second half was never shown red. **Split the arms into
+separate functions when they share a mutation, and read that EACH went red.** And **mutate every site that states the
+rule:** the same reading in `reverse::remove_emptied_parents` stayed green, because `std::fs::remove_dir` refuses a
+non-empty directory. That site has no code the mutation can reach (A15-4's shape). Report it that way, never as a
+red. Gate: `extensions/local-files/tests/a_directory_holding_only_the_hosts_state_is_not_empty.rs`.

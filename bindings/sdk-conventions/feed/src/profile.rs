@@ -11,10 +11,10 @@
 //! string for a view to show beside the peer's key. Nothing here binds it as a name, resolves by it, or
 //! writes it anywhere but the subject's own profile.
 //!
-//! ⚠ **Who may READ the profile is not decided here** (draft §2.1: *the grant layer's question*). On a
-//! share-derived policy only a prefix or a blob can be granted, and this path is neither's root, so a
-//! reader is refused unless the subject shares its whole feed or the reader manages it (browser-rust
-//! `-21-o`, AR-21o-1).
+//! ⭐ **Who may READ the profile is the grant layer's, and it grants it** (draft §2.1: *the peers it
+//! admits*): the share reconcile writes one `system/tree` `get` on [`profile_path`] into every policy
+//! entry it writes, share or no share (`entity_sdk_files::share::policy::standing_grants`). One path,
+//! `get` only: not the feed, not a listing, not the picture.
 
 use crate::records::FeedCollection;
 use entity_entity::Entity;
@@ -29,9 +29,10 @@ pub const PROFILE_REL: &str = "app/feed/profile";
 /// bounds what it draws; the record itself is the peer's and is never rewritten by a reader.
 pub const SHOWN_CHARS: usize = 64;
 
-/// `/{peer}/app/feed/profile`.
+/// `/{peer}/app/feed/profile` — the convention crate's, so the share policy that grants every admitted
+/// peer `get` on it (`entity_sdk_files::share::policy::standing_grants`) names the same path.
 pub fn profile_path(peer: &str) -> String {
-    format!("/{peer}/{PROFILE_REL}")
+    entity_sdk_convention::feed::profile_path(peer)
 }
 
 /// **What [`name_self`] writes over `existing`**, or `None` when nothing changes: the same title, or an

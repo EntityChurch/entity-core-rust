@@ -75,6 +75,14 @@ impl Duties {
         }
     }
 
+    /// ⭐ **This host has no other writer of the peer's `default` policy entry**, so the share reconcile
+    /// keeps it — at least the standing floor that lets every peer that connects read this peer's name
+    /// (`entity_sdk_files::share::policy::standing_grants`). The page says so; B writes its own.
+    pub fn owning_default(mut self) -> Self {
+        self.share = self.share.owning_default();
+        self
+    }
+
     /// ⭐ **Run whatever is due at `now`**, on the host's spawner (`host-port::spawn`). Cheap when
     /// nothing is: each duty is one flag check unless a watch went dirty or a pass is due, and each
     /// guards its own in-flight pass, so two clocks never start two passes.

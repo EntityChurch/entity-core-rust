@@ -1065,6 +1065,18 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   attempt with no establish ladder; `self_name` is what a view may show of it, bounded and without control
   characters. `FeedCollection::new` and `from_entity` are no longer test-only. Binds and resolves nothing.
   Additive. entity-browser-rust's lane (`B-441`).
+- **A published repository version is listed from its trie alone** (`entity_sdk_repos::bundle::version_bindings_in`,
+  `entry_in`): each path and the hash of its entry, the trie's nodes read a level at a time and each level together, and
+  one entry read when its file is shown. A reader listing a version of 1,571 files from a static origin made ~1,700
+  requests, one after another, before its first folder; listed this way it makes 133. `version_files_in`, which checks
+  every entry and computes the bundle's name, is unchanged. Additive. entity-browser-rust's lane (`B-450`).
+- **Every peer a peer admits may read its name** (`entity-sdk-files` `share::policy::standing_grants`): the share
+  reconcile adds one grant, `system/tree` `get` on `/{owner}/app/feed/profile` and nothing else, to every policy
+  entry it writes, so it survives every pass and the last share withdrawn from a peer leaves that grant, never an
+  empty entry. A host with no other writer of `default` opts in to having it kept as well
+  (`ShareSync::owning_default`, `Duties::owning_default`); one that writes its own
+  `default` adds the grant there. `entity_sdk_convention::feed::profile_path` is the path both crates name.
+  Additive. entity-browser-rust's lane (`B-441`).
 - **A builder's builds, planned for a static publication** (`entity-sdk-builds-handler` `publish::plan`):
   for each repository `{H}` named, every kept run and its inputs index, the `build-provenance` records about
   each output with their signatures, and by hash each run's log and each output's closure: what `published`

@@ -189,11 +189,29 @@ pub fn plan_keys(
     shares: &[Share],
     ledger: &std::collections::BTreeMap<String, LedgerRecord>,
 ) -> Vec<String> {
+    plan_keys_with(shares, ledger, false)
+}
+
+/// [`plan_keys`], and `default` too when `owns_default` — **the host has no other writer of
+/// `default`**, so the reconcile keeps it at least [`super::policy::standing_grants`] (every peer that
+/// connects may read this peer's name, share or no share).
+///
+/// ⛔ **Only a host whose `default` nobody else writes.** B writes its own (`backend/src/policy.rs`:
+/// the doorbell, the rendezvous, and this floor beside them), and a second writer of one entry is the
+/// 11-30 (e) bug — two writers replacing each other's grants whole.
+pub fn plan_keys_with(
+    shares: &[Share],
+    ledger: &std::collections::BTreeMap<String, LedgerRecord>,
+    owns_default: bool,
+) -> Vec<String> {
     let mut keys: std::collections::BTreeSet<String> = shares
         .iter()
         .flat_map(|s| policy_keys(&s.audience))
         .collect();
     keys.extend(ledger.keys().cloned());
+    if owns_default {
+        keys.insert(POLICY_FALLBACK_SEGMENT.to_string());
+    }
     keys.into_iter().collect()
 }
 
@@ -225,7 +243,28 @@ pub fn plan_steps(
     established: bool,
     request_baseline: &[GrantEntry],
 ) -> Vec<KeyStep> {
-    let keys = plan_keys(shares, ledger);
+    plan_steps_with(
+        shares,
+        owner,
+        ledger,
+        entries,
+        established,
+        request_baseline,
+        false,
+    )
+}
+
+/// [`plan_steps`] over [`plan_keys_with`]'s keys.
+pub fn plan_steps_with(
+    shares: &[Share],
+    owner: &str,
+    ledger: &std::collections::BTreeMap<String, LedgerRecord>,
+    entries: &std::collections::BTreeMap<String, Fact<Vec<GrantEntry>>>,
+    established: bool,
+    request_baseline: &[GrantEntry],
+    owns_default: bool,
+) -> Vec<KeyStep> {
+    let keys = plan_keys_with(shares, ledger, owns_default);
     let writes = policy_writes_for(shares, owner, &keys, request_baseline);
     writes
         .into_iter()
@@ -724,10 +763,32 @@ pub async fn reconcile_pass(
     dispatch: &entity_sdk_dispatch::dispatch_handle::DispatchHandle,
     owner: &str,
 ) -> Result<PassOutcome, String> {
+    reconcile_pass_with(dispatch, owner, false).await
+}
+
+/// [`reconcile_pass`], keeping `default` too when `owns_default` ([`plan_keys_with`]).
+async fn reconcile_pass_with(
+    dispatch: &entity_sdk_dispatch::dispatch_handle::DispatchHandle,
+    owner: &str,
+    owns_default: bool,
+) -> Result<PassOutcome, String> {
     let (shares, established) = read_shares_awaited(dispatch, owner).await?;
     let ledger = read_ledger_awaited(dispatch, owner).await?;
-    let entries = read_entries_awaited(dispatch, owner, &plan_keys(&shares, &ledger)).await;
-    let steps = plan_steps(&shares, owner, &ledger, &entries, established, &[]);
+    let entries = read_entries_awaited(
+        dispatch,
+        owner,
+        &plan_keys_with(&shares, &ledger, owns_default),
+    )
+    .await;
+    let steps = plan_steps_with(
+        &shares,
+        owner,
+        &ledger,
+        &entries,
+        established,
+        &[],
+        owns_default,
+    );
     let mut out = PassOutcome {
         unestablished: !established,
         ..Default::default()
@@ -797,6 +858,8 @@ pub struct ShareSync {
     running: std::rc::Rc<std::cell::Cell<bool>>,
     /// A pass that did not settle (or could not start) asks for another.
     again: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The reconcile keeps `default` as well ([`plan_keys_with`]). Off unless a host says so.
+    owns_default: bool,
 }
 
 impl ShareSync {
@@ -815,7 +878,17 @@ impl ShareSync {
             peer_id,
             running: Default::default(),
             again: Default::default(),
+            owns_default: false,
         }
+    }
+
+    /// ⭐ **This host has no other writer of `default`**: the reconcile keeps it, at least the standing
+    /// floor (`policy::standing_grants`). The page says so; B does not (it writes its own). The next
+    /// tick runs a pass.
+    pub fn owning_default(mut self) -> Self {
+        self.owns_default = true;
+        self.again.set(true);
+        self
     }
 
     /// The peer whose shares this reconciles.
@@ -853,13 +926,14 @@ impl ShareSync {
             return None;
         };
         self.running.set(true);
-        let (running, again, owner) = (
+        let (running, again, owner, owns_default) = (
             self.running.clone(),
             self.again.clone(),
             self.peer_id.clone(),
+            self.owns_default,
         );
         Some(async move {
-            let settled = match reconcile_pass(&dispatch, &owner).await {
+            let settled = match reconcile_pass_with(&dispatch, &owner, owns_default).await {
                 Ok(o) => {
                     tracing::debug!(wrote = ?o.wrote, revoked = ?o.revoked, failed = ?o.failed, "share policy: pass");
                     o.settled()
@@ -888,7 +962,7 @@ impl ShareSync {
                 ..Default::default()
             };
         };
-        reconcile_pass(&dispatch, &self.peer_id)
+        reconcile_pass_with(&dispatch, &self.peer_id, self.owns_default)
             .await
             .unwrap_or_else(|e| PassOutcome {
                 failed: vec![(String::new(), e)],

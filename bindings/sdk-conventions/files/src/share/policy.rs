@@ -115,6 +115,7 @@ pub fn policy_entries(
         }
     }
     union_request_baseline(&mut by_key, request_baseline);
+    union_standing(&mut by_key, owner);
     // ⛔ **No delivery-callback grant** — *you may dispatch `receive` at me* is
     // not authored for anyone (`B-191`). Under deliver-token DRAFT 2 a
     // publisher presents the deliver token the subscriber minted in
@@ -176,6 +177,40 @@ pub(super) fn union_request_baseline(
     for entry in request_baseline {
         if !grants.contains(entry) {
             grants.push(entry.clone());
+        }
+    }
+}
+
+/// ⭐ **The standing floor: what every peer this one admits may read, share or no share** — today one
+/// grant, `system/tree` `get` on the owner's feed profile (`/{owner}/app/feed/profile`, arch's FEED
+/// F-6 draft §2.1: *a peer that wants its name seen by the peers it admits grants them read on this
+/// path*). One path, `get` only: not a listing, not the feed, not the picture.
+///
+/// **Composed into EVERY key the reconcile writes** ([`policy_entries`], [`policy_writes_for`]),
+/// `default` included when it is written, because an entry of a peer's own suppresses `default`
+/// (core §4.4): a floor only in `default` would be withdrawn from exactly the peers something was
+/// shared with. And because the floor is derived here, the status a surface reads
+/// (`reconcile::change_status`) derives the same entry and never reads it as *not changed yet*.
+pub fn standing_grants(owner: &str) -> Vec<GrantEntry> {
+    vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".to_string()]),
+        resources: PathScope::new(vec![entity_sdk_convention::feed::profile_path(owner)]),
+        operations: IdScope::new(vec!["get".to_string()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }]
+}
+
+/// Add [`standing_grants`] to every entry in `by_key`.
+fn union_standing(by_key: &mut std::collections::BTreeMap<String, Vec<GrantEntry>>, owner: &str) {
+    let floor = standing_grants(owner);
+    for grants in by_key.values_mut() {
+        for g in &floor {
+            if !grants.contains(g) {
+                grants.push(g.clone());
+            }
         }
     }
 }
@@ -277,11 +312,12 @@ pub(crate) const SHARE_TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
 /// [`union_request_baseline`] is what keeps the floor: with a baseline, the
 /// last withdrawal writes the baseline rather than nothing.
 ///
-/// **Stated bound, and it is routed rather than decided here:** with **no**
-/// baseline the last withdrawal still writes an empty `default`. The correct
-/// end state is *no entry at all* — which restores both properties — and
-/// `system/capability:configure` has no removal verb, so reaching it is a
-/// convention question rather than a call-site fix.
+/// **Stated bound, narrowed by the standing floor (browser-rust `B-441`):** the
+/// last withdrawal writes [`standing_grants`] alone, never an empty `default`, so
+/// a peer with no entry of its own keeps the one read the floor gives and
+/// nothing a publication did. *No entry at all* is still not expressible
+/// (`system/capability:configure` has no removal verb), a convention question
+/// rather than a call-site fix.
 pub fn policy_writes_for(
     shares: &[Share],
     owner: &str,
@@ -301,6 +337,9 @@ pub fn policy_writes_for(
     // request baseline. `policy_entries` above cannot do it — with no public
     // shares left, `default` is not one of its keys at all.
     union_request_baseline(&mut out, request_baseline);
+    // …and the floor, to every key named — so the last share withdrawn from a peer leaves it the
+    // floor, never an empty entry that would take its name away with the folder.
+    union_standing(&mut out, owner);
     out.into_iter().collect()
 }
 
@@ -329,4 +368,43 @@ pub fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod standing_floor_tests {
+    use super::*;
+
+    /// The floor is in every key a pass writes, so the last share withdrawn from a peer leaves it
+    /// able to read the name, and never an empty entry.
+    #[test]
+    fn every_key_written_carries_the_floor_even_with_nothing_shared() {
+        let keys = vec![POLICY_FALLBACK_SEGMENT.to_string(), "abcd".to_string()];
+        let writes = policy_writes_for(&[], "OWNER", &keys, &[]);
+        assert_eq!(writes.len(), 2);
+        for (key, grants) in writes {
+            assert_eq!(grants, standing_grants("OWNER"), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_floor_is_one_get_on_the_owners_profile() {
+        let g = standing_grants("OWNER");
+        assert_eq!(g.len(), 1);
+        assert_eq!(
+            g[0].resources.include,
+            vec!["/OWNER/app/feed/profile".to_string()]
+        );
+        assert_eq!(g[0].operations, IdScope::new(vec!["get".to_string()]));
+    }
+
+    /// Only a host that says it owns `default` has it planned (B writes its own).
+    #[test]
+    fn default_is_planned_only_when_the_host_owns_it() {
+        let none = std::collections::BTreeMap::new();
+        assert!(super::super::reconcile::plan_keys(&[], &none).is_empty());
+        assert_eq!(
+            super::super::reconcile::plan_keys_with(&[], &none, true),
+            vec![POLICY_FALLBACK_SEGMENT.to_string()]
+        );
+    }
 }

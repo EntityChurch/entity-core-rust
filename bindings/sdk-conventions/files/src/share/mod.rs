@@ -949,8 +949,9 @@ impl Share {
     /// [`policy_entries`] already turns one record into one grant per member.
     /// ⇒ sharing a folder with a second person **appends**
     /// ([`with_member`]), and stopping with one **removes**
-    /// ([`without_member`]), and the reconcile writes an empty entry for the
-    /// key that lost its last share — which is what revocation consists of here.
+    /// ([`without_member`]), and the reconcile writes the key that lost its last
+    /// share down to the standing floor (`policy::standing_grants`) — which is what
+    /// revocation consists of here.
     ///
     /// ⚠ The caller must read the **existing** row first, with an awaited read
     /// (`get_entity_async`), not the synchronous one: on the Worker arm a sync
