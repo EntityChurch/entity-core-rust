@@ -55,6 +55,11 @@ pub struct IdentityHandler {
     /// request holds the caller's chain while it is bound (§7.6 rule 3 reads
     /// the link from durable state, so the link must stay there).
     pub(crate) retentions: Arc<entity_store::Retentions>,
+    /// This peer's signing identity, from `keypair`: `configure` arms the
+    /// `peer_config` it binds, and every reader reads only an armed one
+    /// (binding-admission §20.1, §23.4; G-10g-3). `None` when the keypair
+    /// derives no `system/peer`: nothing arms, so nothing is configured.
+    pub(crate) arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 /// The authority a bound `peer_config` names, for the commit observer: the
@@ -77,6 +82,7 @@ impl IdentityHandler {
         keypair: IdentityKeypair,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/identity", local_peer_id);
+        let arm_signer = entity_handler::ArmSigner::new(keypair.clone_identity()).map(Arc::new);
         Self {
             content_store,
             pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
@@ -89,6 +95,7 @@ impl IdentityHandler {
             identity_hash,
             keypair,
             retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
+            arm_signer,
         }
     }
 
@@ -124,6 +131,7 @@ impl IdentityHandler {
             keypair: self.keypair.clone_identity(),
             // Already registered by the request instance: shared, not again.
             retentions: self.retentions.clone(),
+            arm_signer: self.arm_signer.clone(),
         }
     }
 
@@ -137,6 +145,45 @@ impl IdentityHandler {
     fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
         retentions.register_authority("identity/configure", Arc::new(peer_config_authority));
         retentions
+    }
+
+    /// ⛔ **Arm `record` at `path`** (binding-admission §20.1): `configure`'s
+    /// proof, before the `peer_config` binds. `Err` with no signer.
+    pub(crate) async fn arm(
+        &self,
+        path: &str,
+        record: &Entity,
+    ) -> Result<(), entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Err(entity_store::StoreError::Internal(
+                "identity: the keypair derives no system/peer, so no peer_config would arm".into(),
+            ));
+        };
+        entity_handler::arm_record_async(
+            signer,
+            &self.local_peer_id,
+            path,
+            record,
+            self.content_store.as_ref(),
+            self.pipeline.as_ref(),
+        )
+        .await
+    }
+
+    /// Disarm the `peer_config` `record` at `path`, where it is replaced. One
+    /// that fails stays armed (it re-arms only if the same bytes are bound
+    /// there again): logged.
+    pub(crate) async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.pipeline.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "identity: a replaced peer_config stays armed");
+        }
     }
 
     /// ⛔ **IDENTITY repair set §7.6 rule 3: is this `peer_config` live?** Its
@@ -176,6 +223,7 @@ impl IdentityHandler {
             resolver_registry: &self.resolver_registry,
             signer_set_cache: &self.signer_set_cache,
             local_peer_id: &self.local_peer_id,
+            local_identity: self.arm_signer.as_deref().map(|s| s.identity()),
         }
     }
 

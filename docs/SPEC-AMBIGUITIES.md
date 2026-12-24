@@ -8630,3 +8630,24 @@ A14-7; built with L1. The rest is interim, routed in `-10-s`.
   minted at start (a root added while running would be refused until a restart), and the bridge writes only under a
   configured root either way. Rows `d_local_files_a_root_at_a_persons_folder_flushes_under_local_files_grant` and
   `d_local_files_a_root_outside_both_trees_binds_nothing`, each mutation-checked.
+
+## `A-RV-9` — FOLLOWING Am. 4 §14.1: a boundary BOTH walks reach
+
+**Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` Amendment 4 §14.1 (*"`check_relationship` … answers `diverged` only when
+neither walk reached a version whose parents are not all held. Otherwise it has no answer. Every operation that
+returns it or acts on it answers `409 shallow_history`"*), beside R-3 §12.1 (*"A common boundary below every member of
+the held M decides nothing"*). **Status:** built as written (go builds it the same way); reading **R-11i-1** routed.
+
+**The ambiguity.** Two diverged heads `a`, `b` over a common `X` whose parent is not held. The merge base is `X`, by
+§12.1. But both relationship walks reach `X`, so §14.1 withholds `diverged`, and `merge`, which runs the relationship
+check first, answers `409 shallow_history` naming `X`. §12.1's *decides nothing* is then reachable from
+`find-ancestor` only, at go as here, and a shallow follower deepens its whole history before any diverged merge.
+
+**Our reading (recommended, not built).** A boundary withholds an answer only when the OTHER head's walk did not reach
+it. A version both walks reach is an ancestor of both heads; a head below it would make the history a cycle, which
+content-hashed parents exclude. So such a boundary cannot hide either head, and the walk is complete for the question
+asked, which is §14.1's own test (*an absence is an answer only when the walk was complete*). REV-SHALLOW-RELATION-1
+and -2 answer the same under both readings; only §12.1's input moves.
+
+**Interim:** the text. `dag::check_relationship`; row `r2_a_boundary_below_the_base_decides_nothing` asserts the
+`409`, with the base still `X` at `find-ancestor`.

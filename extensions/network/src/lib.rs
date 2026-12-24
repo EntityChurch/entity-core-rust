@@ -292,6 +292,16 @@ pub trait PeerLink: Send + Sync {
     /// Whether a pooled outbound binding currently exists.
     fn is_connected(&self, peer_id: &str) -> bool;
 
+    /// ⛔ **Close the session with `peer_id` by core §4.0 *Close*** (N-16),
+    /// whichever end dialed it: it stops admitting before this returns, and
+    /// answers what it admitted before its `CLOSE`. Returns whether a session
+    /// was closing. The default only evicts the pooled binding — a truncation
+    /// — for a link with no session layer beneath it.
+    fn close_session(&self, peer_id: &str) -> bool {
+        self.evict(peer_id);
+        false
+    }
+
     /// ⛔ **`SDK-OPERATIONS` §4.1.4 (`EXTENSION-NETWORK` §10's first rung) — the session open with `peer_id`, in either
     /// direction, with no dial**: the pooled binding this peer dialed, else a
     /// full-duplex session the target opened to us. What a dispatch marked
@@ -667,6 +677,11 @@ pub struct NetworkHandler {
     /// peer emit traffic at an address, so its per-requester ceiling is the
     /// amplification bound and not a fairness knob.
     dialback_limiter: ReflectLimiter,
+    /// ⛔ **What arms NETWORK's own continuations** (binding-admission §22.1):
+    /// `maintain-peer` is their validating operation, so it signs each graph
+    /// record it binds. Set by [`Self::with_arm_signer`]; `None` arms nothing,
+    /// and nothing NETWORK binds then advances.
+    arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 /// A per-requester token budget over a fixed window (§6.7.4).
@@ -732,7 +747,16 @@ impl NetworkHandler {
             self_weak: RwLock::new(Weak::new()),
             sessions: Mutex::new(HashMap::new()),
             maintain_gates: Mutex::new(HashMap::new()),
+            arm_signer: None,
         }
+    }
+
+    /// ⛔ **The signer NETWORK's graph records are armed with**
+    /// (binding-admission §22.1): CONTINUATION advances only a record this
+    /// peer signed at its path, so a graph bound without it never redials.
+    pub fn with_arm_signer(mut self, signer: Arc<entity_handler::ArmSigner>) -> Self {
+        self.arm_signer = Some(signer);
+        self
     }
 
     /// Wire the imperative seam. Called once by the peer at engine start
@@ -798,13 +822,32 @@ impl NetworkHandler {
     /// M1: a §4.1 graph bound in the tree is a relationship, whether this
     /// process installed it or it survived a restart (the lifecycle
     /// subscriptions it pairs with are tree-resident and reloaded at open).
+    ///
+    /// ⛔ **Only an ARMED graph record is one** (binding-admission §22.1,
+    /// NETWORK-OWN-RECORD-1): `maintain-peer` signed it at its path. A record a
+    /// tree `put` bound there is not a relationship, and is not adopted.
     async fn has_tree_resident_graph(&self, peer_id: &str) -> Result<bool, StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Ok(false);
+        };
         for path in [
             self.backoff_path(peer_id),
             self.on_disconnect_path(peer_id),
             self.on_reconnect_path(peer_id),
         ] {
-            if self.location_index.probe(&path).await? {
+            let Some(bound) = self.location_index.lookup(&path).await? else {
+                continue;
+            };
+            if entity_handler::is_armed_async(
+                &self.local_peer_id,
+                signer.identity(),
+                &path,
+                &bound,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            )
+            .await?
+            {
                 return Ok(true);
             }
         }
@@ -1786,8 +1829,31 @@ impl NetworkHandler {
             .map_err(|e| format!("build continuation for {}: {}", path, e))?;
         let hash = self
             .content_store
-            .put(entity)
+            .put(entity.clone())
             .map_err(|e| format!("store continuation for {}: {}", path, e))?;
+        // ⛔ **This code is the record's validating operation and leaves the
+        // proof** (binding-admission §22.1): armed before it binds, and what
+        // it replaces disarmed after. Without it CONTINUATION reads the graph
+        // as absent and nothing redials.
+        let signer = self
+            .arm_signer
+            .as_deref()
+            .ok_or_else(|| format!("arm continuation for {path}: no signer wired"))?;
+        let replaced = self
+            .location_index
+            .lookup(path)
+            .await
+            .map_err(|e| format!("arm continuation for {path}: {e}"))?;
+        entity_handler::arm_record_async(
+            signer,
+            &self.local_peer_id,
+            path,
+            &entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
+        .map_err(|e| format!("arm continuation for {path}: {e}"))?;
         let bind_ctx = ExecutionContext {
             chain_id: Some(session.chain_id.clone()),
             capability: Some(grant_hash),
@@ -1797,7 +1863,33 @@ impl NetworkHandler {
             ..Default::default()
         };
         let cascade = self.location_index.set_async(path, hash, bind_ctx).await;
-        entity_handler::refused_as_store_error(&cascade, path).map_err(|e| e.to_string())
+        let bound =
+            entity_handler::refused_as_store_error(&cascade, path).map_err(|e| e.to_string());
+        let unarm = match (&bound, replaced) {
+            (Ok(()), Some(old)) if old != hash => Some(old),
+            (Err(_), old) if old != Some(hash) => Some(hash),
+            _ => None,
+        };
+        if let Some(unarm) = unarm {
+            self.disarm(path, &unarm).await;
+        }
+        bound
+    }
+
+    /// Disarm `record` at `path` (a graph record replaced or removed). A
+    /// disarm that fails is logged: that record arms again only if its bytes
+    /// are bound at that path again.
+    async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.location_index.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "network: a replaced graph record stays armed");
+        }
     }
 
     /// Creates one lifecycle subscription on the remote's status path
@@ -2188,7 +2280,9 @@ impl NetworkHandler {
                     "release-peer: a lifecycle resident's removal",
                 ) {
                     refused.get_or_insert(refusal);
-                } else if removed.is_some() {
+                } else if let Some(removed) = removed {
+                    // ⛔ The released graph, bound again, arms nothing.
+                    self.disarm(&entry.path, &removed).await;
                     cleaned_up.push(entry.path.clone());
                 }
             }
@@ -2481,10 +2575,16 @@ impl NetworkHandler {
         Ok(HandlerResult::ok(result))
     }
 
-    /// §4.4 close: best-effort remote notification, then the local §3.13
-    /// close transition. Subscription disposition follows the reason
-    /// (§9.1); locally there is nothing to delete on either branch —
-    /// release-peer owns lifecycle teardown.
+    /// §4.4 close: the session closes by core §4.0 *Close*, then the local
+    /// §3.13 close transition (revision 4 N-16). The `reason` is recorded
+    /// locally and sent to nobody: the responder treats every close as a lost
+    /// connection, and a subscription at the other end is ended by
+    /// `EXTENSION-SUBSCRIPTION`'s own cancel, never by a close.
+    ///
+    /// ⚠ **It begins the close and does not wait for the drain.** The request
+    /// asking for the close may have arrived over the very session it closes,
+    /// where it is itself admitted: waiting would hold it until the drain
+    /// deadline cut the session off.
     async fn handle_close(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let Some(link) = self.link() else {
             return Ok(error_result(
@@ -2520,34 +2620,11 @@ impl NetworkHandler {
             .and_then(|s| s.state.lock().unwrap().remote_hash)
             .or_else(|| link.identity_hash_of(&peer_id));
 
-        // Best-effort remote close notification (§9.2). The cohort's
-        // connect handlers predate a `close` operation — an
-        // unknown_operation error (or a dead transport) must not block the
-        // local close.
-        if link.is_connected(&peer_id) {
-            let close_uri = format!("entity://{}/system/protocol/connect", peer_id);
-            if let Err(e) = link
-                .self_execute(
-                    &close_uri,
-                    "close",
-                    ctx.params.clone(),
-                    // A sub-request of this one, so it keeps the open-only option:
-                    // `self_execute` starts a fresh root, which inherits nothing.
-                    ExecuteOptions {
-                        open_connection_only: ctx.open_connection_only,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                tracing::debug!(peer = %peer_id, error = %e,
-                    "close: remote notification failed (best-effort)");
-            }
-        }
-
-        // Local transition: evict the pooled binding (keepalive loop exits
-        // on its next tick) and record the §3.13 close.
-        link.evict(&peer_id);
+        // ⛔ **N-16: §9.2's `connect` `close` EXECUTE is retired** — no
+        // `connect` declares a `close` operation, so a conformant responder
+        // answered it `501`. The session closes by core §4.0: stop admitting,
+        // answer what was admitted, `CLOSE`.
+        link.close_session(&peer_id);
         if let Some(hash) = remote_hash {
             link.mark_connection_closed(&hash).await;
         }
@@ -4066,7 +4143,29 @@ mod tests {
     }
 
     fn real_peer() -> String {
-        entity_crypto::Keypair::generate().peer_id().to_string()
+        let kp = entity_crypto::Keypair::generate();
+        let pid = kp.peer_id().to_string();
+        let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(kp))
+            .expect("a system/peer");
+        SIGNERS
+            .lock()
+            .unwrap()
+            .insert(pid.clone(), Arc::new(signer));
+        pid
+    }
+
+    /// Every [`real_peer`]'s signer, by peer id: a handler built for `local`
+    /// arms its graph as the peer wires it (binding-admission §22.1).
+    static SIGNERS: std::sync::LazyLock<Mutex<HashMap<String, Arc<entity_handler::ArmSigner>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn signer_of(local: &str) -> Arc<entity_handler::ArmSigner> {
+        SIGNERS
+            .lock()
+            .unwrap()
+            .get(local)
+            .cloned()
+            .expect("a peer id made by real_peer()")
     }
 
     /// A link that never connects, runs each scheduled task at once, and
@@ -4169,11 +4268,14 @@ mod tests {
             Arc::new(entity_store::MemoryLocationIndex::new()),
             Arc::new(|_| {}),
         ));
-        let h = Arc::new(NetworkHandler::new(
-            Arc::new(entity_store::MemoryContentStore::new()),
-            pipeline,
-            local.clone(),
-        ));
+        let h = Arc::new(
+            NetworkHandler::new(
+                Arc::new(entity_store::MemoryContentStore::new()),
+                pipeline,
+                local.clone(),
+            )
+            .with_arm_signer(signer_of(&local)),
+        );
         let link = Arc::new(TimerLink {
             connects: std::sync::atomic::AtomicBool::new(true),
             roads: Mutex::new(Vec::new()),
@@ -4225,11 +4327,14 @@ mod tests {
             inner,
             Arc::new(|_| {}),
         ));
-        let h = Arc::new(NetworkHandler::new(
-            Arc::new(entity_store::MemoryContentStore::new()),
-            pipeline,
-            local.to_string(),
-        ));
+        let h = Arc::new(
+            NetworkHandler::new(
+                Arc::new(entity_store::MemoryContentStore::new()),
+                pipeline,
+                local.to_string(),
+            )
+            .with_arm_signer(signer_of(local)),
+        );
         let link = Arc::new(ConnectsLink {
             executes: Mutex::new(0),
         });
@@ -4485,15 +4590,28 @@ mod tests {
         local: &str,
         link: Arc<BarrierLink>,
     ) -> Arc<NetworkHandler> {
+        barrier_handler_over(
+            index,
+            Arc::new(entity_store::MemoryContentStore::new()),
+            local,
+            link,
+        )
+    }
+
+    fn barrier_handler_over(
+        index: Arc<entity_store::MemoryLocationIndex>,
+        store: Arc<entity_store::MemoryContentStore>,
+        local: &str,
+        link: Arc<BarrierLink>,
+    ) -> Arc<NetworkHandler> {
         let pipeline = Arc::new(entity_store::NotifyingLocationIndex::new(
             index,
             Arc::new(|_| {}),
         ));
-        let h = Arc::new(NetworkHandler::new(
-            Arc::new(entity_store::MemoryContentStore::new()),
-            pipeline,
-            local.to_string(),
-        ));
+        let h = Arc::new(
+            NetworkHandler::new(store, pipeline, local.to_string())
+                .with_arm_signer(signer_of(local)),
+        );
         h.bind(link);
         h
     }
@@ -4623,10 +4741,23 @@ mod tests {
         let local = real_peer();
         let remote = real_peer();
         let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let store = Arc::new(entity_store::MemoryContentStore::new());
         let resident = format!("/{local}/system/inbox/network/{remote}/on-disconnect");
-        index.set(&resident, Hash::compute("t", b"resident"));
+        // What `maintain-peer` left before the restart: the record and its proof.
+        let record = Entity::new("system/continuation", vec![0xa0]).unwrap();
+        entity_handler::arm_record_async(
+            &signer_of(&local),
+            &local,
+            &resident,
+            &record,
+            store.as_ref(),
+            &entity_store::Unhooked::new(index.clone()),
+        )
+        .await
+        .unwrap();
+        index.set(&resident, store.put(record).unwrap());
         let link = Arc::new(BarrierLink::new(1, false));
-        let h = barrier_handler(index.clone(), &local, link.clone());
+        let h = barrier_handler_over(index.clone(), store, &local, link.clone());
         let grant = Some(Hash::compute("t", b"grant"));
 
         let r = h
@@ -4662,5 +4793,81 @@ mod tests {
             h.get_session(&remote).is_some(),
             "reconnect:false dropped the relationship"
         );
+    }
+
+    /// ⛔ **NETWORK-OWN-RECORD-1** (binding-admission §22.1, §22.3): every
+    /// graph record `maintain-peer` binds is armed, so CONTINUATION advances it
+    /// and the peer redials. The redial itself, across both handlers, is the
+    /// peer's `a12_*` reconnect rows; this pins the proof at each path.
+    ///
+    /// **Mutation:** drop `arm_record_async` from `bind_continuation`; every
+    /// path reads unarmed and this goes red.
+    #[tokio::test]
+    async fn network_own_record_1_maintain_peer_arms_every_graph_record_it_binds() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let store = Arc::new(entity_store::MemoryContentStore::new());
+        let link = Arc::new(BarrierLink::new(1, true));
+        let h = barrier_handler_over(index.clone(), store.clone(), &local, link.clone());
+        let grant = Some(Hash::compute("t", b"grant"));
+        let r = h
+            .handle(&op_ctx("maintain-peer", maintain_params(&remote), grant))
+            .await
+            .unwrap();
+        assert_eq!(r.status, STATUS_OK, "{:?}", pair(&r));
+        let signer = signer_of(&local);
+        let mut seen = 0;
+        for path in [
+            h.on_disconnect_path(&remote),
+            h.on_reconnect_path(&remote),
+            h.backoff_path(&remote),
+        ] {
+            let bound = index
+                .get(&path)
+                .unwrap_or_else(|| panic!("{path} is not bound"));
+            assert!(
+                entity_handler::is_armed_async(
+                    &local,
+                    signer.identity(),
+                    &path,
+                    &bound,
+                    store.as_ref(),
+                    index.as_ref(),
+                )
+                .await
+                .unwrap(),
+                "{path} is bound but not armed: CONTINUATION reads it as absent"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+    }
+
+    /// ⛔ **NETWORK-OWN-RECORD-1's control**: a record of the graph's shape
+    /// that a tree `put` bound at the on-disconnect path, with no proof, is no
+    /// relationship. Same input as the restart row above, unarmed: a failed
+    /// connect answers `502`, and no retry is armed.
+    #[tokio::test]
+    async fn network_own_record_1_a_planted_graph_record_is_no_relationship() {
+        let local = real_peer();
+        let remote = real_peer();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let store = Arc::new(entity_store::MemoryContentStore::new());
+        let resident = format!("/{local}/system/inbox/network/{remote}/on-disconnect");
+        let record = Entity::new("system/continuation", vec![0xa0]).unwrap();
+        index.set(&resident, store.put(record).unwrap());
+        let link = Arc::new(BarrierLink::new(1, false));
+        let h = barrier_handler_over(index.clone(), store, &local, link.clone());
+        let r = h
+            .handle(&op_ctx(
+                "maintain-peer",
+                maintain_params(&remote),
+                Some(Hash::compute("t", b"grant")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pair(&r), (502, Some("connection_failed".to_string())));
+        assert_eq!(*link.schedules.lock().unwrap(), 0, "a retry was armed");
     }
 }

@@ -2144,3 +2144,63 @@ answer first, so the broken rule chose it too. Nothing in the row depended on th
 first**: vary a salt in the wrong candidate until it is the smaller hash
 (`r2_a_merge_base_is_never_a_non_maximal_common_ancestor`), or build the case twice with the hashes' roles swapped
 (`r2_a_criss_cross_…`). Then run the mutation and require red. *Candidate* (once).
+
+## ⛔ A row that leaned on a MISSING LATER STEP goes red when that step is built (2026-12-11, NET-CLOSE-1)
+
+**Symptom.** You build a step the spec puts AFTER the one a row measures, and the row fails with a transport error
+(`NotAdmitted`, *"the session ended before a response"*) rather than a wrong answer.
+
+**Mechanism.** `session_close_order_and_disposition.rs`'s two order rows called `Peer::begin_close` on an idle
+session and then read a `503 session_closing`. §4.0 step 2 says an end holding nothing admitted sends `CLOSE` at
+once; ours sent it only after the other end closed, so the session lingered and step 1 stayed observable. Building
+step 2 closed the idle session first. **The row measured step 1 through a gap in step 2.** This is the twelfth shape
+of AGENTS.md's *"a step wired into one road"* as well (§4.0 *Close* ran on the accepted end, never the dialing one).
+
+**Do.** Re-take, do not relax: hold the precondition the row needs **explicitly** (here one request admitted,
+`Linked::hold_one`, released at the end and asserted answered `200`), so the row no longer depends on what the
+peer fails to do. When building a step, re-run the rows of the step before it. **Enforcement:** the rows
+themselves, mutation-checked: making the accept writer send `CLOSE` before its drain turns both re-taken rows red.
+
+
+## ⚠ A mutation that wraps the call in `if false {} else …` still MAKES the call (2026-12-11, G-10g-3)
+
+**Symptom.** A mutation applies (`scripts/mutate.sh` found its text) and the row stays green, so the row looks
+vacuous.
+
+**Mechanism.** REVISION's `end_record` disarm was "removed" by rewriting `if let Err(e) = disarm(…)` as
+`if false { unreachable!() } else if let Err(e) = disarm(…)`. The `else` branch still calls `disarm`. The mutation
+changed the text and not the behaviour, so it measured the edit.
+
+**Do.** Remove the behaviour, not the syntax around it: delete the statement, replace the call with a value
+(`Ok::<(), StoreError>(())`), or redirect its argument to one the call ignores (the disarm pointed at a hash
+never armed, `&Hash::zero()`). When a mutation leaves its row green, **suspect the mutation before the row**.
+**Enforcement:** AGENTS.md's *require the behaviour to MOVE*. A green result under a mutation is not a verdict
+until the mutation is shown to change behaviour.
+
+## ⚠ Two guards on one road make each one's mutation vacuous, and the second READ may be a race (2026-12-11, IDENTITY-CONFIG-PLANT-1)
+
+**Symptom.** You gate two readers of one record. The plant row is red without both, and green when either one alone
+is mutated away.
+
+**Mechanism.** IDENTITY's arrival mint took its anchor from `agent_anchor` (a read-ahead pass) and its
+`controller_grants` from `read_peer_config_on` (a second read). Both reads were gated, and each one alone stopped the
+plant. The double read was itself the defect: a record swapped between the two reads, by a planter or by a
+legitimate reconfigure, minted one record's grants under the other's anchor.
+
+**Do.** When one mutation of two guards comes back green, ask whether the two reads should be ONE. Here the
+verdict pass returns the record it anchored on (`lifecycle::agent_config`), and the mint uses that record. The
+pre-read that remains is narrowed to `Result<(), StoreError>`, so no caller can decide on it, and **the type is the
+enforcement point**. AGENTS.md's *one value, every consumer*.
+
+## ⚠ A check added AHEAD of a reader's other checks empties every row that measured a later one (2026-12-11, SUBSCRIPTION's `rearm`)
+
+**Symptom.** After a new first check (here: is the record armed?), rows about later checks (narrowing, a foreign
+slot, a bare pattern) still pass. Remove the later check and they still pass.
+
+**Mechanism.** Their fixture (`reload.rs`'s `plant`) bound records by a bare put. The new check refused all of them
+first, so each row's `armed == 0` held for the new reason and no longer for its own.
+
+**Do.** Make the fixture produce what the new check admits (`plant` now arms, as `subscribe` would), and give the
+new rule its own row through a second fixture (`plant_by_put`). Rename a row whose name claims the old premise
+(*"a planted record re-arms…"* became *"an armed record…"*). **Enforcement:** mutate one later check after the
+change and require its row to move.

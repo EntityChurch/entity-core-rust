@@ -544,3 +544,15 @@ revert `133ae713` → reapply `9036ea41`, 25 minutes, 12-09). The design has two
 ⚠ **Enforcement:** the forge enforces fast-forward (a push without `--force` cannot be anything else); **the lanes
 are prose — a candidate.** If a landing crosses a lane a second time, it earns a check over `git diff --name-only`
 against this table.
+
+## ⚠ `cargo test -p entity-sdk` compiles none of the identity code: the feature is off unless the workspace unifies it (2026-12-11)
+
+**Symptom.** An ad-hoc run of the SDK's identity rows reports `1 passed`, with the new row missing, though it is in
+`identity_bootstrap.rs`.
+
+**Mechanism.** `identity`, `identity_bootstrap` and `identity_bundle` sit behind the SDK's `identity` feature, which
+is not in its `default`. `make test` runs the workspace, where another member turns it on (feature unification).
+A `-p entity-sdk` run does not.
+
+**Do.** Run `cargo test -p entity-sdk --features identity`, and read the pass count against the rows you expect.
+**Enforcement:** `make test` covers it; this is about ad-hoc runs only.

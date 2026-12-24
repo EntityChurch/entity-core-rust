@@ -397,8 +397,15 @@ pub fn verify_request_judging(
                 "author identity not in included",
             ))?;
 
+    // ⛔ **An author that is not a `system/peer` is `401`** (the row 69
+    // neighbour, our `-11-i` R-11i-2; go answers it the same): it is no
+    // identity this peer could verify, so the request has no verified signer.
+    // `ProtocolError::Invalid` answered `400 verification_failed`, defined
+    // nowhere.
     if author_entity.entity_type != TYPE_PEER {
-        return Err(ProtocolError::Invalid("author is not system/peer".into()));
+        return Err(ProtocolError::AuthenticationFailed(
+            "author is not system/peer",
+        ));
     }
 
     // ⛔ **An author identity that does not decode is `401`** (`-C` Am. 9 row

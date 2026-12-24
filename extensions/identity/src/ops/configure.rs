@@ -451,10 +451,37 @@ impl IdentityHandler {
         // unbound left the minted caps' link unrecorded. The retention settles
         // by what the path binds NOW, read with reads that fail (a failed
         // read ends nothing: `settle_loaded`).
+        // ⛔ **`configure` is the validating operation, and leaves the proof**
+        // (binding-admission §20.1, §22.2, §23.4): armed after the chain is
+        // kept and before the record binds. What it replaces is disarmed once
+        // it is replaced. A record bound any other way is *not configured*.
+        let replaced = match self.location_index.lookup(&expected).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.abandon_generation(generation).await;
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:configure: what the peer_config path holds",
+                ));
+            }
+        };
+        if let Err(e) = self.arm(&expected, &pc_entity).await {
+            self.abandon_generation(generation).await;
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "identity:configure: arm the peer_config",
+            ));
+        }
         let cascade = self
             .pipeline
             .set_async(&expected, pc_hash, entity_store::EmitContext::default())
             .await;
+        if !cascade.binding_committed && replaced != Some(pc_hash) {
+            self.disarm(&expected, &pc_hash).await;
+        }
+        if let Some(old) = replaced.filter(|old| cascade.binding_committed && *old != pc_hash) {
+            self.disarm(&expected, &old).await;
+        }
         let settled = match generation {
             Some(g) => {
                 g.settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
@@ -480,6 +507,19 @@ impl IdentityHandler {
         }
 
         Ok(configure_result(&expected, &issued))
+    }
+
+    /// End a `configure`'s retention generation without its binding. A read
+    /// that fails leaves it held (`abandon_loaded`), logged: the caller is
+    /// already refusing.
+    async fn abandon_generation(&self, generation: Option<entity_store::BoundRetention<'_>>) {
+        let Some(g) = generation else { return };
+        if let Err(e) = g
+            .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
+            .await
+        {
+            tracing::warn!(error = %e, "configure: the record's retention is left held");
+        }
     }
 
     /// PI-2 phase 1: PURELY STRUCTURAL binding validation. Checks shape
@@ -640,6 +680,7 @@ impl IdentityHandler {
         let resolver_registry = self.resolver_registry.clone();
         let signer_set_cache = self.signer_set_cache.clone();
         let local_peer_id = self.local_peer_id.clone();
+        let local_identity = self.arm_signer.as_ref().map(|s| s.identity().clone());
         let resolver: entity_quorum::ResolverFn = Arc::new(move |identity_ref, rctx| {
             // identity_ref is interpreted as a quorum_id (canonical handle
             // for an identity in `identity-resolved` mode per §6.1).
@@ -657,6 +698,7 @@ impl IdentityHandler {
                 resolver_registry: &resolver_registry,
                 signer_set_cache: &signer_set_cache,
                 local_peer_id: &local_peer_id,
+                local_identity: local_identity.as_ref(),
             };
             crate::validation::walk_cert_chain_to_current_controller(identity_ref, &ctx)
                 .map(|(_, cert)| cert.attested)

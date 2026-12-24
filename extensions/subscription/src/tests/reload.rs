@@ -95,6 +95,12 @@ impl Fixture {
         Engine::new(self.store.clone(), pipeline, self.pid.clone())
             .with_retentions(self.retentions.clone())
             .with_identity(self.local_identity.content_hash)
+            .with_arm_signer(Arc::new(
+                entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                    self.local_kp.clone_inner(),
+                ))
+                .unwrap(),
+            ))
     }
 
     fn sign(&self, kp: &entity_crypto::Keypair, signer: &Entity, target: &Entity) -> Entity {
@@ -327,9 +333,64 @@ impl Fixture {
         handler.handle(&ctx).await.unwrap()
     }
 
-    /// A record bound at `system/subscription/{id}` by a direct put — what a
-    /// principal holding `tree:put` there can write.
+    /// `unsubscribe` of `id` by the subscriber.
+    pub(crate) async fn unsubscribe(
+        &self,
+        handler: &SubscriptionHandler,
+        id: &str,
+    ) -> entity_handler::HandlerResult {
+        let params = Entity::new(
+            "system/subscription/unsubscribe-request",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("subscription_id"),
+                entity_ecf::text(id),
+            )])),
+        )
+        .unwrap();
+        let execute = Entity::new(
+            "system/protocol/execute",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        let ctx = HandlerContext::builder(execute, params)
+            .pattern(format!("/{}/system/subscription", self.pid))
+            .author(self.sub_identity.content_hash)
+            .request_id("r-unsubscribe".to_string())
+            .operation("unsubscribe".to_string())
+            .build();
+        handler.handle(&ctx).await.unwrap()
+    }
+
+    /// A record bound at `system/subscription/{id}` AND armed, as if
+    /// `subscribe` had stored it (binding-admission §20.1): for rows about the
+    /// load's re-decision, which runs only on an armed record. A record bound
+    /// by a direct put alone is [`Self::plant_by_put`].
     pub(crate) async fn plant(&self, id: &str, mutate: impl FnOnce(&mut SubscriptionData)) {
+        let (path, entity) = self.plant_by_put(id, mutate).await;
+        let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+            self.local_kp.clone_inner(),
+        ))
+        .unwrap();
+        entity_handler::arm_record_async(
+            &signer,
+            &self.pid,
+            &path,
+            &entity,
+            self.store.as_ref(),
+            self.writer().as_ref(),
+        )
+        .await
+        .expect("arm the planted record");
+    }
+
+    /// A record bound at `system/subscription/{id}` by a direct put — what a
+    /// principal holding `tree:put` there can write. Returns its path and
+    /// entity.
+    pub(crate) async fn plant_by_put(
+        &self,
+        id: &str,
+        mutate: impl FnOnce(&mut SubscriptionData),
+    ) -> (String, Entity) {
         let (token, _, _) = self.deliver_token();
         self.store.put(token.clone()).unwrap();
         let mut sub = SubscriptionData {
@@ -350,9 +411,10 @@ impl Fixture {
         };
         mutate(&mut sub);
         let entity = crate::encode_subscription_entity(&sub).unwrap();
-        let h = self.store.put(entity).unwrap();
-        self.index
-            .set(&format!("/{}/system/subscription/{id}", self.pid), h);
+        let h = self.store.put(entity.clone()).unwrap();
+        let path = format!("/{}/system/subscription/{id}", self.pid);
+        self.index.set(&path, h);
+        (path, entity)
     }
 
     /// Restart: a FRESH engine over the same store runs the boot load, hooked
@@ -555,13 +617,134 @@ async fn a_planted_record_naming_no_capability_arms_nothing() {
     assert!(delivered.is_empty());
 }
 
+/// ⛔ **A record `subscribe` did not write re-arms nothing** (binding-
+/// admission §20.1, §22.2): bound by tree `put`, naming the subscriber's own
+/// capability (which re-derives cleanly) and a `deliver_uri` of the planter's
+/// choosing, it arms nothing and nothing is delivered there. Control: the
+/// same record armed, as `subscribe` stores it, re-arms and delivers.
+#[tokio::test]
+async fn a_planted_subscription_naming_a_real_capability_re_arms_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    f.hold(&cap, &sig).await;
+    let chosen = format!("/{}/planter/inbox", f.pid);
+    f.plant_by_put("sub-planted", |s| {
+        s.subscriber_capability = Some(cap.content_hash);
+        s.deliver_uri = chosen.clone();
+    })
+    .await;
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(armed, 0, "a planted record re-armed");
+    assert!(
+        delivered.iter().all(|d| d.deliver_uri != chosen),
+        "delivered to the planter's deliver_uri"
+    );
+
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    f.hold(&cap, &sig).await;
+    f.plant("sub-planted", |s| {
+        s.subscriber_capability = Some(cap.content_hash);
+        s.deliver_uri = chosen.clone();
+    })
+    .await;
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(armed, 1, "control: the armed record re-arms");
+    assert_eq!(delivered.len(), 1, "control: and delivers");
+}
+
+/// ⛔ **`unsubscribe` disarms what it unbinds** (§20.1's replay): a
+/// subscription `subscribe` wrote, unsubscribed, then its bytes bound again
+/// by `put` — the boot load re-arms nothing. Without the disarm the bytes
+/// re-arm, and deliver again.
+#[tokio::test]
+async fn an_unsubscribed_record_bound_again_re_arms_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let handler = f.handler();
+    let r = f.subscribe(&handler, &cap, &sig, true).await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let entry = f.index.list(&prefix).into_iter().next().expect("bound");
+    let id = entry.path.strip_prefix(&prefix).unwrap().to_string();
+
+    let r = f.unsubscribe(&handler, &id).await;
+    assert_eq!(r.status, STATUS_OK, "control: unsubscribe");
+    assert!(f.index.get(&entry.path).is_none(), "control: unbound");
+    f.index.set(&entry.path, entry.hash);
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(armed, 0, "an unsubscribed record, bound again, re-armed");
+    assert!(delivered.is_empty());
+}
+
+/// ⛔ **A limit end disarms what it unbinds** (§20.1's replay, through
+/// `terminate_subscription_async`): an armed subscription whose duration is
+/// spent ends on the next write; its bytes bound again re-arm nothing at the
+/// next load, though its capability still verifies.
+#[tokio::test]
+async fn a_subscription_a_limit_ended_bound_again_re_arms_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    f.hold(&cap, &sig).await;
+    f.plant("sub-spent", |s| {
+        s.subscriber_capability = Some(cap.content_hash);
+        s.limits = Some(crate::engine::SubscriptionLimits {
+            max_events: None,
+            max_duration_ms: Some(0),
+            rate_limit: None,
+        });
+    })
+    .await;
+    let path = format!("/{}/system/subscription/sub-spent", f.pid);
+    let bytes = f.index.get(&path).expect("planted");
+    let (armed, delivered) = f.reload_and_write().await;
+    assert_eq!(armed, 1, "control: the armed record re-arms");
+    assert!(delivered.is_empty(), "control: its duration is spent");
+    assert!(f.index.get(&path).is_none(), "control: the limit ended it");
+
+    f.index.set(&path, bytes);
+    let (armed, _) = f.reload_and_write().await;
+    assert_eq!(armed, 0, "a limit-ended record, bound again, re-armed");
+}
+
+/// ⛔ **A renewal disarms the record it replaces** (§20.1's replay): the
+/// first record's bytes, bound again over the renewed one, re-arm nothing.
+#[tokio::test]
+async fn a_renewed_records_old_bytes_bound_again_re_arm_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let handler = f.handler();
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let r = f.subscribe(&handler, &cap, &sig, true).await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let first = f.index.list(&prefix).into_iter().next().expect("bound");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let r = f.subscribe(&handler, &cap, &sig, true).await;
+    assert_eq!(r.status, STATUS_OK, "control: the renewal");
+    let renewed = f.index.list(&prefix);
+    assert_eq!(
+        renewed.len(),
+        1,
+        "control: one subscription, renewed in place"
+    );
+    assert_ne!(
+        renewed[0].hash, first.hash,
+        "control: the renewal rebound it"
+    );
+
+    f.index.set(&first.path, first.hash);
+    let (armed, _) = f.reload_and_write().await;
+    assert_eq!(armed, 0, "a replaced record, bound again, re-armed");
+}
+
 /// Row 5: `include_payload` under a capability that grants `subscribe` and
 /// not tree `get`. `subscribe` refuses it on the wire `(403,
-/// payload_unauthorized)`; planted, it re-arms WITHOUT the payload — the
-/// narrower of stored and re-derived (§14.1). Mutation: the re-derivation
-/// deleted → the body is delivered.
+/// payload_unauthorized)`; a record that claims it anyway and arms (stored
+/// under an earlier rule) re-arms WITHOUT the payload — the narrower of
+/// stored and re-derived (§14.1). Mutation: the re-derivation deleted → the
+/// body is delivered.
 #[tokio::test]
-async fn a_planted_include_payload_without_get_is_re_armed_without_its_payload() {
+async fn an_armed_include_payload_without_get_is_re_armed_without_its_payload() {
     let f = Fixture::new();
     let (cap, sig) = f.subscriber_cap(false).await;
 

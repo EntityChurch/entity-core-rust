@@ -932,19 +932,74 @@ pub async fn handle_connection(
     // on the writer task writes nothing, its own `CLOSE` included.
     let ended_with_no_byte = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // §4.0 *Close* for this session. A peer already closing stops admitting
+    // on a session it establishes now too (`Peer::begin_close` reached every
+    // session that existed when it was called).
+    let drain = authenticated_session.drain.clone();
+    if shared
+        .session_closing
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        drain.begin();
+    }
+
     // Writer task: drains the response channel and writes frames serially.
     let writer_peer_id = remote_peer_id.clone();
     let writer_no_byte = ended_with_no_byte.clone();
+    let writer_drain = drain.clone();
     crate::runtime::spawn(async move {
-        while let Some(frame) = resp_rx.recv().await {
+        use futures_util::future::{select, Either};
+        // ⛔ **§4.0 step 2 when THIS END closes** (N-16, `Peer::begin_close`):
+        // once closing, `CLOSE` goes when nothing admitted is unanswered —
+        // not when the other end's direction ends, which is the arm after
+        // the loop. Cut off at the drain deadline, the session is truncated.
+        let close = async {
+            writer_drain.until_closing().await;
+            writer_drain.drained_within_deadline().await
+        };
+        futures_util::pin_mut!(close);
+        let drained = loop {
+            let next = resp_rx.recv();
+            futures_util::pin_mut!(next);
+            // Frames first: a response queued beside the drain's end is one
+            // the drain counted, and it goes out before `CLOSE`.
+            let frame = match select(next, close.as_mut()).await {
+                Either::Left((Some(frame), _)) => frame,
+                Either::Left((None, _)) => break None,
+                Either::Right((drained, _)) => break Some(drained),
+            };
             if writer_no_byte.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             tracing::trace!(remote_peer = %writer_peer_id, response_size = frame.len(), "sending response");
             if let Err(e) = write_frame(&mut writer, &frame).await {
                 tracing::warn!(remote_peer = %writer_peer_id, error = %e, "writer task: write failed; closing");
+                writer_drain.mark_cut_off();
                 return;
             }
+        };
+        match drained {
+            Some(true) => {
+                // Every admitted answer is on the channel by now (a request's
+                // count is released after its answer is queued).
+                while let Ok(frame) = resp_rx.try_recv() {
+                    if write_frame(&mut writer, &frame).await.is_err() {
+                        writer_drain.mark_cut_off();
+                        return;
+                    }
+                }
+            }
+            Some(false) => {
+                tracing::warn!(
+                    remote_peer = %writer_peer_id,
+                    "§4.0 Close: the drain passed its deadline with a request still \
+                     admitted; the session ends truncated, without CLOSE"
+                );
+                writer_drain.mark_cut_off();
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+                return;
+            }
+            None => {}
         }
         // ⛔ **§4.0's CLOSE, and this is the step 2 the channel's draining
         // IS** (§4.0: *"When it holds no admitted, unanswered request, it
@@ -974,13 +1029,17 @@ pub async fn handle_connection(
         if writer_no_byte.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        if let Err(e) = writer.send_close().await {
-            tracing::debug!(
-                remote_peer = %writer_peer_id,
-                error = %e,
-                "writer task: the transport was already gone before CLOSE — a \
-                 truncation this end did not choose"
-            );
+        match writer.send_close().await {
+            Ok(()) => writer_drain.mark_close_sent(),
+            Err(e) => {
+                writer_drain.mark_cut_off();
+                tracing::debug!(
+                    remote_peer = %writer_peer_id,
+                    error = %e,
+                    "writer task: the transport was already gone before CLOSE — a \
+                     truncation this end did not choose"
+                );
+            }
         }
     });
 
@@ -1029,7 +1088,8 @@ pub async fn handle_connection(
                         reentry_pending.clone(),
                         active_format,
                     )
-                    .with_channel(conn.channel.clone()),
+                    .with_channel(conn.channel.clone())
+                    .with_drain(drain.clone()),
                 );
                 let endpoint: Arc<dyn crate::remote::RemoteEndpoint> = concrete.clone();
                 reentry_concrete = Some(concrete);
@@ -1129,6 +1189,7 @@ pub async fn handle_connection(
     struct ReentryGuard {
         endpoint: Option<Arc<crate::remote::InboundReentryEndpoint>>,
         pending: crate::remote::Pending,
+        drain: Arc<crate::session_drain::SessionDrain>,
     }
     impl Drop for ReentryGuard {
         fn drop(&mut self) {
@@ -1138,6 +1199,7 @@ pub async fn handle_connection(
                 ep.connection_over();
             }
             self.pending.lock().unwrap().clear();
+            self.drain.mark_inbound_ended();
         }
     }
     // §6.5 mutual minting: keep a handle to the reentry endpoint so the message
@@ -1154,10 +1216,33 @@ pub async fn handle_connection(
     let _reentry_guard = ReentryGuard {
         endpoint: reentry_concrete,
         pending: reentry_pending.clone(),
+        drain: drain.clone(),
     };
 
+    // ⛔ **The reader outlives this end's `CLOSE`, and is bounded after it**
+    // (§4.0 step 2: it *"still delivers to its caller a response that arrives
+    // for a request of its own"*, until the other end's `CLOSE`). Cut off, or
+    // the other end silent past the deadline, it stops. One future for the
+    // session's life, so frames arriving after our `CLOSE` cannot restart it.
+    let linger = drain.linger();
+    futures_util::pin_mut!(linger);
     loop {
-        let frame = match read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE).await {
+        let read = {
+            let read = read_frame(&mut reader, DEFAULT_MAX_FRAME_SIZE);
+            futures_util::pin_mut!(read);
+            match futures_util::future::select(read, linger.as_mut()).await {
+                futures_util::future::Either::Left((read, _)) => read,
+                futures_util::future::Either::Right(_) => {
+                    tracing::debug!(
+                        remote_peer = %remote_peer_id,
+                        cut_off = drain.is_cut_off(),
+                        "§4.0 Close: this end has finished closing; the session ends"
+                    );
+                    return Ok(());
+                }
+            }
+        };
+        let frame = match read {
             Ok(f) => f,
             Err(entity_wire::WireError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 tracing::debug!(remote_peer = %remote_peer_id, "remote disconnected (EOF)");
@@ -1591,6 +1676,17 @@ pub async fn handle_connection(
             continue;
         }
 
+        // ⛔ **§4.0 step 2: after this end's `CLOSE` every EXECUTE is read and
+        // discarded, never admitted** — nothing can be written to answer it,
+        // and the other end learns *not admitted* from our `CLOSE`.
+        if drain.close_sent() {
+            tracing::debug!(
+                remote_peer = %remote_peer_id,
+                "§4.0 Close: an EXECUTE after this end's CLOSE — discarded, not admitted"
+            );
+            continue;
+        }
+
         // §6.5 mutual minting: an inbound `reentry-grant` connect-EXECUTE carries
         // the reciprocal capability the dialer minted FOR us (granter = the
         // dialer, grantee = us). Intercept it before generic dispatch — like the
@@ -1729,6 +1825,8 @@ pub async fn handle_connection(
         // observe-address responder to reflect anything.
         #[cfg(feature = "network")]
         let accept_source_task = accept_source_addr.clone();
+        // §4.0: counted from here until its answer is on the writer channel.
+        let admitted = drain.admit();
         crate::runtime::spawn(async move {
             let _permit = match sem_task.acquire_owned().await {
                 Ok(p) => p,
@@ -1801,7 +1899,9 @@ pub async fn handle_connection(
                 &response_frame,
                 remote_peer_id_task.as_str(),
             );
-            if resp_tx_task.send(response_frame).is_err() {
+            let sent = resp_tx_task.send(response_frame);
+            drop(admitted);
+            if sent.is_err() {
                 tracing::debug!(remote_peer = %remote_peer_id_task, "writer task gone; dropping response");
             } else if let Some(ep) = reentry_activity.as_ref() {
                 // §5.4 `[MUST]` — *"Any successful message exchange in the last
@@ -2768,6 +2868,11 @@ pub(crate) struct AuthenticatedSession {
     /// Am. 1 §9.4). Empty only where no source was observed on an accepted
     /// road; the total still applies.
     pub(crate) handshake_source: String,
+    /// ⛔ **§4.0 *Close* for THIS session** — read by the dispatcher's one
+    /// `503 session_closing` check, and shared with whichever task sends this
+    /// end's `CLOSE` (`crate::session_drain`). One per session: a clone of
+    /// this struct is the same session.
+    pub(crate) drain: Arc<crate::session_drain::SessionDrain>,
 }
 
 impl AuthenticatedSession {
@@ -2794,6 +2899,7 @@ impl AuthenticatedSession {
             active_hash_format: conn.active_hash_format,
             channel: conn.channel.clone(),
             handshake_source: String::new(),
+            drain: crate::session_drain::SessionDrain::new(),
         })
     }
 }
@@ -3240,6 +3346,7 @@ pub(crate) async fn build_connection_grant_response(
         active_hash_format,
         channel: _,
         handshake_source: _,
+        drain: _,
     } = session;
     let remote_peer_id = remote_peer_id.clone();
 
@@ -3676,6 +3783,21 @@ pub(crate) async fn dispatch_carried(envelope: &Envelope, shared: Arc<PeerShared
 
 /// [`dispatch_request_on_session`]'s dispatch, inside its write scope; or,
 /// with `carried`, [`dispatch_carried`]'s, inside its depositor's.
+/// §4.0 *Close* step 1's refusal: **`503 session_closing`**, the request NOT
+/// admitted. The one spelling, for the dispatcher's check and for the dialed
+/// reader's `ping` arm, which answers without a dispatch.
+pub(crate) fn session_closing_refusal(
+    request_id: &str,
+) -> Result<Envelope, entity_protocol::ProtocolError> {
+    build_error_response(
+        request_id,
+        entity_handler::STATUS_UNAVAILABLE,
+        "session_closing",
+        "this peer has stopped admitting and is closing this session; the request was \
+         NOT admitted and may be sent again as a new request (§4.0 Close step 1, §4.2a)",
+    )
+}
+
 async fn dispatch_request_unsaved(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
@@ -3749,22 +3871,22 @@ async fn dispatch_request_unsaved(
     // ⚠ **A response-typed frame never reaches this**: the receive boundary
     // above discards and counts it (§6.5), so this cannot swallow the response
     // §4.0 step 2 promises we *"still deliver to our caller"* while closing.
+    //
+    // ⛔ **Two intents reach it: the PEER's ([`crate::Peer::begin_close`]) and
+    // THIS SESSION's** (NETWORK's `close`, N-16 — one session closes while the
+    // peer keeps serving every other). One check reads both, so the placement
+    // above holds for each.
     if shared
         .session_closing
         .load(std::sync::atomic::Ordering::Acquire)
+        || session.is_some_and(|s| s.drain.is_closing())
     {
         tracing::debug!(
             request_id = %request_id,
             "§4.0 Close step 1: not admitting — 503 session_closing"
         );
-        return build_error_response(
-            &request_id,
-            entity_handler::STATUS_UNAVAILABLE,
-            "session_closing",
-            "this peer has stopped admitting and is closing this session; the request was \
-             NOT admitted and may be sent again as a new request (§4.0 Close step 1, §4.2a)",
-        )
-        .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        return session_closing_refusal(&request_id)
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
     // ⛔ **§5.2'S FIRST STEP — MEMBER TYPES — AND IT IS AHEAD OF THE CONNECT
@@ -11848,6 +11970,7 @@ mod connect_renew_tests {
             active_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
             channel: entity_protocol::channel::CHANNEL_ECS.to_string(),
             handshake_source: String::new(),
+            drain: crate::session_drain::SessionDrain::new(),
         };
         (shared, session)
     }

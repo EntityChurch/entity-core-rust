@@ -146,6 +146,11 @@ impl PeerLink for PeerNetworkLink {
         self.shared.remote.get(peer_id).is_some()
     }
 
+    /// Both directions, through [`remote::RemoteState::close_session`].
+    fn close_session(&self, peer_id: &str) -> bool {
+        self.shared.remote.close_session(peer_id)
+    }
+
     /// Both directions, through the one statement of *open*
     /// ([`remote::RemoteState::open_session`]).
     fn open_session(&self, peer_id: &str) -> Option<ConnectedPeer> {
@@ -186,40 +191,14 @@ impl PeerLink for PeerNetworkLink {
             HashMap::new(),
             None,
             None,
-            // **KNOWN NON-CONFORMANCE against §1.4 F65/E2 (0.8.2.19) on ONE of
-            // this seam's call sites, held for a ruling — routed as
-            // `ROUTING-2026-09-10-a` (docs/status/).**
-            //
-            // Three of the four `self_execute` callers in `extensions/network`
-            // target a LOCAL uri (`system/subscription` subscribe/unsubscribe,
-            // `system/continuation` advance), where the §1.4 outbound gate does
-            // not run and the classification is inert. The fourth is §9.2's
-            // best-effort close notification, `entity://{peer}/system/protocol/
-            // connect:close` — a genuine outbound sub-dispatch at a foreign
-            // peer, originated by the `system/network` handler while it serves
-            // a caller-supplied `peer_id`. By 0.8.2.19's authority-provenance
-            // test that spends the network handler's grant and is IN scope;
-            // `PeerRoot` exempts it.
-            //
-            // **This is not the F67 credential bypass** (fixed at
-            // `outbound_sub_dispatch_authorized`) — it is the same escape by
-            // the other door: a ceiling classified out of the gate rather than
-            // a credential jumping it. And it is why the rule cannot be read as
-            // permitting a handler to re-root to peer authority at will: if a
-            // seam may declare itself `PeerRoot`, F65 is evadable by every
-            // handler and the rule is empty.
-            //
-            // **What blocks the flip.** `internal_scope()` below grants
-            // `system/protocol/connect` only `hello` + `authenticate`, with
-            // `peers` absent — so `Handler(..)` refuses the close notification
-            // on Dimensions 2 AND 4, and nothing supplies a Dimension-4
-            // relaxation: the `held_capability` we hold from that peer is
-            // `default_connection_grants`, which does not cover
-            // `connect:close`. Adding `close` to the scope is ours to do;
-            // **what authorizes a peer's own §9.2 courtesy close toward the
-            // peer it is disconnecting from is a cohort question**, and
-            // widening a bootstrap grant to `peers: ["*"]` is the one direction
-            // §6.2 names as specifically wrong. Routed rather than guessed.
+            // Every `self_execute` caller in `extensions/network` targets a
+            // LOCAL uri (`system/subscription` subscribe/unsubscribe,
+            // `system/continuation` advance), where the §1.4 outbound gate
+            // does not run and this classification is inert. ⛔ **Keep it so:**
+            // a remote uri here would leave under the peer's authority rather
+            // than the network handler's (F65/E2). Its one remote caller, §9.2's
+            // `connect:close` notification, was retired by N-16
+            // (`ROUTING-2026-09-10-a` asked about it).
             connection::DispatchCeiling::PeerRoot,
         );
         execute_fn(uri.to_string(), operation.to_string(), params, opts).await

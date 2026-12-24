@@ -337,6 +337,7 @@ where
             settle_records(dispatch, folder_id).await;
         }
     }
+    carry_their_settlement(dispatch, folder_id, remote, &pull).await;
     // `B-362` R3: a folder from before R3 gets its rule record once it is in
     // step with this member, never before the pull (a join takes theirs).
     if matches!(
@@ -694,6 +695,18 @@ async fn settle_records(dispatch: &DispatchHandle, folder_id: &str) {
 /// record a follower is already granted. Any failure to read it reads *no*: the
 /// hold is a courtesy, and the pull that follows answers for itself.
 async fn their_copy_is_unsettled(dispatch: &DispatchHandle, folder_id: &str, remote: &str) -> bool {
+    their_share_says_unsettled(dispatch, folder_id, remote)
+        .await
+        .unwrap_or(false)
+}
+
+/// What `remote`'s own share of the folder says of its conflicts: `None` when
+/// it could not be read, which is no answer either way.
+async fn their_share_says_unsettled(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    remote: &str,
+) -> Option<bool> {
     let id = crate::share::Share::folder_share_id(remote, folder_id);
     let path = entity_sdk_convention::app_paths::share_path(
         entity_sdk_convention::app_paths::CONVENTION_NS,
@@ -702,8 +715,90 @@ async fn their_copy_is_unsettled(dispatch: &DispatchHandle, folder_id: &str, rem
     );
     // One attempt: with the peer away, the pull that follows says so itself.
     match entity_sdk_dispatch::remote_read::read_entity_once(dispatch, remote, &path).await {
-        Ok(Some(entity)) => crate::share::decode_share(&entity, remote).is_ok_and(|s| s.unsettled),
+        Ok(Some(entity)) => crate::share::decode_share(&entity, remote)
+            .ok()
+            .map(|s| s.unsettled),
+        _ => None,
+    }
+}
+
+/// ⭐ **The person on the other side settled a conflict we hold too: carry
+/// their choice** (`B-370`, core-rust `-11-j` `CR-11j-1`, kept-version §3f.2).
+///
+/// Both members can record one conflict (each merged the pair, or one followed
+/// the other's merge). When one person settles it, the other's record goes only
+/// if a version rebinds the path. A settlement that keeps the side the merge
+/// already bound rebinds nothing, so the version cannot say it happened (§3f.1).
+/// Then our record stays, our share says *unsettled*, and the other member holds
+/// every pull from us for good (`B-136` §3). Their share is the fact the version
+/// lacks.
+///
+/// So: when this pull left us **at their head** (`fast_forward` or
+/// `already_in_sync`; never `already_ahead`, where our head carries what they
+/// have not seen), their share, **read after the pull**, says nothing is open,
+/// and our conflicted path still binds the merge's bound side (`local`), it is
+/// resolved to that side. The binding does not move, the person's choice is
+/// carried and not made again, and the resolve commits like any other.
+///
+/// ⚠ **Sound only where every member that holds a conflicted merge records
+/// it** (§3f.2's first sentence, core-rust `ff-records-own-conflict`): without
+/// that, a member that followed our merge says *settled* although nobody chose.
+/// A share that cannot be read is no answer, and nothing is resolved.
+async fn carry_their_settlement(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    remote: &str,
+    pull: &PullOutcome,
+) {
+    let at_their_head = match pull {
+        PullOutcome::Merged { status, .. } => status == "fast_forward",
+        PullOutcome::NothingToBringOver { status } => status == "already_in_sync",
         _ => false,
+    };
+    if !at_their_head {
+        return;
+    }
+    let me = dispatch.local_peer_id();
+    let prefix = conflicts_prefix(&me, folder_id);
+    let Ok(keys) = person_files::list_keys(dispatch, None, &prefix).await else {
+        return;
+    };
+    let open: Vec<String> = keys
+        .into_iter()
+        .filter(|k| !k.is_empty() && !is_record(k))
+        .collect();
+    if open.is_empty()
+        || their_share_says_unsettled(dispatch, folder_id, remote).await != Some(false)
+    {
+        return;
+    }
+    for rel in open {
+        let Ok(Some(entity)) =
+            person_files::read_own_entity(dispatch, &format!("{prefix}{rel}")).await
+        else {
+            continue;
+        };
+        let Ok(conflict) = entity_sdk::RevisionConflict::decode(&entity) else {
+            continue;
+        };
+        let Ok(bound) =
+            person_files::read_own_entity(dispatch, &person_files::file_path(&me, folder_id, &rel))
+                .await
+                .map(|e| e.map(|e| e.content_hash))
+        else {
+            continue;
+        };
+        if bound != conflict.local {
+            continue;
+        }
+        match resolve_to(dispatch, folder_id, &rel, bound).await {
+            Ok(()) => {
+                tracing::info!(folder_id, %remote, path = %rel, "folder-sync: carried the other member's settlement")
+            }
+            Err(e) => {
+                tracing::warn!(folder_id, %remote, path = %rel, %e, "folder-sync: the other member's settlement was not carried")
+            }
+        }
     }
 }
 

@@ -2209,6 +2209,7 @@ mod policy_tests {
             location_index: li,
             attestation_index: idx.clone(),
             local_peer_id: pid,
+            local_identity: Keypair::from_seed(TEST_SEED).peer_entity().ok(),
         };
         (deps, idx)
     }
@@ -2239,8 +2240,45 @@ mod policy_tests {
             ),
         ]));
         let entity = Entity::new("system/identity/peer-config", data).unwrap();
-        let hash = cs.put(entity).unwrap();
-        li.set(&format!("/{}/system/identity/peer-config", pid), hash);
+        let hash = cs.put(entity.clone()).unwrap();
+        let path = format!("/{}/system/identity/peer-config", pid);
+        li.set(&path, hash);
+        arm_as_configured(cs, li, pid, &path, &entity);
+    }
+
+    /// Arm a `peer-config` a row bound directly, as `configure` would have
+    /// (binding-admission §23.4): for rows about recognition AFTER it.
+    fn arm_as_configured(
+        cs: &Arc<dyn ContentStore>,
+        li: &Arc<dyn LocationIndex>,
+        pid: &str,
+        path: &str,
+        record: &Entity,
+    ) {
+        use std::future::Future;
+        let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+            Keypair::from_seed(TEST_SEED),
+        ))
+        .unwrap();
+        assert_eq!(
+            Keypair::from_seed(TEST_SEED).peer_id().as_str(),
+            pid,
+            "the fixture's peer is the signer's"
+        );
+        let pipeline = entity_store::Unhooked::new(li.clone());
+        let mut f = std::pin::pin!(entity_handler::arm_record_async(
+            &signer,
+            pid,
+            path,
+            record,
+            cs.as_ref(),
+            &pipeline,
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(r) => r.expect("arm the planted peer-config"),
+            std::task::Poll::Pending => panic!("the fixture's stores would wait"),
+        }
     }
 
     fn guest_grants() -> Vec<GrantEntry> {
@@ -2513,6 +2551,41 @@ mod policy_tests {
         f.sign(&acert, &[&f.controller]);
         let grants = resolve_grants(&f.deps, &Signed::hash(&f.agent)).unwrap();
         assert_eq!(grants, guest_grants());
+    }
+
+    /// ⛔ **A planted `peer-config` anchors no recognition** (binding-admission
+    /// §23.4): the same trusted quorum, bound by tree `put` rather than
+    /// `configure`, recognizes nobody, so it mints no initial role. Control:
+    /// the configured record recognizes the same signed chain.
+    #[test]
+    fn recognition_reads_no_planted_peer_config() {
+        let f = signed_fixture();
+        let ctrl = Signed::hash(&f.controller);
+        let ccert = put_identity_cert(&f.cs, &f.idx, f.quorum, ctrl, "controller");
+        f.sign(&ccert, &[&f.members[0], &f.members[1]]);
+        let acert = put_identity_cert(&f.cs, &f.idx, ctrl, Signed::hash(&f.agent), "agent");
+        f.sign(&acert, &[&f.controller]);
+        assert!(f.recognized(), "control: the configured record recognizes");
+
+        let data = to_ecf(&Value::Map(vec![
+            (text("bindings"), Value::Array(vec![])),
+            (text("controller_grants"), Value::Array(vec![])),
+            (
+                text("trusts_quorum"),
+                Value::Bytes(f.quorum.to_bytes().to_vec()),
+            ),
+            (text("planted"), Value::Bool(true)),
+        ]));
+        let planted = Entity::new("system/identity/peer-config", data).unwrap();
+        let hash = f.cs.put(planted).unwrap();
+        f.li.set(
+            &format!("/{}/system/identity/peer-config", f.deps.local_peer_id),
+            hash,
+        );
+        assert!(
+            !f.recognized(),
+            "a planted peer-config's quorum recognized the peer"
+        );
     }
 
     /// ⛔ go `-11-02-b` §3a (`role_recognition_counts_only_signed_certs`):

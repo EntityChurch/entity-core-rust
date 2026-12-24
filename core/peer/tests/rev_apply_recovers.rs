@@ -480,6 +480,46 @@ async fn a_finished_apply_s_record_replayed_binds_nothing() {
     );
 }
 
+/// ⛔ **An ended record is DISARMED, so its replay completes nothing even
+/// where the head check would let it** (binding-admission §20.1's replay;
+/// G-10g-3 step 6): the record's apply finished, head is moved back to
+/// `from` by a raw write (here: unbound, as before the first version), and
+/// the record's bytes are bound again. Head is
+/// `from`, so only the proof stands between the replay and a re-application
+/// of `version` over the tree: it is withdrawn, and head stays. Without the
+/// disarm the old signature re-armed it.
+#[tokio::test]
+async fn a_finished_apply_s_record_replayed_at_its_from_binds_nothing() {
+    let disk = Disk::new();
+    let c = disk.boot().await;
+    c.auto_version_on().await;
+    let (from, target) = c.stage().await;
+    c.merge_stopped_half_way(target).await;
+    let old = c.get(&c.applying_path()).unwrap();
+    c.status().await; // completes it
+    assert_eq!(c.get(&c.head_path()), Some(target), "control: completed");
+    assert_eq!(c.get(&c.applying_path()), None, "control: ended");
+
+    match from {
+        Some(h) => c.li.set(&c.head_path(), h),
+        None => {
+            c.li.remove(&c.head_path());
+        }
+    }
+    c.li.set(&c.applying_path(), old);
+    c.status().await;
+    assert_eq!(
+        c.get(&c.head_path()),
+        from,
+        "the replayed record re-applied its version"
+    );
+    assert_eq!(
+        c.get(&c.applying_path()),
+        None,
+        "the replayed record is removed"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // H11-AUTH-2: an apply under a PRINCIPAL's capability
 // ---------------------------------------------------------------------------

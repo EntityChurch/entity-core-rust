@@ -27,15 +27,117 @@
 //! so a shutdown reached every counterparty as step 4's **truncation** and
 //! every outstanding request learned *outcome unknown* where the spec promised
 //! *not admitted*. go named both halves (`R-5`) after reading our source.
+//!
+//! ⚠ **Each closing row holds one request admitted** (`app/hold`) while it
+//! measures, and that is re-taken, not decoration: an idle session sends
+//! `CLOSE` the moment its peer begins closing (§4.0 step 2), after which there
+//! is no session to answer `503` on. These rows were written when a closing
+//! peer lingered until the other end closed, and observed step 1 only because
+//! step 2 was missing.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::Arc;
+
+use entity_handler::{Handler, HandlerContext, HandlerError, HandlerResult};
 use entity_peer::{remote, transport, PeerBuilder};
+
+const HOLD: &str = "app/hold";
+
+/// Answers once released; reports when it is entered.
+struct Hold {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Handler for Hold {
+    async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+        let _ = self.entered.send(());
+        self.release.acquire().await.expect("never closed").forget();
+        Ok(HandlerResult::ok(ctx.params.clone()))
+    }
+    fn pattern(&self) -> &str {
+        HOLD
+    }
+    fn name(&self) -> &str {
+        "hold"
+    }
+    fn operations(&self) -> &[&str] {
+        &["hold"]
+    }
+}
 
 struct Linked {
     server: entity_peer::Peer,
     server_pid: String,
-    remote: remote::RemoteConnection,
+    client: entity_crypto::IdentityKeypair,
+    remote: Arc<remote::RemoteConnection>,
+    entered: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    release: Arc<tokio::sync::Semaphore>,
     _server_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Linked {
+    /// Hold one request admitted at the server, so a closing session stays
+    /// open (§4.0 step 2) while a row measures step 1. Release with
+    /// [`Self::release`]; the handle answers once released.
+    async fn hold_one(
+        &self,
+    ) -> tokio::task::JoinHandle<Result<entity_protocol::ParsedResponse, entity_peer::PeerError>>
+    {
+        use remote::RemoteEndpoint as _;
+        let rid = self.remote.next_request_id();
+        let env = remote::build_authenticated_execute(
+            &self.client,
+            &self.remote.capability,
+            &self.remote.auth_included,
+            &std::collections::HashMap::new(),
+            &rid,
+            &format!("/{}/{HOLD}", self.server_pid),
+            &self.server_pid,
+            "hold",
+            &empty_params(),
+            None,
+            None,
+            None,
+            entity_hash::default_hash_format(),
+        )
+        .expect("build hold");
+        let remote = self.remote.clone();
+        let call = tokio::spawn(async move {
+            remote
+                .dispatch_raw(rid, entity_wire::encode_envelope(&env))
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.entered.lock().await.recv(),
+        )
+        .await
+        .expect("the held request reached the server's handler");
+        call
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+/// The `--debug-grants` posture, so `app/hold` is callable.
+fn wildcard() -> Vec<(String, Vec<entity_capability::GrantEntry>)> {
+    use entity_capability::{GrantEntry, IdScope, PathScope};
+    vec![(
+        "default".to_string(),
+        vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["*".into()]),
+            resources: PathScope::new(vec!["/*/*".into()]),
+            operations: IdScope::new(vec!["*".into()]),
+            peers: Some(IdScope::all()),
+            constraints: None,
+            allowances: None,
+        }],
+    )]
 }
 
 /// ⚠ **The `Peer` is RETAINED, and that is what the rows need.** §4.0 step 1's
@@ -49,10 +151,17 @@ async fn linked(server_seed: u8, client_seed: u8) -> Linked {
     use transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
     let registry = MemoryTransportRegistry::new();
 
+    let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
     let server = PeerBuilder::new()
         .identity_keypair(entity_crypto::IdentityKeypair::Ed25519(
             entity_crypto::Keypair::from_seed([server_seed; 32]),
         ))
+        .with_seed_policy(wildcard())
+        .handler(Arc::new(Hold {
+            entered: entered_tx,
+            release: release.clone(),
+        }))
         .build()
         .unwrap();
     let server_pid = server.peer_id().to_string();
@@ -79,7 +188,10 @@ async fn linked(server_seed: u8, client_seed: u8) -> Linked {
     Linked {
         server,
         server_pid,
-        remote,
+        client,
+        remote: Arc::new(remote),
+        entered: tokio::sync::Mutex::new(entered),
+        release,
         _server_handle: server_handle,
     }
 }
@@ -192,7 +304,9 @@ async fn session_closing_is_above_member_types_and_the_same_frame_moves() {
          the step the closing refusal has to beat"
     );
 
-    // ── §4.0 step 1: the peer declares the intent. ──
+    // ── §4.0 step 1: the peer declares the intent, with one request admitted
+    // so the session drains rather than closing at once (step 2). ──
+    let held = link.hold_one().await;
     assert!(
         !link.server.begin_close(),
         "`begin_close` reports the PREVIOUS value, so the first call is false"
@@ -220,6 +334,15 @@ async fn session_closing_is_above_member_types_and_the_same_frame_moves() {
         "§4.0 Close step 1 / §5.2's ladder: on a CLOSING session the closing step answers \
          before anything in the request is read — so the member-types 400 the control \
          just measured must NOT be the answer here"
+    );
+    link.release();
+    assert_eq!(
+        held.await
+            .unwrap()
+            .expect("the admitted request is answered")
+            .status,
+        200,
+        "the request admitted before the close is answered, not refused"
     );
 }
 
@@ -264,6 +387,7 @@ async fn a_request_that_would_have_been_served_is_refused_once_the_peer_is_closi
         "control: this exact request is SERVED while the session is open"
     );
 
+    let held = link.hold_one().await;
     link.server.begin_close();
 
     assert_eq!(
@@ -275,6 +399,14 @@ async fn a_request_that_would_have_been_served_is_refused_once_the_peer_is_closi
         "§4.0 Close step 1: a request that WOULD have been served is refused once the \
          peer has stopped admitting — *not admitted*, which is the fact the caller may \
          act on (§4.0 *What a caller learns*)"
+    );
+    link.release();
+    assert_eq!(
+        held.await
+            .unwrap()
+            .expect("the admitted request is answered")
+            .status,
+        200
     );
 }
 

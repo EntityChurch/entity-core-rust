@@ -103,14 +103,25 @@ impl Peer {
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         cs.put(identity.clone()).unwrap();
         cs.put(installer.clone()).unwrap();
-        let engine = Arc::new(ComputeEngine::new(
-            cs.clone(),
-            entity_store::Unhooked::over(li.clone()),
-            pid.clone(),
-            identity.content_hash,
-        ));
-        let handler =
-            ComputeHandler::new(cs.clone(), li.clone(), pid.clone()).with_engine(engine.clone());
+        // This peer's signer, as the peer wires it (binding-admission §20.1).
+        let signer = Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                entity_crypto::Keypair::from_seed([0x11; 32]),
+            ))
+            .unwrap(),
+        );
+        let engine = Arc::new(
+            ComputeEngine::new(
+                cs.clone(),
+                entity_store::Unhooked::over(li.clone()),
+                pid.clone(),
+                identity.content_hash,
+            )
+            .with_arm_signer(signer.clone()),
+        );
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), pid.clone())
+            .with_engine(engine.clone())
+            .with_arm_signer(signer);
         Self {
             kp,
             pid,
@@ -2065,4 +2076,135 @@ async fn every_data_position_keeps_the_road_and_settles_as_before() {
             "{position}: the closure lost its road in a data position: {result:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// COMPUTE-PLANT-1 — only a subgraph record `install` wrote re-evaluates
+// (binding-admission draft §20.1, §22.2, §22.3; G-10g-3)
+// ---------------------------------------------------------------------------
+
+impl Peer {
+    /// The subgraph path `install` binds for `root`.
+    fn subgraph_of(root: &str) -> String {
+        format!(
+            "system/compute/processes/{}",
+            entity_compute::walker::deterministic_id(root)
+        )
+    }
+
+    /// `record` with `key` set to `value`: what a `put`-holder binds.
+    fn with_field(record: &Entity, key: &str, value: Value) -> Entity {
+        let mut data = decode_data(record).unwrap();
+        entity_ecf::map_insert(&mut data, key, value);
+        Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&data)).unwrap()
+    }
+
+    async fn uninstall(&self, root: &str) {
+        let ctx = self.ctx("uninstall", &self.q(&Self::subgraph_of(root)));
+        let r = self.handler.handle(&ctx).await.expect("uninstall answers");
+        assert_eq!(r.status, 200, "control: uninstall: {:?}", r.result);
+    }
+}
+
+/// **COMPUTE-PLANT-1** (§22.3). A subgraph record bound by tree `put` over an
+/// installed one, naming the installation grant this peer keeps for that
+/// installer and a `result_path` of the writer's choosing; then a trigger:
+/// nothing is written at the chosen path. Control: the record `install`
+/// wrote re-evaluates on the same trigger and writes its own result path.
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_plant_1_a_planted_subgraph_record_writes_nothing() {
+    let p = Peer::new();
+    p.bind("app/cp1/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind("app/cp1/r", Peer::tree("app/cp1/d"));
+    p.install("app/cp1/r").await;
+
+    // Control: install's record re-evaluates.
+    p.write("app/cp1/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    let result = p.at("app/cp1/r/result").await.expect("control: a result");
+    assert_eq!(value_of(&result), Some(entity_ecf::integer(2)), "control");
+
+    // The plant: install's own record, `result_path` of the writer's choosing.
+    let sg = Peer::subgraph_of("app/cp1/r");
+    let installed = p.at(&sg).await.expect("the subgraph is bound");
+    let planted = Peer::with_field(
+        &installed,
+        "result_path",
+        entity_ecf::text("app/cp1/chosen"),
+    );
+    p.bind(&sg, planted);
+    p.write("app/cp1/d", Peer::lit(entity_ecf::integer(3)))
+        .await;
+    assert!(
+        p.at("app/cp1/chosen").await.is_none(),
+        "a planted subgraph record wrote at the result path its writer chose"
+    );
+    let result = p
+        .at("app/cp1/r/result")
+        .await
+        .expect("the old result stays");
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(2)),
+        "a planted record re-evaluated: {result:?}"
+    );
+}
+
+/// **The armed binding defeats replay at boot** (§20.1). Install, uninstall,
+/// then bind the same record's bytes again by `put`: the rebuild registers
+/// nothing. Control: an installed record registers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uninstalled_record_bound_again_registers_nothing_at_boot() {
+    let p = Peer::new();
+    p.bind("app/cp2/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind("app/cp2/r", Peer::tree("app/cp2/d"));
+    p.install("app/cp2/r").await;
+    let sg = Peer::subgraph_of("app/cp2/r");
+    let installed = p.at(&sg).await.expect("the subgraph is bound");
+    assert_eq!(
+        p.engine.rebuild_index_async().await.unwrap(),
+        1,
+        "control: install's record registers at boot"
+    );
+
+    p.uninstall("app/cp2/r").await;
+    p.bind(&sg, installed);
+    assert_eq!(
+        p.engine.rebuild_index_async().await.unwrap(),
+        0,
+        "an uninstalled record, bound again by `put`, re-armed at boot"
+    );
+}
+
+/// **A freeze disarms what it rewrites** (§20.1's replay). CX-1's freeze,
+/// then the root bound back to what install audited and the ACTIVE record's
+/// bytes bound again by `put`: a trigger writes nothing. Without the disarm
+/// it re-evaluates and writes the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_records_active_bytes_bound_again_run_nothing() {
+    let p = Peer::new();
+    p.bind("app/cp3/d", Peer::lit(entity_ecf::integer(1)));
+    let audited = Peer::tree("app/cp3/d");
+    p.bind("app/cp3/r", audited.clone());
+    p.install("app/cp3/r").await;
+    let sg = Peer::subgraph_of("app/cp3/r");
+    let active = p.at(&sg).await.expect("the subgraph is bound");
+
+    p.write("app/cp3/r", Peer::lit(entity_ecf::integer(7)))
+        .await;
+    assert_eq!(p.status_of("app/cp3/r").await, "frozen", "control: frozen");
+
+    p.bind("app/cp3/r", audited);
+    p.bind(&sg, active);
+    p.write("app/cp3/d", Peer::lit(entity_ecf::integer(5)))
+        .await;
+    let result = p
+        .at("app/cp3/r/result")
+        .await
+        .expect("the frozen error stays");
+    assert_eq!(
+        code_of(&result).as_deref(),
+        Some("root_expression_changed"),
+        "a frozen record's active bytes, bound again, re-evaluated: {result:?}"
+    );
 }

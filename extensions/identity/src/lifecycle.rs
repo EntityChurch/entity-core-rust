@@ -173,14 +173,38 @@ pub(crate) fn lifecycle_bindings(
     Ok(Some((t, target)))
 }
 
-/// The reader's anchor as one of the identity's agents: `peer-config`'s
-/// `trusts_quorum`, the anchor `resolve_controller_for_grants` already uses.
-/// Read through the ctx's `reads`: under `read_ahead` a `peer-config` that
-/// fails to read is the caller's `Err`, never *no anchor*.
-pub(crate) fn agent_anchor(ctx: &IdentityCtx) -> Option<Hash> {
-    let pc_hash = ctx.reads.locate(&qualified(ctx, PATH_PEER_CONFIG))?;
-    let pc = PeerConfigData::from_entity(&ctx.reads.entity(&pc_hash)?).ok()?;
+/// ⛔ **This peer's `peer-config`, if `configure` wrote it** (binding-admission
+/// §20.1, §23.4): a record bound any other way is *not configured*, for the
+/// anchor every recognition reads and for the controller-capability mint. The
+/// one read both take, so an anchor and the grants minted under it are one
+/// record's. Read through the ctx's `reads`: under `read_ahead` a read that
+/// fails is the caller's `Err`, never *not configured*.
+pub(crate) fn agent_config(ctx: &IdentityCtx) -> Option<PeerConfigData> {
+    let path = qualified(ctx, PATH_PEER_CONFIG);
+    let pc_hash = ctx.reads.locate(&path)?;
+    if !entity_handler::is_armed_over(
+        ctx.local_peer_id,
+        ctx.local_identity?,
+        &path,
+        &pc_hash,
+        |p| ctx.reads.locate(p),
+        |h| ctx.reads.entity(h),
+    ) {
+        return None;
+    }
+    PeerConfigData::from_entity(&ctx.reads.entity(&pc_hash)?).ok()
+}
+
+/// The anchor `pc` names: its `trusts_quorum`, the anchor
+/// `resolve_controller_for_grants` already uses.
+pub(crate) fn anchor_of(pc: &PeerConfigData) -> Option<Hash> {
     (pc.trusts_quorum != Hash::zero()).then_some(pc.trusts_quorum)
+}
+
+/// The reader's anchor as one of the identity's agents ([`agent_config`]'s
+/// [`anchor_of`]).
+pub(crate) fn agent_anchor(ctx: &IdentityCtx) -> Option<Hash> {
+    anchor_of(&agent_config(ctx)?)
 }
 
 /// ⛔ **Handle-bearing is one line** (companion DRAFT 16 item 60): an

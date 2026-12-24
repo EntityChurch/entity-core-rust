@@ -3199,13 +3199,26 @@ mod tests {
             ]);
             let mut data = Vec::new();
             ciborium::into_writer(&sub, &mut data).unwrap();
-            let sub = shared
-                .content_store
-                .put(Entity::new("system/subscription", data).unwrap())
-                .unwrap();
-            shared
-                .location_index
-                .set(&format!("/{pid}/system/subscription/{foreign_id}"), sub);
+            let record = Entity::new("system/subscription", data).unwrap();
+            let sub = shared.content_store.put(record.clone()).unwrap();
+            let path = format!("/{pid}/system/subscription/{foreign_id}");
+            shared.location_index.set(&path, sub);
+            // …and armed, as that `subscribe` arms what it stores
+            // (binding-admission §20.1): the boot load re-arms nothing else.
+            let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                Keypair::from_seed(seed),
+            ))
+            .unwrap();
+            entity_handler::arm_record_async(
+                &signer,
+                &pid,
+                &path,
+                &record,
+                shared.content_store.as_ref(),
+                &entity_store::Unhooked::new(shared.location_index.clone()),
+            )
+            .await
+            .unwrap();
         }
 
         let ctx = build();

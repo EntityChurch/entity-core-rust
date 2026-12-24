@@ -66,6 +66,8 @@ pub mod runtime;
 /// operator file that desugars to [`PeerBuilder::with_seed_policy`].
 pub mod seed_policy;
 pub mod server;
+/// §4.0 *Close* for one session: stop admitting, drain, `CLOSE`.
+mod session_drain;
 pub mod session_entity;
 /// The seam between §4.0's session layer and §1.6's frame stream — the only
 /// place `core/session` (a leaf, no I/O) is given a socket.
@@ -782,9 +784,14 @@ impl Peer {
         let was = self
             .session_closing
             .swap(true, std::sync::atomic::Ordering::Release);
+        // Every session this peer holds, in both directions: each stops
+        // admitting now and sends `CLOSE` when its own drain ends. A session
+        // established later begins closing at establishment.
+        let sessions = self.remote.close_all_sessions();
         if !was {
             tracing::info!(
                 peer = %self.peer_id,
+                sessions,
                 "§4.0 Close step 1: this peer has stopped admitting; later EXECUTEs are \
                  refused 503 session_closing and each session closes after its drain"
             );
@@ -918,17 +925,39 @@ impl Peer {
                     // the subscription opted into include_payload.
                     let included = req.included;
                     let answer = if is_remote {
+                        // ⛔ **The remote road leaves under SUBSCRIPTION's own
+                        // grant, through the outbound gate** (§1.4 F65/E2; arch
+                        // `-11-p` §4 item 3). No caller is on the stack when a
+                        // write fires a delivery, so it spends the handler's
+                        // grant, never the peer's root, which the gate exempts.
+                        // The deliver token is rooted at the inbox's peer, so it
+                        // relaxes the peers axis to that peer and the grant judges
+                        // the rest. A grant this peer cannot read or validate is
+                        // `Handler(None)`: nothing leaves.
+                        let (grant, grant_hash, _) = connection::load_local_handler_grant(
+                            entity_subscription::HANDLER_PATTERN,
+                            shared.location_index.as_ref(),
+                            shared.content_store.as_ref(),
+                            shared.peer_id.as_str(),
+                            shared.identity_hash,
+                            shared.keypair.key_type(),
+                            &shared.keypair.public_key_bytes(),
+                        )
+                        .await
+                        .map_err(|e| {
+                            entity_handler::HandlerError::Internal(format!(
+                                "the subscription handler's grant: {e}"
+                            ))
+                        })?;
                         let local_identity = shared.identity_hash;
-                        let execute_fn = connection::make_execute_fn(
+                        let execute_fn = connection::make_execute_fn_under(
                             shared,
                             Some(local_identity),
                             included,
                             None, // engine-initiated, no parent bounds
                             None, // engine-initiated, no external caller
-                            // ⚠ Still `PeerRoot` on the send: the ceiling flip
-                            // to the subscription handler's grant (§1.4 F65/E2,
-                            // `ROUTING-2026-09-10-a`) is its own change.
-                            connection::DispatchCeiling::PeerRoot,
+                            connection::DispatchCeiling::Handler(grant.map(Box::new)),
+                            grant_hash,
                         );
                         let opts = entity_handler::ExecuteOptions {
                             resource: req.resource,
@@ -2236,6 +2265,22 @@ impl PeerBuilder {
             .await?;
         }
 
+        // ⛔ binding-admission §20.1, §22.1: ONE signer arms every stored
+        // record a handler acts on later (CONTINUATION's records and NETWORK's
+        // graph, which CONTINUATION advances; COMPUTE's subgraph records;
+        // SUBSCRIPTION's records), so every side reads one proof.
+        #[cfg(any(
+            feature = "continuation",
+            feature = "network",
+            feature = "compute",
+            feature = "subscription"
+        ))]
+        let arm_signer = Arc::new(
+            entity_handler::ArmSigner::new(keypair.clone_identity()).ok_or_else(|| {
+                PeerError::BuildError("the identity keypair derives no system/peer".into())
+            })?,
+        );
+
         #[cfg(feature = "continuation")]
         {
             let continuation = Arc::new(
@@ -2245,6 +2290,7 @@ impl PeerBuilder {
                     pid.clone(),
                 )
                 .with_retentions(retentions.clone())
+                .with_arm_signer(arm_signer.clone())
                 // `original_author` when the peer's own act began a chain
                 // (CONTINUATION §2.4; the resume draft's Am. 1 §9.3).
                 .with_identity(identity_hash)
@@ -2277,7 +2323,9 @@ impl PeerBuilder {
                 .with_retentions(retentions.clone())
                 // The frame each stored subscriber capability verifies in at
                 // load (A-67 §14.1): without it the load re-arms nothing.
-                .with_identity(identity_hash),
+                .with_identity(identity_hash)
+                // §20.1: `subscribe` arms its record; the load re-arms only that.
+                .with_arm_signer(arm_signer.clone()),
             );
             // Restart equivalence: rebuild the routing index from
             // durable tree state. Without this call, persistent peers
@@ -2401,12 +2449,15 @@ impl PeerBuilder {
         #[cfg(feature = "compute")]
         // Reactive re-evaluation is COMPUTE's own code: its result and freeze
         // writes are under COMPUTE's grant (-C Am. 8 §14).
-        let compute_engine = Arc::new(entity_compute::engine::ComputeEngine::new(
-            content_store.clone(),
-            own_grant_pipeline("system/compute"),
-            pid.clone(),
-            identity_hash,
-        ));
+        let compute_engine = Arc::new(
+            entity_compute::engine::ComputeEngine::new(
+                content_store.clone(),
+                own_grant_pipeline("system/compute"),
+                pid.clone(),
+                identity_hash,
+            )
+            .with_arm_signer(arm_signer.clone()),
+        );
 
         #[cfg(feature = "compute")]
         {
@@ -2417,7 +2468,8 @@ impl PeerBuilder {
                     pid.clone(),
                 )
                 .with_engine(compute_engine.clone())
-                .with_retentions(retentions.clone()),
+                .with_retentions(retentions.clone())
+                .with_arm_signer(arm_signer.clone()),
             );
             handler_registry.register(compute_handler);
             bootstrap_handler(
@@ -3148,11 +3200,14 @@ impl PeerBuilder {
         // on the Peer so the bind can reach it post-construction.
         #[cfg(feature = "network")]
         let network_handler = {
-            let handler = Arc::new(entity_network::NetworkHandler::new(
-                content_store.clone(),
-                pipeline.clone(),
-                pid.clone(),
-            ));
+            let handler = Arc::new(
+                entity_network::NetworkHandler::new(
+                    content_store.clone(),
+                    pipeline.clone(),
+                    pid.clone(),
+                )
+                .with_arm_signer(arm_signer.clone()),
+            );
             handler_registry.register(handler.clone());
             // §6.7.1 (Amendment 13): `observe-address` is among the advertised ops, so a
             // caller can see the peer offers reflection before spending a round trip on
@@ -3686,6 +3741,8 @@ impl PeerBuilder {
                 location_index: notifying_li.clone(),
                 attestation_index: attestation_index.clone(),
                 local_peer_id: pid.clone(),
+                // §23.4: the identity that signs a `peer-config` `configure` wrote.
+                local_identity: keypair.peer_entity().ok(),
             };
             Some(Arc::new(move |connecting: entity_hash::Hash| {
                 let deps = deps.clone();

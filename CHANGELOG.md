@@ -37,7 +37,8 @@ requests now answer with a refusal where they were served. Three public structs 
 with a struct literal and no `..Default::default()`. `PeerError` gained a variant (`RecvTimeout`), which breaks
 an exhaustive `match`. Two public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
 takes the handler's recorded expression hash, and `entity_handler::write_revocation_marker_async` no longer takes a
-revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
+revoker or an expiry. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
+at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
 `system/protocol/error` are now exactly their core blocks. `system/continuation:resume` now runs the resumed
@@ -46,6 +47,55 @@ gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `enti
 (`audience`). `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
 so entities it called valid can now be invalid.
+
+**A continuation, a join or a `network` reconnect graph advances only if this peer's own operation stored it** (the
+binding-admission draft §20.1, §22.1 and §22.2). `system/continuation:install`, each rebind of a continuation's
+`remaining_executions` and of a join's round, and `system/network:maintain-peer`'s graph each arm the record they bind
+(`entity_handler::armed`). A record bound any other way, such as by `system/tree:put` over an installed one, is read as
+absent by the forward advance, a join-slot advance and the deadline sweep: it dispatches nothing and mints no
+`deliver_to` token. A one-shot that ran, bound again byte for byte, does not run again. A `network` graph that
+survived a restart is a relationship only if it is armed. A `ContinuationHandler` or `NetworkHandler` built without
+`with_arm_signer` arms nothing: `install` answers `500`, and `maintain-peer` cannot install its graph. The peer wires
+both. `system/continuation:resume` is unchanged: it runs under the resumer's capability, and a suspended entry names
+no stored authority.
+
+**An installed `compute` subgraph re-evaluates only if `system/compute:install` stored it** (the binding-admission
+draft §20.1, §22.2, row COMPUTE-PLANT-1). `install` arms the subgraph record it binds, over the whole record, so its
+`result_path` and expression are covered. A record bound any other way, such as by `system/tree:put` over an installed
+one, is read as absent: a dependency change neither evaluates nor freezes it, so nothing is written at the result path
+it names, and the start-up index rebuild does not register it. `uninstall` and a freeze each disarm the record they
+end, so its bytes bound again do not run. A subgraph record that names no `installation_grant` now freezes
+`installation_grant_invalid` instead of evaluating with no capability. A `ComputeHandler` built without
+`with_arm_signer` answers `install` with `500`, and a `ComputeEngine` built without it re-evaluates nothing. The peer
+wires both.
+
+**A `peer-config` configures this peer only if `system/identity:configure` stored it** (the binding-admission draft
+§20.1, §22.2 and §23.4, row IDENTITY-CONFIG-PLANT-1). `configure` arms the record it binds and disarms the one it
+replaces. A record bound any other way configures nothing, for every reader. It arms no controller-capability mint and
+is no agent anchor, so it anchors no recognition, and ROLE's recognize-on-attestation mints no initial role from its
+quorum. The arrival mint now takes its grants from the same record its anchor came from. The SDK reports such a peer
+as not bootstrapped (`BootstrapStatus::bootstrapped`). `IdentityOps::bootstrap` without `force` refuses to write over
+such a record rather than mint a new quorum. `IdentityCtx` gains `local_identity`, `entity_role::PolicyResolverDeps`
+gains `local_identity` (with `None`, no `peer-config` is configured), and `entity_handler::is_armed_over` decides the
+same predicate inside a read-ahead pass.
+
+**A stored subscription is re-armed at start only if `system/subscription:subscribe` stored it** (the
+binding-admission draft §20.1 and §22.2). `subscribe` and a renewal arm the record they bind. The start-up load
+re-arms only an armed record. Re-deciding from the capability a record names is not enough, because its
+`deliver_uri` and `deliver_token` are parameters that capability does not check. `unsubscribe`, a renewal and a
+subscription's liveness or limit end each disarm the record they end. An `entity_subscription::engine::Engine` built
+without `with_arm_signer` re-arms nothing, and its `subscribe` answers `500`. The peer wires it.
+
+**An unfinished `revision` apply completes only if its own apply recorded it, and only once.** The
+`system/revision/{H}/applying` record now carries the same proof as every record above. It used to be signed alone,
+and that signature outlived the record. A finished apply's record, bound again while head was back at its `from`,
+completed again and rebound its version over the tree. Every end of the record (completed, withdrawn, or ended after
+head moved) now disarms it.
+
+⚠ **A record stored by an earlier release carries no proof and reads as absent**: a continuation, a `network`
+graph, a `compute` subgraph, a `peer-config`, a subscription or an unfinished apply's `applying` record. Run the
+operation that writes it again (`install`, `maintain-peer`, `configure`, `subscribe`). An unfinished apply is
+withdrawn and completes nothing. For an SDK peer whose `peer-config` predates this release, restore the identity from its bundle.
 
 **A root the `local/files` handler's grant does not cover is not mounted** (the local-files draft *writing a root
 is administration, and the handler's grant covers every root it serves*, LF-2 and LF-3). A root is mounted only where
@@ -243,6 +293,13 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   `stale_local_head_retry` (this folder's head moved during the apply) is pulled again, up to `PULL_ATTEMPTS` (3)
   times in all; if it still answers that, it is `PullOutcome::Refused` with that code. Before this, it was reported
   as `Merged`.
+- **A member carries the other member's settlement of a conflict both recorded** (`entity-sdk-files`; kept-version
+  §3f.1, §3f.2). After a pull that leaves this peer at the other member's head (`fast_forward` or `already_in_sync`), if
+  that member's own share of the folder, read after the pull, says it has no conflict open, each conflict here whose path
+  still binds the merge's bound side is resolved to that side and committed. A settlement that keeps the bound side
+  rebinds nothing, so no version carries it, and before this the other member's record stayed open and its share held
+  every pull. A share that cannot be read resolves nothing. Sound only with §3f.2's first sentence (a member that follows
+  a conflicted merge records it), so it lands with that.
 - **A folder's rule record carries the keep-both order, so the later edit keeps a file's name** (`entity-sdk-files`;
   FILES Amendment 17, FOLLOWING Amendment 5, kept-version §3r.1). `MergeRule::to_record` now writes
   `keep_both_order: "modified_at"` and `keep_both_order_beside: ".folder/declared/"`, so of two kept versions the one
@@ -573,6 +630,17 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **`entity_handler::armed`: a stored record arms only while this peer signed it at its path and still holds it armed**
+  (the binding-admission draft §20.1). `arm_record_async` signs the statement `{path, record}` over a record entity
+  whose hash it recomputes, keeps the signature, and binds `system/runtime/armed/{hex}`; `disarm_record_async` removes
+  that binding where the record is consumed or replaced; `is_armed_async` requires both, and a read it could not make
+  is `Err`. A record a tree `put` bound, one copied to another path, and one replayed after it was consumed arm
+  nothing. `ArmSigner` carries the signing identity and never prints its key. Handlers move onto it site by site.
+- **A peer that fast-forwards onto a merge of its own head records its own conflicts** (KEPT-VERSION §3f.2). The
+  merge is classified under this peer's own configuration, and each conflicted path gets a conflict naming this peer's
+  previous head as its local version, so the person whose edit lost is told. No binding moves and no version is
+  minted.
+
 - **FILES Amendment 14's vocabulary in `entity_local_files`** (every target, `make wasm`'s lane): `BundleEntry` (the
   three `app/file-bundle/*` entries, W2-strict decode: another key, a `null` and `executable: false` are refused),
   `DeclarationData`, `floor_hex` and `entry_floor_key` (A14-2's key, the floor hash as 66 hex digits), `folder_of`,
@@ -740,6 +808,37 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **A `merge` or `pull` that fast-forwards now settles a conflict at a path the new version rebinds** (KEPT-VERSION
+  §3f.2 and §3g.3). When two members merged the same pair at once, both recorded the conflict; settling it on one
+  member left the other's record open for good, and a shared folder stalled behind it. Any conflict at the path is
+  settled, whoever recorded it, unless the new version is itself a merge that leaves the path conflicted. A
+  settlement that keeps the value the path already holds is not visible to the other member and settles nothing there.
+
+- **`system/revision:status` and `merge` answer `409 shallow_history` where the walk to the other head stopped at a
+  version whose parents are not held** (FOLLOWING Am. 4 §14.1). A follower whose fetch was shallower than its distance
+  behind read `diverged`. `status` now checks every remote pointer and names the smallest such version; `merge` answers
+  before it looks for a merge base, so a diverged merge over a common boundary whose parents are not held is `409` too.
+  `behind`, `ahead` and `in_sync` are still answered whenever a walk finds the other head. **Breaking:**
+  `entity_revision::dag::check_relationship` returns the new `RelationshipAnswer` (`Found(Relationship)` or
+  `Shallow(version)`).
+- **A subscription's delivery to another peer is sent under `system/subscription`'s own grant**, through the
+  outbound check every handler's sends pass (core §1.4). It was sent as the peer itself, which that check exempts.
+  The deliver token, rooted at the inbox's peer, is what lets the grant reach that peer. A peer whose grant for
+  `system/subscription` does not cover `receive` delivers nothing and binds a `lost` marker `403 capability_denied`.
+  `entity_subscription::HANDLER_PATTERN` is now public.
+- **`system/network:close` closes the session by core §4.0 *Close*, whichever end dialed it** (`EXTENSION-NETWORK`
+  revision 4, N-16). The session stops admitting at once (a later request on it is `503 session_closing`), answers
+  what it had admitted, then sends `CLOSE`; a drain still running after 30 s is cut off and the session ends without
+  one. It sent a `system/protocol/connect` `close` request, which no `connect` declares, and then dropped the
+  connection with requests still running. The `reason` is recorded locally and sent to nobody. `close` returns as
+  soon as the session stops admitting, and does not wait for the drain. New: `RemoteState::close_session`,
+  `entity_network::PeerLink::close_session`, `RemoteEndpoint::begin_session_close` and `drive_session_close`.
+- **The end that dialed a session closes it by §4.0 too.** A request the other end sends back over that session is
+  now counted until it is answered and refused `503 session_closing` once the session is closing, and this end sends
+  `CLOSE` after its drain, both when it closes and when it receives the other end's `CLOSE`. It could only drop the
+  connection.
+- **`Peer::begin_close` sends each session's `CLOSE` when that session's drain ends**, so a session with nothing
+  admitted closes at once. It refused later requests but sent `CLOSE` only after the other end had closed.
 - **`system/continuation`'s own code writes under its own grant** (the binding-admission draft's §23.6). Its join sweep
   (reaping a round no request touched), its marker collection and every lost-error marker it binds now go through the
   pipeline that judges each write against the handler's own grant, as its other hooks do; they went through the peer's
@@ -751,6 +850,8 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 - **A request whose `author` identity names no `key_type` is `401 authentication_failed`** (core `-C` Amendment 9,
   row 69). It answered `400 verification_failed`, a code no specification defines. An author whose `key_type` this
   peer does not run is still `400 unsupported_key_type`.
+- **A request whose `author` is not a `system/peer` at all is `401 authentication_failed`** too, for the same reason:
+  it is no identity this peer could verify. It answered the undefined `400 verification_failed`.
 - **`system/type:validate` counts a member's own `type_ref` as a level whatever it reaches** (core `-M` Amendments 4
   and 5). A member declared with a type 64 `extends` links above a primitive is 65 levels deep and is now `valid:
   false`; 63 links is exactly 64 levels and stays valid. The `type_ref` was counted only into a record.

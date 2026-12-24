@@ -170,6 +170,28 @@ impl SessionWriter {
     }
 }
 
+/// ⛔ **A write half that can still send §4.0's `CLOSE`** (R-CLOSE-1).
+///
+/// The dialed connection keeps its write half behind a trait object so the
+/// reader task and the senders can share it; a bare `dyn AsyncWrite` there
+/// erased [`SessionWriter::send_close`], the one §4.0 affordance `AsyncWrite`
+/// cannot reach, and that end could only truncate. Every binding hands back a
+/// [`SessionWriter`], so it is the one production implementor.
+pub(crate) trait SessionSink: AsyncWrite + Unpin + Send {
+    /// Send this direction's `CLOSE` ([`SessionWriter::send_close`]).
+    fn send_close(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>>;
+}
+
+impl SessionSink for SessionWriter {
+    fn send_close(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(SessionWriter::send_close(self))
+    }
+}
+
 impl AsyncRead for SessionReader {
     fn poll_read(
         mut self: Pin<&mut Self>,

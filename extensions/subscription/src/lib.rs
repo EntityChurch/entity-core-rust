@@ -22,7 +22,7 @@ use crate::engine::{Engine, SubscriptionData, SubscriptionLimits};
 
 /// The handler pattern `subscribe` is dispatched under — the frame the
 /// dispatch gate checked `subscribe` in, which the load re-decision asks again.
-pub(crate) const HANDLER_PATTERN: &str = "system/subscription";
+pub const HANDLER_PATTERN: &str = "system/subscription";
 
 /// This handler's declared `max_scope` (`EXTENSION-SUBSCRIPTION` §996): tree
 /// `get`, the serve bound for `include_payload`'s read. One value for the
@@ -999,9 +999,34 @@ impl SubscriptionHandler {
             }
             Err(_) => {}
         }
+        // ⛔ **`subscribe` is the validating operation, and leaves the proof**
+        // (binding-admission §20.1, §22.2): armed after the chain is kept and
+        // before the record binds. What it replaces (a renewal) is disarmed
+        // once it is replaced.
+        let replaced = match pipeline.lookup(sub_path).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.abandon(generation).await;
+                return Ok(Some(entity_handler::store_refusal_result(
+                    &e,
+                    &format!("subscription:{op}: what the subscription path holds"),
+                )));
+            }
+        };
+        let record = sub_entity.content_hash;
+        if let Err(e) = self.engine.arm(sub_path, &sub_entity).await {
+            self.abandon(generation).await;
+            return Ok(Some(entity_handler::store_refusal_result(
+                &e,
+                &format!("subscription:{op}: arm the subscription"),
+            )));
+        }
         let hash = match self.content_store.put(sub_entity) {
             Ok(h) => h,
             Err(e) => {
+                if replaced != Some(record) {
+                    self.engine.disarm(sub_path, &record).await;
+                }
                 self.abandon(generation).await;
                 return Err(HandlerError::Internal(e.to_string()));
             }
@@ -1012,8 +1037,14 @@ impl SubscriptionHandler {
         if let Some(refused) =
             entity_handler::write_refusal_result(&cascade, &format!("subscription:{op}"))
         {
+            if replaced != Some(record) {
+                self.engine.disarm(sub_path, &record).await;
+            }
             self.abandon(generation).await;
             return Ok(Some(refused));
+        }
+        if let Some(old) = replaced.filter(|old| *old != record) {
+            self.engine.disarm(sub_path, &old).await;
         }
         let settled = generation
             .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
@@ -1108,7 +1139,7 @@ impl SubscriptionHandler {
         // refused before it unbound is that refusal's answer, never `removed:
         // true`: the subscription is still bound, so it stays registered and
         // its chain stays retained.
-        let (_, cascade) = self
+        let (removed, cascade) = self
             .engine
             .pipeline()
             .remove_async(&sub_path, entity_store::ExecutionContext::default())
@@ -1117,6 +1148,10 @@ impl SubscriptionHandler {
             entity_handler::write_refusal_result(&cascade, "subscription:unsubscribe")
         {
             return Ok(refused);
+        }
+        // The record ends here: its bytes bound again by a `put` do not re-arm.
+        if let Some(removed) = removed {
+            self.engine.disarm(&sub_path, &removed).await;
         }
         self.engine.remove(&subscription_id);
         // `unsubscribe` ends the subscription's authority: release its chain's
@@ -1545,6 +1580,19 @@ mod tests {
     /// DENIES, so `"test_peer"` now fails the dimension and took the
     /// `include_payload` read-auth row with it.
     /// `PeerId::from_public_key(&[0x11; 32])`.
+    /// The engine as the peer builds it: with this peer's signer
+    /// ([`local_kp`]), so `subscribe` arms (binding-admission §20.1).
+    fn signed_engine(
+        store: Arc<dyn ContentStore>,
+        pipeline: Arc<dyn entity_store::WritePipeline>,
+        pid: String,
+    ) -> Engine {
+        Engine::new(store, pipeline, pid).with_arm_signer(Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(local_kp()))
+                .unwrap(),
+        ))
+    }
+
     fn test_peer_id() -> String {
         local_kp().peer_id().to_string()
     }
@@ -1696,7 +1744,7 @@ mod tests {
     fn make_handler() -> (SubscriptionHandler, Arc<Engine>) {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let engine = Arc::new(Engine::new(
+        let engine = Arc::new(signed_engine(
             store.clone(),
             entity_store::Unhooked::over(index.clone()),
             test_peer_id(),
@@ -2308,7 +2356,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let retentions = Arc::new(entity_store::Retentions::new());
         let engine = Arc::new(
-            Engine::new(
+            signed_engine(
                 store.clone(),
                 entity_store::Unhooked::over(index.clone()),
                 test_peer_id(),
@@ -2989,7 +3037,7 @@ mod tests {
         let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
         let store: Arc<dyn ContentStore> = cold.clone();
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let engine = Arc::new(Engine::new(
+        let engine = Arc::new(signed_engine(
             store.clone(),
             entity_store::Unhooked::over(index.clone()),
             test_peer_id(),
@@ -3088,7 +3136,7 @@ mod tests {
             inner.clone(),
             Arc::new(|_| {}),
         ));
-        let engine = Arc::new(Engine::new(
+        let engine = Arc::new(signed_engine(
             store.clone(),
             pipeline.clone(),
             peer.to_string(),

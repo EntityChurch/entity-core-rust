@@ -11,10 +11,12 @@
 //! this peer arms for it (§3n.1; granted to the local peer, §3o.2).
 //!
 //! ⛔ **Only a record the apply itself wrote completes anything** (§3l). Ours
-//! is SIGNED by this peer, its signature kept at the invariant pointer; a
-//! tree `put` cannot produce that. Retention cannot be the proof here: ours is
-//! in memory and rebuilt from what is bound, so after a restart it would
-//! vouch for whatever a `put`-holder bound at the path.
+//! is ARMED by this peer at its path (`entity_handler::armed`: a signature
+//! over `{path, record}` and the armed binding, every armed record's one
+//! proof); a tree `put` cannot produce that, and a record that ended is
+//! disarmed, so its bytes bound again complete nothing. Retention cannot be
+//! the proof here: ours is in memory and rebuilt from what is bound, so after
+//! a restart it would vouch for whatever a `put`-holder bound at the path.
 //!
 //! **Completion** ([`RevisionHandler::complete_pending`]) is a row-1 access
 //! under the recorded capability, re-verified now (§3j.2): each binding is
@@ -129,6 +131,9 @@ impl OwnAuthority {
 pub(crate) struct Signer {
     pub keypair: entity_crypto::IdentityKeypair,
     pub identity: Entity,
+    /// The same identity, for `entity_handler::armed`: the record's proof is
+    /// every armed record's (G-10g-3).
+    pub arm: entity_handler::ArmSigner,
 }
 
 /// Why the binding loop stopped early.
@@ -249,28 +254,23 @@ impl RevisionHandler {
         self.content_store
             .put(record.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        // ⛔ §3l: the record is ours because this peer signed it — kept ahead
-        // of the binding that makes it reachable (retain, keep, bind, release).
-        let record_sig = self.sign(&record)?;
-        let window = entity_store::Retentions::new();
-        let (kept, _) = entity_handler::keep_ahead_async(
-            &record_sig,
-            &signer.identity,
+        // ⛔ §3l: the record is ours because this peer armed it at its path
+        // (`entity_handler::armed`, the proof every armed record shares) —
+        // ahead of the binding that makes it reachable.
+        if let Err(e) = entity_handler::arm_record_async(
+            &signer.arm,
+            &self.local_peer_id,
+            &path,
+            &record,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-            &window,
-            entity_store::EmitContext::default(),
         )
-        .await;
-        if let Err(e) = kept {
+        .await
+        {
             let _ = generation
                 .abandon_loaded(self.location_index.as_ref(), self.content_store.as_ref())
                 .await;
-            return Err(HandlerError::Internal(format!(
-                "arm the apply: keep the record's signature: {}",
-                e.message()
-            ))
-            .into());
+            return Err(HandlerError::Internal(format!("arm the apply: {e}")).into());
         }
         self.bind(&path, record.content_hash).await?;
         generation
@@ -417,8 +417,27 @@ impl RevisionHandler {
             why,
             "revision: an applying record completes nothing; removed"
         );
-        self.unbind(path).await?;
+        self.end_record(path).await?;
         entity_store::scope::commit_now().await?;
+        Ok(())
+    }
+
+    /// ⛔ **End the applying record at `path`**: unbind it and disarm what was
+    /// bound, so its bytes bound again by a `put` complete nothing (§20.1's
+    /// replay: the head it moved to would be rebound over later writes).
+    pub(crate) async fn end_record(&self, path: &str) -> Result<(), RevError> {
+        if let Some(removed) = self.unbind(path).await? {
+            if let Err(e) = entity_handler::disarm_record_async(
+                &self.local_peer_id,
+                path,
+                &removed,
+                self.location_index.as_ref(),
+            )
+            .await
+            {
+                tracing::warn!(path, error = %e, "revision: an ended applying record stays armed");
+            }
+        }
         Ok(())
     }
 
@@ -448,7 +467,7 @@ impl RevisionHandler {
         let head = self.location_index.lookup(&head_path).await?;
         if head == Some(rec.version) {
             // Head moved and the record outlived it: nothing left to do.
-            self.unbind(&path).await?;
+            self.end_record(&path).await?;
             return Ok(entity_store::scope::commit_now().await?);
         }
         if head != rec.from {
@@ -531,7 +550,7 @@ impl RevisionHandler {
                 .withdraw(&path, "head moved during the completion")
                 .await;
         }
-        self.unbind(&path).await?;
+        self.end_record(&path).await?;
         entity_store::scope::commit_now().await?;
         Ok(())
     }
@@ -576,7 +595,9 @@ pub(crate) enum Pending {
 /// ⛔ **§3l's arming predicate, its ONE statement** (KEPT §3r.3): the record
 /// bound at `system/revision/{ph}/applying` arms a completion only where it is
 /// held, is a `system/revision/applying` naming the prefix `ph` hashes to, and
-/// **this peer signed it** — the record the apply itself wrote. Read by
+/// **this peer armed it at its path and still holds it armed**
+/// (`entity_handler::armed`) — the record the apply itself wrote, not yet
+/// ended. Read by
 /// completion (which withdraws an unarmed record) and by the auto-version
 /// engine (which versions nothing only under an armed one, so a record
 /// planted by a tree `put` cannot stop a prefix's versioning). `identity` is
@@ -600,35 +621,14 @@ pub(crate) async fn pending_at(
     if prefix_hash(&rec.prefix) != ph {
         return Ok(Pending::Unarmed("names another prefix"));
     }
-    if !signed_by(index, store, local_peer_id, identity, &rh).await? {
-        return Ok(Pending::Unarmed("not signed by this peer (§3l)"));
+    let Some(identity) = identity else {
+        return Ok(Pending::Unarmed("this peer has no signer (§3l)"));
+    };
+    let path = applying_path(local_peer_id, ph);
+    if !entity_handler::is_armed_async(local_peer_id, identity, &path, &rh, store, index).await? {
+        return Ok(Pending::Unarmed("not armed by this peer's apply (§3l)"));
     }
     Ok(Pending::Armed(Box::new((rec, record))))
-}
-
-/// Did this peer (`identity`) sign `h`? Its own pointer, verified with no
-/// field compared (`signer_signed`); `false` without an identity.
-async fn signed_by(
-    index: &dyn entity_store::LocationIndex,
-    store: &dyn entity_store::ContentStore,
-    local_peer_id: &str,
-    identity: Option<&Entity>,
-    h: &Hash,
-) -> Result<bool, entity_store::StoreError> {
-    let Some(identity) = identity else {
-        return Ok(false);
-    };
-    let Ok(peer) = entity_types::PeerData::from_entity(identity) else {
-        return Ok(false);
-    };
-    let at = entity_handler::load_at_pointer(index, store, local_peer_id, h).await?;
-    Ok(entity_handler::signer_signed(
-        std::iter::empty(),
-        at.as_ref(),
-        h,
-        &identity.content_hash,
-        &peer,
-    ))
 }
 
 /// The `prefix` a revision operation's params name, if any.

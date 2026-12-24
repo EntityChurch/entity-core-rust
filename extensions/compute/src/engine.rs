@@ -78,6 +78,9 @@ pub struct ComputeEngine {
     identity_hash: Hash,
     compute_path_prefix: String,
     pub dependency_index: Arc<DependencyIndex>,
+    /// Set by [`Self::with_arm_signer`]; `None` arms nothing, so no stored
+    /// subgraph re-evaluates (binding-admission §20.1).
+    arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 impl ComputeEngine {
@@ -95,7 +98,15 @@ impl ComputeEngine {
             identity_hash,
             compute_path_prefix,
             dependency_index: Arc::new(DependencyIndex::new()),
+            arm_signer: None,
         }
+    }
+
+    /// This peer's signing identity: a subgraph record re-evaluates only
+    /// while this peer signed it at its path and holds it armed (G-10g-3).
+    pub fn with_arm_signer(mut self, signer: Arc<entity_handler::ArmSigner>) -> Self {
+        self.arm_signer = Some(signer);
+        self
     }
 
     /// The tree paths `expression` looks up (§7.1), read through `load`:
@@ -150,6 +161,10 @@ impl ComputeEngine {
         let prefix = self.processes_prefix();
         let mut found = Vec::new();
         for entry in entity_store::scan_all(self.location_index.as_ref(), &prefix).await? {
+            // ⛔ §22.2: only a subgraph record `install` wrote registers.
+            if !self.armed(&entry.path, &entry.hash).await? {
+                continue;
+            }
             let Some(subgraph_entity) = self.content_store.load(&entry.hash).await? else {
                 continue;
             };
@@ -207,27 +222,25 @@ impl ComputeEngine {
     /// reactive evaluation dispatches nothing (no `dispatch_execute`), and a
     /// pass that has missed a body makes no `store` bind
     /// (`EvalContext::may_effect`). The tree reads are the index's.
+    ///
+    /// `subgraph` is the record the reaction read and found armed: the
+    /// evaluation runs that record, never one re-read after the check.
     async fn re_evaluate_async(
         &self,
         entry: &DependencyEntry,
+        subgraph: &Entity,
         ctx: &mut ExecutionContext,
     ) -> Result<(), CascadeHalt> {
-        let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
-        let Some(subgraph_hash) = self.read_index(&qualified_subgraph).await? else {
-            self.dependency_index.remove_subgraph(&entry.subgraph_path);
-            return Ok(());
-        };
-        let Some(subgraph) = self.read_body(&subgraph_hash).await? else {
-            return Ok(());
-        };
-        let Some(installed) = Installed::of(&subgraph) else {
+        let Some(installed) = Installed::of(subgraph) else {
             return Ok(());
         };
         let grant = match installed.grant_hash {
             Some(h) => self.read_body(&h).await?,
             None => None,
         };
-        let Some(grant_token) = installed.grant_verdict(grant.as_ref()) else {
+        let (Some(grant_entity), Some(grant_token)) =
+            (grant.as_ref(), installed.grant_verdict(grant.as_ref()))
+        else {
             return self
                 .freeze_subgraph_async(
                     &entry.subgraph_path,
@@ -250,33 +263,31 @@ impl ComputeEngine {
         // pointer `keep` wrote at install, every link's validity and marker,
         // then the -K record), over what install persisted. A read that could
         // not be done halts, never freezes.
-        if let Some(grant_entity) = grant.as_ref().filter(|_| grant_token.is_some()) {
-            match entity_protocol::stored_authority_verifies(
-                &self.local_peer_id,
-                self.identity_hash,
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                grant_entity,
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return self
-                        .freeze_subgraph_async(
-                            &entry.subgraph_path,
-                            &installed.result_path,
-                            "installation_grant_invalid",
-                            ctx,
-                        )
-                        .await
-                }
-                Err(e) => {
-                    return Err(storage_halt(
-                        &e,
-                        "the installation grant's chain could not be read",
-                    ))
-                }
+        match entity_protocol::stored_authority_verifies(
+            &self.local_peer_id,
+            self.identity_hash,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            grant_entity,
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return self
+                    .freeze_subgraph_async(
+                        &entry.subgraph_path,
+                        &installed.result_path,
+                        "installation_grant_invalid",
+                        ctx,
+                    )
+                    .await
+            }
+            Err(e) => {
+                return Err(storage_halt(
+                    &e,
+                    "the installation grant's chain could not be read",
+                ))
             }
         }
         // ⛔ **K1 (§7.2, compute proposal *an installation runs the expression
@@ -306,28 +317,23 @@ impl ComputeEngine {
         // ⛔ -G Am. 1 G4: the entry whose constraints bound this evaluation's
         // budget is the one dispatch matched at install, asked of
         // `check_permission_with_grant`, never chosen by matching grant fields.
-        let budget_entry = match grant_token.as_ref() {
+        let granter = match grant_token.granter.as_single() {
+            Some(h) => self.read_body(h).await?,
             None => None,
-            Some(token) => {
-                let granter = match token.granter.as_single() {
-                    Some(h) => self.read_body(h).await?,
-                    None => None,
-                };
-                entity_capability::resolve_granter_peer_id(
-                    &token.granter,
-                    &self.local_peer_id,
-                    |_| granter.as_ref(),
-                )
-                .and_then(|granter_peer_id| {
-                    installation_entry(
-                        token,
-                        &installed.root_path,
-                        &self.local_peer_id,
-                        &granter_peer_id,
-                    )
-                })
-            }
         };
+        let budget_entry = entity_capability::resolve_granter_peer_id(
+            &grant_token.granter,
+            &self.local_peer_id,
+            |_| granter.as_ref(),
+        )
+        .and_then(|granter_peer_id| {
+            installation_entry(
+                &grant_token,
+                &installed.root_path,
+                &self.local_peer_id,
+                &granter_peer_id,
+            )
+        });
         // The audited expression, `root_expression` (equal to the binding).
         let Some(expression) = self.read_body(&bound).await? else {
             return Ok(());
@@ -351,7 +357,7 @@ impl ComputeEngine {
                     self.evaluate_with(
                         &expression,
                         &installed,
-                        grant_token.as_ref(),
+                        Some(&grant_token),
                         budget_entry.as_ref(),
                         (&bodies, &incomplete, &tree, &listing),
                     )
@@ -479,6 +485,44 @@ impl ComputeEngine {
             updated,
             &mut ExecutionContext::default(),
         )
+        .await?;
+        // ⛔ The frozen record is not armed: it runs nothing, and what it
+        // replaced is disarmed, so the active bytes bound again by a `put`
+        // do not re-arm (§20.1's replay).
+        self.disarm(&qualified_subgraph, &sg_hash).await;
+        Ok(())
+    }
+
+    /// Disarm the subgraph record `record` at `path` (absolute), where it is
+    /// replaced or removed. One that fails stays armed (it re-arms only if
+    /// the same bytes are bound at the same path): logged.
+    async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.location_index.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "compute: a replaced subgraph record stays armed");
+        }
+    }
+
+    /// ⛔ **Does the subgraph record bound at `path` (hash `bound`) arm?**
+    /// §22.2: only one `install` wrote. A read that fails is `Err` (K-41).
+    async fn armed(&self, path: &str, bound: &Hash) -> Result<bool, entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Ok(false);
+        };
+        entity_handler::is_armed_async(
+            &self.local_peer_id,
+            signer.identity(),
+            path,
+            bound,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
         .await
     }
 
@@ -574,13 +618,10 @@ impl Installed {
     }
 
     /// §7.2: the installation grant is still available and not expired.
-    /// `Some(token)` (none recorded is `Some(None)`) to evaluate under, or
-    /// `None` to freeze `installation_grant_invalid`. `grant` is the body the
-    /// recorded hash resolved to, `None` only when it is not held.
-    fn grant_verdict(
-        &self,
-        grant: Option<&Entity>,
-    ) -> Option<Option<entity_capability::CapabilityToken>> {
+    /// `Some(token)` to evaluate under, or `None` to freeze
+    /// `installation_grant_invalid`. `grant` is the body the recorded hash
+    /// resolved to, `None` when none is recorded or it is not held.
+    fn grant_verdict(&self, grant: Option<&Entity>) -> Option<entity_capability::CapabilityToken> {
         let token = grant.and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok());
         match token {
             Some(token) => {
@@ -596,11 +637,13 @@ impl Installed {
                 {
                     return None;
                 }
-                Some(Some(token))
+                Some(token)
             }
-            // Grant hash recorded but entity not held or not decodable
-            None if self.grant_hash.is_some() => None,
-            None => Some(None),
+            // ⛔ A grant recorded but not held or not decodable, or none
+            // recorded at all: no field's absence arms anything (§20.1). This
+            // read a record naming no grant as *made locally* and evaluated
+            // it with no capability; `install` always records one.
+            None => None,
         }
     }
 }
@@ -735,6 +778,14 @@ impl SyncTreeHook for ComputeEngine {
                 let Some(sg_hash) = self.read_index(&qualified_subgraph).await? else {
                     continue;
                 };
+                // ⛔ §22.2 (COMPUTE-PLANT-1): only a subgraph record
+                // `install` wrote reacts, before anything is frozen or
+                // written at the result path it names.
+                let armed = self.armed(&qualified_subgraph, &sg_hash).await;
+                if !armed.map_err(|e| storage_halt(&e, "the subgraph's proof could not be read"))? {
+                    self.dependency_index.remove_subgraph(&entry.subgraph_path);
+                    continue;
+                }
                 let Some(sg_entity) = self.read_body(&sg_hash).await? else {
                     continue;
                 };
@@ -749,7 +800,7 @@ impl SyncTreeHook for ComputeEngine {
                         )
                         .await?
                     }
-                    Reaction::Evaluate => self.re_evaluate_async(&entry, ctx).await?,
+                    Reaction::Evaluate => self.re_evaluate_async(&entry, &sg_entity, ctx).await?,
                 }
             }
             Ok(())
@@ -873,6 +924,50 @@ mod tests {
         grant
     }
 
+    /// This peer's signer ([`local_kp`]): what the peer wires, so a subgraph
+    /// record `install` writes arms (binding-admission §20.1).
+    fn test_signer() -> Arc<entity_handler::ArmSigner> {
+        Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(local_kp()))
+                .unwrap(),
+        )
+    }
+
+    /// The engine as the peer builds it: with this peer's signer.
+    fn armed_engine(
+        cs: Arc<dyn ContentStore>,
+        li: Arc<dyn entity_store::WritePipeline>,
+        local_peer_id: String,
+        identity_hash: Hash,
+    ) -> ComputeEngine {
+        ComputeEngine::new(cs, li, local_peer_id, identity_hash).with_arm_signer(test_signer())
+    }
+
+    /// Arm a subgraph record a row bound directly, as `install` would have:
+    /// for rows about what happens AFTER a record arms.
+    async fn arm_as_installed(
+        cs: &Arc<dyn ContentStore>,
+        li: &Arc<dyn entity_store::WritePipeline>,
+        path: &str,
+        record: Hash,
+    ) {
+        let record = cs
+            .load(&record)
+            .await
+            .unwrap()
+            .expect("the planted record is held");
+        entity_handler::arm_record_async(
+            &test_signer(),
+            TEST_PID,
+            path,
+            &record,
+            cs.as_ref(),
+            li.as_ref(),
+        )
+        .await
+        .expect("arm the planted record");
+    }
+
     fn make_literal_int(n: i64) -> Entity {
         let data = entity_ecf::cbor_map! {
             "value" => entity_ecf::integer(n)
@@ -953,8 +1048,7 @@ mod tests {
         ));
         let identity_hash = local_identity().content_hash;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         let lookup = make_tree_lookup("app/data/x");
         cs.put(lookup.clone()).unwrap();
@@ -979,8 +1073,7 @@ mod tests {
         ));
         let identity_hash = local_identity().content_hash;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         let event = TreeChangeEvent {
             path: format!("/{}/system/compute/processes/abc", TEST_PID),
@@ -1021,9 +1114,15 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta_h,
         );
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta_h,
+        )
+        .await;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         // Register dependency with qualified path (matching event.path format)
         engine.dependency_index.add(
@@ -1050,6 +1149,66 @@ mod tests {
         // Check that result was written
         let result_path = format!("/{}/app/results/1", TEST_PID);
         assert!(li.get(&result_path).is_some());
+    }
+
+    /// ⛔ **No field's absence arms anything** (binding-admission §20.1, last
+    /// bullet): a subgraph record naming no `installation_grant` is never read
+    /// as *made locally*. Even armed, it freezes `installation_grant_invalid`
+    /// and evaluates nothing. This evaluated it with no capability.
+    #[tokio::test]
+    async fn a_record_naming_no_installation_grant_freezes_and_evaluates_nothing() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
+        let lit_h = cs.put(make_literal_int(42)).unwrap();
+        li.set(&format!("/{}/app/data/x", TEST_PID), lit_h);
+        let lookup_h = cs.put(make_tree_lookup("app/data/x")).unwrap();
+        li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
+        let data = entity_ecf::cbor_map! {
+            "result_path" => entity_ecf::text("app/results/1"),
+            "root_expression" => Value::Bytes(lookup_h.to_bytes().to_vec()),
+            "root_expression_path" => entity_ecf::text("app/expr/1"),
+            "status" => entity_ecf::text("active")
+        };
+        let meta_h = cs
+            .put(Entity::new(TYPE_SUBGRAPH, entity_ecf::to_ecf(&data)).unwrap())
+            .unwrap();
+        let sg = format!("/{}/system/compute/processes/test1", TEST_PID);
+        li.set(&sg, meta_h);
+        arm_as_installed(&cs, &li, &sg, meta_h).await;
+        let engine = armed_engine(
+            cs.clone(),
+            li.clone(),
+            TEST_PID.to_string(),
+            local_identity().content_hash,
+        );
+        engine.dependency_index.add(
+            &format!("/{}/app/data/x", TEST_PID),
+            DependencyEntry {
+                expression_uri: "app/expr/1".into(),
+                subgraph_path: "system/compute/processes/test1".into(),
+            },
+        );
+        let event = TreeChangeEvent {
+            path: format!("/{}/app/data/x", TEST_PID),
+            hash: lit_h,
+            previous_hash: None,
+            new_hash: Some(lit_h),
+            change_type: entity_store::ChangeType::Modified,
+            context: None,
+        };
+        engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
+            .unwrap();
+        let result = li.get(&format!("/{}/app/results/1", TEST_PID)).unwrap();
+        let result = cs.load(&result).await.unwrap().unwrap();
+        assert_eq!(
+            data_str(&decode_data(&result).unwrap(), "code").as_deref(),
+            Some("installation_grant_invalid"),
+            "a record naming no grant evaluated: {result:?}"
+        );
     }
 
     /// §2.4 — the **SA-1 value form** of a `compute/error` reaching the §7.2
@@ -1124,9 +1283,15 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta_h,
         );
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta_h,
+        )
+        .await;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
         engine.dependency_index.add(
             &format!("/{}/app/data/x", TEST_PID),
             DependencyEntry {
@@ -1211,9 +1376,15 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta_h,
         );
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta_h,
+        )
+        .await;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         // Register through the real path — walker emits the bare path,
         // engine.register_dependency_paths canonicalizes at the index
@@ -1278,9 +1449,15 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta_h,
         );
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta_h,
+        )
+        .await;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
         engine.dependency_index.add(
             &format!("/{}/app/data/x", TEST_PID),
             DependencyEntry {
@@ -1335,9 +1512,15 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta_h,
         );
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta_h,
+        )
+        .await;
 
-        let engine =
-            ComputeEngine::new(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
+        let engine = armed_engine(cs.clone(), li.clone(), TEST_PID.to_string(), identity_hash);
 
         // Rebuild should find the subgraph and register its dependency
         engine.rebuild_index_async().await.unwrap();
@@ -1350,7 +1533,11 @@ mod tests {
 
     /// A subgraph over `app/data/x` whose installation grant is `grant`,
     /// bound with its expression in `li`; returns the subgraph path.
-    fn install_over(cs: &Arc<dyn ContentStore>, li: &dyn LocationIndex, grant: Hash) -> String {
+    async fn install_over(
+        cs: &Arc<dyn ContentStore>,
+        li: Arc<dyn entity_store::WritePipeline>,
+        grant: Hash,
+    ) -> String {
         let lookup_h = cs.put(make_tree_lookup("app/data/x")).unwrap();
         li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
         let meta_data = entity_ecf::cbor_map! {
@@ -1366,6 +1553,7 @@ mod tests {
             .unwrap();
         let path = format!("/{}/system/compute/processes/test1", TEST_PID);
         li.set(&path, meta_h);
+        arm_as_installed(cs, &li, &path, meta_h).await;
         path
     }
 
@@ -1404,8 +1592,8 @@ mod tests {
                 nonce: None,
             };
             let grant = hold_local_grant(&cs, index.as_ref(), token);
-            let sg = install_over(&cs, index.as_ref(), grant);
-            let engine = Arc::new(ComputeEngine::new(
+            let sg = install_over(&cs, index.clone(), grant).await;
+            let engine = Arc::new(armed_engine(
                 cs.clone(),
                 index.clone(),
                 TEST_PID.to_string(),
@@ -1516,8 +1704,8 @@ mod tests {
                 Arc::new(MemoryLocationIndex::new()),
             ));
             let (root, leaf) = hold_local_chain(&cs, li.as_ref());
-            let sg = install_over(&cs, li.as_ref(), leaf);
-            let engine = ComputeEngine::new(
+            let sg = install_over(&cs, li.clone(), leaf).await;
+            let engine = armed_engine(
                 cs.clone(),
                 li.clone(),
                 TEST_PID.to_string(),
@@ -1640,8 +1828,8 @@ mod tests {
             } else {
                 Hash::compute("t", b"a grant never stored")
             };
-            let sg = install_over(&cs, index.as_ref(), grant);
-            let engine = Arc::new(ComputeEngine::new(
+            let sg = install_over(&cs, index.clone(), grant).await;
+            let engine = Arc::new(armed_engine(
                 cs.clone(),
                 index.clone(),
                 TEST_PID.to_string(),
@@ -1717,8 +1905,8 @@ mod tests {
             nonce: None,
         };
         let grant = hold_local_grant(&cs, li.as_ref(), token);
-        install_over(&cs, li.as_ref(), grant);
-        let engine = ComputeEngine::new(
+        install_over(&cs, li.clone(), grant).await;
+        let engine = armed_engine(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
@@ -1803,8 +1991,8 @@ mod tests {
             nonce: None,
         };
         let grant = hold_local_grant(&cs, li.as_ref(), token);
-        let subgraph = install_over(&cs, li.as_ref(), grant);
-        let engine = ComputeEngine::new(
+        let subgraph = install_over(&cs, li.clone(), grant).await;
+        let engine = armed_engine(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
@@ -1945,7 +2133,14 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta,
         );
-        let engine = ComputeEngine::new(
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta,
+        )
+        .await;
+        let engine = armed_engine(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
@@ -2053,7 +2248,14 @@ mod tests {
             &format!("/{}/system/compute/processes/test1", TEST_PID),
             meta,
         );
-        let engine = ComputeEngine::new(
+        arm_as_installed(
+            &cs,
+            &li,
+            &format!("/{}/system/compute/processes/test1", TEST_PID),
+            meta,
+        )
+        .await;
+        let engine = armed_engine(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),
@@ -2247,8 +2449,8 @@ mod tests {
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
-        let sg = install_over(&cs, li.as_ref(), Hash::compute("t", b"grant"));
-        let engine = ComputeEngine::new(
+        let sg = install_over(&cs, li.clone(), Hash::compute("t", b"grant")).await;
+        let engine = armed_engine(
             cs.clone(),
             li.clone(),
             TEST_PID.to_string(),

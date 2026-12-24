@@ -8,7 +8,6 @@ use entity_handler::{
 };
 use entity_hash::Hash;
 
-use crate::data::PeerConfigData;
 use crate::handler::{error, status_ok, IdentityHandler};
 use crate::kinds::{
     KIND_IDENTITY_CERT, KIND_IDENTITY_RETIREMENT, KIND_IDENTITY_ROTATION_HANDOFF,
@@ -253,9 +252,13 @@ impl IdentityHandler {
                 // so it mints nothing and marks nothing.
                 //
                 // The verdict, read ahead; the effects below run once, over it.
+                //
+                // ⛔ The record the anchor is read from is the one the mint
+                // reads its grants from (§23.4: one armed record, one read).
                 let judged = self
                     .judged(included, |c| {
-                        let anchor = lifecycle::agent_anchor(c)?;
+                        let pc = lifecycle::agent_config(c)?;
+                        let anchor = lifecycle::anchor_of(&pc)?;
                         if !identity_confers_function(att, "controller", c) {
                             return None;
                         }
@@ -266,10 +269,11 @@ impl IdentityHandler {
                             anchor,
                             crate::holders::controller_holders(&anchor, c),
                             target,
+                            pc,
                         ))
                     })
                     .await?;
-                let Some((anchor, holders, recovery_target)) = judged else {
+                let Some((anchor, holders, recovery_target, pc)) = judged else {
                     return Ok(());
                 };
                 match kind {
@@ -323,41 +327,39 @@ impl IdentityHandler {
                 // wrote outlives the caller's authority; minting from it as
                 // the peer's own act after that authority ended is the road
                 // py named. A dead record still matches and mints nothing.
-                if let Some(pc) = self.read_peer_config_on().await? {
-                    if !self.peer_config_live(&pc).await? {
-                        self.emit_controller_event_on(
-                            "failure_observation",
-                            handler_id,
-                            attestation_hash,
-                            kind,
-                            "peer_config_not_live",
-                            "peer_config's minted_under is revoked or unresolvable, or its \
-                             expires_at has passed: it mints nothing (IDENTITY repair set \
-                             §7.6 rule 3)",
-                        )
-                        .await;
-                    } else if let Err(e) = self
-                        .issue_peer_to_controller_cap_on(
-                            &att.attested,
-                            &pc.controller_grants,
-                            author,
-                            // §7.10 amended: no later than the road, nor the record.
-                            holders.cap_expiry(&att.attested, pc.expires_at),
-                            pc.minted_under,
-                            &std::collections::HashMap::new(),
-                        )
-                        .await
-                    {
-                        self.emit_controller_event_on(
-                            "failure_observation",
-                            handler_id,
-                            attestation_hash,
-                            kind,
-                            "cap_issuance_failed",
-                            &e.to_string(),
-                        )
-                        .await;
-                    }
+                if !self.peer_config_live(&pc).await? {
+                    self.emit_controller_event_on(
+                        "failure_observation",
+                        handler_id,
+                        attestation_hash,
+                        kind,
+                        "peer_config_not_live",
+                        "peer_config's minted_under is revoked or unresolvable, or its \
+                         expires_at has passed: it mints nothing (IDENTITY repair set \
+                         §7.6 rule 3)",
+                    )
+                    .await;
+                } else if let Err(e) = self
+                    .issue_peer_to_controller_cap_on(
+                        &att.attested,
+                        &pc.controller_grants,
+                        author,
+                        // §7.10 amended: no later than the road, nor the record.
+                        holders.cap_expiry(&att.attested, pc.expires_at),
+                        pc.minted_under,
+                        &std::collections::HashMap::new(),
+                    )
+                    .await
+                {
+                    self.emit_controller_event_on(
+                        "failure_observation",
+                        handler_id,
+                        attestation_hash,
+                        kind,
+                        "cap_issuance_failed",
+                        &e.to_string(),
+                    )
+                    .await;
                 }
             }
             KIND_IDENTITY_RETIREMENT => {
@@ -581,18 +583,17 @@ impl IdentityHandler {
         Ok(true)
     }
 
-    /// The bound `peer-config`. ⛔ **A failed read is an `Err`, not *no
-    /// record*** (step 4): read as no record, the cap effects minted nothing
-    /// and answered `200`.
-    pub(crate) async fn read_peer_config_on(&self) -> Result<Option<PeerConfigData>, StoreError> {
+    /// ⛔ **The pre-read of the bound `peer-config`: a failed read is an
+    /// `Err`, not *no record*** (step 4): read as no record, the cap effects
+    /// minted nothing and answered `200`. It answers no question about the
+    /// record: every decision reads it through [`lifecycle::agent_config`],
+    /// which reads only one `configure` wrote (§23.4).
+    pub(crate) async fn read_peer_config_on(&self) -> Result<(), StoreError> {
         let path = self.qualify(PATH_PEER_CONFIG);
-        let Some(pc_hash) = self.binding_on(&path).await? else {
-            return Ok(None);
-        };
-        let Some(pc_entity) = self.body_on(&pc_hash).await? else {
-            return Ok(None);
-        };
-        Ok(PeerConfigData::from_entity(&pc_entity).ok())
+        if let Some(pc_hash) = self.binding_on(&path).await? {
+            self.body_on(&pc_hash).await?;
+        }
+        Ok(())
     }
 
     /// ⛔ **`seed_contacts_cache` for `quorum_id`** (IDENTITY §6.3 and

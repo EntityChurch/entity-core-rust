@@ -16,7 +16,7 @@ use entity_store::{ContentStore, LocationIndex};
 use entity_wire::{
     decode_envelope, encode_envelope, read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::AsyncRead;
 use tokio::sync::oneshot;
 
 use crate::transport::Connector;
@@ -191,6 +191,14 @@ pub type DispatchFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<entity_protocol::ParsedResponse, PeerError>> + 'a>,
 >;
 
+/// What [`RemoteEndpoint::drive_session_close`] returns: this end's §4.0 *Close*,
+/// driven to its end. Await it while holding the endpoint.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SessionCloseFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub type SessionCloseFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
 /// Outbound endpoint trait — implemented by `RemoteConnection` (stream)
 /// and `HttpConnection` (POST). Pool holds `Arc<dyn RemoteEndpoint>`.
 ///
@@ -349,6 +357,40 @@ pub trait RemoteEndpoint: Send + Sync {
     fn last_activity_ms(&self) -> u64 {
         0
     }
+
+    /// ⛔ **§4.0 *Close* step 1 for this endpoint's session** (`EXTENSION-NETWORK`
+    /// N-16): it stops admitting before this returns. `false` when this
+    /// endpoint runs no §4.0 session (HTTP, a test fake) — the default.
+    fn begin_session_close(&self) -> bool {
+        false
+    }
+
+    /// The rest of §4.0 *Close* after [`Self::begin_session_close`]: the
+    /// drain, this end's `CLOSE`, and the wait for the other end's. **Hold
+    /// the endpoint until it resolves**: a dialed connection's reader stops
+    /// when its last handle drops. A second caller waits for the first.
+    fn drive_session_close(&self) -> SessionCloseFuture<'_> {
+        Box::pin(async {})
+    }
+
+    /// What this end's §4.0 close has done so far — **for a row to read**,
+    /// outside this repo's surface. `None` with no §4.0 session.
+    #[doc(hidden)]
+    fn session_close_report(&self) -> Option<SessionCloseReport> {
+        None
+    }
+}
+
+/// See [`RemoteEndpoint::session_close_report`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCloseReport {
+    /// Step 1 ran: this end stopped admitting.
+    pub closing: bool,
+    /// This end sent its `CLOSE`.
+    pub close_sent: bool,
+    /// The drain was cut off, or the transport failed under it: truncated.
+    pub cut_off: bool,
 }
 
 /// The transport error a dispatch over a connection whose reader has ended
@@ -432,7 +474,11 @@ pub struct RemoteConnection {
     /// reentry path the reader dispatches an inbound EXECUTE and writes the
     /// EXECUTE_RESPONSE back over this same write half (serialized with
     /// outbound request frames by the inner `Mutex`).
-    writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+    ///
+    /// ⚠ A [`SessionSink`](crate::session_link::SessionSink), not a bare
+    /// `AsyncWrite`: that erased `send_close`, so this end could only truncate
+    /// (R-CLOSE-1).
+    writer: Arc<tokio::sync::Mutex<Box<dyn crate::session_link::SessionSink>>>,
     /// Demux table for in-flight requests. When the reader task ends
     /// (connection broken), all senders are dropped; awaiters see a
     /// `RecvError` and translate it to a connection error.
@@ -535,6 +581,11 @@ pub struct RemoteConnection {
     /// invite a resend of work that may have run. That is why the disposition
     /// is computed from the pair and never from the flag.
     close_received: Arc<AtomicBool>,
+    /// ⛔ **§4.0 *Close* for this session, on the end that dialed** (NET-CLOSE-1's
+    /// second arm). The reader counts what it hands to dispatch here, and the
+    /// dispatcher refuses `503 session_closing` once it began — the same
+    /// `Arc` as the reader's `AuthenticatedSession::drain`.
+    drain: Arc<crate::session_drain::SessionDrain>,
 }
 
 impl Drop for RemoteConnection {
@@ -708,6 +759,13 @@ impl RemoteEndpoint for RemoteConnection {
                 self.pending.lock().unwrap().remove(&request_id);
                 return Err(self.session_ended_error(READER_ENDED_ERROR));
             }
+            // ⛔ §4.0: nothing is written in a direction after its `CLOSE`.
+            if self.drain.close_sent() {
+                self.pending.lock().unwrap().remove(&request_id);
+                return Err(PeerError::ConnectionError(
+                    "this end has sent its CLOSE on this session (§4.0 Close step 2)".into(),
+                ));
+            }
 
             let write_res = {
                 let mut writer = self.writer.lock().await;
@@ -748,6 +806,57 @@ impl RemoteEndpoint for RemoteConnection {
 
     fn last_activity_ms(&self) -> u64 {
         self.last_activity_ms.load(Ordering::Relaxed)
+    }
+
+    /// ⛔ **The dialing end closes by §4.0 too** (NET-CLOSE-1's second arm):
+    /// what the other end sent back over this session is answered, then
+    /// `CLOSE`, then the other end's `CLOSE` is awaited (its answers to our
+    /// own requests still arrive), and the transport ends. Cut off at the
+    /// drain deadline, it ends without `CLOSE` — a truncation.
+    fn begin_session_close(&self) -> bool {
+        self.drain.begin();
+        true
+    }
+
+    fn session_close_report(&self) -> Option<SessionCloseReport> {
+        Some(self.drain.report())
+    }
+
+    fn drive_session_close(&self) -> SessionCloseFuture<'_> {
+        if !self.drain.claim_driver() {
+            return Box::pin(self.drain.until_closed());
+        }
+        Box::pin(async move {
+            let drained = self.drain.drained_within_deadline().await;
+            if drained {
+                let sent = self.writer.lock().await.send_close().await;
+                match sent {
+                    Ok(()) => self.drain.mark_close_sent(),
+                    Err(e) => {
+                        tracing::debug!(
+                            remote_peer = %self.remote_peer_id,
+                            error = %e,
+                            "§4.0 Close: the transport was gone before CLOSE"
+                        );
+                        self.drain.mark_cut_off();
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    remote_peer = %self.remote_peer_id,
+                    "§4.0 Close: the drain passed its deadline with a request still \
+                     admitted; the session ends truncated, without CLOSE"
+                );
+                self.drain.mark_cut_off();
+            }
+            if self.drain.close_sent() && !self.drain.inbound_ended_within_deadline().await {
+                tracing::debug!(
+                    remote_peer = %self.remote_peer_id,
+                    "§4.0 Close: the other end sent no CLOSE within the deadline"
+                );
+            }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut *self.writer.lock().await).await;
+        })
     }
 }
 
@@ -847,6 +956,9 @@ pub struct InboundReentryEndpoint {
     /// [`Self::with_channel`] — what §4.2a reads for a request's `expires_at`
     /// obligation. `None` answers the trait's default.
     channel: Option<String>,
+    /// §4.0 *Close* for the accepted session, set by [`Self::with_drain`]:
+    /// the accept loop's writer task drives it, so closing here only begins.
+    drain: Option<Arc<crate::session_drain::SessionDrain>>,
 }
 
 impl InboundReentryEndpoint {
@@ -882,7 +994,14 @@ impl InboundReentryEndpoint {
             renewed_included: Mutex::new(None),
             last_activity_ms: AtomicU64::new(0),
             channel: None,
+            drain: None,
         }
+    }
+
+    /// The accepted session's §4.0 drain (see the field).
+    pub(crate) fn with_drain(mut self, drain: Arc<crate::session_drain::SessionDrain>) -> Self {
+        self.drain = Some(drain);
+        self
     }
 
     /// Record that this connection exchanged a frame successfully — called by
@@ -1007,6 +1126,28 @@ impl RemoteEndpoint for InboundReentryEndpoint {
     }
     fn transport_type(&self) -> &'static str {
         "inbound-reentry"
+    }
+    /// The accept loop's writer task sends `CLOSE` once the drain ends; this
+    /// begins it and waits for that.
+    fn begin_session_close(&self) -> bool {
+        match &self.drain {
+            Some(drain) => {
+                drain.begin();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn drive_session_close(&self) -> SessionCloseFuture<'_> {
+        match &self.drain {
+            Some(drain) => Box::pin(drain.until_closed()),
+            None => Box::pin(async {}),
+        }
+    }
+
+    fn session_close_report(&self) -> Option<SessionCloseReport> {
+        self.drain.as_ref().map(|d| d.report())
     }
     fn last_activity_ms(&self) -> u64 {
         self.last_activity_ms.load(Ordering::Relaxed)
@@ -1253,6 +1394,17 @@ impl Drop for DialGuard<'_> {
     }
 }
 
+/// Begin `endpoint`'s §4.0 close and drive the rest on a task that holds it.
+fn spawn_session_close(endpoint: Arc<dyn RemoteEndpoint>) -> bool {
+    if !endpoint.begin_session_close() {
+        return false;
+    }
+    crate::runtime::spawn(async move {
+        endpoint.drive_session_close().await;
+    });
+    true
+}
+
 impl RemoteState {
     pub fn new() -> Self {
         Self::default()
@@ -1433,6 +1585,38 @@ impl RemoteState {
     /// `an_evicted_connection_releases_its_transport.rs`).
     pub fn remove(&self, peer_id: &str) {
         self.conns.lock().unwrap().remove(peer_id);
+    }
+
+    /// ⛔ **Close every session with `peer_id` by §4.0 *Close*** (`EXTENSION-NETWORK`
+    /// N-16), in both registries: each stops admitting before this returns,
+    /// and leaves its registry, so nothing new originates on it (N-2). The
+    /// drain, `CLOSE` and the transport's end run on a task holding the
+    /// endpoint. An endpoint with no §4.0 session is only dropped, as
+    /// [`Self::remove`] drops it. Returns whether a session was closing.
+    pub fn close_session(&self, peer_id: &str) -> bool {
+        let dialed = self.conns.lock().unwrap().remove(peer_id);
+        let accepted = self.inbound.lock().unwrap().remove(peer_id);
+        let mut closing = false;
+        for endpoint in dialed.into_iter().chain(accepted) {
+            closing |= spawn_session_close(endpoint);
+        }
+        closing
+    }
+
+    /// §4.0 *Close* step 1 on every session in both registries, each driven
+    /// to its `CLOSE` on its own task (`Peer::begin_close`). They stay
+    /// registered: the peer is closing, and a dispatch over one now fails as
+    /// a closed session rather than dialing afresh.
+    pub(crate) fn close_all_sessions(&self) -> usize {
+        let endpoints: Vec<_> = {
+            let dialed = self.conns.lock().unwrap();
+            let accepted = self.inbound.lock().unwrap();
+            dialed.values().chain(accepted.values()).cloned().collect()
+        };
+        endpoints
+            .into_iter()
+            .filter(|e| spawn_session_close(e.clone()))
+            .count()
     }
 
     /// Register a bidirectional endpoint over an accepted (inbound)
@@ -3371,13 +3555,10 @@ async fn perform_connect_granting_unbounded(
     // after that task exits.
     let close_received = Arc::clone(&link.close_received);
     // Re-boxed to the trait objects the reader loop and the writer mutex below
-    // already take. ⚠ **This erases `SessionWriter::send_close`**, which is the
-    // one §4.0 affordance that is not reachable through `AsyncWrite` — see
-    // `R-CLOSE-1`: this peer truncates rather than running §4.0's close
-    // sequence, which the spec accounts for (*"ended otherwise, it was
-    // truncated"*) and `CH-R4` is the row we asked go for.
+    // take. The writer keeps `send_close` reachable (`SessionSink`, R-CLOSE-1):
+    // this end closes by §4.0 rather than truncating.
     let mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(link.reader);
-    let mut writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(link.writer);
+    let mut writer: Box<dyn crate::session_link::SessionSink> = Box::new(link.writer);
 
     // §4.5: advertise our negotiation surface (preference-ordered formats from
     // our home format; full key_type accept-set). Held on the `Connection` so
@@ -3722,10 +3903,14 @@ async fn perform_connect_granting_unbounded(
     // §5.0 ping needs a writer and no handler stack, and a context-free dialer
     // owes that pong like any other.
     let discarded_responses = Arc::new(AtomicU64::new(0));
+    // §4.0 *Close* for this session: one drain, read by the reader's
+    // dispatches and by this connection's closer.
+    let drain = crate::session_drain::SessionDrain::new();
     let reader_task = spawn_reader_loop(
         reader,
         pending.clone(),
         reader_ended.clone(),
+        drain.clone(),
         remote_peer_id.clone(),
         writer.clone(),
         reentry,
@@ -3752,6 +3937,7 @@ async fn perform_connect_granting_unbounded(
             // §4.10(h) at the dialing end: the per-source limb counts the
             // session's peer (-M Am. 1 §9.4), never one shared address.
             handshake_source: crate::preauth::peer_source_key(&remote_peer_id),
+            drain: drain.clone(),
         }),
         // ⛔ **§3a: the identity of the peer we asked.** It is the `system/peer`
         // the handshake verified, taken from `auth_included` by the hash we
@@ -3785,6 +3971,7 @@ async fn perform_connect_granting_unbounded(
         channel: session.channel.clone(),
         active_hash_format: session.active_hash_format,
         close_received,
+        drain,
     })
 }
 
@@ -4006,6 +4193,9 @@ fn spawn_reader_loop(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
     pending: Pending,
     ended: Arc<AtomicBool>,
+    // ⛔ §4.0 *Close* on the end that dialed (NET-CLOSE-1's second arm): what
+    // this reader hands to dispatch is counted here, so `CLOSE` waits for it.
+    drain: Arc<crate::session_drain::SessionDrain>,
     remote_peer_id: String,
     // `writer` is the connection's write half, passed **unconditionally** — not
     // only when a dispatch context exists.
@@ -4017,7 +4207,7 @@ fn spawn_reader_loop(
     // this the writer arrived only inside `reentry`, so a context-free dialer
     // dropped every inbound EXECUTE including pings, and under §5.0 the ACCEPTOR
     // now pings. See the `ping` arm in the body for what that cost.
-    writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+    writer: Arc<tokio::sync::Mutex<Box<dyn crate::session_link::SessionSink>>>,
     reentry: Option<Arc<crate::PeerShared>>,
     // ⛔ **The peer a response-only dialer minted its `authenticate.grant`
     // from, which serves `connect:renew` and nothing else** (core `-M` M1:
@@ -4148,6 +4338,20 @@ fn spawn_reader_loop(
             // a Rust peer acting as a no-listener subscriber silently drops
             // every reentry delivery.
             if envelope.root.entity_type != entity_types::TYPE_EXECUTE_RESPONSE {
+                // ⛔ **§4.0 step 2: after this end's `CLOSE` every EXECUTE is
+                // read and discarded, never admitted** — the same rule as the
+                // accept loop's, on the end that dialed.
+                if drain.close_sent() {
+                    tracing::debug!(
+                        remote_peer = %remote_peer_id,
+                        "§4.0 Close: an EXECUTE after this end's CLOSE — discarded, not admitted"
+                    );
+                    continue;
+                }
+                // Counted until its answer is written (§4.0 step 2's *"no
+                // admitted, unanswered request"*); a frame dropped below
+                // releases it at once.
+                let admitted = drain.admit();
                 // ⛔ **A §5.1 `ping` is answered WITHOUT a dispatch context
                 // `[MUST]` (§5.0).** *"Neither end treats a ping from the other
                 // as an error, and each answers every ping it receives."*
@@ -4206,6 +4410,7 @@ fn spawn_reader_loop(
                         let peer = remote_peer_id.clone();
                         let session_task = session.clone();
                         crate::runtime::spawn(async move {
+                            let _admitted = admitted;
                             let response = crate::connection::dispatch_request_on_session(
                                 &envelope,
                                 sh.clone(),
@@ -4237,8 +4442,19 @@ fn spawn_reader_loop(
                         continue;
                     }
                     if fields.operation == "ping" && bare == entity_protocol::CONNECT_PATH {
-                        let pong =
-                            crate::connection::build_pong_response(&envelope, &fields.request_id);
+                        // §4.0 step 1 reaches a ping too: on a closing session
+                        // it is refused like every EXECUTE (§5.2's ladder).
+                        let pong = if drain.is_closing() {
+                            crate::connection::session_closing_refusal(&fields.request_id)
+                                .unwrap_or_else(|_| {
+                                    crate::connection::build_pong_response(
+                                        &envelope,
+                                        &fields.request_id,
+                                    )
+                                })
+                        } else {
+                            crate::connection::build_pong_response(&envelope, &fields.request_id)
+                        };
                         let writer = writer.clone();
                         let peer = remote_peer_id.clone();
                         let pong_shared = reentry.clone();
@@ -4249,6 +4465,7 @@ fn spawn_reader_loop(
                             session.as_ref().map(|s| s.facts()).as_ref(),
                         );
                         crate::runtime::spawn(async move {
+                            let _admitted = admitted;
                             // §3a: a pong is an EXECUTE_RESPONSE like any
                             // other. ⚠ Only signable where this dialer has a
                             // reentry context to sign with; a context-free
@@ -4291,6 +4508,7 @@ fn spawn_reader_loop(
                         // connection and await its response on this very
                         // reader (mirrors the accept loop's spawned dispatch).
                         crate::runtime::spawn(async move {
+                            let _admitted = admitted;
                             let response = crate::connection::dispatch_request_on_session(
                                 &envelope,
                                 shared,
@@ -4455,14 +4673,28 @@ fn spawn_reader_loop(
         // failed by the clear, and one that arrives just after it is failed by
         // the flag it is guaranteed to see.
         ended.store(true, Ordering::Release);
+        drain.mark_inbound_ended();
         tracing::debug!(
             remote_peer = %remote_peer_id,
             "reader: connection is over — later dispatches will fail immediately"
         );
         // On exit, drop the pending senders so any remaining awaiters
         // resolve immediately with a connection-broken error.
-        let mut p = pending.lock().unwrap();
-        p.clear();
+        pending.lock().unwrap().clear();
+        // ⛔ **§4.0 (3): the receiver of a `CLOSE` answers what it admitted
+        // and sends its own** — on the end that dialed as on the accept
+        // loop's. Unless this end is already closing on its own driver, which
+        // sends it.
+        if drain.claim_driver() {
+            drain.begin();
+            if drain.drained_within_deadline().await
+                && writer.lock().await.send_close().await.is_ok()
+            {
+                drain.mark_close_sent();
+            } else {
+                drain.mark_cut_off();
+            }
+        }
     })
 }
 
@@ -5377,6 +5609,7 @@ pub(crate) mod tests {
     use crate::transport_profile::TcpProfileData;
     use entity_crypto::Keypair;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
+    use tokio::io::AsyncWrite;
 
     fn test_peer_id() -> String {
         entity_crypto::Keypair::from_seed([42u8; 32])
@@ -6596,12 +6829,14 @@ pub(crate) mod tests {
         .unwrap();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let reader_ended = Arc::new(AtomicBool::new(false));
-        let writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>> =
-            Arc::new(tokio::sync::Mutex::new(client_write));
+        let writer: Arc<tokio::sync::Mutex<Box<dyn crate::session_link::SessionSink>>> =
+            Arc::new(tokio::sync::Mutex::new(Box::new(Unsessioned(client_write))));
+        let drain = crate::session_drain::SessionDrain::new();
         let reader_task = spawn_reader_loop(
             client_read,
             pending.clone(),
             reader_ended.clone(),
+            drain.clone(),
             "memory:test".to_string(),
             writer.clone(),
             None,
@@ -6636,6 +6871,42 @@ pub(crate) mod tests {
             last_activity_ms: AtomicU64::new(0),
             // No handshake ran on this pipe, so nothing was minted.
             reciprocal_grant_sent: false,
+            drain,
+        }
+    }
+
+    /// The fixture's write half: a pipe with no §4.0 session beneath it, so
+    /// it has no `CLOSE` to send and ends by shutting down.
+    struct Unsessioned(Box<dyn AsyncWrite + Unpin + Send>);
+
+    impl AsyncWrite for Unsessioned {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::session_link::SessionSink for Unsessioned {
+        fn send_close(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>>
+        {
+            Box::pin(tokio::io::AsyncWriteExt::shutdown(&mut self.0))
         }
     }
 

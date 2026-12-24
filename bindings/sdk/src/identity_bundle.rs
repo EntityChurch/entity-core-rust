@@ -445,7 +445,8 @@ async fn run_restore_from_bundle(
 
     // Short-circuit on already-bootstrapped: matches the
     // bootstrap idempotency shape.
-    let st = bootstrap_status_owned(&pid, local_id, tree.as_ref()).await?;
+    let st =
+        bootstrap_status_owned(&pid, local_id, tree.as_ref(), cs.as_ref(), li.as_ref()).await?;
     if st.bootstrapped {
         return Ok(BootstrapResult::AlreadyBootstrapped {
             identity_hash: local_id,
@@ -677,7 +678,14 @@ async fn run_export(inputs: ExportInputs) -> Result<IdentityBundle, SdkError> {
 
     // Pre-condition: peer must be bootstrapped (peer-config present).
     // Without it, there's nothing meaningful to export.
-    let st = bootstrap_status_owned(&pid, identity_hash, &tree).await?;
+    let st = bootstrap_status_owned(
+        &pid,
+        identity_hash,
+        &tree,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    )
+    .await?;
     if !st.bootstrapped {
         return Err(SdkError::HandlerError(
             "export_bundle: not_bootstrapped — call bootstrap() first".into(),

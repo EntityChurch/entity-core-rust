@@ -103,6 +103,9 @@ pub struct ComputeHandler {
     /// plain `tree:put` removal, or a replacement. Shared with the peer's
     /// `system/signature` handler via [`Self::with_retentions`].
     retentions: Arc<entity_store::Retentions>,
+    /// Set by [`Self::with_arm_signer`]; `None` refuses `install`: a subgraph
+    /// record bound without the proof would never re-evaluate (§22.1).
+    arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 /// The authority a `system/compute/subgraph` binds — its installation grant
@@ -147,7 +150,15 @@ impl ComputeHandler {
             qualified_pattern,
             engine: None,
             retentions: Self::registered(Arc::new(entity_store::Retentions::new())),
+            arm_signer: None,
         }
+    }
+
+    /// This peer's signing identity: `install` arms the subgraph record it
+    /// writes (binding-admission §20.1, G-10g-3).
+    pub fn with_arm_signer(mut self, signer: Arc<entity_handler::ArmSigner>) -> Self {
+        self.arm_signer = Some(signer);
+        self
     }
 
     /// Share the peer's declared retentions (see the field).
@@ -195,6 +206,41 @@ impl ComputeHandler {
             .set_async(path, hash, entity_store::ExecutionContext::default())
             .await;
         entity_handler::write_refusal_result(&cascade, what)
+    }
+
+    /// ⛔ **Arm `record` at `path`** (binding-admission §20.1): `install`'s
+    /// proof, before the subgraph binds. `Err` with no signer wired.
+    async fn arm(&self, path: &str, record: &Entity) -> Result<(), entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Err(entity_store::StoreError::Internal(
+                "compute: no signer wired, so no subgraph bound here would arm".into(),
+            ));
+        };
+        entity_handler::arm_record_async(
+            signer,
+            &self.local_peer_id,
+            path,
+            record,
+            self.content_store.as_ref(),
+            self.writes().as_ref(),
+        )
+        .await
+    }
+
+    /// Disarm the subgraph record `record` at `path`, where it is replaced or
+    /// removed. One that fails stays armed (it re-arms only if the same bytes
+    /// are bound at the same path): logged.
+    async fn disarm(&self, path: &str, record: &entity_hash::Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.writes().as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "compute: a replaced subgraph record stays armed");
+        }
     }
 
     /// Unbind `path`; [`Self::bind`]'s rule.
@@ -995,9 +1041,35 @@ impl ComputeHandler {
             }
             Err(_) => {}
         }
+        // ⛔ **`install` is the validating operation, and leaves the proof**
+        // (binding-admission §20.1, §22.2): armed after the chain is kept and
+        // before the subgraph binds, over the whole record (`result_path` and
+        // the expression are free parameters the grant does not check). What
+        // it replaces is disarmed once it is replaced.
+        let replaced = match self.location_index.lookup(&qualified_subgraph).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.abandon(generation).await;
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:install: what the subgraph path holds",
+                ));
+            }
+        };
+        let record = metadata_entity.content_hash;
+        if let Err(e) = self.arm(&qualified_subgraph, &metadata_entity).await {
+            self.abandon(generation).await;
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "system/compute:install: arm the subgraph",
+            ));
+        }
         let metadata_hash = match self.content_store.put(metadata_entity) {
             Ok(h) => h,
             Err(e) => {
+                if replaced != Some(record) {
+                    self.disarm(&qualified_subgraph, &record).await;
+                }
                 self.abandon(generation).await;
                 return Err(HandlerError::Internal(format!(
                     "compute install: store the subgraph: {e}"
@@ -1008,8 +1080,14 @@ impl ComputeHandler {
             .bind(&qualified_subgraph, metadata_hash, "system/compute:install")
             .await
         {
+            if replaced != Some(record) {
+                self.disarm(&qualified_subgraph, &record).await;
+            }
             self.abandon(generation).await;
             return Ok(refused);
+        }
+        if let Some(old) = replaced.filter(|old| *old != metadata_hash) {
+            self.disarm(&qualified_subgraph, &old).await;
         }
         let settled = generation
             .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
@@ -1126,6 +1204,8 @@ impl ComputeHandler {
         if let Some(refused) = self.unbind(&qualified, "system/compute:uninstall").await {
             return Ok(refused);
         }
+        // The record ends here: its bytes bound again by a `put` do not re-arm.
+        self.disarm(&qualified, &subgraph.content_hash).await;
 
         // Remove dependency registrations (§3.4)
         if let Some(ref engine) = self.engine {
@@ -1946,6 +2026,26 @@ mod entity_native_tests {
     // `PeerId::from_public_key(&[0x11; 32])` — re-derive, never hand-edit.
     const TEST_PID: &str = "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe";
 
+    /// A keypair's signer, so `install` arms (binding-admission §20.1).
+    fn test_signer() -> Arc<entity_handler::ArmSigner> {
+        Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                entity_crypto::Keypair::from_seed([0x11; 32]),
+            ))
+            .unwrap(),
+        )
+    }
+
+    /// The handler as the peer builds it: with a signer.
+    fn signed_handler(
+        content_store: Arc<dyn ContentStore>,
+        location_index: Arc<dyn LocationIndex>,
+        local_peer_id: String,
+    ) -> ComputeHandler {
+        ComputeHandler::new(content_store, location_index, local_peer_id)
+            .with_arm_signer(test_signer())
+    }
+
     fn wildcard_grant() -> entity_capability::CapabilityToken {
         entity_capability::CapabilityToken {
             minted_under: None,
@@ -2377,7 +2477,7 @@ mod entity_native_tests {
         li.set(&expr_path, index_h);
         bind_program(li.as_ref(), &[arr_h, idx_h]);
 
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = make_handler_context("eval");
         ctx.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec!["app/work/expr".to_string()],
@@ -2420,7 +2520,7 @@ mod entity_native_tests {
     fn absent_resource_is_path_required_and_two_targets_is_ambiguous() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let handler = ComputeHandler::new(cs, li, TEST_PID.to_string());
+        let handler = signed_handler(cs, li, TEST_PID.to_string());
 
         for op in ["eval", "install", "uninstall"] {
             let cases: Vec<(&str, Option<entity_capability::ResourceTarget>, &str)> = vec![
@@ -2587,7 +2687,7 @@ mod entity_native_tests {
         let expr_h = cs.put(expr).unwrap();
         li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
 
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, entity_store::Unhooked::over(li.clone())));
         let resource = entity_capability::ResourceTarget {
             targets: vec!["app/work/installed".to_string()],
@@ -2789,7 +2889,7 @@ mod entity_native_tests {
             if unreadable {
                 store.make_unreadable(secret.content_hash);
             }
-            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+            let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
             let mut ctx = make_handler_context("install");
             ctx.resource_target = Some(entity_capability::ResourceTarget {
                 targets: vec!["app/work/installed".to_string()],
@@ -2843,7 +2943,7 @@ mod entity_native_tests {
         let h = cs.put(expr).unwrap();
         li.set(&format!("/{}/app/expr", TEST_PID), h);
         store.make_unreadable(h);
-        let handler = ComputeHandler::new(cs, li, TEST_PID.to_string());
+        let handler = signed_handler(cs, li, TEST_PID.to_string());
         let mut ctx = make_handler_context("eval");
         ctx.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec!["app/expr".to_string()],
@@ -2870,7 +2970,7 @@ mod entity_native_tests {
         let path = format!("/{}/system/compute/processes/x", TEST_PID);
         li.set(&path, h);
         store.make_unreadable(h);
-        let handler = ComputeHandler::new(cs, li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs, li.clone(), TEST_PID.to_string());
         let mut ctx = make_handler_context("uninstall");
         ctx.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec!["system/compute/processes/x".to_string()],
@@ -2922,8 +3022,7 @@ mod entity_native_tests {
                 subgraph_path: "system/compute/processes/x".into(),
             },
         );
-        let handler =
-            ComputeHandler::new(cs, pipeline, peer.to_string()).with_engine(engine.clone());
+        let handler = signed_handler(cs, pipeline, peer.to_string()).with_engine(engine.clone());
         let mut ctx = make_handler_context("uninstall");
         ctx.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec!["system/compute/processes/x".to_string()],
@@ -2970,7 +3069,7 @@ mod entity_native_tests {
             let expr_h = cs.put(expr).unwrap();
             li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
             let pipeline = entity_store::Unhooked::over(li.clone());
-            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+            let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string())
                 .with_engine(engine_over(&cs, pipeline.clone()));
             let granter_kp = entity_crypto::Keypair::from_seed([0x23; 32]);
             let granter = granter_kp.peer_entity().unwrap();
@@ -3059,7 +3158,7 @@ mod entity_native_tests {
         let expr_h = cs.put(expr).unwrap();
         li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
         let pipeline = entity_store::Unhooked::over(li.clone());
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, pipeline.clone()))
             .with_retentions(retentions.clone());
 
@@ -3207,7 +3306,7 @@ mod entity_native_tests {
             .unwrap();
             let expr_h = cs.put(expr).unwrap();
             li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
-            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+            let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string())
                 .with_engine(engine_over(&cs, pipeline.clone()))
                 .with_retentions(retentions.clone());
             let granter_kp = entity_crypto::Keypair::from_seed([0x23; 32]);
@@ -3416,7 +3515,7 @@ mod entity_native_tests {
         let root = format!("/{}/app/work/installed", TEST_PID);
         li.set(&root, expr_h);
 
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let resource = entity_capability::ResourceTarget {
             targets: vec!["app/work/installed".to_string()],
             exclude: vec![],
@@ -3537,7 +3636,7 @@ mod entity_native_tests {
             nonce: None,
         };
 
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = make_handler_context("eval");
         ctx.resource_target = Some(entity_capability::ResourceTarget {
             targets: vec!["app/work/restricted-eval".to_string()],
@@ -3909,7 +4008,7 @@ mod entity_native_tests {
             cs.make_cold(h);
         }
         cs.set_loads_wait_once(true);
-        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li, TEST_PID.to_string());
         let (exec_fn, sent) = counting_dispatch();
         let ctx = eval_ctx_for("app/work/expr", Some(exec_fn));
         let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
@@ -3969,7 +4068,7 @@ mod entity_native_tests {
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let read = dispatching_expression(cs.as_ref(), li.as_ref(), "app/work/expr");
         cs.make_unreadable(read[3]);
-        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li, TEST_PID.to_string());
         let (exec_fn, _) = counting_dispatch();
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", Some(exec_fn))))
             .expect("handle_eval ok");
@@ -4075,7 +4174,7 @@ mod entity_native_tests {
         }
         li.set(&format!("/{TEST_PID}/app/work/expr"), at);
         bind_program(li.as_ref(), &program);
-        let handler = ComputeHandler::new(cs.clone(), li, TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li, TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
         assert_eq!(result.status, 200, "{:?}", result.result);
@@ -4136,7 +4235,7 @@ mod entity_native_tests {
         );
         li.set(&format!("/{TEST_PID}/app/work/expr"), store);
         bind_program(li.as_ref(), &[one, two, sum, path]);
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
         assert_eq!(result.status, 200, "{:?}", result.result);
@@ -4250,7 +4349,7 @@ mod entity_native_tests {
         let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
         li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
         bind_held_program(li.as_ref(), cs.entries());
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
         assert_eq!(result.status, 200, "{:?}", result.result);
@@ -4279,7 +4378,7 @@ mod entity_native_tests {
         let store = store_expr(cs.as_ref(), "app/refused", one);
         inner.set(&format!("/{TEST_PID}/app/work/expr"), store);
         bind_held_program(inner.as_ref(), mem.entries());
-        let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
+        let handler = signed_handler(cs.clone(), inner.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, pipeline));
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -4337,7 +4436,7 @@ mod entity_native_tests {
         li.set(&format!("/{TEST_PID}/app/work/expr"), expr);
         // Bound under `app/program/`, never at `x`: the row counts `x`'s writes.
         bind_held_program(li.as_ref(), cs.entries());
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
         assert_eq!(result.status, 200, "{:?}", result.result);
@@ -4499,7 +4598,7 @@ mod entity_native_tests {
         let expr = let_expr(cs.as_ref(), &[("_1", store)], read);
         inner.set(&format!("/{TEST_PID}/app/work/expr"), expr);
         bind_held_program(inner.as_ref(), mem.entries());
-        let handler = ComputeHandler::new(cs.clone(), inner.clone(), TEST_PID.to_string())
+        let handler = signed_handler(cs.clone(), inner.clone(), TEST_PID.to_string())
             .with_engine(engine_over(&cs, pipeline));
         let result = block_on(handler.handle_eval(&eval_ctx_for("app/work/expr", None)))
             .expect("handle_eval ok");
@@ -4520,7 +4619,7 @@ mod entity_native_tests {
         let one = int_literal(cs.as_ref(), 1);
         let store = store_expr(cs.as_ref(), "app/z", one);
         li.set(&format!("/{TEST_PID}/app/work/expr"), store);
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = eval_ctx_for("app/work/expr", None);
         ctx.caller_capability = None;
         // No capability reads no binding (A-67 §15.4), so the request
@@ -4598,7 +4697,7 @@ mod entity_native_tests {
         .unwrap();
         let apply_h = cs.put(apply).unwrap();
         li.set(&format!("/{TEST_PID}/app/work/expr"), apply_h);
-        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let handler = signed_handler(cs.clone(), li.clone(), TEST_PID.to_string());
         let mut ctx = eval_ctx_for("app/work/expr", None);
         for e in [body, env, closure] {
             ctx.included.insert(e.content_hash, e);
@@ -4713,7 +4812,7 @@ mod entity_native_tests {
             },
         );
         li.set(&format!("/{TEST_PID}/app/work/expr"), root);
-        let handler = ComputeHandler::new(cs, li, TEST_PID.to_string());
+        let handler = signed_handler(cs, li, TEST_PID.to_string());
         let mut ctx = eval_ctx_for("app/work/expr", None);
         ctx.caller_capability = Some(cap);
         ctx.peer_root = at.peer_root;

@@ -935,3 +935,19 @@ mutation in both directions (too narrow, too wide), and send the recommendation 
 supersedes the hold. A genuine degree of freedom in the SPEC (two readings of a normative sentence) still goes up as a
 recommendation; the hold is the part that was wrong.
 
+
+## ⚠ A rule's half that ADDS state, landed before the road that clears it, turns a partial fix into new failures (2026-12-11, B-370)
+
+*Candidate (first occurrence).* KEPT §3f.2 has two sentences: a follower **records** its own conflict, and a later
+fast-forward that **rebinds** the path **settles** it. The settle half cannot see a settlement that keeps the value
+the merge already bound (half of all settlements under `deterministic`), because a version claims nothing about
+settledness (§3f.1). Landing the record half then would have made every follower's conflict outlive those
+settlements, stalling browser-rust's one-merges-one-follows flow, which was green. And the host-side road for the
+residual (resolve when the member's share says *settled*) is sound **only with** the record half, since a follower
+without it reports *settled* having chosen nothing. **Before landing a MUST that creates state (a conflict, a mark,
+a hold), find the road that clears it on every path, including the ones the clearing trigger cannot see. Where it is
+missing, land the clearing half, hold the creating half on a branch, and land it with the road.** Say which
+consumer's green flow the creating half would break, by name.
+
+**Enforcement:** `b370_a_settlement_that_keeps_the_bound_side_rebinds_nothing_and_settles_nothing` pins the residual;
+branch `ff-records-own-conflict` holds the record half. Routed `-11-j` (`CR-11j-1`, `R-11j-1`).

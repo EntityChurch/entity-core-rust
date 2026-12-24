@@ -58,6 +58,9 @@ pub struct IdentityCtx<'a> {
     /// The reading peer: its anchors (`peer-config`, `contacts/*`) are bound
     /// in its own namespace (companion DRAFT 15 item 55).
     pub local_peer_id: &'a str,
+    /// The reading peer's `system/peer`, which signed every `peer_config` it
+    /// reads as configured (§23.4). `None`: nothing is configured.
+    pub local_identity: Option<&'a Entity>,
 }
 
 impl<'a> IdentityCtx<'a> {

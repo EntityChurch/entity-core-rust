@@ -538,7 +538,8 @@ fn raw_identity(members: Vec<(&str, ciborium::Value)>) -> Entity {
 /// authentication_failed`**, the signature step's answer. **Control:**
 /// `key_type: "no-such-algorithm"` names one this peer does not run, `400
 /// unsupported_key_type`. **Failed before this commit** as `400
-/// verification_failed`, a code no specification defines.
+/// verification_failed`, a code no specification defines — and so did an
+/// author that is not a `system/peer` at all, until R-11i-2.
 #[tokio::test]
 async fn c_row_69_an_author_with_no_key_type_is_401_never_a_400() {
     let server = start(0xd1).await;
@@ -570,6 +571,21 @@ async fn c_row_69_an_author_with_no_key_type_is_401_never_a_400() {
                 ("key_type", ciborium::Value::Integer(7.into())),
                 ("public_key", key.clone()),
             ]),
+            pair(401, "authentication_failed"),
+        ),
+        (
+            "an author that is not a system/peer (the row 69 neighbour, R-11i-2)",
+            Entity::new(
+                "primitive/any",
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("key_type"), entity_ecf::text("ed25519")),
+                    (
+                        entity_ecf::text("public_key"),
+                        entity_ecf::Value::Bytes(vec![0x21; 32]),
+                    ),
+                ])),
+            )
+            .unwrap(),
             pair(401, "authentication_failed"),
         ),
         (

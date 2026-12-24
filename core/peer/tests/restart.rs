@@ -190,9 +190,26 @@ async fn subscription_routing_index_rebuilds_from_tree_after_restart() {
                 disclosure: Some(entity_subscription::engine::Disclosure::Hashes),
             };
             let entity = entity_subscription::encode_subscription_entity(&sub).unwrap();
-            let hash = store.put(entity).unwrap();
-            peer.location_index()
-                .set(&format!("/{}/system/subscription/{id}", pid), hash);
+            let hash = store.put(entity.clone()).unwrap();
+            let path = format!("/{}/system/subscription/{id}", pid);
+            peer.location_index().set(&path, hash);
+            // Armed as `subscribe` arms what it stores (binding-admission
+            // §20.1): this row is about restart equivalence, and a record a
+            // bare put bound re-arms nothing.
+            let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                Keypair::from_seed(TEST_SEED),
+            ))
+            .unwrap();
+            entity_handler::arm_record_async(
+                &signer,
+                &pid,
+                &path,
+                &entity,
+                store.as_ref(),
+                pipeline.as_ref(),
+            )
+            .await
+            .unwrap();
         }
         pid
     };

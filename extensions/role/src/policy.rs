@@ -61,9 +61,26 @@ fn read_function(att: &AttestationData) -> Option<&str> {
 /// when peer-config is unbound or decode fails — recognition is
 /// impossible in that case. Read through `reads` (see
 /// [`resolve_grants_over`]).
-fn read_trusted_quorum(reads: &dyn StoreReads, local_peer_id: &str) -> Option<Hash> {
+///
+/// ⛔ **And when `configure` did not write it** (binding-admission §23.4):
+/// a planted quorum anchors no recognition, so it mints no initial role.
+fn read_trusted_quorum(
+    reads: &dyn StoreReads,
+    local_peer_id: &str,
+    local_identity: Option<&entity_entity::Entity>,
+) -> Option<Hash> {
     let path = format!("/{}/system/identity/peer-config", local_peer_id);
     let pc_hash = reads.locate(&path)?;
+    if !entity_handler::is_armed_over(
+        local_peer_id,
+        local_identity?,
+        &path,
+        &pc_hash,
+        |p| reads.locate(p),
+        |h| reads.entity(h),
+    ) {
+        return None;
+    }
     let pc_entity = reads.entity(&pc_hash)?;
     let value: ciborium::Value = ciborium::from_reader(pc_entity.data.as_slice()).ok()?;
     let map = value.as_map()?;
@@ -214,6 +231,10 @@ pub struct PolicyResolverDeps {
     pub location_index: Arc<dyn LocationIndex>,
     pub attestation_index: Arc<AttestationIndex>,
     pub local_peer_id: String,
+    /// This peer's `system/peer`: a `peer-config` is configured only when it
+    /// signed it (binding-admission §23.4, through `entity_handler::armed`).
+    /// `None`: none is, and recognition never runs.
+    pub local_identity: Option<entity_entity::Entity>,
 }
 
 /// ⛔ **ROLE §4.7 recognition IS IDENTITY's `identity_verify_cert`** (IDENTITY
@@ -314,21 +335,23 @@ fn resolve_grants_over(
             // Recognition requires a configured trusted_quorum. If
             // peer-config is unbound, recognition is impossible —
             // fall back per identity_required.
-            let recognized = match read_trusted_quorum(reads, &deps.local_peer_id) {
-                Some(trusted_quorum) => match recognizer {
-                    Some(r) => r(connecting_peer_hash, &trusted_quorum),
-                    None => recognize_identity_cert(
-                        &deps.attestation_index,
-                        reads,
-                        &deps.location_index,
-                        connecting_peer_hash,
-                        &trusted_quorum,
-                        DEFAULT_MAX_CHAIN_DEPTH,
-                        None,
-                    ),
-                },
-                None => false,
-            };
+            let recognized =
+                match read_trusted_quorum(reads, &deps.local_peer_id, deps.local_identity.as_ref())
+                {
+                    Some(trusted_quorum) => match recognizer {
+                        Some(r) => r(connecting_peer_hash, &trusted_quorum),
+                        None => recognize_identity_cert(
+                            &deps.attestation_index,
+                            reads,
+                            &deps.location_index,
+                            connecting_peer_hash,
+                            &trusted_quorum,
+                            DEFAULT_MAX_CHAIN_DEPTH,
+                            None,
+                        ),
+                    },
+                    None => false,
+                };
             if recognized {
                 return read_role_def_grants(reads, &deps.local_peer_id, ctx, role);
             }

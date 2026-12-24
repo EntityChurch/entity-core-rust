@@ -550,7 +550,8 @@ instead of the *"not admitted"* a clean close states. An unreferenced `pub` meth
 identical. Found by reading py's defect list (`D-3`), not by any gate of ours. Placement: **after**
 the response channel drains in the writer task (the loop ending IS §4.0's *"holds no admitted,
 unanswered request"*), and **immediately** on a pre-establishment refusal, where nothing has been
-admitted so the assertion is true by construction. `R-CLOSE-1` is the dialer half, still open.
+admitted so the assertion is true by construction. `R-CLOSE-1`, the dialer half, closed 2026-12-11
+(below).
 
 ## Moving a check does not move its coverage — re-take a moved check's rows
 
@@ -1044,10 +1045,15 @@ counter (*"the count of messages in that direction from zero"*).
   for a round it did not need. **Drive all four cells**; three of the four answer the same way, so
   a row driving only `close && secure` passes against a peer that ignores the binding entirely,
   and *"a `CLOSE` means not admitted"* is the honest reading that peer would have.
-- ⚠ **Still open: step 2 on the DIALER side** (`R-CLOSE-1`). `perform_connect_with_dispatch` boxes
-  the `SessionWriter` as `AsyncWrite`, which **erases `send_close`** — the one §4.0 affordance not
-  reachable through that trait — so a dialed session still ends as a truncation. go's R-5 scoped
-  us to steps 1 and 3; this is ours and it is named in the packet rather than implied.
+- ✅ **Step 2 on the DIALER side** (`R-CLOSE-1`, closed 2026-12-11 with NETWORK N-16 / NET-CLOSE-1).
+  The dialed writer is a `session_link::SessionSink`, which keeps `send_close` reachable; one
+  `session_drain::SessionDrain` per session is what both readers count admitted requests into and
+  what the dispatcher's `503 session_closing` reads beside the peer-wide flag. ⚠ **A peer-wide
+  `begin_close` that sent no `CLOSE` until the other end closed was step 2 missing, and two order
+  rows measured step 1 only BECAUSE of it**: once an idle session closed at once, they had no
+  session left to answer `503` on, and were re-taken holding one request admitted
+  (`TESTING-AND-EVIDENCE.md`, *a row that leaned on a missing later step*). Gates:
+  `network_close_drains_the_session.rs` (both arms), `session_close_order_and_disposition.rs`.
 
 ## §4.2a — `expires_at` is owed by the AUTHOR, on the binding that ran
 

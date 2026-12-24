@@ -140,8 +140,9 @@ pub enum BootstrapResult {
 /// Snapshot view returned by [`IdentityOps::bootstrap_status`].
 #[derive(Debug, Clone)]
 pub struct BootstrapStatus {
-    /// `true` iff the peer's peer-config entity is present at
-    /// `/{peer_id}/system/identity/peer-config`.
+    /// `true` iff a peer-config that this peer's `configure` wrote is bound
+    /// at `/{peer_id}/system/identity/peer-config`. One bound any other way
+    /// configures nothing (binding-admission §23.4), and is not this.
     pub bootstrapped: bool,
     /// Local identity hash; always populated, regardless of
     /// `bootstrapped`. (The local peer always has an identity hash —
@@ -234,12 +235,14 @@ impl<'a> IdentityOps<'a> {
         &self,
     ) -> impl std::future::Future<Output = Result<BootstrapStatus, SdkError>> + Send + 'static {
         let ctx = self.ctx_ref();
-        let (pid, id, tree) = (
+        let (pid, id, tree, cs, li) = (
             ctx.peer_id().to_string(),
             ctx.identity_hash(),
             ctx.peer().tree().clone(),
+            ctx.peer().content_store().clone(),
+            ctx.peer().location_index().clone(),
         );
-        async move { bootstrap_status_owned(&pid, id, &tree).await }
+        async move { bootstrap_status_owned(&pid, id, &tree, cs.as_ref(), li.as_ref()).await }
     }
 
     /// WASM variant — no `Send` bound.
@@ -248,12 +251,14 @@ impl<'a> IdentityOps<'a> {
         &self,
     ) -> impl std::future::Future<Output = Result<BootstrapStatus, SdkError>> + 'static {
         let ctx = self.ctx_ref();
-        let (pid, id, tree) = (
+        let (pid, id, tree, cs, li) = (
             ctx.peer_id().to_string(),
             ctx.identity_hash(),
             ctx.peer().tree().clone(),
+            ctx.peer().content_store().clone(),
+            ctx.peer().location_index().clone(),
         );
-        async move { bootstrap_status_owned(&pid, id, &tree).await }
+        async move { bootstrap_status_owned(&pid, id, &tree, cs.as_ref(), li.as_ref()).await }
     }
 }
 
@@ -265,25 +270,84 @@ pub(crate) async fn bootstrap_status_owned(
     peer_id: &str,
     identity_hash: Hash,
     tree: &TreeHandler,
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
 ) -> Result<BootstrapStatus, SdkError> {
     let path = format!("/{}/{}", peer_id, "system/identity/peer-config");
-    let Some(entity) = tree.load(&path).await.map_err(|e| {
-        SdkError::HandlerError(format!("bootstrap status: {path} could not be read: {e}"))
-    })?
-    else {
-        return Ok(BootstrapStatus {
-            bootstrapped: false,
-            identity_hash,
-            quorum_id: None,
-            peer_config_path: None,
-        });
-    };
-    let quorum_id = decode_peer_config_trusts_quorum(&entity);
-    Ok(BootstrapStatus {
-        bootstrapped: true,
+    let not_bootstrapped = BootstrapStatus {
+        bootstrapped: false,
         identity_hash,
-        quorum_id,
-        peer_config_path: Some(path),
+        quorum_id: None,
+        peer_config_path: None,
+    };
+    match peer_config_at(
+        peer_id,
+        identity_hash,
+        &path,
+        tree,
+        content_store,
+        location_index,
+    )
+    .await?
+    {
+        PeerConfigAt::Configured(entity) => Ok(BootstrapStatus {
+            bootstrapped: true,
+            identity_hash,
+            quorum_id: decode_peer_config_trusts_quorum(&entity),
+            peer_config_path: Some(path),
+        }),
+        PeerConfigAt::Absent | PeerConfigAt::Unproved => Ok(not_bootstrapped),
+    }
+}
+
+/// What `/{peer_id}/system/identity/peer-config` holds.
+pub(crate) enum PeerConfigAt {
+    Absent,
+    /// Bound, but not by this peer's `configure` (binding-admission §20.1,
+    /// §23.4): it configures nothing. A record written before records were
+    /// armed reads this way too, so nothing is written over it unasked.
+    Unproved,
+    Configured(Entity),
+}
+
+/// ⛔ **The one read of the peer-config the SDK decides on**: configured only
+/// if this peer's `configure` wrote it (`entity_handler::is_armed_async`).
+/// `Err` when any of it cannot be read.
+pub(crate) async fn peer_config_at(
+    peer_id: &str,
+    identity_hash: Hash,
+    path: &str,
+    tree: &TreeHandler,
+    content_store: &dyn entity_store::ContentStore,
+    location_index: &dyn entity_store::LocationIndex,
+) -> Result<PeerConfigAt, SdkError> {
+    let unreadable = |e: &dyn std::fmt::Display| {
+        SdkError::HandlerError(format!("{path} could not be read: {e}"))
+    };
+    let Some(entity) = tree.load(path).await.map_err(|e| unreadable(&e))? else {
+        return Ok(PeerConfigAt::Absent);
+    };
+    let Some(identity) = content_store
+        .load(&identity_hash)
+        .await
+        .map_err(|e| unreadable(&e))?
+    else {
+        return Ok(PeerConfigAt::Unproved);
+    };
+    let armed = entity_handler::is_armed_async(
+        peer_id,
+        &identity,
+        path,
+        &entity.content_hash,
+        content_store,
+        location_index,
+    )
+    .await
+    .map_err(|e| unreadable(&e))?;
+    Ok(if armed {
+        PeerConfigAt::Configured(entity)
+    } else {
+        PeerConfigAt::Unproved
     })
 }
 
@@ -340,22 +404,42 @@ async fn run_bootstrap(
 
     // ---- Idempotency guard ----
     if !opts.force {
-        let existing = tree.load(&peer_config_path).await.map_err(|e| {
+        let existing = peer_config_at(
+            &pid,
+            identity_hash,
+            &peer_config_path,
+            &tree,
+            content_store.as_ref(),
+            location_index.as_ref(),
+        )
+        .await
+        .map_err(|e| {
             SdkError::HandlerError(format!(
-                "bootstrap: {peer_config_path} could not be read, so whether this peer is \
-                 bootstrapped is unknown — nothing written: {e}"
+                "bootstrap: whether this peer is bootstrapped is unknown — nothing written: {e}"
             ))
         })?;
-        if let Some(existing) = existing {
-            let quorum_id = decode_peer_config_trusts_quorum(&existing).ok_or_else(|| {
-                SdkError::HandlerError(
-                    "bootstrap: peer-config present but malformed (no trusts_quorum)".into(),
-                )
-            })?;
-            return Ok(BootstrapResult::AlreadyBootstrapped {
-                identity_hash,
-                quorum_id,
-            });
+        match existing {
+            PeerConfigAt::Absent => {}
+            PeerConfigAt::Configured(existing) => {
+                let quorum_id = decode_peer_config_trusts_quorum(&existing).ok_or_else(|| {
+                    SdkError::HandlerError(
+                        "bootstrap: peer-config present but malformed (no trusts_quorum)".into(),
+                    )
+                })?;
+                return Ok(BootstrapResult::AlreadyBootstrapped {
+                    identity_hash,
+                    quorum_id,
+                });
+            }
+            // ⛔ Neither *bootstrapped* (§23.4: it configures nothing) nor
+            // written over unasked: a ceremony here mints a new quorum.
+            PeerConfigAt::Unproved => {
+                return Err(SdkError::HandlerError(format!(
+                    "bootstrap: {peer_config_path} is bound, but not by this peer's \
+                     `configure`, so it configures nothing (binding-admission §23.4). Nothing \
+                     written: restore this identity from its bundle, or bootstrap with `force`"
+                )))
+            }
         }
     }
 
@@ -833,6 +917,57 @@ mod tests {
             .as_deref()
             .map(|p| p.ends_with("system/identity/peer-config"))
             .unwrap_or(false));
+    }
+
+    /// ⛔ **A peer-config this peer's `configure` did not write configures
+    /// nothing** (binding-admission §23.4): planted by tree `put` over a
+    /// bootstrapped peer, the status reports not bootstrapped, and the
+    /// ceremony writes nothing over it unasked. Control: the configured
+    /// record reports bootstrapped.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_planted_peer_config_is_not_bootstrapped_and_the_ceremony_refuses() {
+        #![allow(clippy::disallowed_methods)]
+        let ctx = make_ctx();
+        let _ = ctx
+            .identity()
+            .bootstrap(BootstrapOptions::default())
+            .await
+            .expect("bootstrap");
+        let st = ctx.identity().bootstrap_status().await.unwrap();
+        assert!(st.bootstrapped, "control: configure's record");
+
+        let planted = Entity::new(
+            "system/identity/peer-config",
+            entity_ecf::to_ecf(&Value::Map(vec![
+                (Value::Text("bindings".into()), Value::Array(vec![])),
+                (
+                    Value::Text("controller_grants".into()),
+                    Value::Array(vec![]),
+                ),
+                (
+                    Value::Text("trusts_quorum".into()),
+                    Value::Bytes(Hash::compute("t", b"the planter's").to_bytes().to_vec()),
+                ),
+            ])),
+        )
+        .unwrap();
+        let hash = ctx.peer().content_store().put(planted).unwrap();
+        let path = format!("/{}/system/identity/peer-config", ctx.peer_id());
+        ctx.peer().location_index().set(&path, hash);
+
+        let st = ctx.identity().bootstrap_status().await.unwrap();
+        assert!(
+            !st.bootstrapped,
+            "a planted peer-config read as bootstrapped"
+        );
+        assert_eq!(st.quorum_id, None, "the planter's quorum reported");
+        let r = ctx.identity().bootstrap(BootstrapOptions::default()).await;
+        assert!(r.is_err(), "the ceremony ran over a planted record: {r:?}");
+        assert_eq!(
+            ctx.peer().location_index().get(&path),
+            Some(hash),
+            "the ceremony wrote over it"
+        );
     }
 
     /// Re-running bootstrap on a peer that already has peer-config

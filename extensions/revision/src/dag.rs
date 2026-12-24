@@ -459,36 +459,97 @@ pub enum Relationship {
     InSync,
     Behind,
     Ahead,
+    /// Neither head is an ancestor of the other, read from two **complete** walks — independent
+    /// histories included (FOLLOWING Am. 4 §14.1).
     Diverged,
 }
 
-impl Relationship {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Relationship::InSync => "in_sync",
-            Relationship::Behind => "behind",
-            Relationship::Ahead => "ahead",
-            Relationship::Diverged => "diverged",
-        }
-    }
+/// ⭐ **What [`check_relationship`] answers** (§3.4; FOLLOWING Am. 4 §14.1). Not a fifth
+/// relationship: a walk that did not finish has no answer, and the operation that asked answers
+/// `409 shallow_history` naming [`Self::Shallow`]'s version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipAnswer {
+    /// A walk found the other head (`in_sync`, `behind`, `ahead`; a found answer is never
+    /// refused), or both walks were complete (`diverged`).
+    Found(Relationship),
+    /// Neither walk found the other head, and one reached a version whose parents are not all
+    /// held: of those, the one whose hash is smallest as unsigned bytes (§11.3's payload).
+    Shallow(Hash),
 }
 
-/// Check the relationship between local and remote heads.
+/// ⛔ **The relationship between `local` and `remote`, and only from a walk that can give it**
+/// (§3.4; FOLLOWING Am. 4 §14.1 `[MUST]`). `in_sync`, `behind` and `ahead` are found: the walk
+/// reached the other head, and nothing it did not reach can undo that. `diverged` is an absence,
+/// so it is an answer only when neither walk reached a version whose parents are not all held
+/// (`EXTENSION-TREE` §3.8: *the absence of a node is never an answer*). A follower whose fetch was
+/// shallower than its distance behind read `diverged` here, and three-way merged.
 pub async fn check_relationship(
     store: &dyn ContentStore,
     local: Hash,
     remote: Hash,
-) -> Result<Relationship, StoreError> {
+) -> Result<RelationshipAnswer, StoreError> {
+    use RelationshipAnswer::{Found, Shallow};
     if local == remote {
-        return Ok(Relationship::InSync);
+        return Ok(Found(Relationship::InSync));
     }
-    if is_ancestor(store, local, remote).await? {
-        return Ok(Relationship::Behind);
+    let (behind, from_remote) = walk_toward(store, remote, local).await?;
+    if behind {
+        return Ok(Found(Relationship::Behind));
     }
-    if is_ancestor(store, remote, local).await? {
-        return Ok(Relationship::Ahead);
+    let (ahead, from_local) = walk_toward(store, local, remote).await?;
+    if ahead {
+        return Ok(Found(Relationship::Ahead));
     }
-    Ok(Relationship::Diverged)
+    Ok(
+        match from_remote.union(&from_local).min_by_key(|v| v.to_bytes()) {
+            Some(v) => Shallow(*v),
+            None => Found(Relationship::Diverged),
+        },
+    )
+}
+
+/// Walk `from`'s ancestry for `target`: `true` when the walk reached it. Otherwise the walk was
+/// complete through what is held, and the set is the reached versions whose parents are not all
+/// held ([`ancestry`]'s boundary: `from` itself when it is not held).
+async fn walk_toward(
+    store: &dyn ContentStore,
+    from: Hash,
+    target: Hash,
+) -> Result<(bool, HashSet<Hash>), StoreError> {
+    let mut held: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    let mut unheld = HashSet::new();
+    let mut queue = VecDeque::from([from]);
+    while let Some(v) = queue.pop_front() {
+        if v == target {
+            return Ok((true, HashSet::new()));
+        }
+        if held.contains_key(&v) || unheld.contains(&v) {
+            continue;
+        }
+        match store
+            .load(&v)
+            .await?
+            .as_ref()
+            .and_then(decode_revision_entry)
+        {
+            Some(entry) => {
+                queue.extend(entry.parents.iter().copied());
+                held.insert(v, entry.parents);
+            }
+            None => {
+                unheld.insert(v);
+            }
+        }
+    }
+    let mut boundary: HashSet<Hash> = held
+        .iter()
+        .filter(|(_, parents)| parents.iter().any(|p| unheld.contains(p)))
+        .map(|(v, _)| *v)
+        .collect();
+    if unheld.contains(&from) {
+        boundary.insert(from);
+    }
+    Ok((false, boundary))
 }
 
 // ---------------------------------------------------------------------------
@@ -738,19 +799,19 @@ mod tests {
 
         assert_eq!(
             run(check_relationship(&store, root, root)),
-            Relationship::InSync
+            RelationshipAnswer::Found(Relationship::InSync)
         );
         assert_eq!(
             run(check_relationship(&store, root, left)),
-            Relationship::Behind
+            RelationshipAnswer::Found(Relationship::Behind)
         );
         assert_eq!(
             run(check_relationship(&store, left, root)),
-            Relationship::Ahead
+            RelationshipAnswer::Found(Relationship::Ahead)
         );
         assert_eq!(
             run(check_relationship(&store, left, right)),
-            Relationship::Diverged
+            RelationshipAnswer::Found(Relationship::Diverged)
         );
     }
 

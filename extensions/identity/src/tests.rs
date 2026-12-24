@@ -42,6 +42,9 @@ struct Harness {
     signer_set_cache: Arc<SignerSetCache>,
     /// Local peer's identity hash (used as the granter for caps).
     local_identity_hash: Hash,
+    /// Local peer's `system/peer`: the signer of a `peer_config` it reads as
+    /// configured (§23.4).
+    local_identity: Entity,
     /// Local peer's keypair.
     local_keypair: Keypair,
     /// Local peer's PeerID string.
@@ -87,7 +90,7 @@ impl Harness {
         let local_keypair = Keypair::from_seed([1u8; 32]);
         let local_id_entity = local_keypair.peer_entity().unwrap();
         let local_identity_hash = local_id_entity.content_hash;
-        content_store.put(local_id_entity).unwrap();
+        content_store.put(local_id_entity.clone()).unwrap();
         let local_peer_id = local_keypair.peer_id().to_string();
         let attestation_index = Arc::new(AttestationIndex::new());
         let resolver_registry = ResolverRegistry::new();
@@ -105,6 +108,7 @@ impl Harness {
             resolver_registry,
             signer_set_cache,
             local_identity_hash,
+            local_identity: local_id_entity,
             local_keypair,
             local_peer_id,
             keypairs: HashMap::new(),
@@ -241,9 +245,35 @@ impl Harness {
         .to_entity()
         .unwrap();
         let pc_hash = pc.content_hash;
-        self.content_store.put(pc).unwrap();
-        self.location_index
-            .set(&self.qualify(crate::paths::PATH_PEER_CONFIG), pc_hash);
+        self.content_store.put(pc.clone()).unwrap();
+        let path = self.qualify(crate::paths::PATH_PEER_CONFIG);
+        self.location_index.set(&path, pc_hash);
+        self.arm_as_configured(&path, &pc);
+    }
+
+    /// Arm a `peer-config` a row bound directly, as `configure` would have
+    /// (binding-admission §23.4): for rows about what this peer does once
+    /// configured. Polled once: a store that would wait is a fixture error.
+    fn arm_as_configured(&self, path: &str, record: &Entity) {
+        use std::future::Future;
+        let signer = entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+            self.local_keypair.clone_inner(),
+        ))
+        .unwrap();
+        let pipeline = entity_store::Unhooked::new(self.location_index.clone());
+        let mut f = std::pin::pin!(entity_handler::arm_record_async(
+            &signer,
+            &self.local_peer_id,
+            path,
+            record,
+            self.content_store.as_ref(),
+            &pipeline,
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(r) => r.expect("arm the planted peer-config"),
+            std::task::Poll::Pending => panic!("the fixture's stores would wait"),
+        }
     }
 
     /// `process_attestation` as item 59 rules its request: the resource is
@@ -415,6 +445,7 @@ impl Harness {
             resolver_registry: &self.resolver_registry,
             signer_set_cache: &self.signer_set_cache,
             local_peer_id: &self.local_peer_id,
+            local_identity: Some(&self.local_identity),
         }
     }
 }
@@ -3953,6 +3984,7 @@ async fn item_34_a_synced_identity_cert_verifies_with_nothing_carried() {
             resolver_registry: &h.resolver_registry,
             signer_set_cache: &h.signer_set_cache,
             local_peer_id: &h.local_peer_id,
+            local_identity: Some(&h.local_identity),
         };
         identity_verify_cert(&c, &cert, &ictx).is_ok()
     };
@@ -9181,4 +9213,108 @@ async fn n_rule4_identity_controller_caps_are_clamped_within_the_least_max_deleg
             "control: a chain with no caveats does not clamp ({expires_at:?})"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// IDENTITY-CONFIG-PLANT-1 — a peer_config `configure` did not write is not
+// configured, for every reader (binding-admission §20.1, §22.2, §22.3, §23.4;
+// G-10g-3)
+// ---------------------------------------------------------------------------
+
+/// A `peer_config` bound by tree `put`: no `minted_under`, and a quorum and
+/// `controller_grants` of the writer's choosing.
+fn plant_peer_config(h: &Harness, q: Hash) {
+    let pc = crate::data::PeerConfigData {
+        trusts_quorum: q,
+        controller_grants: entity_capability::wildcard_handler_grant(),
+        bindings: vec![],
+        expires_at: None,
+        minted_under: None,
+    }
+    .to_entity()
+    .unwrap();
+    let pc_hash = h.content_store.put(pc).unwrap();
+    h.location_index
+        .set(&h.qualify(crate::paths::PATH_PEER_CONFIG), pc_hash);
+}
+
+/// **IDENTITY-CONFIG-PLANT-1** (§22.3). A planted `peer_config`, then an
+/// arriving controller cert that would mint: no controller capability.
+/// Control: the same arrival after `configure` mints.
+#[tokio::test]
+async fn identity_config_plant_1_a_planted_peer_config_mints_nothing() {
+    let path = |h: &Harness, who: Hash| {
+        h.qualify(&format!(
+            "system/capability/grants/identity/peer-to-controller/{}",
+            entity_attestation::hex_segment(&who)
+        ))
+    };
+
+    // Control: through `configure`.
+    let (mut h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    let cert = f_controller_cert(&mut h, q, "ctrl_new", None);
+    assert_eq!(process(&h, &handler, cert).await, (STATUS_OK, None));
+    assert!(
+        h.location_index
+            .get(&path(&h, h.peer("ctrl_new")))
+            .is_some(),
+        "control: the arrival mints under a configured peer"
+    );
+
+    // The plant.
+    let (mut h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    plant_peer_config(&h, q);
+    let cert = f_controller_cert(&mut h, q, "ctrl_new", None);
+    let _ = process(&h, &handler, cert).await;
+    assert!(
+        h.location_index
+            .get(&path(&h, h.peer("ctrl_new")))
+            .is_none(),
+        "a planted peer_config armed the arrival's controller-capability mint"
+    );
+}
+
+/// §23.4: a planted quorum is no agent anchor (the synchronous road every
+/// recognition reads). Control: the same quorum after `configure` is.
+#[tokio::test]
+async fn a_planted_peer_config_anchors_nothing() {
+    let (h, q, _, _) = d15_fixture();
+    plant_peer_config(&h, q);
+    assert_eq!(crate::lifecycle::agent_anchor(&h.ictx()), None);
+
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let _ = configure_grantees(&h, &handler, q).await;
+    assert_eq!(
+        crate::lifecycle::agent_anchor(&h.ictx()),
+        Some(q),
+        "control: configure's record anchors"
+    );
+}
+
+/// **A reconfigure disarms what it replaced** (§20.1's replay): `configure`
+/// under Q, again under Q′, then Q's record bound back by `put`: no anchor.
+/// Without the disarm, Q's bytes re-arm.
+#[tokio::test]
+async fn a_replaced_peer_config_bound_again_anchors_nothing() {
+    let (h, q, q2, _) = d15_fixture();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let _ = configure_grantees(&h, &handler, q).await;
+    let first = h.location_index.get(&pc_path).expect("configured");
+    let _ = configure_grantees(&h, &handler, q2).await;
+    assert_eq!(
+        crate::lifecycle::agent_anchor(&h.ictx()),
+        Some(q2),
+        "control: the reconfigured record anchors"
+    );
+    h.location_index.set(&pc_path, first);
+    assert_eq!(
+        crate::lifecycle::agent_anchor(&h.ictx()),
+        None,
+        "a replaced peer_config, bound again by `put`, re-armed"
+    );
 }

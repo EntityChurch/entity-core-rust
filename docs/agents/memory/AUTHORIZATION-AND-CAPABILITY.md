@@ -215,6 +215,8 @@ from here.** Memory is where a finding waits while it is still only prose.
   the delivery engine (`core/peer/src/lib.rs`) and `PeerLink::self_execute`
   (`core/peer/src/network_link.rs`), whose §9.2 close notification is a real outbound dispatch to
   a **caller-supplied** peer id, originated inside the `system/network` handler.
+  *(2026-12-11: that notification is retired — NETWORK N-16 closes by core §4.0 — so every
+  `self_execute` caller is local again, and its comment says to keep it so.)*
   **The transferable half is the argument, not the count.** `self_execute`'s doc comment said
   *"dispatch as the local peer identity — the same path `Peer::execute_with_options` takes"*, and
   that reads as a fact about the mechanism rather than as a claim about authority. It is a claim
@@ -228,11 +230,14 @@ from here.** Memory is where a finding waits while it is still only prose.
   Sites legitimately out of scope (the SDK entry points, `Peer::execute_with_options`) say so;
   sites in scope and not yet flipped say **what blocks the flip**, because *"we know"* with no
   stated blocker is indistinguishable from an exemption. Both are pinned at the code citing
-  the packet routed that day. And note which way the cost runs: the subscription instance cannot be
-  flipped from one seat — our `deliver_token` is A-rooted (conformant, §1.2) but minted as a
-  **self-grant**, so its leaf `grantee` is not this engine and it relaxes nothing; flipping the
-  ceiling alone refuses every cross-peer delivery. **A restrictive fix whose correctness depends
-  on a credential shape three seats must mint identically is a coordination item, not a fix.**
+  the packet routed that day. And note which way the cost runs: the subscription instance could not
+  be flipped from one seat while the `deliver_token` was a **self-grant** whose leaf `grantee` was
+  not this engine — it relaxed nothing, and flipping the ceiling alone refused every cross-peer
+  delivery. **A restrictive fix whose correctness depends on a credential shape three seats must
+  mint identically is a coordination item, not a fix.** *(2026-12-11: deliver-token DRAFT 2's
+  provenance — rooted at the inbox's peer, leaf grantee the publisher — was that coordination; the
+  delivery now leaves under SUBSCRIPTION's grant, and the grep is a gate:
+  `core/peer/tests/outbound_send_sites.rs`, every `PeerRoot` and raw send listed with its reason.)*
 - **A STRUCTURAL fix landed for an earlier ruling can make a later ruling's branch UNREACHABLE —
   when a new rule turns a field into a decision, enumerate every seam that TRANSFORMS that field
   before implementing it at the site the worklist names.** *(Candidate: bit us once, 2026-09-14,

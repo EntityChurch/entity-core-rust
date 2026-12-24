@@ -40,6 +40,13 @@ pub use issuance_record::{
     store_refusal_result, sweep_expired_issuance_records_async, write_refusal_result,
     IssuanceSweep, IssuedRoots, STATUS_INSUFFICIENT_STORAGE,
 };
+/// Binding-admission §20.1: a stored record arms only while this peer signed
+/// it at its path and still holds it armed — see [`armed`].
+pub mod armed;
+pub use armed::{
+    arm_record_async, armed_record_path, armed_statement, disarm_record_async, is_armed_async,
+    is_armed_over, ArmSigner,
+};
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
 // **caller's presented capability**, not the handler name the grants mention.

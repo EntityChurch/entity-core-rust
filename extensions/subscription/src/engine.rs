@@ -318,6 +318,11 @@ pub struct Engine {
     /// subscriber capability verifies in at load ([`Engine::with_identity`]).
     /// `None` re-arms nothing: a load that cannot re-decide does not trust.
     local_identity: Option<Hash>,
+    /// This peer's signing identity ([`Engine::with_arm_signer`]): `subscribe`
+    /// arms the record it binds, and the load re-arms only an armed one
+    /// (binding-admission §20.1, §22.2; G-10g-3). `None` arms nothing, so
+    /// nothing re-arms at load and `subscribe` refuses.
+    arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 /// The authority a `system/subscription` binds: its `deliver_token`, and the
@@ -383,7 +388,71 @@ impl Engine {
             deliver_hooks: RwLock::new(Vec::new()),
             retentions: registered(Arc::new(entity_store::Retentions::new())),
             local_identity: None,
+            arm_signer: None,
         }
+    }
+
+    /// This peer's signing identity (see the field).
+    pub fn with_arm_signer(mut self, signer: Arc<entity_handler::ArmSigner>) -> Self {
+        self.arm_signer = Some(signer);
+        self
+    }
+
+    /// ⛔ **Arm `record` at `path`** (binding-admission §20.1): `subscribe`'s
+    /// proof, before the subscription binds. `Err` with no signer wired: a
+    /// record bound without the proof would never re-arm at load (§22.1).
+    pub(crate) async fn arm(
+        &self,
+        path: &str,
+        record: &Entity,
+    ) -> Result<(), entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Err(entity_store::StoreError::Internal(
+                "subscription: no signer wired, so no subscription bound here would arm".into(),
+            ));
+        };
+        entity_handler::arm_record_async(
+            signer,
+            &self.local_peer_id,
+            path,
+            record,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
+    }
+
+    /// Disarm the subscription record `record` at `path`, where it is
+    /// replaced or removed. One that fails stays armed (it re-arms only if the
+    /// same bytes are bound there again): logged.
+    pub(crate) async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.location_index.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "subscription: a removed record stays armed");
+        }
+    }
+
+    /// ⛔ **Did `subscribe` write the record bound at `path` (hash `bound`)?**
+    /// A read that fails is `Err` (K-41).
+    async fn armed(&self, path: &str, bound: &Hash) -> Result<bool, entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Ok(false);
+        };
+        entity_handler::is_armed_async(
+            &self.local_peer_id,
+            signer.identity(),
+            path,
+            bound,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
     }
 
     /// This peer's own identity hash: the frame [`Engine::load_async`]
@@ -563,6 +632,14 @@ impl Engine {
         path: &str,
         entity: &Entity,
     ) -> Result<Result<SubscriptionData, String>, entity_store::StoreError> {
+        // ⛔ §20.1, §22.2: only a record `subscribe` wrote re-arms. Re-deciding
+        // from the stored capability is not enough: `deliver_uri` and
+        // `deliver_token` are parameters that capability does not check.
+        if !self.armed(path, &entity.content_hash).await? {
+            return Ok(Err(
+                "subscribe did not write it (a record bound any other way is not armed)".into(),
+            ));
+        }
         let Some(mut sub) = crate::decode_subscription_entity(entity) else {
             return Ok(Err("it does not decode as a system/subscription".into()));
         };
@@ -1544,11 +1621,14 @@ impl Engine {
     async fn terminate_subscription_async(&self, id: &str) -> Result<(), entity_store::StoreError> {
         self.remove(id);
         let path = self.subscription_path(id);
-        let (_, cascade) = self
+        let (removed, cascade) = self
             .location_index
             .remove_async(&path, ExecutionContext::default())
             .await;
         entity_handler::refused_as_store_error(&cascade, &path)?;
+        if let Some(removed) = removed {
+            self.disarm(&path, &removed).await;
+        }
         self.retentions.release_bound_at(&path);
         Ok(())
     }

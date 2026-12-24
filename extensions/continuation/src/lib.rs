@@ -261,6 +261,12 @@ pub struct ContinuationHandler {
     /// [`Self::with_own_code_pipeline`]; `None` writes them through the
     /// request road's pipeline (a handler built bare).
     own_code: Option<Arc<dyn entity_store::WritePipeline>>,
+    /// ⛔ **What arms a continuation or a join** (binding-admission §20.1,
+    /// §22.2): this peer's signature over `{path, record}`, written by the
+    /// validating operation (`install`, the count rebind, a join's rebind).
+    /// Set by [`Self::with_arm_signer`]; `None` arms nothing, and every
+    /// record then reads as absent to an advance.
+    arm_signer: Option<Arc<entity_handler::ArmSigner>>,
 }
 
 /// Which pipeline a join-round write goes through: the request it serves, or
@@ -461,7 +467,18 @@ impl ContinuationHandler {
             identity: None,
             chain_authors: std::sync::Mutex::new(ChainAuthors::default()),
             own_code: None,
+            arm_signer: None,
         }
+    }
+
+    /// ⛔ **The signer every continuation and join is armed with**
+    /// (binding-admission §20.1, §22.2): a record arms an advance only while
+    /// this peer signed it at its path and still holds it armed. Without one,
+    /// `install` refuses (it could store nothing that arms) and nothing bound
+    /// advances.
+    pub fn with_arm_signer(mut self, signer: Arc<entity_handler::ArmSigner>) -> Self {
+        self.arm_signer = Some(signer);
+        self
     }
 
     /// This peer's identity hash, which a suspension names as `original_author`
@@ -711,6 +728,20 @@ impl ContinuationHandler {
             self.forget_join_path(path).await; // exhausted, abandoned, or replaced
             return;
         }
+        // ⛔ **The deadline sweep reaps only an armed join** (binding-admission
+        // §22.2): a planted one is absent, so it fires and marks nothing. An
+        // unreadable proof is a skip, never a verdict (K-41).
+        match self.armed(path, &join_hash).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.forget_join_path(path).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "STANDING-MODEL §4 O5: whether the join is armed could not be read; sweep skipped");
+                return;
+            }
+        }
         let join = match decode_join(&join_entity) {
             Ok(j) => j,
             Err(_) => return, // undecodable: leave it alone rather than act on a guess
@@ -925,7 +956,7 @@ impl ContinuationHandler {
         // `advancement_not_found` or a different reading of the path (K-41).
         let at_path = match self.location_index.lookup(path).await {
             Ok(Some(hash)) => match self.content_store.load(&hash).await {
-                Ok(found) => found,
+                Ok(found) => found.map(|e| (hash, e)),
                 Err(e) => {
                     return Ok(entity_handler::store_refusal_result(
                         &e,
@@ -940,6 +971,32 @@ impl ContinuationHandler {
                     "system/continuation:advance: the continuation",
                 ))
             }
+        };
+        // ⛔ **Only a continuation `install` wrote arms the forward advance**
+        // (binding-admission §22.2; CONTINUATION-PLANT-1). One a tree `put`
+        // bound is read as absent (§23.4), so it dispatches nothing and mints
+        // no `deliver_to` token. A join is checked under its lock, in
+        // `advance_join_slot`.
+        let at_path = match at_path {
+            Some((hash, entity)) if entity.entity_type == entity_types::TYPE_CONTINUATION => {
+                match self.armed(path, &hash).await {
+                    Ok(true) => Some(entity),
+                    Ok(false) => {
+                        tracing::warn!(
+                            path,
+                            "continuation advance: the record is not armed; read as absent"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/continuation:advance: whether the continuation is armed",
+                        ))
+                    }
+                }
+            }
+            other => other.map(|(_, e)| e),
         };
         {
             if let Some(entity) = at_path {
@@ -1908,6 +1965,19 @@ impl ContinuationHandler {
                 ))
             }
         };
+        // ⛔ **Only a join `install` (or its own rebind) wrote arms a slot
+        // advance** (binding-admission §22.2): one a tree `put` bound is read as
+        // absent, under the lock, so it accumulates and dispatches nothing.
+        match self.armed(parent_path, &join_hash).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(advancement_not_found()),
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:advance: whether the join is armed",
+                ))
+            }
+        }
         let mut join = decode_join(&join_entity)?;
         self.note_join_path(parent_path, &join).await;
 
@@ -1964,6 +2034,18 @@ impl ContinuationHandler {
                     ))
                 }
             };
+            // The same predicate on the re-read: the reap rebound the join
+            // armed, and anything bound since then is checked again.
+            match self.armed(parent_path, &join_hash2).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(advancement_not_found()),
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: whether the join is armed",
+                    ))
+                }
+            }
             join = decode_join(&join_entity2)?;
         }
 
@@ -2241,7 +2323,8 @@ impl ContinuationHandler {
         match join.remaining_executions {
             Some(n) if n <= 1 => {
                 // Read first: a join this peer cannot read ends nothing.
-                self.location_index
+                let ended = self
+                    .location_index
                     .lookup(parent_path)
                     .await
                     .map_err(|e| join_storage_error(parent_path, &e))?;
@@ -2256,6 +2339,10 @@ impl ContinuationHandler {
                 // hash. An unbind ends this binding, never the bytes.
                 // The authority ends here: release its retention (companion item 20).
                 self.retentions.release_bound_at(parent_path);
+                // ⛔ And its proof: the exhausted join, bound again, arms nothing.
+                if let Some(ended) = ended {
+                    self.disarm(parent_path, &ended).await;
+                }
             }
             Some(n) => {
                 let mut updated = reset_join_round(join);
@@ -2426,6 +2513,19 @@ impl ContinuationHandler {
                     )))
                 }
             };
+            // ⛔ The count is rebound only on an armed record: rebinding one a
+            // `put` swapped in would arm it, under this peer's signature
+            // (binding-admission §20.1).
+            match self.armed(path, &current_hash).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(e) => {
+                    return Ok(Some(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: remaining_executions",
+                    )))
+                }
+            }
             let cont = decode_continuation(&entity)?;
 
             match cont.remaining_executions {
@@ -2443,6 +2543,8 @@ impl ContinuationHandler {
                             // The body stays: an unbind ends this binding, never the bytes.
                             // The authority ends here: release its retention (companion item 20).
                             self.retentions.release_bound_at(path);
+                            // ⛔ And its proof: the consumed bytes, bound again, arm nothing.
+                            self.disarm(path, &current_hash).await;
                             return Ok(None);
                         }
                         Err(CasError::NotFound) => return Ok(None),
@@ -2466,9 +2568,18 @@ impl ContinuationHandler {
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
                     let new_hash = self
                         .content_store
-                        .put(new_entity)
+                        .put(new_entity.clone())
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    match self
+                    // ⛔ The rebind is the validating operation for the new
+                    // count: armed before it binds; the old count disarmed
+                    // once it is replaced, so it cannot be replayed.
+                    if let Err(e) = self.arm(path, &new_entity).await {
+                        return Ok(Some(entity_handler::store_refusal_result(
+                            &e,
+                            "system/continuation:advance: remaining_executions",
+                        )));
+                    }
+                    let swapped = self
                         .location_index
                         .compare_and_swap_async(
                             path,
@@ -2476,8 +2587,16 @@ impl ContinuationHandler {
                             new_hash,
                             entity_store::ExecutionContext::default(),
                         )
-                        .await
+                        .await;
+                    if swapped.is_ok() {
+                        self.disarm(path, &current_hash).await;
+                    } else if !matches!(self.location_index.lookup(path).await, Ok(Some(h)) if h == new_hash)
                     {
+                        // Lost: unless a concurrent advance bound these same
+                        // bytes (one count, one encoding), they bind nowhere.
+                        self.disarm(path, &new_hash).await;
+                    }
+                    match swapped {
                         Ok(_) => return Ok(None),
                         Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
@@ -2517,14 +2636,88 @@ impl ContinuationHandler {
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
         let hash = self
             .content_store
-            .put(entity)
+            .put(entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
+        // ⛔ Every join rebind is its validating operation (binding-admission
+        // §20.1): the new state armed before it binds, the state it replaces
+        // disarmed after, so an earlier round's bytes bound again arm nothing.
+        let replaced = self
+            .location_index
+            .lookup(path)
+            .await
+            .map_err(|e| join_storage_error(path, &e))?;
+        self.arm(path, &entity)
+            .await
+            .map_err(|e| join_storage_error(path, &e))?;
         let cascade = self
             .index_for(road)
             .set_async(path, hash, entity_store::ExecutionContext::default())
             .await;
-        entity_handler::refused_as_store_error(&cascade, path)
-            .map_err(|e| join_storage_error(path, &e))
+        if let Err(e) = entity_handler::refused_as_store_error(&cascade, path) {
+            if replaced != Some(hash) {
+                self.disarm(path, &hash).await;
+            }
+            return Err(join_storage_error(path, &e));
+        }
+        if let Some(old) = replaced.filter(|old| *old != hash) {
+            self.disarm(path, &old).await;
+        }
+        Ok(())
+    }
+
+    /// ⛔ **Arm `record` at `path`** (binding-admission §20.1): the validating
+    /// operation's proof, before the record's own binding. `Err` with no
+    /// signer wired: a record bound without the proof would go silent
+    /// (§22.1), so the write does not happen.
+    async fn arm(&self, path: &str, record: &Entity) -> Result<(), entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Err(entity_store::StoreError::Internal(
+                "continuation: no signer wired, so nothing bound here would arm".into(),
+            ));
+        };
+        entity_handler::arm_record_async(
+            signer,
+            &self.local_peer_id,
+            path,
+            record,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
+    }
+
+    /// Disarm the record `record` at `path`, where it is consumed, replaced or
+    /// removed. A disarm that fails leaves that record armed (it arms again
+    /// only if the same bytes are bound at the same path): logged.
+    async fn disarm(&self, path: &str, record: &Hash) {
+        if let Err(e) = entity_handler::disarm_record_async(
+            &self.local_peer_id,
+            path,
+            record,
+            self.location_index.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(path, error = %e, "continuation: a replaced record stays armed");
+        }
+    }
+
+    /// ⛔ **Does the record bound at `path` (hash `bound`) arm?** §22.2: only
+    /// one its validating operation wrote. A record that does not is read as
+    /// absent (§23.4). A read that fails is `Err` (K-41).
+    async fn armed(&self, path: &str, bound: &Hash) -> Result<bool, entity_store::StoreError> {
+        let Some(signer) = self.arm_signer.as_deref() else {
+            return Ok(false);
+        };
+        entity_handler::is_armed_async(
+            &self.local_peer_id,
+            signer.identity(),
+            path,
+            bound,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
     }
 
     /// Unbind `path` through the awaited write: `Some(refusal)` when the
@@ -2972,13 +3165,34 @@ impl ContinuationHandler {
                 e.message()
             )));
         }
-        let cont_hash = match self.content_store.put(install_entity) {
+        let cont_hash = match self.content_store.put(install_entity.clone()) {
             Ok(h) => h,
             Err(e) => {
                 self.abandon(generation).await;
                 return Err(HandlerError::Internal(e.to_string()));
             }
         };
+        // ⛔ **`install` is the validating operation, and leaves the proof**
+        // (binding-admission §20.1, §22.2): armed after the chain is kept and
+        // before the continuation binds. What it replaces is disarmed once it
+        // is replaced; a record this does not write never arms.
+        let replaced = match self.location_index.lookup(&qualified_path).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.abandon(generation).await;
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:install: what the path holds",
+                ));
+            }
+        };
+        if let Err(e) = self.arm(&qualified_path, &install_entity).await {
+            self.abandon(generation).await;
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "system/continuation:install: arm the continuation",
+            ));
+        }
         // ⛔ A bind the pipeline refused is that refusal's answer, never an
         // installed continuation that is not there.
         let cascade = self
@@ -2992,8 +3206,14 @@ impl ContinuationHandler {
         if let Some(refused) =
             entity_handler::write_refusal_result(&cascade, "system/continuation:install")
         {
+            if replaced != Some(cont_hash) {
+                self.disarm(&qualified_path, &cont_hash).await;
+            }
             self.abandon(generation).await;
             return Ok(refused);
+        }
+        if let Some(old) = replaced.filter(|old| *old != cont_hash) {
+            self.disarm(&qualified_path, &old).await;
         }
         if let Err(e) = generation
             .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
@@ -5433,16 +5653,35 @@ mod tests {
             .to_string()
     }
 
+    /// The signer of [`test_peer_id`]: what the peer wires (binding-admission
+    /// §20.1), so a record `install` writes arms.
+    fn test_arm_signer() -> Arc<entity_handler::ArmSigner> {
+        Arc::new(
+            entity_handler::ArmSigner::new(entity_crypto::IdentityKeypair::Ed25519(
+                entity_crypto::Keypair::from_seed([42u8; 32]),
+            ))
+            .unwrap(),
+        )
+    }
+
+    /// Arm a record a row bound directly, as its validating operation would
+    /// have: for rows about what happens AFTER a record arms.
+    async fn arm_as_installed(h: &ContinuationHandler, path: &str, record: &Entity) {
+        h.arm(path, record).await.expect("arm the planted record");
+    }
+
     fn make_handler() -> ContinuationHandler {
         ContinuationHandler::new(
             Arc::new(MemoryContentStore::new()),
             entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             test_peer_id(),
         )
+        .with_arm_signer(test_arm_signer())
     }
 
     /// A write pipeline whose **compare-and-swap forms all answer one fixed
-    /// [`entity_store::CasError`]**, every other read and write delegated to an [`Unhooked`]
+    /// [`entity_store::CasError`]** (an armed binding's excepted: its disarm is
+    /// not the row's), every other read and write delegated to an [`Unhooked`]
     /// pipeline over `inner`: for a row about what a caller does with a refused or
     /// a lost compare-and-swap (`Refused` must end a retry loop; `Mismatch`
     /// forever must not spin it).
@@ -5585,13 +5824,18 @@ mod tests {
         }
         fn compare_and_remove_async<'a>(
             &'a self,
-            _: &'a str,
-            _: Hash,
-            _: entity_store::EmitContext,
+            path: &'a str,
+            expected: Hash,
+            ctx: entity_store::EmitContext,
         ) -> entity_store::PipelineFuture<
             'a,
             Result<(Hash, entity_store::CascadeResult), entity_store::CasError>,
         > {
+            // The armed bindings are not the continuation's: a disarm is not a
+            // decrement try (binding-admission §20.1).
+            if path.contains(&format!("/{}", entity_handler::armed::ARMED_PREFIX)) {
+                return self.inner.compare_and_remove_async(path, expected, ctx);
+            }
             let answer = self.refuse();
             Box::pin(std::future::ready(answer))
         }
@@ -5611,7 +5855,7 @@ mod tests {
 
     /// A continuation with `remaining_executions: Some(3)`, bound at `path`
     /// under a pipeline whose every compare-and-swap answers `answer`.
-    fn handler_whose_cas_answers(
+    async fn handler_whose_cas_answers(
         answer: entity_store::CasError,
     ) -> (ContinuationHandler, Arc<CasAnswers>, String) {
         let cs = Arc::new(MemoryContentStore::new());
@@ -5632,8 +5876,10 @@ mod tests {
         };
         let e = Entity::new("system/continuation", encode_continuation(&cont)).unwrap();
         let path = format!("/{}/system/continuation/c1", test_peer_id());
-        inner.set(&path, cs.put(e).unwrap());
-        let h = ContinuationHandler::new(cs, pipeline.clone(), test_peer_id());
+        inner.set(&path, cs.put(e.clone()).unwrap());
+        let h = ContinuationHandler::new(cs, pipeline.clone(), test_peer_id())
+            .with_arm_signer(test_arm_signer());
+        arm_as_installed(&h, &path, &e).await;
         (h, pipeline, path)
     }
 
@@ -5651,7 +5897,8 @@ mod tests {
         };
         let (h, pipeline, path) = handler_whose_cas_answers(entity_store::CasError::Refused(
             Box::new(entity_store::CascadeResult::rejected(halt, 32)),
-        ));
+        ))
+        .await;
         let refusal = h
             .handle_remaining_executions(&path)
             .await
@@ -5674,7 +5921,7 @@ mod tests {
     #[tokio::test]
     async fn a_decrement_that_loses_every_race_is_bounded() {
         let (h, pipeline, path) =
-            handler_whose_cas_answers(entity_store::CasError::Mismatch(Hash::zero()));
+            handler_whose_cas_answers(entity_store::CasError::Mismatch(Hash::zero())).await;
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             h.handle_remaining_executions(&path),
@@ -7339,7 +7586,8 @@ mod tests {
         )));
         let li: Arc<dyn entity_store::WritePipeline> = notifying;
         let h = ContinuationHandler::new(cs.clone(), li.clone(), test_peer_id())
-            .with_retentions(retentions.clone());
+            .with_retentions(retentions.clone())
+            .with_arm_signer(test_arm_signer());
 
         let kp = entity_crypto::Keypair::from_seed([0x41; 32]);
         let author_entity = kp.peer_entity().unwrap();
@@ -9151,7 +9399,8 @@ mod tests {
             Arc::new(MemoryContentStore::new()),
             notifying,
             test_peer_id(),
-        );
+        )
+        .with_arm_signer(test_arm_signer());
 
         let handler_grant = Hash::compute("test", b"w6-handler-grant");
         let chain_cap = Hash::compute("test", b"w6-chain-cap");
@@ -10503,7 +10752,9 @@ mod tests {
             .expect("backdate: round not armed — the first slot should have armed it");
         join.round_started_ms = Some(started.saturating_sub(ago_ms));
         let entity = Entity::new(entity_types::TYPE_CONTINUATION_JOIN, encode_join(&join)).unwrap();
-        let hash = h.content_store.put(entity).unwrap();
+        let hash = h.content_store.put(entity.clone()).unwrap();
+        // The join's own state with an earlier clock: armed as its rebind arms it.
+        arm_as_installed(h, path, &entity).await;
         h.location_index.set(path, hash);
     }
 
@@ -11473,6 +11724,7 @@ mod tests {
             entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             test_peer_id(),
         )
+        .with_arm_signer(test_arm_signer())
     }
 
     fn ok_result() -> HandlerResult {
@@ -11673,7 +11925,8 @@ mod tests {
             inner.clone(),
             Arc::new(|_| {}),
         ));
-        let h = ContinuationHandler::new(store.clone(), pipeline, test_peer_id());
+        let h = ContinuationHandler::new(store.clone(), pipeline, test_peer_id())
+            .with_arm_signer(test_arm_signer());
         let path = "/peerx/cont/suspended".to_string();
         let suspended = Entity::new(
             "system/continuation/suspended",
@@ -11730,5 +11983,282 @@ mod tests {
                 "unreadable config: {unreadable} (control: no config collects)"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ⛔ CONTINUATION-PLANT-1 (binding-admission §20.1, §22.2, §22.3): a
+    // record a tree `put` bound arms nothing, on the forward advance, the
+    // join-slot advance and the deadline sweep; one this peer consumed arms
+    // nothing when its bytes are bound again. Each row's control is the same
+    // record through its validating operation.
+    // -----------------------------------------------------------------------
+
+    /// Every dispatch's target uri, in order.
+    fn uri_mock(sink: Arc<std::sync::Mutex<Vec<String>>>) -> ExecuteFn {
+        Arc::new(move |uri, _op, _params, _opts: ExecuteOptions| {
+            sink.lock().unwrap().push(uri);
+            Box::pin(async {
+                Ok(HandlerResult {
+                    status: 200,
+                    result: Entity::new(
+                        "primitive/null",
+                        entity_ecf::to_ecf(&entity_ecf::Value::Null),
+                    )
+                    .unwrap(),
+                    included: HashMap::new(),
+                })
+            })
+        })
+    }
+
+    /// The installed continuation at `path`, its target rewritten: what a
+    /// `put`-holder binds, naming the `dispatch_capability` the peer retains.
+    async fn planted_over(h: &ContinuationHandler, path: &str, target: &str) -> Entity {
+        let bound = h.location_index.get(path).expect("installed");
+        let installed = h.content_store.load(&bound).await.unwrap().unwrap();
+        let mut cont = decode_continuation(&installed).unwrap();
+        assert!(
+            cont.dispatch_capability.is_some(),
+            "names the retained capability"
+        );
+        cont.target = target.to_string();
+        Entity::new(entity_types::TYPE_CONTINUATION, encode_continuation(&cont)).unwrap()
+    }
+
+    /// **CONTINUATION-PLANT-1, the forward advance.** A continuation bound by
+    /// `put` over an installed one, naming its `dispatch_capability` and a
+    /// target of the planter's choosing: its trigger dispatches nothing (so no
+    /// `deliver_to` token is minted either). Control: the same bytes through
+    /// `install` advance to that target.
+    ///
+    /// **Mutation:** the forward check's `Ok(false) => None` to `Some(entity)`;
+    /// the planted target is dispatched and this goes red.
+    #[tokio::test]
+    async fn continuation_plant_1_a_put_over_an_installed_continuation_dispatches_nothing() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/plant-fwd", test_peer_id());
+        let author = install_standing_cont(&h, &path).await;
+        let planted = planted_over(&h, &path, "app/planters-choice").await;
+        h.location_index
+            .set(&path, h.content_store.put(planted.clone()).unwrap());
+
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert!(
+            uris.lock().unwrap().is_empty(),
+            "a planted continuation dispatched: {:?}",
+            uris.lock().unwrap()
+        );
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(planted.content_hash),
+            "the planted record is read as absent, not consumed or rebound"
+        );
+
+        // Control: the same continuation through its validating operation.
+        let cap = make_cap_entity_for_install(author, author, None);
+        let ctx = make_install_ctx(author, &path, planted, [(cap.content_hash, cap)].into());
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        let ctx = advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        let dispatched = uris.lock().unwrap().clone();
+        assert_eq!(
+            dispatched.len(),
+            1,
+            "control: the installed record advances"
+        );
+        assert!(
+            dispatched[0].ends_with("app/planters-choice"),
+            "{dispatched:?}"
+        );
+    }
+
+    /// **The replay row.** A one-shot this peer installed and consumed, its
+    /// bytes bound again at the same path by `put`: its signature outlives the
+    /// consume, its armed binding does not, so it dispatches nothing.
+    ///
+    /// **Mutation:** drop the disarm after the consuming compare-and-remove; the
+    /// replayed bytes dispatch and this goes red.
+    #[tokio::test]
+    async fn a_consumed_continuation_bound_again_dispatches_nothing() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/plant-replay", test_peer_id());
+        let author = Hash::compute("test", b"replay-author");
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cont = ContinuationData {
+            target: "app/sink".into(),
+            operation: "process".into(),
+            resource: None,
+            params: None,
+            result_field: None,
+            result_merge: false,
+            result_transform: None,
+            on_error: None,
+            deliver_to: None,
+            remaining_executions: Some(1),
+            dispatch_capability: Some(cap.content_hash),
+        };
+        let one_shot =
+            Entity::new(entity_types::TYPE_CONTINUATION, encode_continuation(&cont)).unwrap();
+        let ctx = make_install_ctx(
+            author,
+            &path,
+            one_shot.clone(),
+            [(cap.content_hash, cap)].into(),
+        );
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+
+        let uris = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "control: the one-shot ran once"
+        );
+        assert_eq!(h.location_index.get(&path), None, "control: consumed");
+
+        h.location_index.set(&path, one_shot.content_hash);
+        let ctx = advance_ctx_with_bounds(author, &path, uri_mock(uris.clone()), None);
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            uris.lock().unwrap().len(),
+            1,
+            "the consumed one-shot, bound again, dispatched a second time"
+        );
+    }
+
+    /// **CONTINUATION-PLANT-1, the join-slot advance.** A join bound by `put`
+    /// over an installed one accumulates nothing and fires nothing: a slot
+    /// advance finds no join. Control: the installed join takes the slot.
+    #[tokio::test]
+    async fn continuation_plant_1_a_put_over_an_installed_join_takes_no_slot() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/plant-join", test_peer_id());
+        let author = install_join(&h, &path, "app/sink", &["a"], None, None).await;
+        let mut join = loaded_join(&h, &path).await;
+        join.target = "app/planters-choice".into();
+        let planted =
+            Entity::new(entity_types::TYPE_CONTINUATION_JOIN, encode_join(&join)).unwrap();
+        let installed = h.location_index.get(&path).unwrap();
+        h.location_index
+            .set(&path, h.content_store.put(planted.clone()).unwrap());
+
+        let params = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let slot = |h: &ContinuationHandler| {
+            let _ = h;
+            join_slot_advance_ctx(
+                author,
+                &format!("{path}/a"),
+                200,
+                None,
+                entity_ecf::text("a-arrives"),
+                capturing_params_mock(params.clone()),
+            )
+        };
+        let r = h.handle(&slot(&h)).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert!(params.lock().unwrap().is_empty(), "the planted join fired");
+        assert_eq!(
+            h.location_index.get(&path),
+            Some(planted.content_hash),
+            "the planted join was rebound (it would then be armed)"
+        );
+
+        // Control: the installed join, bound back, takes the slot and fires.
+        h.location_index.set(&path, installed);
+        assert_eq!(h.handle(&slot(&h)).await.unwrap().status, STATUS_OK);
+        assert_eq!(
+            params.lock().unwrap().len(),
+            1,
+            "control: the installed join fires"
+        );
+    }
+
+    /// **CONTINUATION-PLANT-1, the deadline sweep.** A join's expired round
+    /// bound by `put` (an earlier clock, unproved) is not reaped: no
+    /// `join_incomplete` marker. Control: `test_sweep_reaps_untouched_expired_join`,
+    /// the same round armed.
+    #[tokio::test]
+    async fn continuation_plant_1_the_deadline_sweep_reaps_no_planted_join() {
+        let h = make_handler();
+        let path_a = format!("/{}/system/continuation/plant-sweep-a", test_peer_id());
+        let path_b = format!("/{}/system/continuation/plant-sweep-b", test_peer_id());
+        let mock = capturing_params_mock(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let author_a = install_join(&h, &path_a, "app/sink-a", &["a", "b"], Some(50), None).await;
+        let author_b = install_join(&h, &path_b, "app/sink-b", &["x", "y"], Some(50), None).await;
+        let ctx = join_slot_advance_ctx(
+            author_a,
+            &format!("{path_a}/a"),
+            200,
+            None,
+            entity_ecf::text("a-arrives"),
+            mock.clone(),
+        );
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+
+        // `backdate_join_round` without its arm: a `put` of the same state
+        // with an earlier clock.
+        let mut join = loaded_join(&h, &path_a).await;
+        join.round_started_ms = join.round_started_ms.map(|t| t.saturating_sub(5_000));
+        let planted =
+            Entity::new(entity_types::TYPE_CONTINUATION_JOIN, encode_join(&join)).unwrap();
+        h.location_index
+            .set(&path_a, h.content_store.put(planted).unwrap());
+
+        *h.last_join_sweep.lock().await = None;
+        let ctx = join_slot_advance_ctx(
+            author_b,
+            &format!("{path_b}/x"),
+            200,
+            None,
+            entity_ecf::text("x-arrives"),
+            mock,
+        );
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        assert!(
+            lost_markers_with_reason(&h, CODE_JOIN_INCOMPLETE)
+                .await
+                .is_empty(),
+            "the sweep reaped a planted join"
+        );
+    }
+
+    /// The count rebind arms only what was armed: run on a planted record, it
+    /// rebinds nothing, so it cannot launder the record into an armed one.
+    #[tokio::test]
+    async fn the_count_rebind_never_arms_a_planted_record() {
+        let h = make_handler();
+        let path = format!("/{}/system/continuation/plant-count", test_peer_id());
+        let cont = ContinuationData {
+            target: "app/planters-choice".into(),
+            operation: "run".into(),
+            resource: None,
+            params: None,
+            result_field: None,
+            result_merge: false,
+            result_transform: None,
+            on_error: None,
+            deliver_to: None,
+            remaining_executions: Some(3),
+            dispatch_capability: Some(Hash::compute("t", b"retained")),
+        };
+        let planted =
+            Entity::new(entity_types::TYPE_CONTINUATION, encode_continuation(&cont)).unwrap();
+        h.location_index
+            .set(&path, h.content_store.put(planted.clone()).unwrap());
+        assert!(h
+            .handle_remaining_executions(&path)
+            .await
+            .unwrap()
+            .is_none());
+        let bound = h.location_index.get(&path).unwrap();
+        assert_eq!(
+            bound, planted.content_hash,
+            "the planted record was rebound"
+        );
+        assert!(!h.armed(&path, &bound).await.unwrap());
     }
 }
