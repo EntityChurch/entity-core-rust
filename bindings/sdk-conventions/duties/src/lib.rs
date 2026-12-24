@@ -8,7 +8,7 @@
 //! | duty | package | what |
 //! |---|---|---|
 //! | `ShareSync` | `files-host` | re-authors the share policy and finishes a withdrawal (`B-164`) |
-//! | `KeptCurrent` over [`standard_kinds`] | `exchange-host` + each kind's package | keeps every kept subject current (DX §6.0): a followed feed, a kept folder (`B-122`, FILES Am. 10; its own `KeptSync` until `B-358`), a kept conversation |
+//! | `KeptCurrent` over [`standard_kinds`] | `exchange-host` + each kind's package | keeps every kept subject current (DX §6.0): a followed feed, a kept folder (`B-122`, FILES Am. 10; its own `KeptSync` until `B-358`), a kept conversation, a kept repository (`B-408`) |
 //!
 //! ⭐ **A host adds a kind only as a NAMED extra** ([`Duties::new`]'s `extra`), and the page has exactly
 //! one: adopted apps' catalogs, whose records are still the app crate's (`B-341` step 3 moves them).
@@ -25,13 +25,33 @@ use entity_sdk_exchange::kept_current::{HostPorts, KeptCurrent, KeptKind, Status
 use entity_sdk_files::share::reconcile::ShareSync;
 use entity_sdk_port::port::HostPeer;
 
-/// ⭐ **The kinds every host keeps**: a followed feed, a kept folder, a kept conversation.
+/// ⭐ **The kinds every host keeps**: a followed feed, a kept folder, a kept conversation, and a
+/// repository kept from its publisher (`B-408`, keeping §8.5).
 pub fn standard_kinds() -> Vec<Rc<dyn KeptKind<HostPorts>>> {
     vec![
         Rc::new(entity_sdk_feed::kept::FeedKind),
         Rc::new(entity_sdk_files::kept::FolderKind::new()),
         Rc::new(entity_sdk_chat::kept::ConversationKind::new()),
+        Rc::new(entity_sdk_repos::kept::RepositoryKind),
     ]
+}
+
+/// ⭐ **The kinds `app/keep` declares** (K-6, keeping §8.4): those whose declaration is the one keep
+/// record. ⚠ The feed, folder and conversation kinds still read their own declarations (§8.6, §8.7);
+/// each joins this list when it moves onto the record.
+pub fn keep_rules() -> Vec<entity_sdk_keep::KindRule> {
+    vec![entity_sdk_repos::kept::rule()]
+}
+
+/// Register `app/keep` on `ctx` with [`keep_rules`]. **Hold the handle for the peer's lifetime.**
+/// `marks`: where the keeps survive a restart (`entity_sdk_keep::FileMarks` on a native host); `None`,
+/// and after a restart nothing arms until it is kept again (keep §9.4).
+pub async fn install_keep(
+    ctx: &std::sync::Arc<entity_sdk::PeerContext>,
+    marks: Option<std::sync::Arc<dyn entity_sdk_keep::MarkStore>>,
+) -> Result<entity_sdk::register_handler::RegisteredHandler, entity_sdk_dispatch::op_error::OpError>
+{
+    entity_sdk_keep::install_on(ctx, keep_rules(), marks).await
 }
 
 /// The duties of one peer.
@@ -92,8 +112,8 @@ mod tests {
 
     /// The standard kinds, by name and in order: what every host keeps.
     #[test]
-    fn the_standard_kinds_are_feed_folder_and_conversation() {
+    fn the_standard_kinds_are_feed_folder_conversation_and_repository() {
         let names: Vec<&str> = standard_kinds().iter().map(|k| k.kind()).collect();
-        assert_eq!(names, ["feed", "folder", "conversation"]);
+        assert_eq!(names, ["feed", "folder", "conversation", "repository"]);
     }
 }

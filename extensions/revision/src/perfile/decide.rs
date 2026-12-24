@@ -155,7 +155,7 @@ impl PfWalk<'_> {
 
     /// The entity the write `v` makes at `q`, with the bucket node that binds
     /// it: `None` for a delete.
-    fn ent_declared(&mut self, v: Hash, q: &str) -> PfResult<Option<(Hash, Hash)>> {
+    pub(crate) fn ent_declared(&mut self, v: Hash, q: &str) -> PfResult<Option<(Hash, Hash)>> {
         let root = self.entry(v)?.root;
         Ok(self
             .at_declared(Some(root), q)?

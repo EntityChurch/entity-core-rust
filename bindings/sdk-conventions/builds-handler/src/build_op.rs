@@ -60,7 +60,10 @@ use entity_sdk_workload::client::instance_path;
 use entity_sdk_workload::images::Images;
 use entity_sdk_workload::records::OP_APPLY;
 
-use crate::record::{started_id, started_path, Started, State, Step, StepState, STARTED};
+use crate::record::{
+    read_repository_path, repository_path, started_id, started_path, started_prefix, Started,
+    State, Step, StepState, BUILDS,
+};
 
 const STATUS_ACCEPTED: u32 = 202;
 
@@ -142,11 +145,22 @@ pub(crate) async fn serve(
     peer: Arc<PeerContext>,
     local_pid: String,
     asker: Asker,
-    repository: String,
-    version: Hash,
-    key: String,
+    resource: String,
+    ask: crate::record::BuildAsk,
     images: Option<Arc<dyn Images>>,
 ) -> HandlerResult {
+    let crate::record::BuildAsk {
+        repository,
+        version,
+        key,
+    } = ask;
+    // ⭐ Whose: the peer the record's path names, the host's own or one whose repository it keeps (Am. 6
+    // §15.2). Either is read from this host's store, where it is held.
+    let (whose, id) = match read_repository_path(&local_pid, &repository) {
+        Ok(p) => p,
+        Err(why) => return refuse(400, "invalid_params", &why),
+    };
+    let repository = repository_path(&whose, &id);
     let by = match &asker {
         Asker::Host => local_pid.clone(),
         Asker::Caller { by, .. } => by.clone(),
@@ -158,10 +172,47 @@ pub(crate) async fn serve(
             )
         }
     };
+    let dispatch = DispatchHandle::Direct(peer.clone());
+    let id_ok = match RepoId::new(&id) {
+        Ok(i) => i,
+        Err(e) => return refuse(400, "invalid_params", &format!("`{repository}`: {e}")),
+    };
+    let repo = match entity_sdk_repos::read::repo(
+        &entity_sdk_repos::kept::held(&dispatch, &whose),
+        &id_ok,
+    )
+    .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return refuse(
+                404,
+                "not_found",
+                &if whose == local_pid {
+                    format!("there is no repository `{id}` here")
+                } else {
+                    format!("this host holds no repository `{id}` of {whose}'s")
+                },
+            )
+        }
+        Err(e) => return refuse(500, "storage_error", &e.to_string()),
+    };
+    // ⭐ Filed under `{H}` (Am. 6 §15.1). The resource the grant was checked on must be this build's
+    // record there: a grant over one repository's `{H}` never starts another's.
+    let h = entity_sdk_repos::kept::subject_of(&whose, &repo);
     let id = started_id(&by, &key);
-    let at = started_path(&local_pid, &id);
-
-    // A repeat of the key: its build, or a refusal when it named another.
+    let at = started_path(&local_pid, &h, &id);
+    if resource != at {
+        return refuse(
+            400,
+            "invalid_path",
+            &format!(
+                "the resource must be {at}: this build's record among the builds of {repository} \
+                 ({})",
+                started_prefix(&local_pid, &h)
+            ),
+        );
+    }
     match peer.store().load(&at).await {
         Ok(Some(e)) => {
             return match Started::from_entity(&e) {
@@ -177,42 +228,26 @@ pub(crate) async fn serve(
         Ok(None) => {}
         Err(e) => return refuse(500, "storage_error", &e.to_string()),
     }
-
-    // The file read and every name resolved, as the host.
-    let dispatch = DispatchHandle::Direct(peer.clone());
-    let id_ok = match RepoId::new(&repository) {
-        Ok(i) => i,
-        Err(e) => return refuse(400, "invalid_params", &format!("`{repository}`: {e}")),
-    };
-    let repo = match entity_sdk_repos::read::repo(
-        &entity_sdk_repos::live::source(&dispatch, &local_pid),
-        &id_ok,
-    )
-    .await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return refuse(
-                404,
-                "not_found",
-                &format!("there is no repository `{repository}` here"),
-            )
-        }
-        Err(e) => return refuse(500, "storage_error", &e.to_string()),
-    };
     // ⛔ A caller that cannot read the repository is told only that, before the host reads it for them.
     if let Asker::Caller { .. } = &asker {
-        let own = entity_sdk_repos::create::versioned_prefix(&local_pid, &repo);
+        let own = entity_sdk_repos::create::versioned_prefix(&whose, &repo);
         if let Err(why) = may_read(&asker, &local_pid, &own) {
             return refuse(403, "capability_denied", &why);
         }
     }
-    let prepared = match build::prepare(&dispatch, &local_pid, &repo, &version).await {
+    let prepared = match build::prepare_of(&dispatch, &local_pid, &whose, &repo, &version).await {
         Ok(p) => p,
         Err(e) => return refused_by(&e),
     };
     if let Err(why) = door(&asker, &local_pid, &prepared) {
         return refuse(403, "capability_denied", &why);
+    }
+    // ⭐ A kept repository's version is held here as a bundle by its name, as the host holds its own
+    // repositories' (REPOS 13g.3), so a step may bind it (`B-408`). Idempotent.
+    if whose != local_pid {
+        if let Err(why) = hold_version(&peer, &dispatch, &version).await {
+            return refuse(500, "storage_error", &why);
+        }
     }
     // Every step is checked again on the capability that admitted this; one that cannot be kept
     // cannot be checked, and the build is refused before anything is written.
@@ -242,6 +277,7 @@ pub(crate) async fn serve(
     let record = Started {
         id,
         repository,
+        subject: h,
         version,
         key: key.clone(),
         by,
@@ -577,11 +613,18 @@ async fn put(peer: &PeerContext, at: &str, record: &Started) {
 /// ⭐ **At the host's start, every build still `walking` is ended `failed`**: its walk lived in the
 /// process that stopped. Building again resumes it.
 pub(crate) async fn fail_interrupted(peer: &PeerContext, local_pid: &str) {
-    let prefix = format!("/{local_pid}/{STARTED}");
+    let prefix = format!("/{local_pid}/{BUILDS}");
     let Ok(all) = peer.store().list_entities_async(&prefix).await else {
         return;
     };
     for (at, e) in all {
+        // `{H}/started/{id}` exactly: the runs and inputs beside them are not records of builds.
+        let Some(rest) = at.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !matches!(rest.split('/').collect::<Vec<_>>()[..], [_, "started", _]) {
+            continue;
+        }
         let Ok(mut r) = Started::from_entity(&e) else {
             continue;
         };
@@ -604,4 +647,25 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Hold `version`'s files as a bundle on this host (FILE-BUNDLE §2.3), read back from this store and
+/// named by the read, never on trust.
+async fn hold_version(
+    peer: &PeerContext,
+    dispatch: &DispatchHandle,
+    version: &Hash,
+) -> Result<(), String> {
+    let files = entity_sdk_repos::bundle::version_files(dispatch, version)
+        .await
+        .map_err(|e| format!("version {}: {e}", version.to_hex()))?;
+    entity_sdk_workload::bundle::hold(
+        peer,
+        &entity_sdk_workload::bundle::Bundle {
+            name: files.bundle,
+            entries: files.entries,
+            report: Vec::new(),
+        },
+    )
+    .await
 }

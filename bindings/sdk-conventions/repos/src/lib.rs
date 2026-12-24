@@ -33,6 +33,7 @@ pub mod create;
 pub mod diff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dir;
+pub mod kept;
 pub mod live;
 pub mod log;
 pub mod offer;

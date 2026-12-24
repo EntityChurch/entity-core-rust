@@ -12,8 +12,12 @@
 //! repo log [peer/]<id> [page]              newest first; who made each version, when it says
 //! repo ls [peer/]<id> [version]            the files at a version (the head by default), its bundle name
 //! repo diff [peer/]<id> <from> [to]        the paths that differ between two versions (`to`: the head)
-//! repo build [peer/]<id> [version] [--key k]  build a version (the head by default) on its peer, from
-//!                                          its `.entity/build.toml`, read here and supplied (WORKLOAD §18.1)
+//! repo build [peer/]<id> [version] [--key k]  build a version (the head by default) from its
+//!                                          `.entity/build.toml`: HERE when this peer keeps the repository
+//!                                          (`repo keep`), else on its own peer (WORKLOAD §18.1)
+//! repo keep <peer>/<id>                    keep their repository here, as theirs: one copy now, then kept
+//!                                          current (keeping §8.5, `B-408`). The build file comes with it
+//! repo drop <peer>/<id>                    stop keeping it; the copy already here stays
 //! repo version-of [peer/]<id> <bundle-hex> [--look N]  which version a build was handed: the newest N
 //!                                          versions (20 by default) whose bundle name it is
 //! repo create <id> <dir> [--prefix p/] [-m message…]
@@ -28,7 +32,7 @@ use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_repos::commit::CommitRead;
 use entity_sdk_repos::live;
 use entity_sdk_repos::read;
-use entity_sdk_repos::records::{CatalogRow, RepoId};
+use entity_sdk_repos::records::{CatalogRow, Repo, RepoId};
 use tokio::sync::mpsc;
 
 use crate::binding::PeerBinding;
@@ -36,7 +40,8 @@ use crate::result::{DispatchChunk, ShellError, VerbOutput};
 use crate::runtime::BoxFuture;
 use crate::shell::Shell;
 
-const USAGE: &str = "repo: usage: repo <list|log|ls|diff|build|version-of|create|commit> [args...]";
+const USAGE: &str =
+    "repo: usage: repo <list|log|ls|diff|build|keep|drop|version-of|create|commit> [args...]";
 
 /// The sub-ops, for `help` and the router.
 pub const SUB_OPS: &[&str] = &[
@@ -45,6 +50,8 @@ pub const SUB_OPS: &[&str] = &[
     "ls",
     "diff",
     "build",
+    "keep",
+    "drop",
     "version-of",
     "create",
     "commit",
@@ -169,6 +176,25 @@ where
                 Box::pin(build(handle, publisher, id, version, key)),
                 spawn,
             ))
+        }
+        "keep" | "drop" => {
+            let usage = || ShellError::usage(format!("repo {sub}: usage: repo {sub} <peer>/<id>"));
+            let [raw] = rest else {
+                return Err(usage());
+            };
+            let (publisher, id) = whose(&me, sub, raw)?;
+            if publisher == me {
+                return Err(ShellError::usage(format!(
+                    "repo {sub}: {} is this peer's own repository; name another peer's, <peer>/<id>",
+                    id.as_str()
+                )));
+            }
+            let line = format!("repo {sub} {publisher}/{}", id.as_str());
+            Ok(if *sub == "keep" {
+                streamed(line, Box::pin(keep(handle, me, publisher, id)), spawn)
+            } else {
+                streamed(line, Box::pin(drop_kept(handle, me, publisher, id)), spawn)
+            })
         }
         "version-of" => {
             let usage = || {
@@ -446,6 +472,10 @@ async fn build(
     version: Option<entity_hash::Hash>,
     key: String,
 ) -> Result<String, String> {
+    let me = handle.local_peer_id();
+    if publisher != me && keeps(&handle, &me, &publisher, &id).await.is_some() {
+        return build_kept(handle, me, publisher, id, version, key).await;
+    }
     let src = live::source(&handle, &publisher);
     let repo = read::repo(&src, &id)
         .await
@@ -488,6 +518,110 @@ async fn build(
         ));
     }
     Ok(out)
+}
+
+/// `publisher`'s `id` as this peer holds it, when this peer keeps it (a declaration `app/keep` wrote,
+/// naming the repository's `{H}`).
+async fn keeps(handle: &DispatchHandle, me: &str, publisher: &str, id: &RepoId) -> Option<Repo> {
+    let repo = read::repo(&entity_sdk_repos::kept::held(handle, publisher), id)
+        .await
+        .ok()
+        .flatten()?;
+    let at = entity_sdk_repos::kept::declaration_path(me, publisher, &repo);
+    matches!(handle.load_at(&at).await, Ok(Some(_))).then_some(repo)
+}
+
+/// `publisher`'s record of `id`: the copy held here, else theirs, live. A keep names the repository by
+/// its prefix's `{H}`, so it needs the record.
+async fn record_of(handle: &DispatchHandle, publisher: &str, id: &RepoId) -> Result<Repo, String> {
+    if let Ok(Some(r)) = read::repo(&entity_sdk_repos::kept::held(handle, publisher), id).await {
+        return Ok(r);
+    }
+    read::repo(&live::source(handle, publisher), id)
+        .await
+        .map_err(|e| {
+            format!(
+                "{publisher}'s record of {} could not be read: {e}",
+                id.as_str()
+            )
+        })?
+        .ok_or_else(|| format!("{publisher} has no repository called {}", id.as_str()))
+}
+
+/// ⭐ `repo build` of a repository this peer keeps: built HERE, by this host, from the copy it holds
+/// (BUILD-FILE Am. 6 §15.2: the record by its absolute path, `B-408`), and the build's record named.
+async fn build_kept(
+    handle: DispatchHandle,
+    me: String,
+    publisher: String,
+    id: RepoId,
+    version: Option<entity_hash::Hash>,
+    key: String,
+) -> Result<String, String> {
+    let held = entity_sdk_repos::kept::held(&handle, &publisher);
+    let repo = read::repo(&held, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{publisher}/{} is kept here, but no copy is held yet: repo keep it again when {publisher} is reachable", id.as_str()))?;
+    let version = match version {
+        Some(v) => v,
+        None => read::head(&held, &publisher, &repo)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("the copy of {} here has no head", id.as_str()))?,
+    };
+    let s = entity_sdk_builds_handler::build(&handle, &me, &publisher, &repo, &version, &key)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "← building {publisher}/{} here: {}\n  version {} (theirs, by hash) · follow: workload / the Builds window",
+        id.as_str(),
+        s.path(&me),
+        version.to_hex()
+    ))
+}
+
+/// ⭐ `repo keep`: the declaration (`app/keep`, naming the repository's `{H}`), then one copy now, from
+/// the publisher live.
+async fn keep(
+    handle: DispatchHandle,
+    me: String,
+    publisher: String,
+    id: RepoId,
+) -> Result<String, String> {
+    let repo = record_of(&handle, &publisher, &id).await?;
+    entity_sdk_repos::kept::ask_to_keep(&handle, &me, &publisher, &repo, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match entity_sdk_repos::kept::keep_live(&handle, &publisher, &id, false).await {
+        Ok(k) => format!(
+            "← kept {publisher}/{} here, as theirs\n  version {} · {} bodies · its build file came with it",
+            id.as_str(),
+            k.version.to_hex(),
+            k.bodies
+        ),
+        Err(why) => format!(
+            "← kept {publisher}/{} here; no copy yet: {why}\n  this peer keeps it current, and copies it when {publisher} or its site is reachable",
+            id.as_str()
+        ),
+    })
+}
+
+/// `repo drop`: the declaration withdrawn. The copy already here stays.
+async fn drop_kept(
+    handle: DispatchHandle,
+    me: String,
+    publisher: String,
+    id: RepoId,
+) -> Result<String, String> {
+    let repo = record_of(&handle, &publisher, &id).await?;
+    entity_sdk_repos::kept::ask_to_drop(&handle, &me, &publisher, &repo)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "← no longer keeping {publisher}/{}; the copy already here stays",
+        id.as_str()
+    ))
 }
 
 /// `repo diff`: each path whose entry differs from `from` to `to` (the head when none), `+` added, `-`

@@ -15,6 +15,10 @@ entity-sdk-exchange = { path = "../exchange" }
 entity-sdk-files = { path = "../files" }
 entity-sdk-feed = { path = "../feed" }
 entity-sdk-chat = { path = "../chat" }
+# A repository kept from its publisher (`B-408`), and `app/keep`, the one keep declaration (K-6).
+entity-sdk-repos = { path = "../repos" }
+entity-sdk-keep = { path = "../keep" }
+entity-sdk-dispatch = { path = "../dispatch" }
 # `exchange::Trigger`: what a surface raises a kept subject with (`Duties::raise`).
 entity-sdk = { path = "../../../bindings/sdk", default-features = false }
 

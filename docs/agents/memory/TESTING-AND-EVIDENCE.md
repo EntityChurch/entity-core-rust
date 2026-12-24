@@ -2574,3 +2574,29 @@ probe edit rebuilt the crate. This also meant the mutation check run right after
 `touch` it after any restore you did not write. ⚠ Better still, mutate in a `git worktree` with its own
 `CARGO_TARGET_DIR` (`CONFORMANCE-GATES.md`'s A/B recipe): the gate's cache is then never the mutant's. **And no edit or
 mutation in this checkout while a gate verb runs**: the gate compiles from the bind-mounted tree.
+
+## A row whose subject is *two peers agree* passes when neither does anything; and a mutation can go red at the wrong arm (2026-12-18 (d))
+
+**Symptom:** a convergence row (*"one hash at two peers"*) stays green with the feature it rows turned off; or a
+mutation reds the row, but in an arm that is not the one the mutation is about.
+
+**Cause, measured (per-file §10.2, `perfile_rev_own_handler_request`).** The row had two peers with one handler
+configuration resolve one conflict, and asserted one head and the lower hash at the path. With own resolution
+removed (M1), it **still passed**. Both peers then land on the same *derived* version, and the derived version shows
+the lowest hash too. Agreement is the default when nobody writes. That is the ratified *a row observing an ABSENCE
+holds under either rule*, in a convergence form. Separately, a §11.5 row ("a delete is never a handler's") went red
+under its mutation, but **at the arm before it** (the panic label said `deletion-wins`, not `handler on a delete`).
+Tracing it showed the arm's fixture, a frontier of one edit and one delete, **could never reach the guard**: §10.2's
+two-entity gate refused it first, so the guard under test was redundant there and the arm was vacuous.
+
+**Do.**
+- A convergence row also asserts **that the thing converged on exists**: the head is the write (not derived), the
+  record is closed. Agreement on nothing is not agreement.
+- Read **which arm** a mutation reddened (the panic's label), never only that the row went red. A red in the wrong
+  arm is a PASS for the arm you meant.
+- Before claiming an arm rows a guard, check that its fixture **passes every earlier gate on the road**. Here that
+  needed a frontier of two edits and a delete (three peers), which only `!self.delete` stops.
+
+**Enforcement:** both rows as rebuilt (`perfile_rev_own_handler_request` asserts the head is a write and the path
+closed; `perfile_own_builtin_entry_decides_as_the_rule_would`'s fourth arm is `{edit, edit, delete}`). Their docs
+name the mutation and the arm it reddens.

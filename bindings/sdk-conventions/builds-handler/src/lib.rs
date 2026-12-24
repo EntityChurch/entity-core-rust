@@ -52,7 +52,10 @@ use entity_tree::trie::{Entry, SnapshotNodeData};
 mod build_op;
 pub mod record;
 
-pub use record::{Started, State, Step, StepState, STARTED, TYPE_BUILD, TYPE_STARTED};
+pub use record::{
+    read_repository_path, repository_path, started_path, started_prefix, Started, State, Step,
+    StepState, BUILDS, TYPE_BUILD, TYPE_STARTED,
+};
 
 /// ⭐ **`build`**: start a build of a repository's version on the host, walked there (`build_op`).
 pub const OP_BUILD: &str = "build";
@@ -85,9 +88,13 @@ pub fn read_grant(host: &str) -> GrantEntry {
 /// ⭐ **What starting builds on `host` and following them takes**: `build` on [`PATTERN`], over the
 /// records it writes, and their reads (`system/tree` `get`, `system/subscription` `subscribe`). The
 /// host checks the rest of the caller's grant at the door: the `host/workload` `apply` entries the
-/// steps need, and reads of the repositories built. One entry per handler (K-24).
-pub fn build_grants(host: &str) -> Vec<GrantEntry> {
-    let records = format!("/{host}/{STARTED}*");
+/// steps need, and reads of the repositories built. One entry per handler (K-24). `h`: one
+/// repository's builds ([`started_prefix`], Am. 6 §15.3); `None`: every repository's on the host.
+pub fn build_grants(host: &str, h: Option<&str>) -> Vec<GrantEntry> {
+    let records = match h {
+        Some(h) => format!("{}*", started_prefix(host, h)),
+        None => format!("/{host}/{BUILDS}*"),
+    };
     let entry = |handler: &str, ops: &[&str]| GrantEntry {
         readable: true,
         handlers: PathScope::new(vec![handler.into()]),
@@ -168,7 +175,9 @@ async fn install(
         .with_internal_scope(vec![GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["system/revision".into()]),
-            resources: PathScope::new(vec![format!("/{peer_id}/*")]),
+            // `/*`, not `/{peer_id}/*`: a repository this host KEEPS is held at its publisher's
+            // address (`B-408`, keeping §8.5), and the host's grants decide who reads that copy.
+            resources: PathScope::new(vec!["/*".into()]),
             operations: IdScope::new(vec!["fetch".into()]),
             peers: None,
             constraints: None,
@@ -192,6 +201,11 @@ fn body(peer: Weak<PeerContext>, local_pid: String, hooks: Hooks) -> HandlerBody
         #[cfg(not(target_arch = "wasm32"))]
         if ctx.operation == OP_BUILD {
             let params = record::decode_build_params(&ctx.params);
+            let resource = require_single_resource_path(
+                ctx.resource_target.as_ref(),
+                &local_pid,
+                "app/builds build (the repository's started records)",
+            );
             let peer = peer.upgrade();
             let asker = peer
                 .as_ref()
@@ -206,11 +220,12 @@ fn body(peer: Weak<PeerContext>, local_pid: String, hooks: Hooks) -> HandlerBody
                         "the peer is gone",
                     ));
                 };
+                let resource = match resource {
+                    Ok(r) => r,
+                    Err(refused) => return Ok(refused),
+                };
                 Ok(match params {
-                    Ok((repository, version, key)) => {
-                        build_op::serve(peer, local_pid, asker, repository, version, key, images)
-                            .await
-                    }
+                    Ok(ask) => build_op::serve(peer, local_pid, asker, resource, ask, images).await,
                     Err(why) => refuse(STATUS_BAD_REQUEST, "invalid_params", &why),
                 })
             });
@@ -385,24 +400,35 @@ pub async fn run_bytes(
         .map_err(|e| ClosureMiss::Failed(e.to_string()))
 }
 
-/// ⭐ **Start a build of `version` of `repository` on `host`, walked there** ([`OP_BUILD`]). `202`
-/// answers the record of a new build, `200` the one an earlier call with the same `key` started; a
-/// refusal is the host's, naming what the caller may not do. Follow the record at
-/// [`Started::path`] ([`read_started`]).
+/// ⭐ **Start a build of `version` of `repo` on `host`, walked there** ([`OP_BUILD`]). `whose`: the peer
+/// at whose address `host` holds it, the host itself or a publisher whose repository it keeps (Am. 6
+/// §15.2); the call names the record's absolute path, and its resource is the build's own record under
+/// the repository's `{H}`. `202` answers
+/// the record of a new build, `200` the one an earlier call with the same `key` started; a refusal is
+/// the host's, naming what the caller may not do. Follow the record at [`Started::path`]
+/// ([`read_started`]).
 pub async fn build(
     dispatch: &DispatchHandle,
     host: &str,
-    repository: &str,
+    whose: &str,
+    repo: &entity_sdk_repos::records::Repo,
     version: &Hash,
     key: &str,
 ) -> Result<Started, OpError> {
-    let params = record::build_params(repository, version, key).map_err(OpError::Invalid)?;
+    let params = record::build_params(&repository_path(whose, repo.id.as_str()), version, key)
+        .map_err(OpError::Invalid)?;
+    let h = entity_sdk_repos::kept::subject_of(whose, repo);
     let r = entity_sdk_dispatch::remote_read::remote_execute(
         dispatch,
         format!("entity://{host}/{PATTERN}"),
         OP_BUILD.into(),
         params,
-        entity_sdk_dispatch::remote_read::resource_opts(&format!("/{host}/{STARTED}")),
+        // The record's own path: `{H}`'s filing, and the id the host derives from this caller and key.
+        entity_sdk_dispatch::remote_read::resource_opts(&started_path(
+            host,
+            &h,
+            &record::started_id(&dispatch.local_peer_id(), key),
+        )),
     )
     .await?;
     match r.status {

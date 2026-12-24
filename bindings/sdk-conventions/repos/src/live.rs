@@ -82,6 +82,20 @@ pub async fn fetch_version(
     if author == dispatch.local_peer_id() {
         return version_files(dispatch, version).await;
     }
+    fetch_version_entities(dispatch, author, repo, version)
+        .await
+        .map(|(files, _)| files)
+}
+
+/// [`fetch_version`] from `author`, with **every entity the version is made of**: its entry, its
+/// trie's nodes and the entries they bind, as `author` served them. What a keeper keeps (keeping
+/// §8.5's `repository` row); the files' blobs are [`file_closure`]'s.
+pub async fn fetch_version_entities(
+    dispatch: &DispatchHandle,
+    author: &str,
+    repo: &Repo,
+    version: &Hash,
+) -> Result<(VersionFiles, Vec<Entity>), RepoActError> {
     let prefix = versioned_prefix(author, repo);
     let uri = format!("entity://{author}/system/revision");
 
@@ -133,11 +147,37 @@ pub async fn fetch_version(
         entries.insert(rel, entry);
     }
     let (bundle, _) = name_of(&entries).map_err(RepoActError::Bundle)?;
-    Ok(VersionFiles {
-        bundle,
-        entries,
-        deleted,
-    })
+    Ok((
+        VersionFiles {
+            bundle,
+            entries,
+            deleted,
+        },
+        held.into_values().collect(),
+    ))
+}
+
+/// **A file's blob and its chunks**, as `author` serves them through the file at `rel`: the closure
+/// [`file_bytes`] reassembles, every body checked against the hash that named it.
+pub async fn file_closure(
+    dispatch: &DispatchHandle,
+    author: &str,
+    repo: &Repo,
+    rel: &str,
+    version: &Hash,
+    content: &Hash,
+) -> Result<Vec<Entity>, RepoActError> {
+    use entity_sdk_content_handler::client::{closure_through_at, ClosureMiss};
+    if author == dispatch.local_peer_id() {
+        return local_closure(dispatch, content).await;
+    }
+    let path = format!("{}{rel}", prefix_dir(author, &repo.prefix));
+    let ask = |v| closure_through_at(dispatch, author, crate::serve::PATTERN, &path, v, content);
+    match ask(Some(version)).await {
+        Err(ClosureMiss::Refused { .. }) => ask(None).await,
+        other => other,
+    }
+    .map_err(|e| RepoActError::Dispatch(format!("{rel}: {e}")))
 }
 
 /// **The bytes of the file at `rel` in `author`'s `repo`**, whose entry names `content`: read through

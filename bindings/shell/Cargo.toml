@@ -26,6 +26,8 @@ entity-sdk-dispatch = { path = "../sdk-conventions/dispatch" }
 entity-sdk-process = { path = "../sdk-conventions/process" }
 # `repo`: the repository ops a Repos window calls (APP-CONVENTION-REPOS).
 entity-sdk-repos = { path = "../sdk-conventions/repos" }
+# `repo keep` / `repo drop`: the one keep declaration (K-6, `B-408`).
+entity-sdk-keep = { path = "../sdk-conventions/keep" }
 # `workload`: the build and job ops a Builds window calls (WORKLOAD §4.1, PACKAGE §2, A6-2).
 entity-sdk-workload = { path = "../sdk-conventions/workload" }
 # `workload log` / `workload cat`: a build's bytes, read through its run.

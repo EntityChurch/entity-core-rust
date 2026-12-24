@@ -25,17 +25,27 @@ pub struct HostBridges {
     /// `--workload-runner <repository>@sha256:<hex>`: `host/workload` on rootless podman, its
     /// no-op probe run on that image.
     pub workload_runner: Option<String>,
-    /// `--workload-grant <PEER_ID>`: who may `apply` and `stop` a `container-stack` job here.
-    pub workload_grants: Vec<String>,
+    /// `--workload-grant <PEER_ID>[=<KIND>[,<KIND>…]]`: who may `apply` and `stop` which payload
+    /// kinds here (`container-stack` when none is named).
+    pub workload_grants: Vec<WorkloadGrant>,
+    /// `--workload-reach <PEER_ID>=any|<ORIGIN>[,<ORIGIN>…]`: `allowances.reach.connect` on that
+    /// grantee's `host/workload` entry (WORKLOAD Am. 12 §20, APPLICATION §7).
+    pub workload_reaches: Vec<WorkloadReach>,
     /// `--host-filesystem-grant <PEER_ID>=<ROOT>[,<ROOT>…]`: who may reach which roots of
     /// EXTENSION-HOST-FILESYSTEM here. The handler is the kernel's, always served; only a literal
     /// grant reaches it (§7.1). Matches go peer's `-host-filesystem-grant`.
     pub filesystem_grants: Vec<FilesystemGrant>,
+    /// `--serve-repos`: REPOS' `app/repos` (`entity_sdk_repos::serve`), as the browser's B serves
+    /// it, so a repository this peer holds serves a file's bytes to whoever may read the file.
+    pub serve_repos: bool,
+    /// `--serve-builds`: build-file's `app/builds` over `host/workload` (`--workload-runner`), each
+    /// step's image held, pulled or built under the peer's own directory.
+    pub serve_builds: bool,
 }
 
 impl HostBridges {
     pub fn any(&self) -> bool {
-        self.host_process || self.workload_runner.is_some()
+        self.host_process || self.workload_runner.is_some() || self.serve_repos || self.serve_builds
     }
 
     /// A grant over a bridge that is not installed admits nothing anyone can reach: refused rather
@@ -53,11 +63,18 @@ impl HostBridges {
                  peer would not serve)"
             );
         }
-        for g in &self.workload_grants {
-            if !entity_core::capability::is_canonical_peer_id(g) {
+        if self.serve_builds && self.workload_runner.is_none() {
+            anyhow::bail!(
+                "--serve-builds requires --workload-runner (a build runs its steps at host/workload)"
+            );
+        }
+        // A reach rides on a workload entry; one with no entry to ride on reaches nobody.
+        for r in &self.workload_reaches {
+            if !self.workload_grants.iter().any(|g| g.grantee == r.grantee) {
                 anyhow::bail!(
-                    "--workload-grant {g:?} is not a peer-id (a grant to run jobs names one peer; \
-                     `default` and `self` are refused)"
+                    "--workload-reach {:?} names no peer a --workload-grant grants (a reach is an \
+                     allowance on that grant's entry)",
+                    r.grantee
                 );
             }
         }
@@ -73,7 +90,10 @@ impl HostBridges {
     /// no ratified JSON form.
     ///
     /// `--workload-grant` adds one literal `host/workload` entry over `/{peer_id}/host/workload/*`,
-    /// `apply` and `stop`, naming the one payload kind this runner serves (WORKLOAD §4.2, 13.1).
+    /// `apply` and `stop`, its `allowances.payload_kinds` the kinds named (WORKLOAD §4.2, 13.1;
+    /// `container-stack`, the one this runner serves, when none is), and `allowances.reach` from
+    /// any `--workload-reach` for the same grantee (Am. 12 §20). A kind this runner does not serve
+    /// is granted as asked and refused at `apply`, as the supervisor answers any caller.
     ///
     /// ⛔ **ONE seed entry per grantee, every grant of it inside.** A seed entry is written only where
     /// none is bound, so a second entry under the same key would be dropped with no error and a peer
@@ -87,10 +107,15 @@ impl HostBridges {
                 .extend(g.entries(peer_id));
         }
         for g in &self.workload_grants {
+            let reach = self
+                .workload_reaches
+                .iter()
+                .find(|r| r.grantee == g.grantee)
+                .map(WorkloadReach::value);
             by_grantee
-                .entry(g.clone())
+                .entry(g.grantee.clone())
                 .or_default()
-                .push(workload_entry(peer_id));
+                .push(workload_entry(peer_id, &g.kinds, reach));
         }
         for g in &self.filesystem_grants {
             by_grantee
@@ -214,6 +239,102 @@ impl ProcessGrant {
     }
 }
 
+/// One `--workload-grant <PEER_ID>[=<KIND>[,<KIND>…]]`: a kind is one WORKLOAD payload kind, or
+/// `*` for any (13.1). No kind is `container-stack`, the flag's meaning before kinds were named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadGrant {
+    pub grantee: String,
+    pub kinds: Vec<String>,
+}
+
+impl WorkloadGrant {
+    pub fn parse(spec: &str) -> anyhow::Result<Self> {
+        let usage = "expected <PEER_ID>[=<KIND>[,<KIND>…]], a KIND a payload kind or `*`";
+        let (grantee, kinds) = match spec.split_once('=') {
+            Some((g, k)) => (g, k.split(',').map(str::to_string).collect::<Vec<_>>()),
+            None => (
+                spec,
+                vec![entity_sdk_workload::records::KIND_CONTAINER_STACK.to_string()],
+            ),
+        };
+        if !entity_core::capability::is_canonical_peer_id(grantee) {
+            anyhow::bail!(
+                "--workload-grant {spec:?}: {grantee:?} is not a peer-id (a grant to run jobs \
+                 names one peer; `default` and `self` are refused)"
+            );
+        }
+        let kind_ok = |k: &str| {
+            k == "*"
+                || (!k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        };
+        if let Some(bad) = kinds.iter().find(|k| !kind_ok(k)) {
+            anyhow::bail!("--workload-grant {spec:?}: {bad:?} is not a payload kind ({usage})");
+        }
+        Ok(Self {
+            grantee: grantee.to_string(),
+            kinds,
+        })
+    }
+}
+
+/// One `--workload-reach <PEER_ID>=any|<ORIGIN>[,<ORIGIN>…]`: APPLICATION §7's `origins`, as the
+/// `connect` member of the grantee's `allowances.reach`. An origin is `scheme://host[:port]`, no
+/// path and no wildcard inside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadReach {
+    pub grantee: String,
+    /// `None` is `"any"`.
+    pub origins: Option<Vec<String>>,
+}
+
+impl WorkloadReach {
+    pub fn parse(spec: &str) -> anyhow::Result<Self> {
+        let usage = "expected <PEER_ID>=any|<ORIGIN>[,<ORIGIN>…], an ORIGIN scheme://host[:port]";
+        let (grantee, rest) = spec
+            .split_once('=')
+            .filter(|(_, r)| !r.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--workload-reach {spec:?}: {usage}"))?;
+        if !entity_core::capability::is_canonical_peer_id(grantee) {
+            anyhow::bail!("--workload-reach {spec:?}: {grantee:?} is not a peer-id");
+        }
+        if rest == "any" {
+            return Ok(Self {
+                grantee: grantee.to_string(),
+                origins: None,
+            });
+        }
+        let origins: Vec<String> = rest.split(',').map(str::to_string).collect();
+        let origin_ok = |o: &str| {
+            o.split_once("://").is_some_and(|(scheme, host)| {
+                !scheme.is_empty()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+                    && !host.is_empty()
+                    && !host.contains(['/', '*', '?', '#', '@'])
+            })
+        };
+        if let Some(bad) = origins.iter().find(|o| !origin_ok(o)) {
+            anyhow::bail!("--workload-reach {spec:?}: {bad:?} is not an origin ({usage})");
+        }
+        Ok(Self {
+            grantee: grantee.to_string(),
+            origins: Some(origins),
+        })
+    }
+
+    /// `{connect: origins}`.
+    fn value(&self) -> Value {
+        let connect = match &self.origins {
+            None => Value::Text("any".to_string()),
+            Some(o) => Value::Array(o.iter().cloned().map(Value::Text).collect()),
+        };
+        Value::Map(vec![(Value::Text("connect".to_string()), connect)])
+    }
+}
+
 /// One `--host-filesystem-grant <PEER_ID>=<ROOT>[,<ROOT>…]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesystemGrant {
@@ -273,14 +394,15 @@ impl FilesystemGrant {
     }
 }
 
-fn workload_entry(peer_id: &str) -> GrantEntry {
+fn workload_entry(peer_id: &str, kinds: &[String], reach: Option<Value>) -> GrantEntry {
     let mut allowances = BTreeMap::new();
     allowances.insert(
         "payload_kinds".to_string(),
-        Value::Array(vec![Value::Text(
-            entity_sdk_workload::records::KIND_CONTAINER_STACK.to_string(),
-        )]),
+        Value::Array(kinds.iter().cloned().map(Value::Text).collect()),
     );
+    if let Some(reach) = reach {
+        allowances.insert("reach".to_string(), reach);
+    }
     GrantEntry {
         readable: true,
         handlers: PathScope::new(vec![entity_sdk_workload::PATTERN.to_string()]),
@@ -303,6 +425,8 @@ fn workload_entry(peer_id: &str) -> GrantEntry {
 pub struct Installed {
     process: Option<(Arc<entity_sdk_process::Bridge>, RegisteredHandler)>,
     _workload: Option<RegisteredHandler>,
+    _repos: Option<RegisteredHandler>,
+    _builds: Option<RegisteredHandler>,
 }
 
 impl Installed {
@@ -381,9 +505,38 @@ pub async fn install(
         None => None,
     };
 
+    let repos = if asked.serve_repos {
+        let registered = entity_sdk_repos::serve::install_on(ctx, ctx.peer_id())
+            .await
+            .map_err(|e| anyhow::anyhow!("app/repos: {e}"))?;
+        println!("  app/repos: installed");
+        Some(registered)
+    } else {
+        None
+    };
+
+    // `check` refused `--serve-builds` without a runner, so `host/workload` is installed above.
+    let builds = if asked.serve_builds {
+        let images = peer_dir.join("workload-images");
+        std::fs::create_dir_all(&images)?;
+        let registered = entity_sdk_builds_handler::install_with_images(
+            ctx,
+            ctx.peer_id(),
+            Arc::new(entity_sdk_workload::podman::PodmanImages::new(images)),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("app/builds: {e}"))?;
+        println!("  app/builds: installed, steps at host/workload");
+        Some(registered)
+    } else {
+        None
+    };
+
     Ok(Installed {
         process,
         _workload: workload,
+        _repos: repos,
+        _builds: builds,
     })
 }
 
@@ -415,6 +568,90 @@ mod tests {
         }
     }
 
+    /// R-18h-1: a workload grant names its kinds (`container-stack` by default, `*` for any),
+    /// and a reach is `any` or origins with no path or wildcard (APPLICATION §7).
+    #[test]
+    #[allow(non_snake_case)]
+    fn a_workload_grant_names_its_kinds_and_a_reach_its_origins() {
+        let peer = entity_core::crypto::Keypair::from_seed([7; 32]).peer_id();
+        let PEER = peer.as_str();
+        assert_eq!(
+            WorkloadGrant::parse(PEER).unwrap().kinds,
+            ["container-stack"]
+        );
+        assert_eq!(
+            WorkloadGrant::parse(&format!("{PEER}=*")).unwrap().kinds,
+            ["*"]
+        );
+        assert_eq!(
+            WorkloadGrant::parse(&format!("{PEER}=container-stack,virtual-machine-stack"))
+                .unwrap()
+                .kinds,
+            ["container-stack", "virtual-machine-stack"]
+        );
+        for bad in [
+            "default".to_string(),
+            format!("{PEER}="),
+            format!("{PEER}=Container"),
+            format!("{PEER}=a,,b"),
+        ] {
+            assert!(WorkloadGrant::parse(&bad).is_err(), "{bad} is refused");
+        }
+        assert_eq!(
+            WorkloadReach::parse(&format!("{PEER}=any"))
+                .unwrap()
+                .origins,
+            None
+        );
+        assert_eq!(
+            WorkloadReach::parse(&format!("{PEER}=https://a.example,http://b.example:8080"))
+                .unwrap()
+                .origins
+                .unwrap(),
+            ["https://a.example", "http://b.example:8080"]
+        );
+        for bad in [
+            format!("{PEER}="),
+            format!("{PEER}=example.org"),
+            format!("{PEER}=https://example.org/path"),
+            format!("{PEER}=https://*.example.org"),
+            "self=any".to_string(),
+        ] {
+            assert!(WorkloadReach::parse(&bad).is_err(), "{bad} is refused");
+        }
+    }
+
+    /// The seed entry carries both allowances, and a reach with no grant to ride on is refused.
+    #[test]
+    fn a_workload_entry_carries_its_kinds_and_reach() {
+        let peer = entity_core::crypto::Keypair::from_seed([7; 32]).peer_id();
+        let p = peer.as_str();
+        let other = entity_core::crypto::Keypair::from_seed([8; 32]).peer_id();
+        let mut asked = HostBridges {
+            workload_runner: Some("localhost/x@sha256:00".into()),
+            workload_grants: vec![WorkloadGrant::parse(&format!("{p}=*")).unwrap()],
+            workload_reaches: vec![WorkloadReach::parse(&format!("{p}=any")).unwrap()],
+            ..Default::default()
+        };
+        asked.check().unwrap();
+        let seeded = asked.seed_entries("me");
+        let a = seeded[0].1[0].allowances.as_ref().unwrap();
+        assert_eq!(
+            a["payload_kinds"],
+            Value::Array(vec![Value::Text("*".into())])
+        );
+        assert_eq!(
+            a["reach"],
+            Value::Map(vec![(
+                Value::Text("connect".into()),
+                Value::Text("any".into())
+            )])
+        );
+        asked.workload_reaches =
+            vec![WorkloadReach::parse(&format!("{}=any", other.as_str())).unwrap()];
+        assert!(asked.check().is_err(), "a reach for a peer no grant names");
+    }
+
     #[test]
     fn one_grantee_of_both_bridges_is_one_seed_entry_holding_both() {
         let peer = entity_core::crypto::Keypair::from_seed([7; 32]).peer_id();
@@ -424,12 +661,15 @@ mod tests {
                 ProcessGrant::parse(&format!("{}=/bin/echo", peer.as_str())).unwrap()
             ],
             workload_runner: Some("localhost/x@sha256:00".into()),
-            workload_grants: vec![peer.as_str().to_string()],
+            workload_grants: vec![WorkloadGrant::parse(peer.as_str()).unwrap()],
+            workload_reaches: vec![],
             filesystem_grants: vec![FilesystemGrant::parse(&format!(
                 "{}=shared,home",
                 peer.as_str()
             ))
             .unwrap()],
+            serve_repos: false,
+            serve_builds: false,
         };
         let seeded = asked.seed_entries("me");
         assert_eq!(seeded.len(), 1, "one key, or the second is never written");
@@ -458,8 +698,11 @@ mod tests {
                 ProcessGrant::parse(&format!("{p}=/bin/echo")).unwrap(),
             ],
             workload_runner: Some("localhost/x@sha256:00".into()),
-            workload_grants: vec![p.to_string()],
+            workload_grants: vec![WorkloadGrant::parse(p).unwrap()],
+            workload_reaches: vec![],
             filesystem_grants: vec![FilesystemGrant::parse(&format!("{p}=shared")).unwrap()],
+            serve_repos: false,
+            serve_builds: false,
         };
         let entries: Vec<GrantEntry> = asked
             .seed_entries("me")

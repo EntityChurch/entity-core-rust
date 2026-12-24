@@ -24,6 +24,8 @@ pub const KIND_CHAT: &str = "chat";
 pub const KIND_PEER_CONNECTED: &str = "peer-connected";
 /// A connected peer dropped — the verbose one a person opts into.
 pub const KIND_PEER_DISCONNECTED: &str = "peer-disconnected";
+/// Another peer shared a folder with this person (§6a's share row) — an invitation: it needs the person.
+pub const KIND_SHARED_WITH_ME: &str = "shared-with-me";
 
 /// ⭐ **Every kind this package knows, and how it reaches the person until they choose** (§6 item 5) — one table, so
 /// the page, B and a CLI raising the same kind agree on its default. **The bell counts only what needs the person**
@@ -32,6 +34,7 @@ pub const KINDS: &[(&str, Delivery)] = &[
     (KIND_CHAT, Delivery::Count),
     (KIND_PEER_CONNECTED, Delivery::ListOnly),
     (KIND_PEER_DISCONNECTED, Delivery::Off),
+    (KIND_SHARED_WITH_ME, Delivery::Count),
 ];
 
 /// A kind's default delivery: its row in [`KINDS`], or *count* for a kind this build does not know (a producer that
@@ -91,6 +94,11 @@ pub enum Opens {
     Window(String),
     /// Chat, bound to the conversation with this peer.
     Chat { peer: String },
+    /// A window, by its type name, **aimed at an address** — `at` is an entity reference's string form
+    /// (`APP-CONVENTION-REFERENCE` §3.1), which the front end routes into that window. One variant for every
+    /// producer whose place has an address (a folder shared with me, later a site or an app), so a new place is a
+    /// handler in the front end, not a variant here.
+    WindowAt { window: String, at: String },
 }
 
 impl Opens {
@@ -99,6 +107,8 @@ impl Opens {
             Opens::Nothing => String::new(),
             Opens::Window(name) => format!("window:{name}"), // i18n-ignore — wire form
             Opens::Chat { peer } => format!("chat:{peer}"),  // i18n-ignore — wire form
+            // The window's type name never holds `|`; the address may hold `:` and is last.
+            Opens::WindowAt { window, at } => format!("window-at:{window}|{at}"), // i18n-ignore — wire form
         }
     }
 
@@ -107,6 +117,13 @@ impl Opens {
             Some(("window", name)) if !name.is_empty() => Opens::Window(name.to_string()),
             Some(("chat", peer)) if !peer.is_empty() => Opens::Chat {
                 peer: peer.to_string(),
+            },
+            Some(("window-at", rest)) => match rest.split_once('|') {
+                Some((window, at)) if !window.is_empty() && !at.is_empty() => Opens::WindowAt {
+                    window: window.to_string(),
+                    at: at.to_string(),
+                },
+                _ => Opens::Nothing,
             },
             _ => Opens::Nothing,
         }
@@ -400,9 +417,16 @@ mod tests {
             Opens::Nothing,
             Opens::Window("Chat".into()),
             Opens::Chat { peer: "P".into() },
+            Opens::WindowAt {
+                window: "Files".into(),
+                at: "entity://P/files/0123abcd".into(),
+            },
         ] {
             assert_eq!(Opens::decode(&opens.encode()), opens);
         }
+        // An aim with half of itself missing opens nothing, never a guess.
+        assert_eq!(Opens::decode("window-at:Files|"), Opens::Nothing);
+        assert_eq!(Opens::decode("window-at:entity://P/x"), Opens::Nothing);
     }
 
     #[test]

@@ -32,6 +32,8 @@ base64.workspace = true
 entity-sdk = { path = "../../bindings/sdk", default-features = false, features = ["kernel-access"] }
 entity-sdk-process = { path = "../../bindings/sdk-conventions/process" }
 entity-sdk-workload = { path = "../../bindings/sdk-conventions/workload" }
+entity-sdk-repos = { path = "../../bindings/sdk-conventions/repos" }
+entity-sdk-builds-handler = { path = "../../bindings/sdk-conventions/builds-handler" }
 # `entity shell`: the shell's verbs over this binary's own native peer, through the one data half
 # every host uses (`DESIGN-2026-12-14-b` D1).
 entity-shell = { path = "../../bindings/shell" }

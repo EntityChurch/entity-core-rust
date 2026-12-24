@@ -138,6 +138,26 @@ earlier entry that grants less no longer hides a later one that grants the acces
 `passing_grants` (every entry dispatch passed, in order, read through `HandlerContext::passing`), which breaks a caller
 that builds one with a struct literal; `entity_handler::authorizing_entry` states the selection and
 `entity_capability::check_permission_passing` returns the entries. For `system/query`:
+- **`entity-sdk-keep`: one keep declaration, and a repository kept as its publisher's** (browser-rust `B-408`;
+  arch's keeping draft §8, Amendment 4 §9; build-file Amendment 6 §15). `app/keep` `keep`/`drop` write and withdraw
+  `app/keep/declaration` at `/{keeper}/keeps/{kind}/{subject}/{from}`. A caller's capability must cover every need of
+  the kind's pass, `put` where it binds included (§9.2); the keeper's own keep names a root capability it issues itself
+  (§9.3). Only a declaration `keep` marked arms (`entity_sdk_keep::marks`, held outside the tree; `drop` releases it,
+  so a re-bound record arms nothing, §9.4); a host passes a `MarkStore` (`FileMarks` natively) to keep the marks across
+  a restart, and with none nothing arms after one until kept again. `entity_sdk_repos::kept`: the `repository` kind,
+  subject the versioned prefix's `{H}`, holding the publisher's record, head, commit and every body at the publisher's
+  address, live or from their static origin. `entity-sdk-duties` keeps it (`standard_kinds`, `install_keep`);
+  `entity-shell` gains `repo keep`/`repo drop`. ⚠ **Break, `entity-sdk-builds-handler`:** `build` names its repository
+  by the record's absolute path (`/{peer}/app/repos/{id}`), so a host builds one it keeps by the same call;
+  `build(dispatch, host, whose, &Repo, version, key)`; every build record is filed at `app/builds/{H}/started/{id}`
+  (`started_prefix`, `started_path`; `STARTED` is gone, `BUILDS` is the root) and the call's resource is that record;
+  `Started` gains `subject` (`{H}`); `build_grants` takes an optional `{H}`. A step's instance is `{H}` or
+  `{H}-{step}` (`entity_sdk_repos::build::instance_of`), never the `repo_id`.
+- **`entity-sdk-notices`: a folder shared with me is a kind, and a notice can open a window at an address**
+  (browser-rust's toolset model §6c, `B-392`). `records::KIND_SHARED_WITH_ME` (`"shared-with-me"`, default count) joins
+  `KINDS`; `records::Opens::WindowAt { window, at }` (wire form `window-at:{window}|{at}`, `at` an entity reference's
+  string form) is where opening a notice goes when its place has an address. Additive: an older reader decodes the new
+  form as `Opens::Nothing`. ⚠ A `match` over `Opens` gains an arm; browser-rust, the one caller, moved in the same landing.
 - **`entity-sdk-notices`: the person owns each kind's delivery, and `ops::raise` applies it** (browser-rust's toolset
   model §6c, `B-392`). `records::Delivery` (count · list only · off) is chosen per kind and kept at
   `/{peer}/app/entity-browser/notices/delivery/{kind}` (`delivery_prefix`, `delivery_path`; a reserved folder, never a

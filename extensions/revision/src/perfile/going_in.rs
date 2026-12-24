@@ -12,11 +12,14 @@ use entity_entity::Entity;
 use entity_handler::{HandlerContext, HandlerError, HandlerResult, STATUS_CONFLICT};
 use entity_hash::Hash;
 
+use super::own::{OwnCandidate, OwnDecision, OwnResolved};
 use super::sync::Mismatch;
 use super::{derived_entry, PfResult, PfStop, PfWalk};
 use crate::admit::Supplied;
 use crate::dag::{check_relationship, Relationship, RelationshipAnswer};
-use crate::merge::PerCallRule;
+use crate::merge::{
+    find_peer_deletion_resolution, find_peer_merge_strategy, MergeStrategy, PerCallRule,
+};
 use crate::{
     error_entity_with, incomplete_walk_result, merge_status_result, shallow_history_result,
     RevError, RevisionHandler, Transcribed, STALE_LOCAL_HEAD_RETRY,
@@ -175,9 +178,13 @@ impl RevisionHandler {
                     Placed::Behind => (remote, "fast_forward"),
                     Placed::Diverged => {
                         let (merged, m_made) = self
-                            .pf_walk(carried, |w| w.sync_merge(&[local, remote]))
+                            .pf_walk(carried, |w| {
+                                let m = w.sync_merge(&[local, remote])?;
+                                let own = w.own_candidates(&m)?;
+                                Ok((m, own))
+                            })
                             .await?;
-                        let merged = match merged {
+                        let (merged, candidates) = match merged {
                             Ok(m) => m,
                             Err(stop) => return Ok(Self::pf_stop_result("merge", stop)?),
                         };
@@ -216,7 +223,28 @@ impl RevisionHandler {
                                         &[],
                                     ));
                                 }
-                                (v, "merged")
+                                // §9.3: what this peer's own configuration
+                                // resolves is its write, on top, in this
+                                // same going-in.
+                                match self.own_resolve(ctx, carried, v, candidates, &made).await? {
+                                    Ok(None) => (v, "merged"),
+                                    Ok(Some((own, own_made))) => {
+                                        if Some(own.version) == local_head {
+                                            return Ok(merge_status_result(
+                                                "already_in_sync",
+                                                None,
+                                                &[],
+                                                0,
+                                                0,
+                                                &[],
+                                            ));
+                                        }
+                                        made = own_made;
+                                        said = merged.said(&own.open);
+                                        (own.version, "merged")
+                                    }
+                                    Err(stop) => return Ok(Self::pf_stop_result("merge", stop)?),
+                                }
                             }
                         }
                     }
@@ -285,6 +313,63 @@ impl RevisionHandler {
             0,
             &warnings,
         ))
+    }
+
+    /// ⛔ **This peer's own resolution** (per-file §9.3, §10.2, §11.5) of the
+    /// `candidates` the sync merge left open, on top of `derived`: each read
+    /// against this peer's configuration (§5.1 steps 1 and 2 only; the
+    /// default is no configuration), a `handler` dispatched under §5.3's
+    /// authority with §10.2's request, then minted in a walk that starts from
+    /// what the merge computed (`made`). `Ok(None)`: nothing resolved, no
+    /// version. A dry run dispatches as 3.21's did, and stores nothing.
+    async fn own_resolve(
+        &self,
+        ctx: &HandlerContext,
+        carried: &Supplied,
+        derived: Hash,
+        candidates: Vec<OwnCandidate>,
+        made: &HashMap<Hash, Entity>,
+    ) -> Result<PfResult<Option<(OwnResolved, HashMap<Hash, Entity>)>>, RevError> {
+        let li = self.location_index.as_ref();
+        let store = self.content_store.as_ref();
+        let mut decisions = Vec::new();
+        for c in candidates {
+            let strategy =
+                find_peer_merge_strategy(&c.path, &c.types(), li, store, &self.local_peer_id)
+                    .await?;
+            // §11.5: a delete in the frontier is the peer's own
+            // `deletion_resolution`'s, and never a handler's
+            // ([`OwnCandidate::handler_request`]).
+            let deletion = if c.delete {
+                find_peer_deletion_resolution(&c.path, li, store, &self.local_peer_id).await?
+            } else {
+                None
+            };
+            let decision = match (strategy, deletion) {
+                (None, None) => continue,
+                (Some(MergeStrategy::Handler(h)), None) => {
+                    let Some(request) = c.handler_request() else {
+                        continue;
+                    };
+                    match self.dispatch_merge_handler(ctx, &h, &c.path, request).await {
+                        Some(e) => OwnDecision::Resolved(e),
+                        None => continue,
+                    }
+                }
+                (strategy, deletion) => OwnDecision::Entry { strategy, deletion },
+            };
+            decisions.push((c, decision));
+        }
+        if decisions.is_empty() {
+            return Ok(Ok(None));
+        }
+        let (own, more) = self
+            .pf_walk(carried, |w| {
+                w.made.extend(made.iter().map(|(h, e)| (*h, e.clone())));
+                w.own_resolution(derived, &decisions)
+            })
+            .await?;
+        Ok(own.map(|o| o.map(|o| (o, more))))
     }
 
     /// ⛔ **A merge a person asks for, as an operation** (per-file §5):

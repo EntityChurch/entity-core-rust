@@ -156,6 +156,16 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          checked at the door against its own capability; any other authority is refused `403`. \
          Rows `builds-handler/tests/build_on_the_host.rs`.",
     ),
+    (
+        "bindings/sdk-conventions/keep/src/handler.rs",
+        1,
+        "`app/keep` `keep`/`drop`'s asker (browser-rust CR-18g-1; keeping §8.4, §9.2, §9.3): a \
+         peer-root dispatch is the keeper's own act, and names a root capability the keeper issues \
+         itself over the pass (row 3, `readable_is_judged`, read first). A caller's capability is \
+         armed as the declaration's `authority` after `check_caller_path` judges every need the \
+         kind's pass has at the keeper, `put` where it binds included. Any other authority is \
+         refused `403`. Rows `keep/tests/keep_one.rs`, `repos/tests/kept.rs`.",
+    ),
 ];
 
 // ⚠ **Left this census: `core/tree`'s `admission_applies` and ATTESTATION's

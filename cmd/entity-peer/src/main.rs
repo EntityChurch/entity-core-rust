@@ -378,12 +378,28 @@ enum PeerAction {
         /// own directory.
         #[arg(long, value_name = "REPOSITORY@DIGEST")]
         workload_runner: Option<String>,
-        /// Grant one peer `apply` and `stop` of a `container-stack` job at
-        /// `host/workload` (WORKLOAD §4.2, 13.1 `allowances.payload_kinds`).
+        /// Grant one peer `apply` and `stop` at `host/workload` of the named
+        /// payload kinds, `*` for any (WORKLOAD §4.2, 13.1
+        /// `allowances.payload_kinds`); `container-stack` when none is named.
         /// Repeatable; requires `--workload-runner`. A §6.9a seed entry, as
         /// `--host-process-grant` is, with the same caveat on a `sqlite` peer.
-        #[arg(long = "workload-grant", value_name = "PEER_ID")]
+        #[arg(long = "workload-grant", value_name = "PEER_ID[=KIND[,KIND…]]")]
         workload_grants: Vec<String>,
+        /// Put `allowances.reach.connect` on a `--workload-grant` peer's entry:
+        /// `any`, or the origins (`scheme://host[:port]`) its jobs may reach
+        /// (WORKLOAD Am. 12 §20, APPLICATION §7). Requires a `--workload-grant`
+        /// for the same peer. With none, that peer's jobs reach nothing.
+        #[arg(long = "workload-reach", value_name = "PEER_ID=any|ORIGIN[,ORIGIN…]")]
+        workload_reaches: Vec<String>,
+        /// Serve REPOS' `app/repos`: a repository this peer holds serves
+        /// a file's bytes to whoever may read the file. Off by default.
+        #[arg(long)]
+        serve_repos: bool,
+        /// Serve build-file's `app/builds`: a build runs its steps at
+        /// `host/workload`, so this requires `--workload-runner`. Off by
+        /// default.
+        #[arg(long)]
+        serve_builds: bool,
         /// Grant one peer EXTENSION-HOST-FILESYSTEM over the named roots:
         /// every operation over each root and beneath it, and `watch` (§4.5).
         /// Any grant covering a root reaches it, as at any handler (§7.1);
@@ -544,6 +560,9 @@ async fn main() -> anyhow::Result<()> {
                     host_process_grants,
                     workload_runner,
                     workload_grants,
+                    workload_reaches,
+                    serve_repos,
+                    serve_builds,
                     host_filesystem_grants,
                 } => {
                     commands::peer::start(
@@ -591,11 +610,20 @@ async fn main() -> anyhow::Result<()> {
                                 .map(|g| commands::bridges::ProcessGrant::parse(g))
                                 .collect::<anyhow::Result<_>>()?,
                             workload_runner,
-                            workload_grants,
+                            workload_grants: workload_grants
+                                .iter()
+                                .map(|g| commands::bridges::WorkloadGrant::parse(g))
+                                .collect::<anyhow::Result<_>>()?,
+                            workload_reaches: workload_reaches
+                                .iter()
+                                .map(|r| commands::bridges::WorkloadReach::parse(r))
+                                .collect::<anyhow::Result<_>>()?,
                             filesystem_grants: host_filesystem_grants
                                 .iter()
                                 .map(|g| commands::bridges::FilesystemGrant::parse(g))
                                 .collect::<anyhow::Result<_>>()?,
+                            serve_repos,
+                            serve_builds,
                         },
                     )
                     .await?

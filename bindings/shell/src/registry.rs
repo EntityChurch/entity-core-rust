@@ -782,11 +782,13 @@ pub const SHELL_COMMANDS: &[Command] = &[
                 "A repository from a directory on this host.",
                 &[Param::req("id", Text), Param::req("dir", Text), Param::flag("--prefix", Text), Param::flag("-m", Text)],
             ),
-            sub("build", Act, "Build a version on its peer from its .entity/build.toml.", &[Param::req("[peer/]id", Text), Param::opt("version", Hash), Param::flag("--key", Text)]),
+            sub("build", Act, "Build a version from its .entity/build.toml: here when this peer keeps it, else on its peer.", &[Param::req("[peer/]id", Text), Param::opt("version", Hash), Param::flag("--key", Text)]),
+            sub("keep", Act, "Keep another peer's repository here, as theirs: a copy now, then kept current.", &[Param::req("peer/id", Text)]),
+            sub("drop", Act, "Stop keeping another peer's repository; the copy here stays.", &[Param::req("peer/id", Text)]),
             sub("version-of", Navigate, "Which version a build was handed (workload show's input).", &[Param::req("[peer/]id", Text), Param::req("hex", Hash)]),
             sub("commit", Act, "The directory's files are the next version, exactly.", &[Param::req("id", Text), Param::req("dir", Text), Param::flag("-m", Text)]),
         ],
-        ..Command::new("repo", Extension, S::Repositories, Act, "Repositories on this peer: list, read, commit, build.", &[], Needs::Peer)
+        ..Command::new("repo", Extension, S::Repositories, Act, "Repositories on this peer: list, read, commit, keep, build.", &[], Needs::Peer)
     },
     // Builds and jobs
     Command {

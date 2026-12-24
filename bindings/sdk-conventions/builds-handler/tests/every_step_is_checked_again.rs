@@ -26,7 +26,7 @@ use entity_peer::transport::{Connector, MemoryConnector, MemoryListener, MemoryT
 use entity_peer::PeerConfig;
 use entity_sdk::{PeerContext, PeerContextBuilder};
 use entity_sdk_builds_handler::{
-    build, build_grants, install_on, Started, State, StepState, STARTED,
+    build, build_grants, install_on, Started, State, StepState, BUILDS,
 };
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::op_error::OpError;
@@ -226,10 +226,12 @@ async fn on_host(host: &Arc<PeerContext>, at: &str) -> Option<Started> {
 
 async fn records(host: &Arc<PeerContext>, host_pid: &str) -> usize {
     host.store()
-        .list_entities_async(&format!("/{host_pid}/{STARTED}"))
+        .list_entities_async(&format!("/{host_pid}/{BUILDS}"))
         .await
         .unwrap()
-        .len()
+        .into_iter()
+        .filter(|(at, _)| at.contains("/started/"))
+        .count()
 }
 
 fn refused_with(e: OpError, status: u32, says: &[&str]) {
@@ -396,7 +398,7 @@ async fn bf_12_a_revoke_between_steps_refuses_the_next_step() {
     let (host_seed, full) = (0xa1, 0xa2);
     let host_pid = pid(host_seed);
     let grants = {
-        let mut g = build_grants(&host_pid);
+        let mut g = build_grants(&host_pid, None);
         g.push(entry(
             "system/tree",
             &["get"],
@@ -409,9 +411,16 @@ async fn bf_12_a_revoke_between_steps_refuses_the_next_step() {
     let h = host(host_seed, "bf12", vec![(full, grants)]).await;
     let (caller, d) = h.caller(full).await;
 
-    let started = build(&d, &h.host_pid, "demo", &h.version, "k")
-        .await
-        .expect("202");
+    let started = build(
+        &d,
+        &h.host_pid,
+        &h.host_pid,
+        &repo("demo", "Demo"),
+        &h.version,
+        "k",
+    )
+    .await
+    .expect("202");
     let at = started.path(&h.host_pid);
     tokio::time::timeout(Duration::from_secs(10), h.started.notified())
         .await
@@ -449,10 +458,14 @@ async fn bf_12_a_revoke_between_steps_refuses_the_next_step() {
     );
     let hd = DispatchHandle::Direct(h.host.clone());
     assert!(
-        entity_sdk_workload::client::runs(&hd, &h.host_pid, "demo-app")
-            .await
-            .unwrap()
-            .is_empty(),
+        entity_sdk_workload::client::runs(
+            &hd,
+            &h.host_pid,
+            &entity_sdk_repos::build::instance_of(&h.host_pid, &repo("demo", "Demo"), Some("app"))
+        )
+        .await
+        .unwrap()
+        .is_empty(),
         "nothing ran for `app`"
     );
 }
@@ -467,7 +480,7 @@ async fn bf_13_and_bf_16_the_door_refuses_naming_the_step() {
     let (host_seed, other_kind, no_lib) = (0xa5, 0xa6, 0xa7);
     let host_pid = pid(host_seed);
     let with = |parts: Vec<Vec<GrantEntry>>| {
-        let mut g = build_grants(&host_pid);
+        let mut g = build_grants(&host_pid, None);
         g.push(entry(
             "system/tree",
             &["get"],
@@ -500,17 +513,31 @@ async fn bf_13_and_bf_16_the_door_refuses_naming_the_step() {
 
     let (_a, d) = h.caller(other_kind).await;
     refused_with(
-        build(&d, &h.host_pid, "demo", &h.version, "k")
-            .await
-            .unwrap_err(),
+        build(
+            &d,
+            &h.host_pid,
+            &h.host_pid,
+            &repo("demo", "Demo"),
+            &h.version,
+            "k",
+        )
+        .await
+        .unwrap_err(),
         403,
         &["may not run a `container-stack` here", "(step `fetch`)"],
     );
     let (_b, d) = h.caller(no_lib).await;
     refused_with(
-        build(&d, &h.host_pid, "demo", &h.version, "k")
-            .await
-            .unwrap_err(),
+        build(
+            &d,
+            &h.host_pid,
+            &h.host_pid,
+            &repo("demo", "Demo"),
+            &h.version,
+            "k",
+        )
+        .await
+        .unwrap_err(),
         403,
         &["may not read", "(step `app`, input `lib`)"],
     );
@@ -520,9 +547,11 @@ async fn bf_13_and_bf_16_the_door_refuses_naming_the_step() {
         "a refusal writes nothing"
     );
     let hd = DispatchHandle::Direct(h.host.clone());
-    for instance in ["demo-fetch", "demo-app"] {
+    for step in ["fetch", "app"] {
+        let instance =
+            entity_sdk_repos::build::instance_of(&h.host_pid, &repo("demo", "Demo"), Some(step));
         assert!(
-            entity_sdk_workload::client::runs(&hd, &h.host_pid, instance)
+            entity_sdk_workload::client::runs(&hd, &h.host_pid, &instance)
                 .await
                 .unwrap()
                 .is_empty(),

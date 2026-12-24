@@ -275,7 +275,7 @@ async fn the_host_makes_a_steps_image_held_before_the_step() {
             vec![format!("/{host_pid}/host/workload/*")],
         );
         let with = |reach: bool| -> Vec<GrantEntry> {
-            let mut g = build_grants(&host_pid);
+            let mut g = build_grants(&host_pid, None);
             g.push(records_read.clone());
             g.extend(reads.clone());
             g.push(apply(&host_pid, reach));
@@ -350,7 +350,9 @@ async fn the_host_makes_a_steps_image_held_before_the_step() {
 
         // ── a caller who may not give a build the network ──
         let (_n, d) = caller(no_reach).await;
-        let started = build(&d, &host_pid, "demo", &v, "n").await.expect("202");
+        let started = build(&d, &host_pid, &host_pid, &demo(), &v, "n")
+            .await
+            .expect("202");
         let r = walked(&host, &started.path(&host_pid)).await;
         if held {
             assert_eq!(r.state, State::Ended, "a held image needs no fetch: {r:?}");
@@ -367,7 +369,9 @@ async fn the_host_makes_a_steps_image_held_before_the_step() {
 
         // ── a caller who may ──
         let (_f, d) = caller(full).await;
-        let started = build(&d, &host_pid, "demo", &v, "f").await.expect("202");
+        let started = build(&d, &host_pid, &host_pid, &demo(), &v, "f")
+            .await
+            .expect("202");
         let r = walked(&host, &started.path(&host_pid)).await;
         assert_eq!(r.state, State::Ended, "{r:?}");
         let asked = fetch.asked.lock().unwrap().clone();

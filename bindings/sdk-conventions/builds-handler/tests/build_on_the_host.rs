@@ -24,7 +24,7 @@ use entity_peer::transport::{Connector, MemoryConnector, MemoryListener, MemoryT
 use entity_peer::PeerConfig;
 use entity_sdk::{PeerContext, PeerContextBuilder};
 use entity_sdk_builds_handler::{
-    build, build_grants, install_on, read_started, Started, State, StepState, STARTED,
+    build, build_grants, install_on, read_started, Started, State, StepState, BUILDS,
 };
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::op_error::OpError;
@@ -214,10 +214,12 @@ async fn on_host(host: &Arc<PeerContext>, at: &str) -> Option<Started> {
 /// Every build record the host holds.
 async fn records(host: &Arc<PeerContext>, host_pid: &str) -> usize {
     host.store()
-        .list_entities_async(&format!("/{host_pid}/{STARTED}"))
+        .list_entities_async(&format!("/{host_pid}/{BUILDS}"))
         .await
         .unwrap()
-        .len()
+        .into_iter()
+        .filter(|(at, _)| at.contains("/started/"))
+        .count()
 }
 
 fn refused_with(e: OpError, status: u32, says: &str) {
@@ -252,7 +254,7 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
         vec![format!("/{host_pid}/host/workload/*")],
     );
     let with = |parts: Vec<Vec<GrantEntry>>| -> Vec<GrantEntry> {
-        let mut g = build_grants(&host_pid);
+        let mut g = build_grants(&host_pid, None);
         g.push(records_read.clone());
         g.extend(parts.into_iter().flatten());
         g
@@ -327,19 +329,25 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
     // ── the door ──
     let (_a, d) = caller(no_apply).await;
     refused_with(
-        build(&d, &host_pid, "demo", &v, "k").await.unwrap_err(),
+        build(&d, &host_pid, &host_pid, &demo(), &v, "k")
+            .await
+            .unwrap_err(),
         403,
         "may not run builds here",
     );
     let (_b, d) = caller(no_read).await;
     refused_with(
-        build(&d, &host_pid, "demo", &v, "k").await.unwrap_err(),
+        build(&d, &host_pid, &host_pid, &demo(), &v, "k")
+            .await
+            .unwrap_err(),
         403,
         "may not read",
     );
     let (_c, d) = caller(no_reach).await;
     refused_with(
-        build(&d, &host_pid, "demo", &v, "k").await.unwrap_err(),
+        build(&d, &host_pid, &host_pid, &demo(), &v, "k")
+            .await
+            .unwrap_err(),
         403,
         "asks for the network",
     );
@@ -358,7 +366,9 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
 
     // ── accepted, and walked on the host ──
     let (_f, d) = caller(full).await;
-    let started = build(&d, &host_pid, "demo", &v, "k1").await.expect("202");
+    let started = build(&d, &host_pid, &host_pid, &demo(), &v, "k1")
+        .await
+        .expect("202");
     let at = started.path(&host_pid);
     assert_eq!(started.by, pid(full));
     assert_eq!(
@@ -397,11 +407,13 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
     assert_eq!(read, ended);
 
     // ── a repeat, and a key reused ──
-    let again = build(&d, &host_pid, "demo", &v, "k1").await.expect("200");
+    let again = build(&d, &host_pid, &host_pid, &demo(), &v, "k1")
+        .await
+        .expect("200");
     assert_eq!(again.id, started.id, "the same build");
     let other = Hash::compute("test", b"another version");
     refused_with(
-        build(&d, &host_pid, "demo", &other, "k1")
+        build(&d, &host_pid, &host_pid, &demo(), &other, "k1")
             .await
             .unwrap_err(),
         409,
@@ -410,7 +422,9 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
     assert_eq!(records(&host, &host_pid).await, 1);
 
     // ── a second build reuses both steps ──
-    let second = build(&d, &host_pid, "demo", &v, "k2").await.expect("202");
+    let second = build(&d, &host_pid, &host_pid, &demo(), &v, "k2")
+        .await
+        .expect("202");
     let mut done = None;
     for _ in 0..600 {
         let r = on_host(&host, &second.path(&host_pid)).await.unwrap();
@@ -428,10 +442,14 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
         done.steps
     );
     assert_eq!(
-        entity_sdk_workload::client::runs(&hd, &host_pid, "demo-app")
-            .await
-            .unwrap()
-            .len(),
+        entity_sdk_workload::client::runs(
+            &hd,
+            &host_pid,
+            &entity_sdk_repos::build::instance_of(&host_pid, &demo(), Some("app"))
+        )
+        .await
+        .unwrap()
+        .len(),
         1,
         "nothing ran again"
     );
@@ -447,7 +465,8 @@ async fn a_build_walking_when_the_host_starts_is_ended_failed() {
     let host_pid = pid(0x76);
     let record = |id: &str, state: State| Started {
         id: id.into(),
-        repository: "demo".into(),
+        repository: format!("/{host_pid}/app/repos/demo"),
+        subject: entity_sdk_repos::kept::subject_of(&host_pid, &demo()),
         version: Hash::compute("test", b"v"),
         key: id.into(),
         by: host_pid.clone(),

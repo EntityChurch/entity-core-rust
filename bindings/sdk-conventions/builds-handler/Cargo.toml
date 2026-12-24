@@ -44,3 +44,4 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] 
 entity-crypto = { path = "../../../core/crypto" }
 entity-peer = { path = "../../../core/peer" }
 entity-sdk = { path = "../../../bindings/sdk" }
+entity-sdk-keep = { path = "../keep" }

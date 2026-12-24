@@ -251,18 +251,23 @@ async fn a_version_is_built_on_its_peer_from_the_build_file_it_holds() {
         .expect("WL-31 by a repository: read here, supplied, applied there");
     assert_eq!(s.bundle, bundle.name, "the version's bundle is the input");
     assert!(!s.applied.repeated);
+    let one = entity_sdk_repos::build::instance_of(&host_pid, &demo(), None);
     assert_eq!(
-        s.applied.name, "demo",
-        "the instance is the repository's id"
+        s.applied.name, one,
+        "the instance is the repository's {{H}}"
     );
     assert!(s
         .run_path
-        .starts_with(&format!("/{host_pid}/host/workload/demo/runs/")));
+        .starts_with(&format!("/{host_pid}/host/workload/{one}/runs/")));
     let mut ended = None;
     for _ in 0..400 {
-        let runs = entity_sdk_workload::client::runs(&d, &host_pid, "demo")
-            .await
-            .unwrap();
+        let runs = entity_sdk_workload::client::runs(
+            &d,
+            &host_pid,
+            &entity_sdk_repos::build::instance_of(&host_pid, &demo(), None),
+        )
+        .await
+        .unwrap();
         if let Some((_, r)) = runs.into_iter().find(|(_, r)| r.id == s.applied.run) {
             if r.state == "ended" {
                 ended = Some(r);
@@ -320,9 +325,15 @@ async fn a_version_is_built_on_its_peer_from_the_build_file_it_holds() {
         .is_none());
     let handed = BTreeMap::from([("src".to_string(), nobody)]);
     assert_eq!(
-        build::built_from(&d, &host_pid, "demo", &handed, 10)
-            .await
-            .unwrap()["src"],
+        build::built_from(
+            &d,
+            &host_pid,
+            &entity_sdk_repos::build::instance_of(&host_pid, &demo(), None),
+            &handed,
+            10
+        )
+        .await
+        .unwrap()["src"],
         build::BuiltFrom::NotFound {
             repo: RepoId::new("demo").unwrap()
         }
@@ -454,9 +465,13 @@ async fn a_build_file_names_another_repository_as_an_input() {
 
     let mut ended = None;
     for _ in 0..400 {
-        let runs = entity_sdk_workload::client::runs(&d, &host_pid, "demo")
-            .await
-            .unwrap();
+        let runs = entity_sdk_workload::client::runs(
+            &d,
+            &host_pid,
+            &entity_sdk_repos::build::instance_of(&host_pid, &demo(), None),
+        )
+        .await
+        .unwrap();
         if let Some((_, r)) = runs.into_iter().find(|(_, r)| r.id == s.applied.run) {
             if r.state == "ended" {
                 ended = Some(r);
@@ -475,9 +490,15 @@ async fn a_build_file_names_another_repository_as_an_input() {
         ])
     );
 
-    let read = build::built_from(&d, &host_pid, "demo", &run.inputs, 10)
-        .await
-        .unwrap();
+    let read = build::built_from(
+        &d,
+        &host_pid,
+        &entity_sdk_repos::build::instance_of(&host_pid, &demo(), None),
+        &run.inputs,
+        10,
+    )
+    .await
+    .unwrap();
     match (&read["src"], &read["lib"]) {
         (
             build::BuiltFrom::Version { repo: a, entry: ea },
@@ -586,6 +607,10 @@ async fn steps_chain_and_a_second_press_reuses_what_succeeded() {
     let s = build::start(&d, &host_pid, &demo(), &v, "k1")
         .await
         .expect("the chain walked");
+    let (fetch_at, app_at) = (
+        entity_sdk_repos::build::instance_of(&host_pid, &demo(), Some("fetch")),
+        entity_sdk_repos::build::instance_of(&host_pid, &demo(), Some("app")),
+    );
     let names: Vec<_> = s
         .steps
         .iter()
@@ -593,8 +618,11 @@ async fn steps_chain_and_a_second_press_reuses_what_succeeded() {
         .collect();
     assert_eq!(
         names,
-        vec![("fetch", "demo-fetch", false), ("app", "demo-app", false)],
-        "fetch first, each under `{{repo}}-{{step}}`"
+        vec![
+            ("fetch", fetch_at.as_str(), false),
+            ("app", app_at.as_str(), false)
+        ],
+        "fetch first, each under `{{H}}-{{step}}`"
     );
     let fetch = ended_run(&d, &host_pid, &s.steps[0].run_path).await;
     assert_eq!(fetch.exit_code, Some(0));
@@ -613,7 +641,7 @@ async fn steps_chain_and_a_second_press_reuses_what_succeeded() {
         "the last step is the build's"
     );
 
-    let read = build::built_from(&d, &host_pid, "demo-app", &app.inputs, 10)
+    let read = build::built_from(&d, &host_pid, &app_at, &app.inputs, 10)
         .await
         .unwrap();
     match &read["src"] {
@@ -640,7 +668,7 @@ async fn steps_chain_and_a_second_press_reuses_what_succeeded() {
     );
     assert_eq!(again.steps[0].run_path, s.steps[0].run_path);
     assert_eq!(
-        entity_sdk_workload::client::runs(&d, &host_pid, "demo-app")
+        entity_sdk_workload::client::runs(&d, &host_pid, &app_at)
             .await
             .unwrap()
             .len(),

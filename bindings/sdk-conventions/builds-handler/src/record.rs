@@ -1,5 +1,6 @@
 //! ⭐ **A build in progress, as a record** (`APP-CONVENTION-BUILD-FILE` Am. 1 §9.3, the operation
-//! named `build` here, browser-rust `AUDIT-2026-12-17-h` §3): at `app/builds/started/{id}`, written
+//! named `build` here, browser-rust `AUDIT-2026-12-17-h` §3): at `app/builds/{H}/started/{id}`, filed
+//! under the hash of the repository's absolute versioned prefix (Am. 6 §15.1), written
 //! by the host before its first step and after every step, and never removed. A window, a CLI or
 //! anything granted the path follows it through the tree (`system/tree` `get`,
 //! `system/subscription` `subscribe`); there is no read operation. Pure, so the page links it.
@@ -8,8 +9,8 @@ use ciborium::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
 
-/// Where a build's record lives, below `/{host}/`.
-pub const STARTED: &str = "app/builds/started/";
+/// Every build path a host writes is below this, then `{H}/` (Am. 6 §15.1).
+pub const BUILDS: &str = "app/builds/";
 
 /// The record's type tag.
 pub const TYPE_STARTED: &str = "app/builds/started";
@@ -17,9 +18,36 @@ pub const TYPE_STARTED: &str = "app/builds/started";
 /// The params' type tag: `{repository, version, key}`.
 pub const TYPE_BUILD: &str = "app/builds/build";
 
-/// `/{host}/app/builds/started/{id}`.
-pub fn started_path(host: &str, id: &str) -> String {
-    format!("/{host}/{STARTED}{id}")
+/// ⭐ `/{host}/app/builds/{h}/started/`: the records of the builds of one repository, `h` its
+/// versioned prefix's hash (Am. 6 §15.1), and the resource `build` names.
+pub fn started_prefix(host: &str, h: &str) -> String {
+    format!("/{host}/{BUILDS}{h}/started/")
+}
+
+/// `/{host}/app/builds/{h}/started/{id}`.
+pub fn started_path(host: &str, h: &str, id: &str) -> String {
+    format!("{}{id}", started_prefix(host, h))
+}
+
+/// ⭐ **A repository's record, by absolute path** (Am. 6 §15.2): `/{peer}/app/repos/{repo_id}`, where it
+/// is held, the host's own or another peer's it keeps. `build`'s `repository` is this.
+pub fn repository_path(peer: &str, repo_id: &str) -> String {
+    format!("/{peer}/app/repos/{repo_id}")
+}
+
+/// `repository` read back as `(peer, repo_id)`. A peer-relative path is `host`'s own (core §5.4).
+pub fn read_repository_path(host: &str, path: &str) -> Result<(String, String), String> {
+    let bad = || format!("`{path}` is not a repository's path (`/{{peer}}/app/repos/{{id}}`)");
+    let path = path.trim_end_matches('/');
+    let (peer, rest) = match path.strip_prefix('/') {
+        Some(abs) => abs.split_once('/').ok_or_else(bad)?,
+        None => (host, path),
+    };
+    let id = rest.strip_prefix("app/repos/").ok_or_else(bad)?;
+    if peer.is_empty() || id.is_empty() || id.contains('/') {
+        return Err(bad());
+    }
+    Ok((peer.to_string(), id.to_string()))
 }
 
 /// ⭐ **The record's id, from who asked and their key** — so a repeat of one key by one caller finds
@@ -70,8 +98,11 @@ pub struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     pub id: String,
-    /// The repository's id on the host, and the version built.
+    /// The repository's record by absolute path (Am. 6 §15.2), and the version built.
     pub repository: String,
+    /// ⭐ The `{H}` it is filed under (Am. 6 §15.1): its repository's versioned prefix's hash, which
+    /// the record's path names too.
+    pub subject: String,
     pub version: Hash,
     pub key: String,
     /// The peer that asked: the host itself for its own act.
@@ -130,7 +161,7 @@ impl StepState {
 impl Started {
     /// The record's path on `host`.
     pub fn path(&self, host: &str) -> String {
-        started_path(host, &self.id)
+        started_path(host, &self.subject, &self.id)
     }
 
     /// The step named `name`, to update.
@@ -166,6 +197,7 @@ impl Started {
         if let Some(w) = &self.why {
             e.push(("why", text(w)));
         }
+        e.push(("subject", text(&self.subject)));
         entity_of(TYPE_STARTED, &map(e))
     }
 
@@ -192,6 +224,7 @@ impl Started {
         Ok(Started {
             id: req_text(&m, "id")?,
             repository: req_text(&m, "repository")?,
+            subject: req_text(&m, "subject")?,
             version: match get(&m, "version") {
                 Some(Value::Bytes(b)) => {
                     Hash::from_bytes(b).map_err(|e| format!("`version`: {e}"))?
@@ -213,7 +246,7 @@ impl Started {
     }
 }
 
-/// The params of `build`.
+/// The params of `build`: `repository` the record's absolute path ([`repository_path`]).
 pub fn build_params(repository: &str, version: &Hash, key: &str) -> Result<Entity, String> {
     entity_of(
         TYPE_BUILD,
@@ -225,18 +258,30 @@ pub fn build_params(repository: &str, version: &Hash, key: &str) -> Result<Entit
     )
 }
 
-/// `build`'s params read back: `(repository, version, key)`.
-pub fn decode_build_params(params: &Entity) -> Result<(String, Hash, String), String> {
+/// What a `build` asks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildAsk {
+    pub repository: String,
+    pub version: Hash,
+    pub key: String,
+}
+
+/// `build`'s params read back.
+pub fn decode_build_params(params: &Entity) -> Result<BuildAsk, String> {
     let m = decode(params, TYPE_BUILD)?;
     let version = match get(&m, "version") {
         Some(Value::Bytes(b)) => Hash::from_bytes(b).map_err(|e| format!("`version`: {e}"))?,
-        _ => return Err("`version` is required".into()),
+        _ => return Err("`version` is missing".into()),
     };
     let key = req_text(&m, "key")?;
     if key.is_empty() {
         return Err("`key` is empty".into());
     }
-    Ok((req_text(&m, "repository")?, version, key))
+    Ok(BuildAsk {
+        repository: req_text(&m, "repository")?,
+        version,
+        key,
+    })
 }
 
 fn text(s: &str) -> Value {
@@ -293,6 +338,7 @@ mod tests {
         let r = Started {
             id: started_id("p", "k"),
             repository: "app".into(),
+            subject: "00ab".into(),
             version: Hash::sha256_over_bytes(b"v"),
             key: "k".into(),
             by: "p".into(),
@@ -322,5 +368,24 @@ mod tests {
         assert_ne!(started_id("a", "k"), started_id("b", "k"));
         assert_eq!(started_id("a", "k"), started_id("a", "k"));
         assert_eq!(started_id("a", "k").len(), 32);
+    }
+
+    /// Am. 6 §15.2: an absolute path names its peer; a peer-relative one is the host's own.
+    #[test]
+    fn a_repository_is_named_by_its_records_path() {
+        assert_eq!(
+            read_repository_path("H", "/P/app/repos/hello").unwrap(),
+            ("P".to_string(), "hello".to_string())
+        );
+        assert_eq!(
+            read_repository_path("H", "app/repos/hello").unwrap(),
+            ("H".to_string(), "hello".to_string())
+        );
+        assert_eq!(repository_path("P", "hello"), "/P/app/repos/hello");
+        assert!(
+            read_repository_path("H", "hello").is_err(),
+            "an id is not a path"
+        );
+        assert!(read_repository_path("H", "/P/app/repos/a/b").is_err());
     }
 }

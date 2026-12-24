@@ -47,6 +47,10 @@ entity-sdk-files = { path = "../files" }
 # `build`: a version built from its build file (`manifest`, `client`, wasm-clean, so a page builds too);
 # `dir` (native) lifts a directory with its `bundle`.
 entity-sdk-workload = { path = "../workload" }
+# `kept`: a repository is a kind of kept subject (keeping §8.5), declared through `app/keep`.
+entity-sdk-keep = { path = "../keep" }
+# `kept::ask_to_keep`: where a publisher is served, in the keeper's origin registry.
+entity-sdk-convention = { path = "../convention" }
 
 [dev-dependencies]
 # `tests/build.rs`: a scripted `host/workload` driver.

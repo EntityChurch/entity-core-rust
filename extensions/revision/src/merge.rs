@@ -1275,6 +1275,22 @@ async fn find_deletion_resolution(
     store: &dyn ContentStore,
     local_peer_id: &str,
 ) -> Result<DeletionResolution, StoreError> {
+    Ok(
+        find_peer_deletion_resolution(path, location_index, store, local_peer_id)
+            .await?
+            .unwrap_or_default(),
+    )
+}
+
+/// [`find_deletion_resolution`] without the default: `None` where no config
+/// of this peer names one (per-file §11.5: a peer's own resolution reads
+/// only what its configuration says).
+pub async fn find_peer_deletion_resolution(
+    path: &str,
+    location_index: &dyn LocationIndex,
+    store: &dyn ContentStore,
+    local_peer_id: &str,
+) -> Result<Option<DeletionResolution>, StoreError> {
     let path_config_prefix = format!("/{}/system/revision/config/merge/path/", local_peer_id,);
     // §4.4.18's total order. This is the *sibling site* of `find_merge_strategy`
     // below: §4.4.18's pseudocode names Step 2's strategy selection, and the
@@ -1302,7 +1318,7 @@ async fn find_deletion_resolution(
             }
         }
     }
-    Ok(best_match.map(|(_, _, _, dr)| dr).unwrap_or_default())
+    Ok(best_match.map(|(_, _, _, dr)| dr))
 }
 
 fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionResolution)> {
@@ -1486,7 +1502,26 @@ pub async fn find_merge_strategy(
             }
         }
     }
-    for type_name in &types_to_check {
+    // Step 3 — default three-way (§5.2).
+    Ok(
+        find_peer_merge_strategy(path, &types_to_check, location_index, store, local_peer_id)
+            .await?
+            .unwrap_or(MergeStrategy::ThreeWay),
+    )
+}
+
+/// ⛔ **§5.1 steps 1 and 2 alone: this peer's own configuration at `path`**,
+/// per-type over `types` in the order given, then per-path. `None` where it
+/// names nothing: the default three-way is no configuration, so a peer's own
+/// resolution (per-file §9.3) never reads it as one.
+pub async fn find_peer_merge_strategy(
+    path: &str,
+    types_to_check: &[String],
+    location_index: &dyn LocationIndex,
+    store: &dyn ContentStore,
+    local_peer_id: &str,
+) -> Result<Option<MergeStrategy>, StoreError> {
+    for type_name in types_to_check {
         let type_config_path = format!(
             "/{}/system/revision/config/merge/type/{}",
             local_peer_id, type_name
@@ -1497,7 +1532,7 @@ pub async fn find_merge_strategy(
                 // carries no `pattern` — requiring one here silently skipped
                 // step 1 for every canonically-shaped per-type config.
                 if let Some(strategy) = decode_merge_config(&config_entity.data).strategy {
-                    return Ok(strategy);
+                    return Ok(Some(strategy));
                 }
             }
         }
@@ -1532,12 +1567,7 @@ pub async fn find_merge_strategy(
             }
         }
     }
-    if let Some((_, _, _, strategy)) = best_match {
-        return Ok(strategy);
-    }
-
-    // Step 3 — default three-way (§5.2).
-    Ok(MergeStrategy::ThreeWay)
+    Ok(best_match.map(|(_, _, _, strategy)| strategy))
 }
 
 /// The fields of a `system/revision/merge-config` entity this module reads.

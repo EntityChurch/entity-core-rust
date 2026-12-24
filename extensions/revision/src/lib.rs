@@ -4820,9 +4820,17 @@ impl RevisionHandler {
         }
         let mut kept = Vec::with_capacity(result.conflicts.len());
         for conflict in std::mem::take(&mut result.conflicts) {
-            let resolved = match &conflict.handler {
-                Some(handler) => self.dispatch_merge_handler(ctx, handler, &conflict).await,
-                None => None,
+            let resolved = match (&conflict.handler, conflict.local, conflict.remote) {
+                (Some(handler), Some(local), Some(remote)) => {
+                    self.dispatch_merge_handler(
+                        ctx,
+                        handler,
+                        &conflict.path,
+                        (conflict.base, local, remote),
+                    )
+                    .await
+                }
+                _ => None,
             };
             match resolved {
                 Some(hash) => {
@@ -4849,21 +4857,22 @@ impl RevisionHandler {
     /// caller. A peer-root merge is the peer acting as owner (§6.8 row 3). A
     /// merge serving NO caller (row 2: no principal, not peer-root) has no
     /// authority §5.3 accepts, so it does not delegate.
-    async fn dispatch_merge_handler(
+    ///
+    /// The request is `(base, local, remote)`: a 3.21 conflict's sides, or a
+    /// per-file frontier's two entities in content order (§10.2).
+    pub(crate) async fn dispatch_merge_handler(
         &self,
         ctx: &HandlerContext,
         handler: &str,
-        conflict: &merge::ConflictInfo,
+        path: &str,
+        (base, local, remote): (Option<Hash>, Hash, Hash),
     ) -> Option<Hash> {
-        let (Some(local), Some(remote)) = (conflict.local, conflict.remote) else {
-            return None;
-        };
         let execute_fn = ctx.execute_fn.as_ref()?;
         let presented = if ctx.peer_root {
             None
         } else {
             let Some(principal) = ctx.principal_capability.as_ref() else {
-                tracing::info!(path = %conflict.path, handler, "§5.3: a merge serving no caller does not delegate — conflict entity");
+                tracing::info!(path = %path, handler, "§5.3: a merge serving no caller does not delegate — conflict entity");
                 return None;
             };
             if !entity_capability::check_permission(
@@ -4874,7 +4883,7 @@ impl RevisionHandler {
                 principal,
                 &self.local_peer_id,
             ) {
-                tracing::info!(path = %conflict.path, handler, "§5.3: the caller's capability does not reach this merge handler — conflict entity");
+                tracing::info!(path = %path, handler, "§5.3: the caller's capability does not reach this merge handler — conflict entity");
                 return None;
             }
             Some(principal.to_entity().ok()?)
@@ -4890,7 +4899,7 @@ impl RevisionHandler {
             ),
         ];
         // `base` is optional (*"null if no ancestor"*): absent, never null.
-        if let Some(base) = conflict.base {
+        if let Some(base) = base {
             fields.push((
                 entity_ecf::text("base"),
                 entity_ecf::Value::Bytes(base.to_bytes().to_vec()),
@@ -4910,14 +4919,14 @@ impl RevisionHandler {
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::info!(path = %conflict.path, handler, error = %e, "§5.3: the merge handler could not be reached — conflict entity");
+                tracing::info!(path = %path, handler, error = %e, "§5.3: the merge handler could not be reached — conflict entity");
                 return None;
             }
         };
         if response.status != STATUS_OK
             || response.result.entity_type != entity_types::TYPE_REVISION_MERGE_RESPONSE
         {
-            tracing::info!(path = %conflict.path, handler, status = response.status, "§5.3: the merge handler did not answer a merge-response — conflict entity");
+            tracing::info!(path = %path, handler, status = response.status, "§5.3: the merge handler did not answer a merge-response — conflict entity");
             return None;
         }
         let (resolved, entity) = decode_merge_response(&response.result.data)?;
@@ -4925,7 +4934,7 @@ impl RevisionHandler {
         // A hash the store cannot resolve never reaches the merged tree: a
         // handler claiming a merge it cannot produce must not bind one.
         if !self.content_store.has(&hash) {
-            tracing::warn!(path = %conflict.path, handler, entity = %hash, "§5.3: the merge handler resolved to an entity this peer does not hold — conflict entity");
+            tracing::warn!(path = %path, handler, entity = %hash, "§5.3: the merge handler resolved to an entity this peer does not hold — conflict entity");
             return None;
         }
         Some(hash)
@@ -19975,6 +19984,465 @@ mod tests {
                 "a derived version that does not recompute is refused (§9.2)"
             );
             assert_eq!(c.head(), None, "the head does not move");
+        }
+
+        // -------------------------------------------------------------------
+        // A peer's own resolution (§9.3, §10.1, §10.2, §11.5, §11.8)
+        // -------------------------------------------------------------------
+
+        /// The peer-local merge handler these rows configure.
+        const OWN: &str = "app/merge/own";
+
+        /// One request the handler was handed: `(base, local, remote)`.
+        type OwnCall = (Option<Hash>, Hash, Hash);
+
+        /// A peer-local handler at [`OWN`]: answers `merge-response` naming
+        /// what `pick` returns for the request, and records every request.
+        struct Own {
+            calls: Arc<std::sync::Mutex<Vec<OwnCall>>>,
+            pick: Arc<dyn Fn(Option<Hash>, Hash, Hash) -> Hash + Send + Sync>,
+        }
+
+        impl Own {
+            fn new(pick: impl Fn(Option<Hash>, Hash, Hash) -> Hash + Send + Sync + 'static) -> Own {
+                Own {
+                    calls: Arc::default(),
+                    pick: Arc::new(pick),
+                }
+            }
+            /// Always `e`.
+            fn always(e: Hash) -> Own {
+                Own::new(move |_, _, _| e)
+            }
+            fn calls(&self) -> Vec<OwnCall> {
+                self.calls.lock().unwrap().clone()
+            }
+            /// The dispatcher: [`OWN`]'s `merge` here, everything else to `rest`.
+            fn exec(&self, rest: Option<entity_handler::ExecuteFn>) -> entity_handler::ExecuteFn {
+                let (calls, pick) = (self.calls.clone(), self.pick.clone());
+                Arc::new(move |h, op, params, opts| {
+                    if h != OWN {
+                        return match &rest {
+                            Some(rest) => rest(h, op, params, opts),
+                            None => Box::pin(async move {
+                                Err(HandlerError::Internal(format!("no handler at {h}")))
+                            }),
+                        };
+                    }
+                    let v: ciborium::Value = ciborium::from_reader(params.data.as_slice()).unwrap();
+                    let member = |k: &str| {
+                        v.as_map().unwrap().iter().find_map(|(key, val)| {
+                            (key.as_text() == Some(k))
+                                .then(|| Hash::from_bytes(val.as_bytes().unwrap()).unwrap())
+                        })
+                    };
+                    let (b, l, r) = (
+                        member("base"),
+                        member("local").unwrap(),
+                        member("remote").unwrap(),
+                    );
+                    calls.lock().unwrap().push((b, l, r));
+                    let answer = pick(b, l, r);
+                    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                        (
+                            entity_ecf::text("entity"),
+                            entity_ecf::Value::Bytes(answer.to_bytes().to_vec()),
+                        ),
+                        (entity_ecf::text("resolved"), entity_ecf::bool_val(true)),
+                    ]));
+                    let response =
+                        Entity::new(entity_types::TYPE_REVISION_MERGE_RESPONSE, data).unwrap();
+                    let routed = op == "merge";
+                    Box::pin(async move {
+                        assert!(routed, "only `merge` is asked of a merge handler");
+                        Ok(HandlerResult::ok(response))
+                    })
+                })
+            }
+        }
+
+        /// The entity `put` binds for `body`.
+        fn body(body: &str) -> Hash {
+            Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(body)))
+                .unwrap()
+                .content_hash
+        }
+
+        /// A map-`data` entity of one type, for the field merge.
+        fn fields_of(m: &[(&str, i64)]) -> Entity {
+            let m = m
+                .iter()
+                .map(|(k, v)| (entity_ecf::text(*k), entity_ecf::integer(*v)))
+                .collect();
+            Entity::new("test/rec", entity_ecf::to_ecf(&ciborium::Value::Map(m))).unwrap()
+        }
+
+        impl Side {
+            /// This peer's own configuration (§5.1 step 2): a per-path entry
+            /// named `name`, never versioned.
+            fn configure(
+                &self,
+                name: &str,
+                pattern: &str,
+                strategy: &str,
+                handler: Option<&str>,
+                deletion: Option<&str>,
+            ) {
+                let mut m = vec![
+                    (entity_ecf::text("pattern"), entity_ecf::text(pattern)),
+                    (entity_ecf::text("strategy"), entity_ecf::text(strategy)),
+                ];
+                if let Some(h) = handler {
+                    m.push((entity_ecf::text("handler"), entity_ecf::text(h)));
+                }
+                if let Some(d) = deletion {
+                    m.push((entity_ecf::text("deletion_resolution"), entity_ecf::text(d)));
+                }
+                let cfg = Entity::new(
+                    entity_types::TYPE_REVISION_MERGE_CONFIG,
+                    entity_ecf::to_ecf(&ciborium::Value::Map(m)),
+                )
+                .unwrap();
+                let h = self.s.put(cfg).unwrap();
+                self.l.set(
+                    &format!(
+                        "/{}/system/revision/config/merge/path/{name}",
+                        test_peer_id()
+                    ),
+                    h,
+                );
+            }
+            /// An entity held here, not bound: what a handler answers with.
+            fn hold(&self, b: &str) -> Hash {
+                let e = Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(b))).unwrap();
+                self.s.put(e).unwrap()
+            }
+            fn put_fields(&self, rel: &str, m: &[(&str, i64)]) -> Hash {
+                let h = self.s.put(fields_of(m)).unwrap();
+                self.l.set(&live_path(rel), h);
+                h
+            }
+            /// `pull` from `from`, with [`OWN`] served here.
+            async fn pull_resolving(&self, from: &Side, own: &Own) -> HandlerResult {
+                let other = from.h.clone();
+                let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                    let other = other.clone();
+                    Box::pin(async move { other.handle(&owner_ctx(&op, params)).await })
+                });
+                let members = vec![("remote", entity_ecf::text(remote_peer_id()))];
+                let mut ctx = owner_ctx("pull", make_params("data/", members));
+                ctx.execute_fn = Some(own.exec(Some(wire)));
+                let r = self.h.handle(&ctx).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "pull: {:?}", status_and_code(&r));
+                r
+            }
+            /// `merge` of `remote` (held), with [`OWN`] served here.
+            async fn merge_resolving(&self, remote: Hash, own: &Own) -> HandlerResult {
+                let params = make_params(
+                    "data/",
+                    vec![(
+                        "remote_version",
+                        entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+                    )],
+                );
+                let mut ctx = owner_ctx("merge", params);
+                ctx.execute_fn = Some(own.exec(None));
+                let r = self.h.handle(&ctx).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "merge: {:?}", status_and_code(&r));
+                r
+            }
+            fn open(&self, rel: &str) -> bool {
+                self.record_names(rel).is_some()
+            }
+        }
+
+        /// ⛔ **`REV-OWN-HANDLER-WRITES`** (§9.7, §9.3): P is configured with a
+        /// handler that resolves `doc`, Q is not. Q goes in to P's write and
+        /// shows `doc` open. P goes in to Q's head: **its head is a write on top
+        /// of the derived version** (one parent, unmarked; the parent marked),
+        /// binding the handler's entity, the record closed. Q, still open,
+        /// writes elsewhere; when P's version arrives `doc` closes at Q, and
+        /// every other path synced throughout. Through `pull`.
+        /// **Mutation:** no own resolution (the going-in mints the derived
+        /// version only) → RED at P's head.
+        #[tokio::test]
+        async fn perfile_rev_own_handler_writes() {
+            let (p, q) = two_sides_from_one_base("doc").await;
+            let m = p.hold("resolved by P");
+            let own = Own::always(m);
+            p.configure("doc", "doc", "handler", Some(OWN), None);
+            p.put("doc", "x");
+            p.commit().await;
+            q.put("doc", "y");
+            q.commit().await;
+
+            q.pull_ok(&p).await;
+            assert!(q.open("doc"), "Q, configured with nothing, shows doc open");
+            p.put("a", "from P");
+            p.commit().await;
+
+            let r = p.pull_resolving(&q, &own).await;
+            assert_eq!(h7_status(&r), "merged", "P resolved what it computed");
+            let head = p.entry(p.head().unwrap());
+            assert!(!head.is_derived(), "P's head is a write, unmarked");
+            assert_eq!(head.parents.len(), 1, "on one parent");
+            assert!(p.entry(head.parents[0]).is_derived(), "the derived version");
+            assert!(
+                p.record_names("doc").is_none(),
+                "the derived version held doc open; P's write closed it"
+            );
+            assert_eq!(p.live("doc"), Some(m));
+            assert_eq!(p.live(&format!("{CONFLICTS_DIR}doc")), None);
+            assert_eq!(own.calls().len(), 1, "handed once");
+
+            q.put("z", "from Q");
+            q.commit().await;
+            assert!(q.open("doc"), "Q shows doc open until P's version arrives");
+            q.pull_ok(&p).await;
+            assert!(!q.open("doc"), "then closed");
+            assert_eq!(q.live("doc"), Some(m));
+            assert_eq!(q.live(&format!("{CONFLICTS_DIR}doc")), None);
+            assert!(
+                q.live("a").is_some() && q.live("z").is_some(),
+                "every other path synced"
+            );
+        }
+
+        /// ⛔ **`REV-OWN-HANDLER-REQUEST`** (§10.11, §10.2). **One
+        /// configuration, two peers:** P and Q both run a handler that answers
+        /// its `local`; each goes in to the other's write on its own, by
+        /// `merge`. One resolution hash at both, the request
+        /// `{base: o, local: the lower floor-format hash, remote: the other}`.
+        /// **Three entities:** two unconfigured peers merged a third and a
+        /// fourth write; P and Q each go in to that, by `pull`: open at both,
+        /// the handler never called. **Mutations:** `local` as the peer's own
+        /// side (what its live tree binds) → RED, two hashes; the handler handed
+        /// any frontier (its first two edits) → RED, called.
+        #[tokio::test]
+        async fn perfile_rev_own_handler_request() {
+            let (p, q) = two_sides_from_one_base("doc").await;
+            for s in [&p, &q] {
+                s.configure("doc", "doc", "handler", Some(OWN), None);
+            }
+            let (own_p, own_q) = (Own::new(|_, l, _| l), Own::new(|_, l, _| l));
+            let x = p.put("doc", "x");
+            let vp = p.commit().await;
+            let y = q.put("doc", "y");
+            let vq = q.commit().await;
+            assert_eq!(p.fetch_from(&q, None).await.status, STATUS_OK);
+            assert_eq!(q.fetch_from(&p, None).await.status, STATUS_OK);
+            p.merge_resolving(vq, &own_p).await;
+            q.merge_resolving(vp, &own_q).await;
+            // ⚠ Without a resolution both heads are still one derived version
+            // showing the lower hash: the head must be the write, closed.
+            assert_eq!(p.head(), q.head(), "one resolution hash");
+            assert!(!p.entry(p.head().unwrap()).is_derived(), "a resolution");
+            assert!(!p.open("doc"), "closed");
+            let (low, high) = if x.to_bytes() < y.to_bytes() {
+                (x, y)
+            } else {
+                (y, x)
+            };
+            assert_eq!(p.live("doc"), Some(low), "local is the lower hash");
+            for own in [&own_p, &own_q] {
+                assert_eq!(own.calls(), vec![(Some(body("o")), low, high)]);
+            }
+
+            let (p, q) = two_sides_from_one_base("doc").await;
+            let (c, e) = (side(), side());
+            for s in [&c, &e] {
+                s.pull_ok(&p).await;
+            }
+            for s in [&p, &q] {
+                s.configure("doc", "doc", "handler", Some(OWN), None);
+            }
+            for (s, b) in [(&p, "x"), (&q, "y"), (&c, "z"), (&e, "w")] {
+                s.put("doc", b);
+                s.commit().await;
+            }
+            c.pull_ok(&e).await;
+            let own = Own::new(|_, l, _| l);
+            for s in [&p, &q] {
+                s.pull_resolving(&c, &own).await;
+                assert_eq!(s.record_names("doc").map(|v| v.len()), Some(3), "open");
+            }
+            assert!(own.calls().is_empty(), "the handler never called");
+        }
+
+        /// ⛔ **`REV-OWN-HANDLERS-DISAGREE-ENDS`** (§10.11, as §11.6 reads it):
+        /// P always resolves `doc` to `e1`, Q always to `e2`. Each goes in to
+        /// the other's write on its own (two resolutions on one derived
+        /// version); then each goes in after each move of the other's head.
+        /// After one round both heads are one version, `doc` open naming the
+        /// two resolutions, and further rounds mint nothing. By `merge`, then
+        /// `pull`. (§10.1 removed, this row still ends: the two resolutions'
+        /// base is `{a, b}`, which no handler is handed. The redrawn row below
+        /// carries the mutation.)
+        #[tokio::test]
+        async fn perfile_rev_own_handlers_disagree_ends() {
+            let (p, q) = two_sides_from_one_base("doc").await;
+            for s in [&p, &q] {
+                s.configure("doc", "doc", "handler", Some(OWN), None);
+            }
+            let (e1, e2) = (p.hold("e1"), q.hold("e2"));
+            let (own_p, own_q) = (Own::always(e1), Own::always(e2));
+            p.put("doc", "a");
+            let vp = p.commit().await;
+            q.put("doc", "b");
+            let vq = q.commit().await;
+            assert_eq!(p.fetch_from(&q, None).await.status, STATUS_OK);
+            assert_eq!(q.fetch_from(&p, None).await.status, STATUS_OK);
+            p.merge_resolving(vq, &own_p).await;
+            q.merge_resolving(vp, &own_q).await;
+            let (rp, rq) = (p.head().unwrap(), q.head().unwrap());
+            assert_ne!(rp, rq, "two resolutions");
+            assert_eq!(
+                p.entry(rp).parents,
+                q.entry(rq).parents,
+                "on one derived version"
+            );
+
+            p.pull_resolving(&q, &own_p).await;
+            q.pull_resolving(&p, &own_q).await;
+            let settled = p.head();
+            assert_eq!(settled, q.head(), "one version");
+            let mut both = vec![rp, rq];
+            both.sort_by_key(|h| h.to_bytes());
+            assert_eq!(p.record_names("doc"), Some(both), "open, naming both");
+            for _ in 0..2 {
+                p.pull_resolving(&q, &own_p).await;
+                q.pull_resolving(&p, &own_q).await;
+            }
+            assert_eq!(
+                (p.head(), q.head()),
+                (settled, settled),
+                "nothing more minted"
+            );
+            assert_eq!((own_p.calls().len(), own_q.calls().len()), (1, 1));
+        }
+
+        /// ⛔ **`REV-OWN-HANDLERS-DISAGREE-ENDS` (redrawn)** (§11.8, §10.1):
+        /// three concurrent edits `a`, `b`, `c` at `doc`. P meets `a` and `b`,
+        /// Q meets `a` and `c`, each configured to resolve `doc` differently.
+        /// Their resolutions' per-path base is `{a}`, so a handler could be
+        /// handed them; §10.1 forbids it. `doc` ends open at both on one head,
+        /// naming the two resolutions, neither overridden. Through `pull`.
+        /// **Mutation:** §10.1 removed (no write is a resolution) → RED: P
+        /// overrides Q's, three resolutions.
+        #[tokio::test]
+        async fn perfile_rev_own_handlers_disagree_ends_redrawn() {
+            let (a, p) = two_sides_from_one_base("doc").await;
+            let q = side();
+            q.pull_ok(&a).await;
+            for s in [&p, &q] {
+                s.configure("doc", "doc", "handler", Some(OWN), None);
+            }
+            let (own_p, own_q) = (Own::always(p.hold("e1")), Own::always(q.hold("e2")));
+            for (s, b) in [(&a, "a"), (&p, "b"), (&q, "c")] {
+                s.put("doc", b);
+                s.commit().await;
+            }
+            p.pull_resolving(&a, &own_p).await;
+            q.pull_resolving(&a, &own_q).await;
+            let (rp, rq) = (p.head().unwrap(), q.head().unwrap());
+            assert!(!p.open("doc") && !q.open("doc"), "setup: each resolved");
+
+            p.pull_resolving(&q, &own_p).await;
+            q.pull_resolving(&p, &own_q).await;
+            assert_eq!(p.head(), q.head(), "one head");
+            let mut both = vec![rp, rq];
+            both.sort_by_key(|h| h.to_bytes());
+            assert_eq!(p.record_names("doc"), Some(both), "open, naming the two");
+            assert_eq!(
+                own_p.calls().len() + own_q.calls().len(),
+                2,
+                "two resolutions, neither overridden"
+            );
+        }
+
+        /// ⛔ **A peer's own built-in entry decides as the rule would with it
+        /// in** (§9.3, §10.2's last bullet, §11.5). Under a rule record of
+        /// `manual` (with `three-way-fallthrough`), each arm's P has one
+        /// configuration at `doc` and goes in to Q's concurrent change, by `pull`:
+        /// - **`three-way`**, two records changing different keys: P's write
+        ///   binds the field merge, record closed;
+        /// - **`source-wins`**: nothing to decide by, open;
+        /// - **`deletion_resolution: deletion-wins`**, P edits and Q deletes:
+        ///   the delete decides (the marker at `doc`), record closed;
+        /// - **`handler`, P and Q edit and C deletes** (C went in to Q's, so
+        ///   two edits and a delete): a delete is never a handler's (§11.5),
+        ///   open, the handler never called, though two edits and one base
+        ///   would pass §10.2's gate.
+        ///
+        /// **Mutations:** the built-in arm dropped (only a handler resolves) →
+        /// RED at the first arm; a frontier holding a delete handed to the
+        /// handler (`!self.delete` dropped) → RED at the fourth.
+        #[tokio::test]
+        async fn perfile_own_builtin_entry_decides_as_the_rule_would() {
+            #[derive(Clone, Copy, PartialEq, Debug)]
+            enum Does {
+                Keys,
+                Delete,
+                /// Q changes keys and C deletes.
+                Both,
+            }
+            for (label, strategy, deletion, q_does, resolves) in [
+                ("three-way", "three-way", None, Does::Keys, true),
+                ("source-wins", "source-wins", None, Does::Keys, false),
+                (
+                    "deletion-wins",
+                    "manual",
+                    Some("deletion-wins"),
+                    Does::Delete,
+                    true,
+                ),
+                ("handler on a delete", "handler", None, Does::Both, false),
+            ] {
+                let (p, q, c) = (side(), side(), side());
+                p.put_rule("manual", Some("three-way-fallthrough"));
+                p.put_fields("doc", &[("k1", 0), ("k2", 0)]);
+                p.commit().await;
+                q.pull_ok(&p).await;
+                c.pull_ok(&p).await;
+                let handler = (strategy == "handler").then_some(OWN);
+                p.configure("doc", "doc", strategy, handler, deletion);
+                let own = Own::new(|_, l, _| l);
+                p.put_fields("doc", &[("k1", 1), ("k2", 0)]);
+                p.commit().await;
+                match q_does {
+                    Does::Keys | Does::Both => {
+                        q.put_fields("doc", &[("k1", 0), ("k2", 2)]);
+                    }
+                    Does::Delete => q.remove("doc"),
+                }
+                q.commit().await;
+                let from = if q_does == Does::Both {
+                    c.remove("doc");
+                    c.commit().await;
+                    c.pull_ok(&q).await;
+                    &c
+                } else {
+                    &q
+                };
+                p.pull_resolving(from, &own).await;
+                assert_eq!(!p.open("doc"), resolves, "{label}");
+                let head = p.entry(p.head().unwrap());
+                assert_eq!(
+                    head.is_derived(),
+                    !resolves,
+                    "{label}: a write only where resolved"
+                );
+                if resolves {
+                    let want = match q_does {
+                        Does::Keys | Does::Both => {
+                            Some(fields_of(&[("k1", 1), ("k2", 2)]).content_hash)
+                        }
+                        Does::Delete => None,
+                    };
+                    assert_eq!(p.live("doc"), want, "{label}");
+                }
+                assert!(own.calls().is_empty(), "{label}: no handler handed");
+            }
         }
     }
 }

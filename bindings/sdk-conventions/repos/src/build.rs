@@ -18,9 +18,12 @@
 //! a step given `network = true` asks for the network, which the host serves to a caller whose
 //! entry carries `allowances.reach: true`.
 //!
-//! The instance is the repository's id (`{repo}-{step}` for a step of several), so every build of
-//! one repository is one instance's runs, and [`built_from`] reads a run's input back as the version
-//! it was, or as the output of the step and run that made it.
+//! The instance is the repository's `{H}` (`{H}-{step}` for a step of several; BUILD-FILE Am. 6 §15.1),
+//! the hash of its absolute versioned prefix, so every build of one repository is one instance's runs
+//! and two publishers' repositories with one id never share them; [`built_from`] reads a run's input
+//! back as the version it was, or as the output of the step and run that made it. ⚠ §15.1 files a step
+//! as `host/workload/{H}/{step}` (WORKLOAD 23.1's group), which the supervisor does not take yet: the
+//! one segment `{H}-{step}` stands for it.
 
 use std::collections::BTreeMap;
 
@@ -131,7 +134,10 @@ const POLL_MS: u32 = 2_000;
 /// [`step`] and [`settle`], in [`Prepared::order`].
 #[derive(Debug, Clone)]
 pub struct Prepared {
+    /// The host that walks it: the dispatch's own peer.
     author: String,
+    /// Whose repository it is: the host's own, or one the host keeps for its publisher.
+    publisher: String,
     repo: Repo,
     version: Hash,
     bundle: Hash,
@@ -195,7 +201,13 @@ impl Prepared {
         &self.others
     }
 
-    /// The peer whose repository it is, and that runs it.
+    /// ⭐ **Whose repository it is** (`B-408`): the host's own, or one it keeps for its publisher
+    /// (keeping §8.5), held here at the publisher's address.
+    pub fn publisher(&self) -> &str {
+        &self.publisher
+    }
+
+    /// The peer that runs it: the host.
     pub fn author(&self) -> &str {
         &self.author
     }
@@ -247,11 +259,7 @@ impl Prepared {
     }
 
     fn instance(&self, name: &str) -> String {
-        if self.one() {
-            self.repo.id.as_str().to_string()
-        } else {
-            format!("{}-{name}", self.repo.id.as_str())
-        }
+        instance_of(&self.publisher, &self.repo, (!self.one()).then_some(name))
     }
 
     fn declared(&self, name: &str) -> usize {
@@ -274,16 +282,39 @@ pub struct Stepped {
 
 /// ⭐ **Read `version`'s build file on `author` and resolve every name in it** — the version, each
 /// further input's version and bundle — and refuse a file no stack can be read from, before anything
-/// is applied.
+/// is applied. `author`'s own repository, read on `author` (live when it is another peer).
 pub async fn prepare(
     dispatch: &DispatchHandle,
     author: &str,
     repo: &Repo,
     version: &Hash,
 ) -> Result<Prepared, BuildError> {
-    let files = live::fetch_version(dispatch, author, repo, version)
-        .await
-        .map_err(BuildError::Read)?;
+    prepare_of(dispatch, author, author, repo, version).await
+}
+
+/// ⭐ [`prepare`], **of `publisher`'s repository on the host `author`** (`B-408`). When `publisher`
+/// is not the host, the repository is one the host KEEPS (keeping §8.5), held at the publisher's
+/// address ([`crate::kept::held`]), and every read is of the host's own store, so only the host that
+/// keeps it prepares it. A version is location-independent: the version built is the publisher's.
+pub async fn prepare_of(
+    dispatch: &DispatchHandle,
+    author: &str,
+    publisher: &str,
+    repo: &Repo,
+    version: &Hash,
+) -> Result<Prepared, BuildError> {
+    let kept = publisher != author;
+    if kept && author != dispatch.local_peer_id() {
+        return Err(BuildError::File(format!(
+            "{publisher}'s repository is built on the host that keeps it, not from here"
+        )));
+    }
+    let files = if kept {
+        crate::bundle::version_files(dispatch, version).await
+    } else {
+        live::fetch_version(dispatch, author, repo, version).await
+    }
+    .map_err(BuildError::Read)?;
     let file = build_file(dispatch, author, repo, version, &files.entries)
         .await?
         .ok_or(BuildError::NoBuildFile)?;
@@ -307,7 +338,7 @@ pub async fn prepare(
     let mut resolved: BTreeMap<(String, Option<Hash>), Source> = BTreeMap::new();
     let mut others = BTreeMap::new();
     let mut reads = vec![Read {
-        prefix: crate::create::versioned_prefix(author, repo),
+        prefix: crate::create::versioned_prefix(publisher, repo),
         by: None,
     }];
     let mut prefixes: BTreeMap<(String, Option<Hash>), String> = BTreeMap::new();
@@ -316,9 +347,10 @@ pub async fn prepare(
             if let InputFrom::Repository { id, version } = from {
                 let k = (id.clone(), *version);
                 if !resolved.contains_key(&k) {
-                    let (found, prefix) = resolve(dispatch, author, id, version.as_ref())
-                        .await
-                        .map_err(|why| BuildError::Input(mount.clone(), why))?;
+                    let (found, prefix) =
+                        resolve(dispatch, author, publisher, id, version.as_ref())
+                            .await
+                            .map_err(|why| BuildError::Input(mount.clone(), why))?;
                     prefixes.insert(k.clone(), prefix);
                     resolved.insert(k.clone(), found);
                 }
@@ -334,6 +366,7 @@ pub async fn prepare(
     }
     Ok(Prepared {
         author: author.to_string(),
+        publisher: publisher.to_string(),
         repo: repo.clone(),
         version: *version,
         bundle: files.bundle,
@@ -581,24 +614,61 @@ async fn build_file(
         .map_err(BuildError::File)
 }
 
-/// The version a further input names on `author`, its bundle name, and its repository's versioned
-/// prefix: the stated version, or the
-/// head of the repository's default branch now.
+/// The version a further input names among `publisher`'s repositories as `author` reads them (a
+/// repository `author` keeps, from its own store: [`prepare_of`]), its bundle name, and its
+/// repository's versioned prefix: the stated version, or the head of the repository's default branch
+/// now.
 async fn resolve(
     dispatch: &DispatchHandle,
     author: &str,
+    publisher: &str,
     id: &str,
     version: Option<&Hash>,
 ) -> Result<(Source, String), String> {
     let id = RepoId::new(id).map_err(|e| format!("`{id}` is not a repository id: {e}"))?;
-    let src = live::source(dispatch, author);
-    let repo = read::repo(&src, &id)
+    let kept = publisher != author;
+    let (repo, version) = if kept {
+        head_of(
+            &crate::kept::held(dispatch, publisher),
+            publisher,
+            &id,
+            version,
+        )
+        .await?
+    } else {
+        head_of(&live::source(dispatch, author), author, &id, version).await?
+    };
+    let files = if kept {
+        crate::bundle::version_files(dispatch, &version).await
+    } else {
+        live::fetch_version(dispatch, author, &repo, &version).await
+    }
+    .map_err(|e| e.to_string())?;
+    let prefix = crate::create::versioned_prefix(publisher, &repo);
+    Ok((
+        Source {
+            repo: id,
+            version,
+            bundle: files.bundle,
+        },
+        prefix,
+    ))
+}
+
+/// `publisher`'s repository `id` read through `src`, and the version asked, or its head now.
+async fn head_of(
+    src: &impl read::Records,
+    publisher: &str,
+    id: &RepoId,
+    version: Option<&Hash>,
+) -> Result<(Repo, Hash), String> {
+    let repo = read::repo(src, id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("there is no repository `{}` here", id.as_str()))?;
     let version = match version {
         Some(v) => *v,
-        None => read::head(&src, author, &repo)
+        None => read::head(src, publisher, &repo)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
@@ -609,18 +679,7 @@ async fn resolve(
                 )
             })?,
     };
-    let files = live::fetch_version(dispatch, author, &repo, &version)
-        .await
-        .map_err(|e| e.to_string())?;
-    let prefix = crate::create::versioned_prefix(author, &repo);
-    Ok((
-        Source {
-            repo: id,
-            version,
-            bundle: files.bundle,
-        },
-        prefix,
-    ))
+    Ok((repo, version))
 }
 
 /// ⭐ **The version of `author`'s `repo` whose bundle name is `bundle`**: a build's input read back as
@@ -676,6 +735,16 @@ async fn find_version(
     }
 }
 
+/// ⭐ **The instance a build of `publisher`'s `repo` runs as** (Am. 6 §15.1): `{H}`, or `{H}-{step}` for
+/// a step of a build file of several.
+pub fn instance_of(publisher: &str, repo: &Repo, step: Option<&str>) -> String {
+    let h = crate::kept::subject_of(publisher, repo);
+    match step {
+        Some(step) => format!("{h}-{step}"),
+        None => h,
+    }
+}
+
 /// What one input of a run was.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BuiltFrom {
@@ -696,8 +765,8 @@ pub enum BuiltFrom {
 }
 
 /// ⭐ **What each input of the run of `instance` on `host` was**, read back from the run's own facts:
-/// a build of a repository runs as the instance named by the repository's id, or `{repo}-{step}` for
-/// a step of a build of several ([`start`]), so the version built is found among that repository's
+/// a build of one of `host`'s own repositories runs as the instance named by its `{H}`, or
+/// `{H}-{step}` for a step of a build of several ([`instance_of`]), so the version built is found among that repository's
 /// newest `look_at` versions; that version's build file then says where each further input of the
 /// step came from: a version of another repository, found there the same way, or the output of
 /// another step, found among that step's runs. What a Builds window and a verb show as *built from*.
@@ -716,7 +785,7 @@ pub async fn built_from(
         .map(|m| (m.clone(), BuiltFrom::NotARepository))
         .collect();
     let src = live::source(dispatch, host);
-    let Some((repo, step)) = repo_of_instance(&src, instance).await? else {
+    let Some((repo, step)) = repo_of_instance(&src, host, instance).await? else {
         return Ok(out);
     };
     let wanted = |b: &Hash| inputs.values().any(|h| h == b);
@@ -768,7 +837,7 @@ pub async fn built_from(
                 }
             }
             InputFrom::Step { step: from, output } => {
-                let made = format!("{}-{from}", repo.id.as_str());
+                let made = instance_of(host, &repo, Some(from));
                 let run_path = client::runs(dispatch, host, &made)
                     .await
                     .map_err(|e| RepoActError::Dispatch(e.to_string()))?
@@ -787,22 +856,28 @@ pub async fn built_from(
 }
 
 /// The repository an instance's runs build, and the step (`None` for a build of one step): the
-/// instance is the repository's id, or `{repo}-{step}` (a repository id may itself hold `-`, so each
-/// split is tried, longest repository first).
+/// instance is `{H}` or `{H}-{step}` ([`instance_of`]), and `{H}` is found among `host`'s own
+/// repositories, by its catalog.
 async fn repo_of_instance(
     src: &live::Live,
+    host: &str,
     instance: &str,
 ) -> Result<Option<(Repo, Option<String>)>, RepoActError> {
-    if let Ok(id) = RepoId::new(instance) {
-        if let Some(repo) = read::repo(src, &id).await? {
-            return Ok(Some((repo, None)));
-        }
-    }
-    for (i, _) in instance.rmatch_indices('-') {
-        let (head, step) = (&instance[..i], &instance[i + 1..]);
-        if let Ok(id) = RepoId::new(head) {
-            if let Some(repo) = read::repo(src, &id).await? {
-                return Ok(Some((repo, Some(step.to_string()))));
+    let (h, step) = match instance.split_once('-') {
+        Some((h, step)) => (h, Some(step.to_string())),
+        None => (instance, None),
+    };
+    let rows = read::catalog(src)
+        .await?
+        .map(|(_, rows)| rows)
+        .unwrap_or_default();
+    for row in rows {
+        let crate::records::CatalogRow::Entry(entry) = row else {
+            continue;
+        };
+        if let Some(repo) = read::repo(src, &entry.id).await? {
+            if crate::kept::subject_of(host, &repo) == h {
+                return Ok(Some((repo, step)));
             }
         }
     }
