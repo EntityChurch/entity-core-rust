@@ -10,8 +10,13 @@
 //! - **bound**: every kept run at `app/builds/{H}/runs/{run_hex}` and its inputs index
 //!   `app/builds/{H}/inputs/…`; every `build-provenance` record about an output of those runs,
 //!   `app/builds/provenance/{P}/{att}`, with its detached signature at the kernel's invariant pointer.
-//! - **by hash**: each run's log, and each output's closure (its trie nodes, entries, every blob and
-//!   chunk), so an output's files and bytes read from the content route.
+//! - **by hash**: each run's log, and each **final** output's closure (its trie nodes, entries, every
+//!   blob and chunk), so its files and bytes read from the content route.
+//! - ⛔ **An intermediate output is its digest only** (the operator, 12-22; meta `-22-u` MB-22u-1): an
+//!   output another kept run of the same repository takes as an input (`deps` → `app`) is named by
+//!   hash in both runs' records, which are published, and its bodies stay with the builder. A `cargo
+//!   vendor` step's output is every crate of the lockfile, for every platform (958 MB, 80k files, the
+//!   lockfile's checksums already naming each); a reader re-fetches them from the lockfile and compares.
 //!
 //! ⛔ **Only what is named is published.** `app/builds/{H}/started/` is not: a build's record names
 //! who asked for it, which is the asker's, not the release's. A run of a repository nobody named, a
@@ -46,7 +51,10 @@ pub struct Publication {
 pub struct Group {
     pub h: String,
     pub runs: usize,
+    /// Every distinct output the group's runs made, final or intermediate.
     pub outputs: usize,
+    /// Of [`Group::outputs`], those another run took as an input: published as their digest only.
+    pub digest_only: usize,
     pub records: usize,
 }
 
@@ -99,6 +107,7 @@ pub async fn plan(
             h: h.clone(),
             runs: 0,
             outputs: 0,
+            digest_only: 0,
             records: 0,
         };
         let under = format!("/{me}/{BUILDS_KEY}{h}/");
@@ -111,6 +120,7 @@ pub async fn plan(
                     why,
                 })?;
         let mut outputs: Vec<Hash> = Vec::new();
+        let mut kept_runs: Vec<(String, String, Entity, Run)> = Vec::new();
         for (path, _) in bound {
             let key = rel(&me, &path);
             let kept = kept_run_key(&key);
@@ -134,6 +144,14 @@ pub async fn plan(
                 at: path.clone(),
                 why,
             })?;
+            kept_runs.push((path, key, e, run));
+        }
+        // What some kept run of this repository took as an input: an intermediate output.
+        let consumed: HashSet<Hash> = kept_runs
+            .iter()
+            .flat_map(|(_, _, _, run)| run.inputs.values().copied())
+            .collect();
+        for (path, key, e, run) in kept_runs {
             if let Some(log) = run.log {
                 blob_closure(
                     dispatch,
@@ -145,7 +163,10 @@ pub async fn plan(
                 .await?;
             }
             for (name, made) in &run.outputs {
-                if !outputs.contains(made) {
+                if !outputs.contains(made) && consumed.contains(made) {
+                    outputs.push(*made);
+                    group.digest_only += 1;
+                } else if !outputs.contains(made) {
                     output_closure(
                         dispatch,
                         &me,

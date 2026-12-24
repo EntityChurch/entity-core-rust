@@ -1080,9 +1080,11 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   Additive. entity-browser-rust's lane (`B-441`).
 - **A builder's builds, planned for a static publication** (`entity-sdk-builds-handler` `publish::plan`):
   for each repository `{H}` named, every kept run and its inputs index, the `build-provenance` records about
-  each output with their signatures, and by hash each run's log and each output's closure: what `published`
-  reads back. A build's own record (`started/`, which names who asked) is not carried. A run whose output is
-  not held refuses the plan. Writes and signs nothing. Additive.
+  each output with their signatures, and by hash each run's log and each **final** output's closure: what
+  `published` reads back. An output another kept run of the same repository takes as an input (a `deps` step
+  feeding `app`) is carried as its digest only, named in both runs' records; `Group::digest_only` counts them.
+  A build's own record (`started/`, which names who asked) is not carried. A run whose output is not held
+  refuses the plan. Writes and signs nothing. Additive.
 - **A builder's builds, read from its publication** (`entity-sdk-builds-handler` `published`): the runs
   it kept under each repository's `{H}`, the `build-provenance` records about an output, an output's
   files and their bytes, from a static origin's signed root and content route, with no peer answering.

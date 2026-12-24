@@ -34,7 +34,8 @@ use entity_sdk_workload::{Cancel, Described, Driver, EndedBy, RunEnd, RunSpec, S
 
 const DIGEST: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
-/// Exits 0, prints a line, and writes `out/done` and a file of more than one chunk.
+/// Exits 0, prints a line, and writes `out/done` and a file of more than one chunk; a step given
+/// another's output (`app`, with its `deps` mount) writes `out/final` too, so the two outputs differ.
 struct Scripted;
 
 #[async_trait::async_trait]
@@ -63,6 +64,9 @@ impl Driver for Scripted {
             std::fs::write(out.join("done"), b"ok").unwrap();
             let big: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
             std::fs::write(out.join("big.bin"), big).unwrap();
+            if spec.mounts.contains_key("deps") {
+                std::fs::write(out.join("final"), b"app").unwrap();
+            }
         }
         RunEnd::Ended {
             exit_code: Some(0),
@@ -209,8 +213,9 @@ impl Content for ByHash {
 
 /// ⭐ See the module doc.
 ///
-/// Falsify: `output_closure` skipped ⇒ an output's files do not read from the bodies, RED; the
-/// provenance pass skipped ⇒ no record, RED; `started/` not skipped ⇒ the asker's record is bound, RED.
+/// Falsify: `output_closure` skipped ⇒ the final output's files do not read from the bodies, RED; the
+/// provenance pass skipped ⇒ no record, RED; `started/` not skipped ⇒ the asker's record is bound, RED;
+/// the intermediate's closure published ⇒ `fetch`'s output reads from the bodies, RED (meta `-22-u`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_who_asked() {
     let (to_host, back) = (
@@ -298,7 +303,11 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
         "both steps' kept runs: {:?}",
         p.keyed.keys().collect::<Vec<_>>()
     );
-    assert!(g.outputs >= 1 && g.records >= 1, "{g:?}");
+    assert!(g.outputs >= 2 && g.records >= 1, "{g:?}");
+    assert_eq!(
+        g.digest_only, 1,
+        "`fetch`'s output, which `app` takes, is its digest only: {g:?}"
+    );
 
     // Not who asked: the build's own record is not bound.
     assert!(
@@ -321,7 +330,13 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
             .map(|e| (e.content_hash, e.clone()))
             .collect(),
     );
-    let mut outputs = 0;
+    let consumed: Vec<Hash> = p
+        .keyed
+        .iter()
+        .filter(|(k, _)| entity_sdk_builds_handler::published::kept_run_key(k).is_some())
+        .flat_map(|(_, e)| Run::from_entity(e).unwrap().inputs.into_values())
+        .collect();
+    let (mut outputs, mut digest_only) = (0, 0);
     for (k, e) in &p.keyed {
         let Some((_, kept)) = entity_sdk_builds_handler::published::kept_run_key(k) else {
             continue;
@@ -337,10 +352,21 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
                 .expect("held on the host");
             let read = entity_sdk_repos::bundle::bundle_files_in(&bodies, made)
                 .await
-                .unwrap()
-                .expect("the output reads from the bodies by its name");
-            assert_eq!(read, held, "{k}: the output's files");
-            outputs += 1;
+                .unwrap();
+            if consumed.contains(made) {
+                assert!(
+                    read.is_none(),
+                    "{k}: an intermediate output's bodies are not published"
+                );
+                digest_only += 1;
+            } else {
+                assert_eq!(
+                    read.expect("the final output reads from the bodies by its name"),
+                    held,
+                    "{k}: the output's files"
+                );
+                outputs += 1;
+            }
             let records: Vec<&String> = p
                 .keyed
                 .keys()
@@ -358,7 +384,10 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
             }
         }
     }
-    assert!(outputs >= 2, "both steps' outputs were read back");
+    assert!(
+        outputs >= 1 && digest_only == 1,
+        "the final output read back, the intermediate not ({outputs}, {digest_only})"
+    );
 
     // Only what is named: nothing for no group, and a path is not a group.
     let none = plan(&hd, &[]).await.unwrap();
