@@ -2044,6 +2044,17 @@ a rebind would write. There, it is bound by a read under a disk time years old. 
 turns the row red. Run it with `--no-fail-fast`: cargo stops at the first red binary and hides
 the rest.
 
+**Second shape (2026-12-10, FILES A14 / L1): a rule takes the distinguishing member OUT of the
+entity.** A14 moved `modified_at` out of the file record into a declaration beside it, so a rebind
+of an unchanged file now writes the SAME entry hash whatever the disk's time. The retaken row
+compared bound hashes, and with F-3's comparison deleted it stayed green (measured, mutation M1).
+**A row about *"no write happened"* counts the WRITES, not the binding**:
+`entity_store::testing::ScopeProbe` as the index, `probe.writes()` filtered by the path
+(`an_unchanged_entry_is_not_a_write`). ⚠ **Re-take every "did it rebind?" row whenever a member
+leaves an entity**, since moving a member out of a hash makes these rows vacuous with no diff to
+the rows themselves. *Twice, two shapes: ratified as a check-design rule, enforcement the mutation
+plus the write count.*
+
 ## ⚠ A behaviour a packet DEFENDS owes a row first — ours had none (2026-11-28, R-28c-2)
 
 **What happened:** our `-28-c` told go and arch that rust's liveness check *withholds* a notification on a store
@@ -2099,3 +2110,22 @@ the peer's own refusal log names the step that answered.
 **Mechanism.** Restoring with a copy-and-move (`shutil.copy` back) gives the file an mtime OLDER than the last build,
 so cargo's fingerprint keeps the mutated artifact. **Touch every restored file** (`os.utime`) before the next run, or
 use `scripts/mutate.sh`, which refuses a mutation whose text is not found exactly once.
+
+⚠ **Bit again (2026-12-10, L1): a session wrote its own runner** (`shutil.move` the backup back),
+ran sixteen mutations and read sixteen reds, then started the gate on that target dir. Each
+restore left the previous mutation's build "fresh", so a later red could have come from an earlier
+mutation. All sixteen were re-run with the restore touching the file. **Use `scripts/mutate.sh` or
+copy its `restore` (copy back, then `touch`). Never `mv`.**
+
+## ⚠ A row about a rule that chooses BY HASH ORDER passes on luck unless the wrong answer sorts first (2026-12-10, R2)
+
+**Symptom.** A mutation that deletes half the rule (R2: *maximal* dropped from "the smallest **maximal** common
+ancestor") leaves the row green, and the mutation was applied.
+
+**Mechanism.** With the half deleted, the rule still picks by hash, and the fixture's hashes happened to rank the right
+answer first, so the broken rule chose it too. Nothing in the row depended on the half it was written for.
+
+**What to do.** When the rule chooses by hash, **build the fixture so the answer the broken rule would give sorts
+first**: vary a salt in the wrong candidate until it is the smaller hash
+(`r2_a_merge_base_is_never_a_non_maximal_common_ancestor`), or build the case twice with the hashes' roles swapped
+(`r2_a_criss_cross_…`). Then run the mutation and require red. *Candidate* (once).

@@ -762,13 +762,24 @@ async fn d_subscription_a_lost_marker_outside_subscriptions_grant_is_not_written
 /// seed flush binds both. Returns the two file records' paths.
 #[cfg(feature = "local-files")]
 async fn watcher_fixture(w: &World, dir: &std::path::Path) -> (String, String) {
+    watcher_fixture_at(w, dir, "r", "local/files/r/").await
+}
+
+/// [`watcher_fixture`] with the root's name and tree prefix named.
+#[cfg(feature = "local-files")]
+async fn watcher_fixture_at(
+    w: &World,
+    dir: &std::path::Path,
+    name: &str,
+    prefix: &str,
+) -> (String, String) {
     std::fs::write(dir.join("ok"), b"ok").unwrap();
     std::fs::write(dir.join("f"), b"f").unwrap();
     let lf = w.peer.local_files_handler();
     lf.add_root_async(
-        "r",
+        name,
         entity_local_files::RootConfigData {
-            prefix: "local/files/r/".into(),
+            prefix: prefix.into(),
             filesystem_root: dir.to_string_lossy().into_owned(),
             read_only: false,
             exclude: vec![],
@@ -778,8 +789,8 @@ async fn watcher_fixture(w: &World, dir: &std::path::Path) -> (String, String) {
     )
     .await
     .unwrap();
-    lf.start_watcher("r", 10).await.unwrap();
-    (w.p("local/files/r/ok"), w.p("local/files/r/f"))
+    lf.start_watcher(name, 10).await.unwrap();
+    (w.p(&format!("{prefix}ok")), w.p(&format!("{prefix}f")))
 }
 
 #[cfg(feature = "local-files")]
@@ -828,6 +839,72 @@ async fn d_local_files_a_flush_outside_local_files_grant_binds_nothing() {
     assert!(
         w.lookup(&f).await.is_none(),
         "a file record LOCAL-FILES' grant does not cover is not written"
+    );
+}
+
+/// ⛔ FILES Am. 14 A14-7 mounts a root at a person's folder, `files/{id}/`,
+/// and the bridge writes there under its own grant (our `-10-s` R-10s-1). The
+/// peer's DEFAULT grant, as `PeerBuilder` mints it, covers that flush and the
+/// first-index declaration written beside each entry (A14-7).
+#[cfg(feature = "local-files")]
+#[tokio::test]
+async fn d_local_files_a_root_at_a_persons_folder_flushes_under_local_files_grant() {
+    let w = World::new(60);
+    let grant = w.grant_of("local/files").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, f) =
+        watcher_fixture_at(&w, &dir.path().canonicalize().unwrap(), "f1", "files/f1/").await;
+    assert!(
+        eventually_bound(&w, &ok).await && eventually_bound(&w, &f).await,
+        "a root at files/{{id}}/ binds its files under the default grant"
+    );
+    assert_eq!(
+        w.attributed(&f),
+        vec![Some(grant)],
+        "the flush is attributed to LOCAL-FILES' grant"
+    );
+    let folder = w.p("files/f1/.folder/");
+    let mut declared = false;
+    for _ in 0..200 {
+        declared = w
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, bound, g)| p.starts_with(&folder) && *bound && *g == Some(grant));
+        if declared {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        declared,
+        "the first-index declaration beside the entry is written under the same grant"
+    );
+}
+
+/// The widening names one tree, not every path: a root mounted outside both
+/// `local/files/` and `files/` still binds nothing under the default grant.
+/// ⚠ An absence, so its barrier is a covered root started AFTER it binding,
+/// then twenty more debounce windows.
+#[cfg(feature = "local-files")]
+#[tokio::test]
+async fn d_local_files_a_root_outside_both_trees_binds_nothing() {
+    let w = World::new(61);
+    let outside = tempfile::tempdir().unwrap();
+    let covered = tempfile::tempdir().unwrap();
+    let (o_ok, o_f) =
+        watcher_fixture_at(&w, &outside.path().canonicalize().unwrap(), "o", "notes/o/").await;
+    let (c_ok, _) =
+        watcher_fixture_at(&w, &covered.path().canonicalize().unwrap(), "c", "files/c/").await;
+    assert!(
+        eventually_bound(&w, &c_ok).await,
+        "the barrier: the covered root bound"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        w.lookup(&o_ok).await.is_none() && w.lookup(&o_f).await.is_none(),
+        "a root outside LOCAL-FILES' grant is not written"
     );
 }
 

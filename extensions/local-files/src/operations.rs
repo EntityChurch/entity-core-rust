@@ -7,27 +7,23 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use entity_content::{
-    blob_chunk_hashes_async, create_blob, create_blob_stream, reassemble_async,
-    reassemble_stream_async,
+    blob_chunk_hashes_async, create_blob, reassemble_async, reassemble_stream_async,
 };
 use entity_entity::Entity;
 use entity_handler::{HandlerContext, HandlerResult};
 use entity_hash::Hash;
 use entity_types::CONTENT_MIN_CHUNK_SIZE;
 
-use crate::bound::LOCAL_DEFAULT;
 use crate::config::{matches_exclude, matches_include, resolve_fs_path};
 use crate::handler::{bad_request, forbidden, not_found, resource_bare_path, LocalFilesHandler};
 use crate::types::{
-    AppFileData, DeletedData, DirectoryData, DirectoryEntryData, FileData, WatchRequestData,
-    WatcherConfigData, WriteRequestData,
+    DeletedData, DirectoryData, DirectoryEntryData, FileData, WatchRequestData, WatcherConfigData,
+    WriteRequestData,
 };
 
-/// L4 streaming-vs-buffered cutoff per DOMAIN-LOCAL-FILES v1.3 §4.3 /
-/// §5.3 (RECOMMENDED 64 MiB). Files above this size use the streaming
-/// chunker / reassembler to keep memory bounded; below, the buffered
-/// path stays for lower latency on small files.
-const STREAMING_THRESHOLD: u64 = 64 * 1024 * 1024;
+// L4 streaming-vs-buffered cutoff (DOMAIN-LOCAL-FILES v1.3 §4.3 / §5.3,
+// RECOMMENDED 64 MiB): above it the chunker and reassembler stream.
+use crate::entry::STREAMING_THRESHOLD;
 
 // ---------------------------------------------------------------------------
 // read (§4.1)
@@ -52,15 +48,21 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Err(e) => return forbidden("path_traversal_rejected", &e),
     };
 
+    if crate::entry::is_reserved(&tree_path) {
+        return reserved(&tree_path);
+    }
+
     // v1.3 C-2 — blocking fs + CPU chunker offloaded to tokio's
     // blocking pool so the async worker isn't pinned for the read +
     // FastCDC pass. For a 1 GB file this is the difference between
     // "this worker is unavailable for ~1 second" and "this worker
     // stays available; the heavy work runs on a blocking thread."
+    // L4: the producer streams a file above the threshold.
     let cs = h.content_store.clone();
+    let modes = h.modes.clone();
     let fs_path_for_blocking = fs_path.clone();
-    let blob_and_metadata = tokio::task::spawn_blocking(
-        move || -> Result<(entity_hash::Hash, std::fs::Metadata, u64), (u32, String, String)> {
+    let seen = tokio::task::spawn_blocking(
+        move || -> Result<crate::entry::SeenFile, (u32, String, String)> {
             let metadata = match std::fs::symlink_metadata(&fs_path_for_blocking) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -79,54 +81,28 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
                     "use list operation for directories".into(),
                 ));
             }
-            let size = metadata.len();
-            // L4 SHOULD: stream chunks for large files to keep memory bounded.
-            // Cross-impl gate (CONTENT v3.5 §3.6.5): the streaming and
-            // buffered chunkers produce byte-identical chunks (verified by
-            // `fastcdc_stream_produces_byte_identical_chunks_to_buffered`).
-            let blob_hash = if size >= STREAMING_THRESHOLD {
-                let file = std::fs::File::open(&fs_path_for_blocking)
-                    .map_err(|e| (400, "io_error".to_string(), format!("open: {e}")))?;
-                let reader = std::io::BufReader::with_capacity(1 << 20, file);
-                create_blob_stream(&cs, reader).map_err(|e| {
-                    (
-                        400,
-                        "internal_error".to_string(),
-                        format!("build blob (stream): {e}"),
-                    )
-                })?
-            } else {
-                let raw = std::fs::read(&fs_path_for_blocking)
-                    .map_err(|e| (400, "io_error".to_string(), format!("read: {e}")))?;
-                create_blob(&cs, &raw).map_err(|e| {
-                    (
-                        400,
-                        "internal_error".to_string(),
-                        format!("build blob: {e}"),
-                    )
-                })?
-            };
-            Ok((blob_hash, metadata, size))
+            crate::entry::see_file(&fs_path_for_blocking, metadata, &cs, &modes)
+                .map_err(|e| (400, "io_error".to_string(), e))
         },
     )
     .await
     .map_err(|e| (500, "join_error".to_string(), format!("blocking task: {e}")));
 
-    let (blob_hash, metadata, raw_len) = match blob_and_metadata {
+    let seen = match seen {
         Ok(Ok(v)) => v,
         Ok(Err((404, code, msg))) => return not_found(&code, &msg),
         Ok(Err((403, code, msg))) => return forbidden(&code, &msg),
         Ok(Err((_status, code, msg))) => return bad_request(&code, &msg),
         Err((_status, code, msg)) => return bad_request(&code, &msg),
     };
+    let (blob_hash, raw_len) = (seen.content, seen.size);
 
-    let modified_at = file_mtime_ms(&metadata);
     let media_type = guess_media_type(&relative);
-    // The RESULT keeps v1.5's `local/files/file`; the path binds F-2's record.
+    // The RESULT keeps v1.5's `local/files/file`; the path binds A14-1's entry.
     let file_data = FileData {
         path: relative,
         size: raw_len,
-        modified_at,
+        modified_at: seen.modified_at,
         content: blob_hash,
         media_type,
         written: false,
@@ -135,18 +111,15 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    // L-1: nobody declared a media type for bytes read off a disk, and the
-    // disk's time is taken only when the bytes are new (L-2).
-    let record = AppFileData {
-        content: blob_hash,
-        size: raw_len,
+    // A14-1: the entry; A14-7: the disk's time beside a new one, once. Nobody
+    // declared a media type for bytes read off a disk.
+    let declare = crate::entry::Declare {
         media_type: None,
-        modified_at,
+        modified_at: seen.modified_at,
     };
-    let named = match bind_unless_unchanged(h, &tree_path, &fs_path, &record, LOCAL_DEFAULT).await {
-        Ok(named) => named,
-        Err(refused) => return refused,
-    };
+    if let Err(refused) = bind_seen_file(h, &tree_path, &seen, declare).await {
+        return refused;
+    }
     // Descriptor publication — gated per-root (§2.5) and only when the
     // media-type is known (§4.1). Publishes a `system/content/descriptor`
     // at the canonical dual-level path per CONTENT v3.5 §5.3. Auxiliary to
@@ -161,7 +134,7 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     }
     // Cache the post-read state — subsequent reverse-write / watcher
     // events for this path hit the L7 fast-path.
-    h.stat_cache.record(&fs_path, &metadata, named);
+    h.stat_cache.record(&fs_path, &seen.metadata, blob_hash);
 
     let included = match build_included(h, blob_hash, raw_len).await {
         Ok(map) => map,
@@ -191,6 +164,9 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     };
     if root.read_only {
         return forbidden("read_only_root", "root mapping is read-only");
+    }
+    if crate::entry::is_reserved(&tree_path) {
+        return reserved(&tree_path);
     }
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
@@ -386,13 +362,28 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         Err(e) => return bad_request("join_error", &format!("blocking task: {e}")),
     };
 
-    // Re-stat for the post-write metadata; this stat call is small and
-    // tolerable on the async worker.
-    let post_metadata = fs::symlink_metadata(&fs_path).ok();
-    let (size, modified_at) = match &post_metadata {
-        Some(m) => (m.len(), file_mtime_ms(m)),
-        None => (raw_bytes_len, None),
+    // ⭐ The entry is produced from the disk as written, by the producer every
+    // road shares: its CANONICAL blob (W6: a content-mode blob chunked
+    // otherwise is re-chunked, and the RESULT still names the blob the caller
+    // named, §4.3), and its flag — the mode the replacing write kept, read by a
+    // fresh stat where the file system keeps modes, else the bound entry's
+    // (a `write` is a source that keeps no mode, A14-1).
+    let cs = h.content_store.clone();
+    let modes = h.modes.clone();
+    let fs_path_for_blocking = fs_path.clone();
+    let seen = tokio::task::spawn_blocking(move || {
+        let metadata =
+            fs::symlink_metadata(&fs_path_for_blocking).map_err(|e| format!("stat: {e}"))?;
+        crate::entry::see_file(&fs_path_for_blocking, metadata, &cs, &modes)
+    })
+    .await;
+    let seen = match seen {
+        Ok(Ok(seen)) => seen,
+        Ok(Err(e)) => return bad_request("io_error", &format!("the written file: {e}")),
+        Err(e) => return bad_request("join_error", &format!("blocking task: {e}")),
     };
+    let (size, modified_at) = (seen.size, seen.modified_at);
+    let _ = raw_bytes_len;
     // An empty `media_type` declares nothing.
     let declared = params.media_type.clone().filter(|m| !m.is_empty());
     let file_data = FileData {
@@ -407,29 +398,20 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         Ok(e) => e,
         Err(e) => return bad_request("internal_error", &format!("create file entity: {e}")),
     };
-    // L-1: the path binds F-2's record, with the media type only as declared;
-    // L-2: a save of the bytes already bound binds nothing. A content-mode
-    // blob was chunked as its author chose, so it is compared as such.
-    let built_under = match content_hash {
-        Some(bh) => crate::bound::chunking_of(h.content_store.as_ref(), &bh).await,
-        None => LOCAL_DEFAULT,
-    };
-    let record = AppFileData {
-        content: blob_hash,
-        size,
+    // A14-2: the writer's declaration — its media type, and the time of this
+    // write — beside a new entry, once; F-3: a save of the entry already bound
+    // binds nothing.
+    let declare = crate::entry::Declare {
         media_type: declared,
         modified_at,
     };
-    let named = match bind_unless_unchanged(h, &tree_path, &fs_path, &record, built_under).await {
-        Ok(named) => named,
-        Err(refused) => return refused,
-    };
+    if let Err(refused) = bind_seen_file(h, &tree_path, &seen, declare).await {
+        return refused;
+    }
     // L7 cache update: record the post-write state so the watcher
     // event we're about to fire for our own write hits the cache
     // fast-path instead of triggering a redundant rechunk.
-    if let Some(md) = &post_metadata {
-        h.stat_cache.record(&fs_path, md, named);
-    }
+    h.stat_cache.record(&fs_path, &seen.metadata, seen.content);
 
     let included = match build_included(h, blob_hash, size).await {
         Ok(map) => map,
@@ -565,6 +547,9 @@ pub(crate) async fn handle_delete(h: &LocalFilesHandler, ctx: &HandlerContext) -
     if root.read_only {
         return forbidden("read_only_root", "root mapping is read-only");
     }
+    if crate::entry::is_reserved(&tree_path) {
+        return reserved(&tree_path);
+    }
     let (fs_path, relative) = match resolve_fs_path(&root, &tree_path) {
         Ok(v) => v,
         Err(e) => return forbidden("path_traversal_rejected", &e),
@@ -662,17 +647,10 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
             )
         }
     };
-    let watcher_result = crate::watcher::Watcher::start_writes(
-        root,
-        debounce_ms,
-        h.content_store.clone(),
-        // The watcher outlives this request: its flushes are the handler's
-        // own code, under its own grant (core -C Am. 8 §14).
-        h.watcher_writes(),
-        h.local_peer_id.clone(),
-        h.stat_cache.clone(),
-    )
-    .await;
+    // The watcher outlives this request: its flushes are the handler's own
+    // code, under its own grant (core -C Am. 8 §14).
+    let watcher_result =
+        crate::watcher::Watcher::start_writes(root, debounce_ms, h.watcher_bridge()).await;
     let watcher = match watcher_result {
         Ok(w) => w,
         Err(e) => {
@@ -895,37 +873,64 @@ pub(crate) async fn admit_content_blob(
     Ok(())
 }
 
-/// Bind `record` at the qualified `bare_tree_path` (L-1) unless the file at
-/// `fs_path` is the bytes the record already bound there names (L-2,
-/// [`crate::bound::unchanged`]). `Ok` is the blob the path names now, which
-/// is what the stat cache records. `Err` is the answer: a store failure as
-/// before (`storage_error`), a binding that did not land as its refusal's own
-/// pair.
-async fn bind_unless_unchanged(
+/// Bind the entry for the file `seen` at `bare_tree_path` (A14-1), through
+/// [`crate::entry::bind_entry`]: the flag from the fresh stat or the bound
+/// entry, nothing bound for an unchanged entry (F-3), and `declare` beside a
+/// new one (A14-2, A14-7). `Err` is the answer: a store failure as before
+/// (`storage_error`), a binding that did not land as its refusal's own pair.
+async fn bind_seen_file(
     h: &LocalFilesHandler,
     bare_tree_path: &str,
-    fs_path: &Path,
-    record: &AppFileData,
-    built_under: crate::bound::Chunking,
-) -> Result<Hash, HandlerResult> {
+    seen: &crate::entry::SeenFile,
+    declare: crate::entry::Declare,
+) -> Result<(), HandlerResult> {
     let qualified = h.qualified(bare_tree_path);
-    if let Some(bound) = crate::bound::unchanged(
+    let (current, bound) = crate::entry::bound_at(
         h.location_index.as_ref(),
         h.content_store.as_ref(),
         &qualified,
-        fs_path,
-        record.content,
-        built_under,
     )
     .await
-    {
-        return Ok(bound);
-    }
-    let entity = record
-        .to_entity()
-        .map_err(|e| bad_request("internal_error", &format!("create file record: {e}")))?;
-    persist_at(h, &qualified, &entity).await?;
-    Ok(record.content)
+    .map_err(|e| entity_handler::store_refusal_result(&e, "local/files: the bound entry"))?;
+    let entry = crate::entry::file_entry(seen, bound.as_ref(), bare_tree_path);
+    let crate::types::BundleEntry::File { executable, .. } = entry else {
+        unreachable!("file_entry builds a file entry")
+    };
+    let declare = crate::entry::Declare::over(bound.as_ref(), declare);
+    crate::entry::bind_entry(
+        &h.writes(),
+        h.content_store.as_ref(),
+        &h.local_peer_id,
+        bare_tree_path,
+        current,
+        &entry,
+        seen.floor_key(executable),
+        declare,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| match e {
+        crate::entry::BindError::Build(e) => {
+            bad_request("internal_error", &format!("create file entry: {e}"))
+        }
+        crate::entry::BindError::Store(e) => {
+            bad_request("storage_error", &format!("store entity: {e}"))
+        }
+        crate::entry::BindError::Refused(cascade) => {
+            crate::writes::refused(&cascade, "local/files: the binding")
+        }
+    })
+}
+
+/// ⛔ **Nothing at or below `files/{id}/.folder` is a file** (F-1, A14-2): a
+/// `read` would bind the disk's file over the folder's record, a `write` or
+/// `delete` would replace or unbind it. Refused with §3.3's default code: the
+/// request names a path no file can have.
+fn reserved(bare_tree_path: &str) -> HandlerResult {
+    bad_request(
+        "invalid_params",
+        &format!("{bare_tree_path} is reserved by its folder (APP-CONVENTION-FILES F-1, A14-2): never a file"),
+    )
 }
 
 /// Publish a `system/content/descriptor` over `blob_hash` per CONTENT

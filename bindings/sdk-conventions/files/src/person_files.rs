@@ -126,20 +126,39 @@ use crate::file_offer;
 pub const FOLDER_TYPE: &str = "app/files/folder";
 
 use entity_sdk_files_handler::{body_of, field};
+/// FILES Amendment 14's entries and declaration — core-rust's one codec, through
+/// the handler's package (`CR-10s-1`). Read since `B-328` step 1, written since step 3.
+pub use entity_sdk_files_handler::{
+    declared_prefix, floor_key, lowest_declaration, BundleEntry, Declaration,
+    BUNDLE_DIRECTORY_TYPE, BUNDLE_FILE_TYPE, BUNDLE_LINK_TYPE, DECLARATION_TYPE, DECLARED_DIR,
+};
 /// F-6's ledger — the handler reads it, so it is defined there.
 pub use entity_sdk_files_handler::{delivered_entity, delivered_path, folder_of};
 /// `app/files/file` and F-2's record live in the files handler's package, which
 /// reads them on both arms (`entity_sdk_files_handler`).
 pub use entity_sdk_files_handler::{FileRecord, FILE_TYPE};
 
-/// `app/files/directory` — a record with no fields, bound at a directory's path
-/// **only** to hold a directory with nothing in it (F-5).
+/// `app/files/directory` — F-5's **retired** empty-directory record (FILES A14-1).
+/// Read, never written since `B-328` step 3: [`directory_entity`] binds
+/// `app/file-bundle/directory`.
 pub const DIRECTORY_TYPE: &str = "app/files/directory";
 
 /// The reserved segment at the top of a folder. **No file is bound here** — the
 /// label record is, and a disk entry of this name at a mount's root is a
 /// conflict the bridge reports (F-1).
 pub const FOLDER_RECORD: &str = ".folder";
+
+/// ⛔ **Nothing at or below `files/{id}/.folder` is a file** (FILES A14-2, F-1's
+/// reservation widened): the folder record, and every declaration under
+/// `.folder/declared/`. `rel` is relative to the folder's prefix. **Every reader
+/// of a folder asks this, never `rel == FOLDER_RECORD`**: a recursive scan that
+/// skipped only the record listed each declaration as an unreadable file.
+pub fn is_folder_reserved(rel: &str) -> bool {
+    rel == FOLDER_RECORD
+        || rel
+            .strip_prefix(FOLDER_RECORD)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// Where this peer **stores** the bytes of the person's folders: the same
 /// `system/content` namespace the legacy `user_files` model uses. Storage only:
@@ -527,11 +546,11 @@ pub fn agreed_rule(
     }
 }
 
-/// F-5's empty-directory record — **no fields**. Bound at a directory's path
-/// only to hold a directory with nothing in it; a reader treats a recorded
-/// directory and an inferred one as the same directory.
+/// F-5's empty directory, as A14-1 binds it: `app/file-bundle/directory` `{}`.
+/// Bound at a directory's path only to hold a directory with nothing in it; a
+/// reader treats a recorded directory and an inferred one as the same directory.
 pub fn directory_entity() -> Result<Entity, String> {
-    Entity::new(DIRECTORY_TYPE, to_ecf(&Value::Map(vec![]))).map_err(|e| e.to_string())
+    BundleEntry::Directory.to_entity()
 }
 
 /// What an entity bound under `files/` **is** — F-8's check, as a type.
@@ -544,9 +563,13 @@ pub fn directory_entity() -> Result<Entity, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
     Folder(Folder),
+    /// A file, of either generation ([`FileRecord::from_entity`]).
     File(FileRecord),
-    /// An empty directory (F-5).
+    /// An empty directory (F-5), of either generation.
     Directory,
+    /// A link (A14-1): its target **as bytes**, as written. Listed with its
+    /// target; never resolved, never followed, never opened as a file.
+    Link(Vec<u8>),
 }
 
 /// Read whatever is bound at a path under `files/`, by its type tag (F-8).
@@ -555,8 +578,12 @@ pub enum Record {
 pub fn read_record(entity: &Entity) -> Result<Record, String> {
     match entity.entity_type.as_str() {
         FOLDER_TYPE => Folder::from_entity(entity).map(Record::Folder),
-        FILE_TYPE => FileRecord::from_entity(entity).map(Record::File),
+        FILE_TYPE | BUNDLE_FILE_TYPE => FileRecord::from_entity(entity).map(Record::File),
         DIRECTORY_TYPE => Ok(Record::Directory),
+        BUNDLE_DIRECTORY_TYPE | BUNDLE_LINK_TYPE => match BundleEntry::from_entity(entity)? {
+            BundleEntry::Link { target } => Ok(Record::Link(target)),
+            _ => Ok(Record::Directory),
+        },
         other => Err(format!("{other} is not a record of app/files")),
     }
 }
@@ -581,6 +608,16 @@ pub fn read_record(entity: &Entity) -> Result<Record, String> {
 pub fn needs_rebind(bound: Option<&FileRecord>, content: &Hash) -> bool {
     match bound {
         Some(record) => &record.content != content,
+        None => true,
+    }
+}
+
+/// [`needs_rebind`] over the whole entry (A14-3's F-3): content **and** flag, so
+/// a change to the flag alone is a write. A legacy record reads with no flag,
+/// so the same bytes over it are unchanged, as before.
+pub fn entry_changed(bound: Option<&FileRecord>, next: &FileRecord) -> bool {
+    match bound {
+        Some(record) => record.content != next.content || record.executable != next.executable,
         None => true,
     }
 }
@@ -619,6 +656,8 @@ pub struct FolderListing {
     pub files: Vec<FolderFile>,
     /// Paths of F-5 empty-directory records, relative to the folder.
     pub empty_directories: Vec<String>,
+    /// `(relative path, target bytes)` for every link (A14-1).
+    pub links: Vec<(String, Vec<u8>)>,
     /// `(relative path, why)` for every entity under the folder that is not a
     /// record of this convention.
     ///
@@ -1090,7 +1129,7 @@ pub async fn pull_folder(
 /// ⚠ **Only a folder with a revision config is touched**, and the config is
 /// rewritten with every other field as read. A tab that dies between the two
 /// halves leaves the folder unversioned until its next pull, which resumes it —
-/// every pulled folder is pulled again within one `KeptSync` tick.
+/// every pulled folder is pulled again at the duty's next pass over it.
 pub struct PullVersioning {
     folder_id: String,
     config: entity_revision::engine::RevisionConfig,
@@ -1238,6 +1277,38 @@ where
     F: FnMut(u64, u64) -> R,
     R: std::future::Future<Output = Result<Vec<u8>, String>>,
 {
+    // A14-1 / A14-6: *keep the flag on a content edit*. The bytes come from a
+    // source that keeps no mode (a picker, an app's save), so the flag is the
+    // bound entry's — the parent bundle's.
+    let executable = bound.is_some_and(|b| b.executable);
+    place_stream_as(
+        dispatch,
+        folder_id,
+        rel,
+        size,
+        read,
+        (media_type, modified_at, executable),
+        bound,
+    )
+    .await
+}
+
+/// [`place_stream`] with the flag named by the caller: `(media_type,
+/// modified_at, executable)`. A copy carries its source's flag into a folder
+/// that has no bound entry to take it from.
+async fn place_stream_as<F, R>(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    rel: &str,
+    size: u64,
+    read: F,
+    (media_type, modified_at, executable): (Option<String>, Option<u64>, bool),
+    bound: Option<&FileRecord>,
+) -> Result<FileRecord, String>
+where
+    F: FnMut(u64, u64) -> R,
+    R: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
     if !valid_folder_id(folder_id) {
         return Err(format!("not a folder id: {folder_id:?}"));
     }
@@ -1245,30 +1316,92 @@ where
     if size > MAX_OFFER_BYTES {
         return Err(file_offer::too_large_message(&rel, size));
     }
-    let peer_id = dispatch.local_peer_id();
     let blob = file_offer::ingest_stream(dispatch, NAMESPACE, size, read).await?;
     // F-6: the caller supplied these bytes, so they are delivered into this
     // folder — before the record, so the record is never served short of it.
     mark_delivered(dispatch, folder_id, &blob.content_hash).await?;
     let record = FileRecord {
         content: blob.content_hash,
-        size,
+        size: Some(size),
+        executable,
         media_type,
         modified_at,
     };
-    if needs_rebind(bound, &record.content) {
-        dispatch
-            .put(file_path(&peer_id, folder_id, &rel), record.to_entity()?)
-            .await?;
+    if entry_changed(bound, &record) {
+        bind_file(dispatch, folder_id, &rel, &record).await?;
         // The head read is a dispatch; pay it only when someone is tracing.
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(
-                folder_id, %rel, size = record.size, head = ?folder_head(dispatch, folder_id).await, at_ms = now_ms(),
+                folder_id, %rel, size, head = ?folder_head(dispatch, folder_id).await, at_ms = now_ms(),
                 "files: placed"
             );
         }
     }
     Ok(record)
+}
+
+/// ⭐ **Bind one file as A14 writes it** (`B-328` step 3): the writer's
+/// declaration beside the entry first, then the entry at `rel`. The only road in
+/// this package that binds a file a person or an app wrote.
+///
+/// - **The entry** is `app/file-bundle/file` `{content, ? executable: true}`,
+///   and nothing else (A14-1), so the same bytes are one entity whoever wrote
+///   them and whenever.
+/// - **The declaration** (`media_type`, `modified_at`) is bound at
+///   `.folder/declared/{entry_hex}/{declaration_hex}` (A14-2), **only when the
+///   writer declares something and the entry has none in this folder yet**
+///   (A14-3: *a writer whose entry already has a declaration adds none*).
+///   Before the entry, so a reader never sees the entry without its time.
+/// - A declaration that cannot be written costs its fields, never the file: a
+///   reader then shows *not known*, as for any undeclared file.
+pub async fn bind_file(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    rel: &str,
+    record: &FileRecord,
+) -> Result<(), String> {
+    let me = dispatch.local_peer_id();
+    let entry = record.entry();
+    if let Some(declaration) = record.declaration() {
+        if let Err(why) = declare(
+            dispatch,
+            &folder_prefix(&me, folder_id),
+            &entry,
+            &declaration,
+        )
+        .await
+        {
+            tracing::debug!(folder_id, %rel, %why, "files: the declaration was not written");
+        }
+    }
+    dispatch
+        .put(file_path(&me, folder_id, rel), entry.to_entity()?)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A14-2's declaration for `entry` in the folder at `root`, unless it has one.
+async fn declare(
+    dispatch: &DispatchHandle,
+    root: &str,
+    entry: &BundleEntry,
+    declaration: &Declaration,
+) -> Result<(), String> {
+    let entry_hex = entity_sdk_files_handler::entry_floor_key(entry)
+        .ok_or("the entry's content is not at the floor, so it has no key here")?;
+    let prefix = declared_prefix(root, &entry_hex);
+    let held = list_children(dispatch, None, &prefix)
+        .await
+        .map_err(|e| e.to_string())?;
+    if held.iter().any(|c| c.bound) {
+        return Ok(());
+    }
+    let entity = declaration.to_entity()?;
+    let key = floor_key(&entity).ok_or("a declaration always has a floor key")?;
+    dispatch
+        .put(format!("{prefix}{key}"), entity)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The version this peer's copy of a folder is at — `…/system/revision/{ph}/head`
@@ -1467,6 +1600,9 @@ async fn walk_folder(
     // record is read only where one is bound, and a prefix is listed only where
     // something is under it — about one round trip per file, where reading every
     // child and listing every child cost two (`B-226`).
+    // `(index into out.files, entry_hex)` of each bundle file, whose declaration
+    // is read once the walk is done (A14-2).
+    let mut bundle_keys: Vec<(usize, String)> = Vec::new();
     let mut queue = vec![(root.clone(), 0usize)];
     while let Some((prefix, depth)) = queue.pop() {
         if depth > MAX_PEER_FOLDER_DEPTH || out.files.len() >= MAX_PEER_FOLDER_ROWS {
@@ -1480,7 +1616,7 @@ async fn walk_folder(
             let Some(rel) = path.strip_prefix(&root) else {
                 continue;
             };
-            if rel.is_empty() || rel == FOLDER_RECORD {
+            if rel.is_empty() || is_folder_reserved(rel) {
                 continue;
             }
             if child.bound {
@@ -1490,11 +1626,21 @@ async fn walk_folder(
                 // readable file.
                 let entity = tree_get(dispatch, peer, &path).await.ok().flatten();
                 match entity.as_ref().map(read_record) {
-                    Some(Ok(Record::File(record))) => out.files.push(FolderFile {
-                        rel: rel.to_string(),
-                        record,
-                    }),
+                    Some(Ok(Record::File(record))) => {
+                        if let Some(key) = entity
+                            .as_ref()
+                            .filter(|e| FileRecord::is_bundle_entry(e))
+                            .and_then(floor_key)
+                        {
+                            bundle_keys.push((out.files.len(), key));
+                        }
+                        out.files.push(FolderFile {
+                            rel: rel.to_string(),
+                            record,
+                        })
+                    }
                     Some(Ok(Record::Directory)) => out.empty_directories.push(rel.to_string()),
+                    Some(Ok(Record::Link(target))) => out.links.push((rel.to_string(), target)),
                     Some(Ok(Record::Folder(_))) | Some(Err(_)) => {
                         out.unreadable.push(rel.to_string());
                     }
@@ -1510,10 +1656,41 @@ async fn walk_folder(
             }
         }
     }
+    // A14-2: a bundle file's writer's time and media type sit beside it. One
+    // listing and one read per bundle file that has any; a legacy record carries
+    // its own. A declaration that cannot be read costs its fields, never the file.
+    for (index, key) in bundle_keys {
+        if let Some(declaration) = read_declaration(dispatch, peer, &root, &key).await {
+            let file = &mut out.files[index];
+            file.record = file.record.clone().declared(&declaration);
+        }
+    }
     out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     out.empty_directories.sort();
+    out.links.sort();
     out.unreadable.sort();
     Ok(out)
+}
+
+/// The declaration a reader shows for the entry keyed `entry_hex` in the folder
+/// at `root` — the lowest `{declaration_hex}` (A14-2) — or `None` when there is
+/// none or it cannot be read.
+async fn read_declaration(
+    dispatch: &DispatchHandle,
+    peer: Option<&str>,
+    root: &str,
+    entry_hex: &str,
+) -> Option<Declaration> {
+    let prefix = declared_prefix(root, entry_hex);
+    let children = list_children(dispatch, peer, &prefix).await.ok()?;
+    let lowest = lowest_declaration(children.iter().filter(|c| c.bound).map(|c| c.name.as_str()))?;
+    let entity = tree_get(dispatch, peer, &format!("{prefix}{lowest}"))
+        .await
+        .ok()
+        .flatten()?;
+    Declaration::from_entity(&entity)
+        .map_err(|why| tracing::debug!(%prefix, %why, "files: a declaration does not decode"))
+        .ok()
 }
 
 /// ⭐ **Save a copy of another peer's folder into a new folder of ours** — *Save
@@ -1549,8 +1726,26 @@ pub async fn copy_peer_folder(
             out.failed.push((dir.clone(), why.to_string()));
         }
     }
+    // A14-6: a link travels as written, and a copy carries it.
+    for (rel, target) in &listing.links {
+        let link = BundleEntry::Link {
+            target: target.clone(),
+        };
+        let put = match link.to_entity() {
+            Ok(entity) => dispatch
+                .put(file_path(&me, &created.id, rel), entity)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(why) => Err(why),
+        };
+        if let Err(why) = put {
+            out.failed.push((rel.clone(), why));
+        }
+    }
     for file in &listing.files {
-        let bytes = match file_offer::admit_received(file.record.size) {
+        // An unknown size (a bundle entry whose blob is not here) is bounded by
+        // the pull itself, which admits the blob's `total_size` before any chunk.
+        let bytes = match file.record.size.map_or(Ok(()), file_offer::admit_received) {
             Ok(()) => file_offer::pull_file(
                 dispatch,
                 owner,
@@ -1562,18 +1757,7 @@ pub async fn copy_peer_folder(
             Err(why) => Err(why),
         };
         let placed = match bytes {
-            Ok(raw) => {
-                place_bytes(
-                    dispatch,
-                    &created.id,
-                    &file.rel,
-                    &raw,
-                    file.record.media_type.clone(),
-                    file.record.modified_at,
-                    None,
-                )
-                .await
-            }
+            Ok(raw) => place_copied(dispatch, &created.id, &file.rel, &raw, &file.record).await,
             Err(why) => Err(why),
         };
         match placed {
@@ -1583,6 +1767,34 @@ pub async fn copy_peer_folder(
     }
     out.unreadable = listing.unreadable.len();
     Ok(out)
+}
+
+/// One file of [`copy_peer_folder`]: placed as [`place_bytes`] places it, but
+/// **with the source's flag** (A14-6: the flag travels) — a new folder has no
+/// bound entry to take it from.
+async fn place_copied(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    rel: &str,
+    raw: &[u8],
+    source: &FileRecord,
+) -> Result<FileRecord, String> {
+    let read =
+        |start: u64, end: u64| std::future::ready(Ok(raw[start as usize..end as usize].to_vec()));
+    place_stream_as(
+        dispatch,
+        folder_id,
+        rel,
+        raw.len() as u64,
+        read,
+        (
+            source.media_type.clone(),
+            source.modified_at,
+            source.executable,
+        ),
+        None,
+    )
+    .await
 }
 
 /// What [`copy_peer_folder`] made, and what it could not.
@@ -1625,7 +1837,7 @@ pub async fn read_peer_level(
         format!("{root}{dir}/")
     };
     let mut children = list_children(dispatch, Some(peer), &prefix).await?;
-    children.retain(|c| !(dir.is_empty() && c.name == FOLDER_RECORD));
+    children.retain(|c| !(dir.is_empty() && is_folder_reserved(&c.name)));
     // Folders first: an unbound child is a folder by what the listing says, at
     // no cost. A bound one is read to know, so it sorts with the records.
     children.sort_by(|a, b| a.bound.cmp(&b.bound).then_with(|| a.name.cmp(&b.name)));
@@ -1657,14 +1869,23 @@ pub async fn read_peer_level(
             .ok()
             .flatten();
         match entity.as_ref().map(read_record) {
-            Some(Ok(Record::File(record))) => out.files.push(FolderFile {
-                rel: rel.clone(),
-                record,
-            }),
+            Some(Ok(Record::File(record))) => {
+                let record = match entity.as_ref().filter(|e| FileRecord::is_bundle_entry(e)) {
+                    Some(entry) => {
+                        complete_peer_entry(dispatch, peer, &root, &rel, entry, record).await
+                    }
+                    None => record,
+                };
+                out.files.push(FolderFile {
+                    rel: rel.clone(),
+                    record,
+                })
+            }
             Some(Ok(Record::Directory)) => {
                 out.dirs.push(rel);
                 continue;
             }
+            Some(Ok(Record::Link(target))) => out.links.push((rel.clone(), target)),
             _ if child.has_children => {}
             _ => out.unreadable.push(rel.clone()),
         }
@@ -1674,6 +1895,40 @@ pub async fn read_peer_level(
         }
     }
     Ok(out)
+}
+
+/// A file-bundle entry listed at another peer carries neither its size nor its
+/// writer's time (A14-1, A14-2), and a row the person reads shows both: the
+/// declaration beside it, and the size its blob declares, read through the
+/// file's own path with no chunk ([`file_offer::declared_size`]). Two reads per
+/// file, on a page of at most [`LEVEL_PAGE`]. Either that fails stays *not
+/// known yet*, never `0`, and never costs the row.
+async fn complete_peer_entry(
+    dispatch: &DispatchHandle,
+    peer: &str,
+    root: &str,
+    rel: &str,
+    entry: &Entity,
+    mut record: FileRecord,
+) -> FileRecord {
+    if let Some(key) = floor_key(entry) {
+        if let Some(declaration) = read_declaration(dispatch, Some(peer), root, &key).await {
+            record = record.declared(&declaration);
+        }
+    }
+    if record.size.is_none() {
+        let path = format!("{root}{rel}");
+        let holder = file_offer::Holder::File {
+            peer,
+            path: &path,
+            blob: record.content,
+        };
+        record.size = file_offer::declared_size(dispatch, holder, "", &record.content)
+            .await
+            .map_err(|why| tracing::debug!(%path, %why, "files: a size not read"))
+            .ok();
+    }
+    record
 }
 
 /// One page of one level of another peer's folder ([`read_peer_level`]).
@@ -1690,6 +1945,8 @@ pub struct PeerLevel {
     pub dirs: Vec<String>,
     /// Files on this page; `rel` is the path inside the shared folder.
     pub files: Vec<FolderFile>,
+    /// `(path, target bytes)` for every link on this page (A14-1).
+    pub links: Vec<(String, Vec<u8>)>,
     /// Paths on this page that hold something which is not a record of this
     /// convention (F-8).
     pub unreadable: Vec<String>,
@@ -1823,6 +2080,8 @@ const MAX_PEER_FOLDER_ROWS: usize = 2_000;
 pub struct PeerFolderListing {
     pub files: Vec<FolderFile>,
     pub empty_directories: Vec<String>,
+    /// `(path, target bytes)` for every link (A14-1).
+    pub links: Vec<(String, Vec<u8>)>,
     /// Paths that hold something which is not a record of this convention (F-8).
     pub unreadable: Vec<String>,
     /// ⚠ **A cap was hit, so this listing is SHORT.** A surface must say so —

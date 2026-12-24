@@ -905,3 +905,33 @@ consumer seat that pins us (browser-rust at minimum: `git -C ../entity-browser-r
 An item kept "for outside callers" is never latent.
 **Enforcement:** none yet beyond this entry (candidate, bit once). The natural check is a step in the packet
 checklist; it becomes a gate only if it bites again.
+
+## ⚠ A property computed over the HELD part of a graph is not the whole graph's, and a literal sentence can bless the gap (2026-12-10, R2 / `A-RV-6`)
+
+*Candidate (first occurrence).* R2's merge base removed every parent of a held common ancestor. That is exact only
+where every edge below *C* is held. Where a common version was itself a shallow boundary, a held "maximal" member
+could be its ancestor through versions not held, and two peers picked two bases. §11.3 read literally (*"M is
+established once every path … has reached a member of C"*) called it established. The row set had a boundary below
+the base and a boundary outside *C*, and none inside *C* with a second maximal member. It was found by an adversarial
+review of the pushed commit, not by a row. **When an answer is computed over what this peer holds (maximality,
+closure, absence, the base, the last), ask which unheld part could change it, and refuse there** (A-57's *"an absent
+root is not an empty root"* is the same shape over a disk). Route the reading with the shape that breaks the literal
+text.
+
+**Enforcement:** `r2_a_common_boundary_that_may_hide_an_ancestor_is_409_shallow_history`. Routed `R-10q-1`.
+
+## A gap our own build needs closed is ours to close, then report — "not ours to invent" is the wrong test
+
+*(2026-12-10, `R-10s-1` → `-10-t`; a second shape of AGENTS.md's *Decide what is ours*, operator 2026-11-28.)* FILES
+Am. 14 A14-7 moved where the disk bridge writes (`files/{id}/`), and `local/files`' own grant still named only
+`local/files/*`. `-10-s` found it, routed it, and **held**: *"we widen nothing until it is ruled, since a grant is not
+ours to invent"*. The operator: the grant follows the tree, so tell arch rather than ask. Built the same day.
+
+**The test that misfired** was *"is this a protocol primitive?"*, and a grant reads like one. **The right test** is
+*whose code needs it, and has a ruling already decided the direction?* The handler is ours, its writes are its own
+code (`-C` Am. 8 §14), and A14-7 had already put the writes there. What remained was the shape (a fixed tree or one
+entry per root), and shape is decided on the merits, with the reason written. **Do:** build it, row it with a
+mutation in both directions (too narrow, too wide), and send the recommendation as a notice whose `Re:` line
+supersedes the hold. A genuine degree of freedom in the SPEC (two readings of a normative sentence) still goes up as a
+recommendation; the hold is the part that was wrong.
+

@@ -19,7 +19,6 @@
 //! run started by a trigger is about to reach one (A13-1's last sentence).
 
 use entity_sdk::body_copy::HeldRead;
-use entity_sdk::subscription::L1SubscriptionHandle;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_store::LocationEntry;
 use std::future::Future;
@@ -34,8 +33,13 @@ pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 /// `connect:renew`'s answer: the renewed token's hash, hex.
 pub type Renewing = LocalFuture<Result<String, String>>;
 
+/// ⭐ **A held remote subscription**: kept to keep it, dropped to unsubscribe, and nothing else. Opaque,
+/// because what holds it is the host's: the SDK's `L1SubscriptionHandle` on a peer this process owns,
+/// a worker proxy's handle on the page's Worker arm (`entity-browser-rust` `B-294` S4).
+pub type Held = Box<dyn std::any::Any>;
+
 /// A remote subscribe's answer: the handle, held to keep it.
-pub type Subscribing = LocalFuture<Result<L1SubscriptionHandle, String>>;
+pub type Subscribing = LocalFuture<Result<Held, String>>;
 
 /// What a doorbell calls when the remote side changes. The path is `None`
 /// when we hold no tree `get` on it (core-rust G-20d-3).
@@ -82,6 +86,15 @@ pub trait HostPeer {
     /// the kernel's `open_connection_only` mark (`K-82`, `B-343`); this check is
     /// the fast path that skips building the requests.
     fn link_open(&self, remote: &str) -> bool;
+    /// ⭐ **Which connection to `remote` is open now**: a value that changes at every handshake, `None`
+    /// when [`link_open`](Self::link_open) says no link is. By default the liveness record's
+    /// `connected_at` ([`connected_at`]; 0 when it names none), read only when this host calls the link
+    /// open, so a host's own reading of `link_open` (the page demotes a row from before its reload) stands.
+    /// The keep loop's connection event is a new one (`entity_sdk::keep::KeepHost::link_epoch`).
+    fn link_epoch(&self, remote: &str) -> Option<u64> {
+        self.link_open(remote)
+            .then(|| connected_at(self, remote).unwrap_or(0))
+    }
     /// A run started by a trigger (start-up, a change to what is kept, a
     /// connection event) is about to reach `remote`. **A host whose own limit
     /// would refuse that dial lifts it for the run** (FILES A13-1: *no host limit
@@ -99,15 +112,14 @@ pub trait HostPeer {
     fn resolve_peer(&self, peer: &str) -> String;
     /// ⭐ **The type and size of the entity bound at `path`, without reading its body** (`-09-h` step
     /// 4 C1): what the shell's `cat` asks before it says *not found*. `None` when no body is held
-    /// there. The default goes through [`read`](Self::read), which is enough for a host whose read
-    /// answers every body it holds; a store that keeps bodies on disk answers a cold one
-    /// [`HeldRead::Loading`], so [`DirectPeer`] reads the store's header instead (A10: a cold `cat`
-    /// said *not found*).
-    fn header(&self, path: &str) -> Option<entity_store::Header> {
-        self.read(path)
-            .entity()
-            .map(|e| entity_store::Header::of(&e))
-    }
+    /// there.
+    ///
+    /// ⛔ **No default** (`-09-h` step 4 C5, entity-browser-rust `BR-10q-2`). A default through
+    /// [`read`](Self::read) answers `None` for a cold body, which a store that keeps bodies on disk
+    /// answers [`HeldRead::Loading`], so `cat` said *not found* again on every host that leaned on it
+    /// (A10; browser-rust `B-153`, twice). Read the store's header, as [`DirectPeer`] does, or
+    /// delegate to the port you wrap.
+    fn header(&self, path: &str) -> Option<entity_store::Header>;
     /// The content hash of the entity bound at `path` in our own tree, **without reading its body**: a
     /// held copy's witness (an app bundle is far over the large-body line, and reading it to learn its
     /// hash answered *nothing held*, `B-153`).
@@ -196,6 +208,9 @@ impl HostPeer for WithBytes<'_> {
     fn link_open(&self, remote: &str) -> bool {
         self.inner.link_open(remote)
     }
+    fn link_epoch(&self, remote: &str) -> Option<u64> {
+        self.inner.link_epoch(remote)
+    }
     fn arm_dial(&self, remote: &str) {
         self.inner.arm_dial(remote)
     }
@@ -232,6 +247,23 @@ fn link_open_in_tree(port: &dyn HostPeer, remote: &str) -> bool {
         })
 }
 
+/// ⭐ **Which connection to `remote` `me`'s tree says is open**: the `connected_at` of a `connected`
+/// liveness record for it, stamped at every handshake (and kept across a `suspect` recovery, which is
+/// the same connection). `None` when none says `connected` or the kernel stamped none. A doorbell held
+/// over a connection asks again on another (`entity-sdk-chat`), and the keep loop's connection event is
+/// a new one ([`entity_sdk::keep::KeepHost::link_epoch`]).
+pub fn connected_at<P: HostPeer + ?Sized>(port: &P, remote: &str) -> Option<u64> {
+    use entity_peer::peer_status::{PeerStatusData, PEER_STATUS_CONNECTED};
+    port.list(&liveness_prefix(&port.peer_id()))
+        .iter()
+        .find_map(|entry| {
+            let status = PeerStatusData::from_entity(&port.read(&entry.path).entity()?).ok()?;
+            (status.peer_id == remote && status.status == PEER_STATUS_CONNECTED)
+                .then_some(status.connected_at)
+                .flatten()
+        })
+}
+
 /// The prefix the kernel writes `me`'s liveness records under (the SDK's: the keep loop watches it).
 pub use entity_sdk::keep::liveness_prefix;
 
@@ -254,6 +286,9 @@ impl entity_sdk::keep::KeepHost for dyn HostPeer + '_ {
     }
     fn link_open(&self, remote: &str) -> bool {
         HostPeer::link_open(self, remote)
+    }
+    fn link_epoch(&self, remote: &str) -> Option<u64> {
+        HostPeer::link_epoch(self, remote)
     }
 }
 
@@ -353,9 +388,11 @@ impl HostPeer for DirectPeer {
                 .subscribe_at_with_options(remote.to_string(), pattern, options, move |ev| {
                     ring(ev.path)
                 });
-        Some(Box::pin(
-            async move { fut.await.map_err(|e| e.to_string()) },
-        ))
+        Some(Box::pin(async move {
+            fut.await
+                .map(|handle| Box::new(handle) as Held)
+                .map_err(|e| e.to_string())
+        }))
     }
 
     fn link_open(&self, remote: &str) -> bool {

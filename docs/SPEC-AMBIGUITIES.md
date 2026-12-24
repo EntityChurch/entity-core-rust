@@ -8328,6 +8328,10 @@ convention proposal. Its wire shape is not part of our published surface until a
 ## `A-RP-1` — `revision:pull`'s remote failures have no code, and five causes share one (browser-rust `K-87`)
 
 **Spec:** `EXTENSION-REVISION` 3.17 §4.4.8 (`pull`). **Status:** interim, routed, 2026-12-10.
+**Update 2026-12-10 (b):** two drafts now define a code for the incomplete trie: A-67 §16.3 `502 incomplete_fetch`
+`[MUST]` and kept-version H-14 `502 incomplete_walk` (with `remote_refused` for a refusal). R4 adopts them. **Ruled**
+(kept-version §3n.2): one condition, one code, `502 incomplete_walk` with `missing_hash`/`declared_by`; `remote_refused`
+for a refusal.
 
 **Ambiguity.** §4.4.8 defines `pull` as a remote `fetch`, `fetch-entities` rounds and a local merge, and pins one
 outcome (an empty remote is `200 remote_empty`). It names **no code for any remote failure**: the remote never
@@ -8423,3 +8427,180 @@ reads the store, nor whether the peer's own install is judged.
 store; a root's `minted_under` followed), so `install` refuses exactly what the mint would deny. Every install with a
 `deliver_to` is judged, the peer's own included: the chain is the `dispatch_capability`'s, not the act's. It runs before
 *Bounded by the installer* (§3.6a), so a pattern `deliver_to` under a denying chain answers `capability_denied`.
+
+## `A-RV-1` — §5.2's field-level three-way: a removed field, differing types, non-map data, equality
+
+**Spec:** `EXTENSION-REVISION` 3.17 §5.1 (*"Default strategy. Three-way diff3 on entity data (§5.2)"*), §5.2
+(`three_way_merge`), §4.4.4 (null = absent throughout). **Status:** **ruled** 2026-12-10, REVISION DRAFT 2 Amendment 1
+§11.1 (R-7): keys compared as `(present, value)`, a removed key omitted (as we read it); **the field merge runs only
+when the three types are equal** (go's reading, not ours); non-map data is a conflict; **a dry run stores no merged
+entity**. Built in R1 and its follow-up. The interim below is kept as the record of what was routed.
+
+**Ambiguity.** §5.2's pseudocode reads `.get(key)` for an absent key as null and then assigns `merged_data[key] =
+remote_val`. A field one side removed can therefore be read as written `key: null` or as omitted. §5.2 takes
+`local.type` and never checks the base's or the remote's type. It applies to "structured entities" and does not say
+what happens to non-map `data`. Nor does it say what `==` compares. go (`applyThreeWayMerge`) writes `key: null`,
+refuses unless all three types are equal, and takes the base's type. `REV-THREE-WAY-FIELDS` needs one hash at both
+kernels, so a removal or a type change splits them.
+
+**Interim choice.**
+- A removed field is **omitted** (null = absent; one value, one encoding).
+- The type is `local.type` after `normalize_merge_sides`, as written.
+- Non-map data, a non-text key or a decode failure on any side → no field merge, so the path is a conflict, as
+  before.
+- `==` is byte equality of each value's ECF encoding. The field merge runs only where each side's `data` round-trips
+  byte-identically.
+- A base that binds the deletion marker (deleted, then created on both sides) is no base: no field merge, so the
+  path is a conflict, as §5.2 treats a null ancestor.
+- A dry run stores the merged entity, unbound, as §5.2's pseudocode `put`s it unconditionally. (Routed on 2026-12-10
+  as "stores nothing"; we built the text instead, which needs no departure. Corrected in the R1 packet.)
+
+We recommend §5.2 say the first two in text, and the anchor add a removal arm and a type arm to `REV-THREE-WAY-FIELDS`.
+
+**Also found, not changed in R1.** §5.1's `apply_strategy` returns null for a strategy that does not resolve, and the
+cascade then continues: a per-type `three-way` whose field merge fails falls to the per-path config, then to the
+default. Our `find_merge_strategy` selects one strategy and a failed `three-way` is a conflict. The two agree for the
+default and for a peer with one config per path; they differ only where a per-type and a per-path config both match.
+R-4's rule record (first match decides) does not fall through either. Recorded, not routed: it predates B-530.
+
+## `A-RV-2` — REVISION DRAFT 2 R-4: what a rule record's malformed parts decide
+
+**Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` DRAFT 2 §4.3 items 1, 2 and 5; `EXTENSION-REVISION` 3.17 §2.3 (rejection
+contract). **Status:** **ruled** 2026-12-10, Amendment 1 §11.2, every edge as our interim below; a base record whose
+body is not held is `409 shallow_history` with `version` = the merge base. Builds with R3.
+
+**Ambiguity.** Item 1 skips an entry that §2.3's rejection contract would refuse, or one that names a handler. That
+contract is a write-time one, and does not refuse an unknown or absent `strategy`, which H-7 refuses per call. It
+does not say whether an entry with a built-in strategy and a stray `handler` member "names a handler". It does not say
+whether a record of the right type with malformed `rules` is still a record. Nor does it cover a record the base binds
+whose body is not held, or whether cherry-pick and revert (whose ancestor is not a merge base) run step 0.
+
+**Interim choice.**
+- An unknown or absent `strategy` is skipped.
+- A stray `handler` member is skipped: the entry names one.
+- A record of the right type with malformed `rules` is still a record, so every path takes the default three-way.
+  Falling back to peer-local config would reopen §4.1.
+- A record bound in the base whose body is not held is refused as R-3's shallow case, never skipped.
+- Step 0 runs on `merge` and `pull` only.
+
+## `A-RV-3` — REVISION DRAFT 2 R-3: what `409 shallow_history` carries, and `find-ancestor` at a boundary
+
+**Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` DRAFT 2 §3.3 item 1 (*"carrying the version whose parents are not held"*),
+item 2 (`find-ancestor` returns the base). **Status:** **ruled** 2026-12-10, Amendment 1 §11.3, as our interim below,
+with the code settled: a `pull` that cannot deepen is `502 incomplete_walk` (kept-version §3n.2). Builds with R2/R4.
+
+**Ambiguity.** No member of `system/protocol/error` is named for the version, and a walk can meet several boundaries.
+`find-ancestor`'s answer at a boundary is not said, and neither is the code when `pull` deepens and the remote does
+not hold the ancestors either.
+
+**Interim choice.**
+- One member, `version`, carrying the smallest unheld-parent version by unsigned bytes (`incomplete_walk`'s extra
+  members are the precedent).
+- `find-ancestor` answers the same `409`.
+- A `pull` that cannot deepen answers `502` with the incomplete-trie code (`incomplete_walk` with its members
+  until `-10-k`'s `R-10k-2` is ruled; A-67 §16.3 spells `incomplete_fetch`).
+
+## `A-RV-4` — the remote pointer's segment: `{peer_id}` spelled two ways
+
+**Spec:** `EXTENSION-REVISION` 3.17 §3.1.1 (`system/revision/{H}/remotes/{peer_id}`); A-67 §14.1 (*"the responder's
+peer id, never a caller-chosen string"*). **Status:** **ruled** 2026-12-10, Amendment 1 §11.3: the responder's peer id
+verbatim, as a namespace root spells it — our recommendation. R4 moves `push`'s hex pointer to it.
+
+**Ambiguity.** Our `push` writes `{peer_id_hex}`, lowercase hex of the identity hash (`rev_remote_path`, "v7.64").
+go writes the peer id verbatim. `REV-FOLLOW-BINDS-NOTHING` therefore reads two paths across kernels.
+
+**Interim choice.** Recommended to arch: the verbatim canonical peer id, which is what the text spells. R4 moves to it
+unless arch rules otherwise, and re-reads a `push`-written hex pointer on the way.
+
+## `A-RV-5` — H-11 and a peer-root apply
+
+**Spec:** `PROPOSAL-A-KEPT-VERSION-…` §3e.3 item 3 (an unfinished transcription *"is completed or rolled back before
+the peer serves the prefix … never captured as a version"*), §3j (*"A record with no `capability` completes
+nothing"*). **Status:** **ruled** 2026-12-10, kept-version §3n.1, NOT as we recommended: a peer-root apply that writes
+an `applying` record **arms a standing capability for it** (granter the local peer, `put` on the prefix's bindings,
+recorded at issuance), and completion is §3j/§3l under it; a recovery is the handler's act, never the peer's own. Row
+H11-AUTH-4. Builds with R5.
+
+**Ambiguity.** A peer-root apply records no capability, so its record completes nothing. Rollback is not specified,
+and bindings already landed stay. The two sentences cannot both hold for a peer-root apply. The SDK's host acts are
+peer-root (`admit.rs::reader` → Owner), so every host's own `pull` is one.
+
+**Interim choice.** The record is removed and the gap is rowed as what it is. We recommend a peer-root record complete
+under the peer's own authority, since it is the peer's own act and no principal's grant can have lapsed.
+
+## `A-RV-6` — REVISION DRAFT 2 R-3: a shallow boundary that is itself a common ancestor
+
+**Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` DRAFT 2 §3.3 (R-3), Amendment 1 §11.3 (*"M is established once every path
+from both heads has reached a member of C"*; the `version` member is *"among the versions the walk reached whose
+parents are not all held"*). **Status:** interim, routed 2026-12-10 (`-10-q`); built in `dag::merge_base`.
+
+**Ambiguity.** Read literally, a walk whose every path reaches a held common ancestor has established *M*, even where
+one of those common ancestors is a boundary. But a held common ancestor can be an ancestor of that boundary through the
+versions not held, and is then not maximal. `a → {B, P}`, `b → {B, Q}`, `B → Y1 → (not held) → z`, `P → z`, `Q → z`:
+every path meets *C* = {B, Y1, z}, the held *M* is {B, z}, the whole DAG's is {B}. A peer choosing the smallest hash
+answers `z` where `z < B`, and a peer holding the history answers `B`: two bases for one pair, which R-3 exists to
+prevent. A depth-bounded `fetch` produces this shape whenever one side's path to the common history is shorter. And
+when several boundaries are reached, the literal `version` is the smallest of all of them, including ones a walk that
+stops at *M* never reaches.
+
+**Interim choice.**
+- A common boundary **decides** when some member of the held *M* is neither it nor a held descendant of it. A deciding
+  boundary is shallow (`409 shallow_history`), as a boundary outside *C* is. A common boundary below every member of
+  the held *M* decides nothing.
+- `version` is the smallest **deciding** boundary, as unsigned bytes, so a walk that stops once *M* is known names
+  the same one.
+- We recommend §11.3 say both: *established* means no reached boundary can hide an ancestor relation between members
+  of *C*.
+- Row `r2_a_common_boundary_that_may_hide_an_ancestor_is_409_shallow_history`.
+
+## `A-RV-7` — REVISION DRAFT 2 R-4 and H-8 at the edges the build met
+
+**Spec:** `PROPOSAL-FOLLOWING-IS-FETCH-…` DRAFT 2 §4.3 items 1, 2 and 5, Amendment 1 §11.2;
+`PROPOSAL-A-KEPT-VERSION-…` §3d.3 item 1 (H-8). **Status:** interim, routed 2026-12-10 (`-10-u`); built with R3.
+
+**Ambiguities, and the interim choice for each:**
+- **A conflict only on a field `keep_both_fields` does not name.** H-8 says both are kept where a NAMED field
+  conflicts, and nothing about the rest. We bind one entity: each such field from the side ranked first, every other
+  field as the field merge decided. Taking the whole first side would drop the other side's change to a named field
+  it alone made.
+- **A matching entry with no `deletion_resolution`** decides a delete-against-edit path by §2.3's default
+  (`preserve-on-conflict`), never by a later entry: the first match decides the path.
+- **`keep_both_fields` empty, or holding a non-text name,** reads as absent (every field). One value, one encoding: an
+  empty list would be a third state, *"no field ever keeps both"*, which the record can already say with another
+  strategy.
+- **The deletion marker at `.merge-rule` in the base** is no record (the record was removed), never `409`: the marker
+  has no body to hold.
+- **Where both are kept, the side ranked first is the smaller version hash** whatever `merge_order` says (H-8 item 1,
+  *"the deterministic order"*), the same side as before under `deterministic`.
+
+**Deferred, not ruled against:** H-8 items 2–4 (per-call `keep_both_fields`/`keep_both_order`, the kept copy's name
+keeping its extension). The name moves browser-rust's `keep_both_original` parser, so it lands with them.
+
+## `A-FB-1` — FILES Am. 14 at the disk bridge
+
+**Spec:** `APP-CONVENTION-FILES` Amendment 14 (A14-2, A14-4 Q2, A14-6, **A14-7**), F-2, F-3; `DOMAIN-LOCAL-FILES`
+v1.6 open items 1 and 5; `DOMAIN-LOCAL-FILES` §3.1 (the handler's grant). **Status:** **ruled in part** 2026-12-10 by
+A14-7; built with L1. The rest is interim, routed in `-10-s`.
+
+**Ruled by A14-7, and built that way:**
+- *First index* is **once per entry the bridge binds**, not once per path. Our interim said per path, and A14-7
+  rules against it: a per-path time would leave every disk-edited file with the time of its first version.
+- Declarations are written **only under `files/{id}/`**; entries are bound wherever the bridge binds.
+- Mode support is the implementation's, per file system (`st_dev`); a mount the probe cannot write (read-only) keeps
+  no modes.
+
+**Still interim:**
+- **Declarations describe FILE entries only.** Every empty directory is one entry (`{}`), so a time on it would
+  describe all of them, and a link's target is not *"content"* a writer edits in the declaration's sense. A link and
+  a directory get none.
+- A pre-Amendment-14 record rebound as an entry carries its own `media_type`/`modified_at` into the declaration
+  (v1.5's `local/files/file` only its time: its `media_type` was an extension guess). A14-7 makes this the host's.
+- The producer report (§3.2) has no carrier: refused and lowered items are logged.
+- ⚠ **New: the watcher writes under the handler's own grant, which §3.1 scopes to `local/files/*`.** A root mounted
+  at `files/{id}/` on a peer is refused at its first flush. A14-7 assumes the bridge binds there. The rows run over
+  an unhooked index, which has no grants. Routed in `-10-s`.
+  **Interim, built 2026-12-10 (`-10-t`, superseding `-10-s`'s "nothing widened"):** the handler's grant names a
+  second tree, `get`/`put` on `files/*`. A fixed tree rather than one entry per configured root, because the grant is
+  minted at start (a root added while running would be refused until a restart), and the bridge writes only under a
+  configured root either way. Rows `d_local_files_a_root_at_a_persons_folder_flushes_under_local_files_grant` and
+  `d_local_files_a_root_outside_both_trees_binds_nothing`, each mutation-checked.

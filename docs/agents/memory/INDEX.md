@@ -53,6 +53,9 @@ Moving it is not doing it.)*
 
 | you are seeing | start at |
 |---|---|
+| **a reverse write skipped a real change at a path it wrote moments before** | `CONCURRENCY-AND-STATE.md` → **an echo suppressor keyed on the path alone**: key it on path AND hash |
+| **two peers holding different depths of one history answer different merge bases, or any answer computed over what this peer holds** | `SPEC-RULINGS-AND-ROUTING.md` → **a property computed over the held part of a graph**: a common shallow boundary still decides (`A-RV-6`) |
+| **a "nothing was rebound" row stays green with its check deleted, after a member moved out of the entity** | `TESTING-AND-EVIDENCE.md` → **a "did it rebind?" row is vacuous** (second shape): count the writes with `ScopeProbe` |
 | **go's `type_system_*_match` FAILs a floor type we publish (a member it calls *"not in the block"*), or two of our writers bind different bytes for one record** | `WIRE-AND-ENCODING.md` → **a record written by two writers drifts at the one nobody re-read**: the shared marker writer kept two withdrawn members for four revisions while capability's own builder dropped them; gate `four_floor_types_are_exactly_their_core_blocks` |
 | **go's `compute-corpus emit --peer` dies at `hello_response_recv`, connection reset** | `CONFORMANCE-GATES.md` → **the corpus tool's wire route speaks pre-session framing**: patch a scratch copy with `validate.EnableSessionDefaults()`, and run go's own peer over the wire as the control |
 | **a row passes over `ecs` and fails over `tls13` with *"ended (EOF) before any answer"*** | `WIRE-AND-ENCODING.md` → **the transport's end has two spellings**: TLS ends with an `UnexpectedEof` error, TCP with `Ok(0)` |
@@ -101,6 +104,7 @@ Moving it is not doing it.)*
 | **a mutation of a read ORDER inside one verification pass stays green** | `TESTING-AND-EVIDENCE.md` → **a read-ahead over an in-memory index cannot see a batched read** (`UnreadableUnder::set_lookups_wait`) |
 | **a write the index holds reports `binding_committed: false`, and no hook ran for it** | `CONCURRENCY-AND-STATE.md` → **a refusal inside `dispatch_event` is a refusal AFTER the commit** (cut B B-8). Every write refusal is pre-write; grep `CascadeResult::rejected` in `dispatch_event` |
 | **an install is bound and holds nothing, or a hold outlives a bind the index refused** | `CONCURRENCY-AND-STATE.md` → **a hold begun before the bind is not the path's to settle** (E-14). Installs end with `settle(li, cs)`, never `set` then `bound()` |
+| **a packet is about to say "we change nothing until it is ruled" about our own handler's grant, path or config** | `SPEC-RULINGS-AND-ROUTING.md` → **a gap our own build needs closed is ours to close, then report** (`R-10s-1`, 2026-12-10) |
 | **a finding is ranked latent because "nothing in production calls it"** | `SPEC-RULINGS-AND-ROUTING.md` → **"no production callers" is a negative about every consumer's tree** (`publish_root*`, 2026-11-19): grep browser-rust too |
 | **a delegated search agent hands back a table of paths and symbols to cite** | `SPEC-RULINGS-AND-ROUTING.md` → **a delegated code read is a hypothesis**: 10 of 10 paths fabricated once (2026-11-13). Resolve every path and symbol before it enters a packet |
 | **a counterpart says the spec's procedure is exponential and yours is fast** | `SPEC-RULINGS-AND-ROUTING.md` → **a "cheaper variant" is a different predicate** (§3.6: our links skipped step 3). Memoise the verdict, never drop a step |

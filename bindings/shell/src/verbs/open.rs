@@ -110,7 +110,7 @@ mod tests {
     use std::cell::RefCell;
 
     struct StubBinding;
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             "alice"
         }
@@ -126,6 +126,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }

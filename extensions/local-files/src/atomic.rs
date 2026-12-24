@@ -18,7 +18,22 @@ use std::io::Write;
 use std::path::Path;
 
 /// Write `data` to `target` via sibling-temp + fsync + rename + parent fsync.
+///
+/// ⛔ **A replacing write keeps the file's mode** (FILES A14-4 Q2): the temp
+/// file takes the mode of the regular file it replaces before the rename, or a
+/// mounted device's next fresh stat would clear the executable flag.
 pub fn atomic_write(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_flagged(target, data, None)
+}
+
+/// [`atomic_write`], with the owner-execute bit set or cleared where
+/// `executable` says (a reverse write applying an entry's flag), and the
+/// replaced file's mode kept where it is `None`.
+pub(crate) fn atomic_write_flagged(
+    target: &Path,
+    data: &[u8],
+    executable: Option<bool>,
+) -> std::io::Result<()> {
     let dir = target.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
     })?;
@@ -44,6 +59,7 @@ pub fn atomic_write(target: &Path, data: &[u8]) -> std::io::Result<()> {
 
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(data)?;
+        carry_mode(target, &file, executable)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -136,7 +152,20 @@ pub fn finish_stream_tmp(
     tmp_path: &Path,
     filled: std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let write_result = filled.and_then(|()| file.sync_all());
+    finish_stream_tmp_flagged(target, file, tmp_path, filled, None)
+}
+
+/// [`finish_stream_tmp`] with [`atomic_write_flagged`]'s `executable`.
+pub(crate) fn finish_stream_tmp_flagged(
+    target: &Path,
+    file: std::fs::File,
+    tmp_path: &Path,
+    filled: std::io::Result<()>,
+    executable: Option<bool>,
+) -> std::io::Result<()> {
+    let write_result = filled
+        .and_then(|()| carry_mode(target, &file, executable))
+        .and_then(|()| file.sync_all());
     if let Err(e) = write_result {
         drop(file);
         let _ = std::fs::remove_file(tmp_path);
@@ -152,6 +181,60 @@ pub fn finish_stream_tmp(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
     })?;
     fsync_parent(dir)?;
+    Ok(())
+}
+
+/// Make `target` a link to exactly `link_target`'s bytes (FILES A14-1), by a
+/// sibling link renamed over whatever file or link is there, then a parent
+/// fsync. The target is never resolved: a dangling link, one outside the root
+/// and one to a directory are each written as given.
+#[cfg(unix)]
+pub(crate) fn replace_with_link(target: &Path, link_target: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+    })?;
+    let basename = target.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+    let tmp_path = dir.join(format!(".{basename}.{}.tmp", random_suffix()));
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(link_target), &tmp_path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    fsync_parent(dir)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn replace_with_link(_target: &Path, _link_target: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a link cannot be written as bytes on this host",
+    ))
+}
+
+/// Give the temp file `tmp` the mode it must have once renamed over `target`:
+/// the replaced regular file's (a link or nothing there: the temp's own), with
+/// the owner-execute bit applied where `executable` names it. Set on the open
+/// handle (`fchmod`), so nothing is followed. §3.1: the flag is the owner bit;
+/// setting it adds execute wherever read is granted, as `chmod +x` under a
+/// umask does, and clearing it clears every execute bit.
+#[cfg(unix)]
+fn carry_mode(target: &Path, tmp: &File, executable: Option<bool>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_file() => m.permissions().mode(),
+        _ => tmp.metadata()?.permissions().mode(),
+    } & 0o7777;
+    let mode = match executable {
+        Some(true) => base | 0o100 | ((base & 0o044) >> 2),
+        Some(false) => base & !0o111,
+        None => base,
+    };
+    tmp.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn carry_mode(_target: &Path, _tmp: &File, _executable: Option<bool>) -> std::io::Result<()> {
     Ok(())
 }
 

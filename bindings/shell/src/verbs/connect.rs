@@ -97,7 +97,7 @@ mod tests {
         result: Result<String, String>,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -113,12 +113,6 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
-        fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
-            Vec::new()
-        }
-        fn get_entity(&self, _pid: &str, _path: &str) -> Option<EntityRead> {
-            None
-        }
         fn connect_peer(
             &self,
             _from_peer: &str,
@@ -126,6 +120,15 @@ mod tests {
         ) -> BoxFuture<'static, Result<String, String>> {
             let r = self.result.clone();
             Box::pin(async move { r })
+        }
+    }
+
+    impl crate::PeerData for StubBinding {
+        fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
+            Vec::new()
+        }
+        fn get_entity(&self, _pid: &str, _path: &str) -> Option<EntityRead> {
+            None
         }
     }
 

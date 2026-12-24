@@ -125,6 +125,137 @@ impl PerCallRule {
     }
 }
 
+/// The trie-relative path at which a prefix binds its rule record — at the
+/// prefix's **top level only** (REVISION DRAFT 2 §4.3 item 1). `notes/.merge-rule`
+/// is an ordinary path.
+pub const MERGE_RULE_PATH: &str = ".merge-rule";
+
+/// ⛔ **The merge base's rule record** (REVISION DRAFT 2 R-4, Am. 1 §11.2): one
+/// rule both peers read from the version both hold, so a merge does not depend
+/// on peer-local config the other side cannot see.
+///
+/// Built only by [`BaseRule::from_entity`], which is where the record is
+/// validated: it arrives inside another peer's versions, so no write-time
+/// check can be relied on (§4.3 item 1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BaseRule {
+    /// The usable entries, in the record's order: the first match decides.
+    entries: Vec<RuleEntry>,
+    /// H-8's field list; `None` is every field.
+    keep_both_fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RuleEntry {
+    pattern: String,
+    strategy: MergeStrategy,
+    deletion_resolution: Option<DeletionResolution>,
+}
+
+impl BaseRule {
+    /// The record an entity at `.merge-rule` is, or `None` when it is none.
+    ///
+    /// - **Another type is no record** (`None`): step 0 is skipped.
+    /// - **A record of this type is a record**, whatever its `rules` hold: a
+    ///   malformed `rules` leaves no entries, and every path takes the default
+    ///   (§11.2: falling to peer-local config would reopen §4.1).
+    /// - **An entry is skipped** where §2.3's write-time rejection contract
+    ///   would refuse it (the one statement of it,
+    ///   `validate_merge_config_for_write` and `validate_merge_pattern_for_write`,
+    ///   serves both roads), where its `strategy` is absent or outside §2.3's
+    ///   table, and ⛔ **where it names a handler** — `strategy: "handler"`, a
+    ///   `handler` member on any strategy, or a `deletion_resolution` outside the
+    ///   four named values (§4.3 item 5, a security ruling: another party's data
+    ///   must not choose which local handler runs).
+    pub fn from_entity(entity: &Entity) -> Option<BaseRule> {
+        if entity.entity_type != entity_types::TYPE_REVISION_MERGE_RULE {
+            return None;
+        }
+        let mut rule = BaseRule::default();
+        let Ok(ciborium::Value::Map(members)) =
+            ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice())
+        else {
+            return Some(rule);
+        };
+        for (k, v) in &members {
+            match (k.as_text(), v) {
+                (Some("rules"), ciborium::Value::Array(entries)) => {
+                    rule.entries = entries.iter().filter_map(RuleEntry::read).collect();
+                }
+                (Some("keep_both_fields"), ciborium::Value::Array(names)) => {
+                    // ⚠ Interim `A-RV-7`: an empty list or a non-text name
+                    // reads as absent (every field), one value, one encoding.
+                    let names: Option<Vec<String>> = names
+                        .iter()
+                        .map(|n| n.as_text().map(str::to_string))
+                        .collect();
+                    rule.keep_both_fields = names.filter(|n| !n.is_empty());
+                }
+                _ => {}
+            }
+        }
+        Some(rule)
+    }
+
+    fn entry_for(&self, path: &str) -> Option<&RuleEntry> {
+        self.entries
+            .iter()
+            .find(|e| path_pattern_matches(&e.pattern, path))
+    }
+
+    /// §5.1 step 0 for an edit-against-edit path: the first matching entry's
+    /// strategy, else the default three-way.
+    pub fn strategy_for(&self, path: &str) -> MergeStrategy {
+        self.entry_for(path)
+            .map(|e| e.strategy.clone())
+            .unwrap_or(MergeStrategy::ThreeWay)
+    }
+
+    /// §5.1 step 0 for a delete-against-edit path: the first matching entry
+    /// decides, and an entry naming none takes §2.3's default, as does a path
+    /// no entry matches.
+    pub fn deletion_resolution_for(&self, path: &str) -> DeletionResolution {
+        self.entry_for(path)
+            .and_then(|e| e.deletion_resolution)
+            .unwrap_or_default()
+    }
+}
+
+impl RuleEntry {
+    fn read(value: &ciborium::Value) -> Option<RuleEntry> {
+        let members = value.as_map()?;
+        let data = entity_ecf::to_ecf(value);
+        if crate::validate_merge_config_for_write(&data).is_some()
+            || crate::validate_merge_pattern_for_write(&data).is_some()
+        {
+            return None;
+        }
+        let member = |name: &str| {
+            members
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(name))
+                .map(|(_, v)| v)
+        };
+        if member("handler").is_some() {
+            return None;
+        }
+        let pattern = member("pattern")?.as_text()?.to_string();
+        let strategy = match member("strategy")?.as_text()? {
+            STRATEGY_HANDLER_SENTINEL => return None,
+            s => MergeStrategy::parse(s, None)?,
+        };
+        let deletion_resolution = match member("deletion_resolution") {
+            None => None,
+            Some(v) => Some(DeletionResolution::parse(v.as_text()?)?),
+        };
+        Some(RuleEntry {
+            pattern,
+            strategy,
+            deletion_resolution,
+        })
+    }
+}
+
 // crate::dag is not directly used here; merge operates on flat bindings.
 
 // ---------------------------------------------------------------------------
@@ -295,6 +426,7 @@ pub async fn merge_snapshots(
         remote,
         _prefix,
         &rule,
+        None,
         store,
         location_index,
         _local_version,
@@ -305,7 +437,15 @@ pub async fn merge_snapshots(
 }
 
 /// [`merge_snapshots`] under a validated [`PerCallRule`] — H-7's two halves,
-/// each outranking every step of §5.1 for this merge only.
+/// each outranking every step of §5.1 for this merge only — and the merge
+/// base's rule record, when it binds one.
+///
+/// ⛔ **Precedence, as REVISION DRAFT 2 §4.3 item 3 states it once:** the
+/// per-call value; else, where `base_rule` is `Some`, that record's first
+/// matching entry and otherwise the default (**never** §5.1's per-type or
+/// per-path config, which two peers do not share); else, with no record, the
+/// peer-local cascade. Only `merge` and the `pull` that wraps it pass a
+/// record (Am. 1 §11.2): cherry-pick's and revert's ancestor is no merge base.
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_snapshots_with_rule(
     ancestor: Option<&BTreeMap<String, Hash>>,
@@ -313,14 +453,19 @@ pub async fn merge_snapshots_with_rule(
     remote: &BTreeMap<String, Hash>,
     _prefix: &str,
     rule: &PerCallRule,
+    base_rule: Option<&BaseRule>,
     store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
-    _local_version: Hash,
-    _remote_version: Hash,
+    local_version: Hash,
+    remote_version: Hash,
     local_peer_id: &str,
 ) -> Result<MergeResult, StoreError> {
     let empty = BTreeMap::new();
     let base = ancestor.unwrap_or(&empty);
+    // H-8 / R-4 item 1: `keep-both` keeps the path for the side the
+    // deterministic order (§2.4) ranks first, the smaller version hash.
+    let local_first = local_version.to_bytes() <= remote_version.to_bytes();
+    let keep_both_fields = base_rule.and_then(|r| r.keep_both_fields.as_deref());
 
     // Collect all paths from all three snapshots
     let mut all_paths: Vec<String> = Vec::new();
@@ -407,9 +552,10 @@ pub async fn merge_snapshots_with_rule(
                     // Marker-vs-entity — `deletion_resolution` (§2.3
                     // Amendment 4): the per-call half first (H-7), else
                     // the cascade.
-                    let dr = match rule.deletion_resolution {
-                        Some(dr) => dr,
-                        None => {
+                    let dr = match (rule.deletion_resolution, base_rule) {
+                        (Some(dr), _) => dr,
+                        (None, Some(record)) => record.deletion_resolution_for(path),
+                        (None, None) => {
                             find_deletion_resolution(path, location_index, store, local_peer_id)
                                 .await?
                         }
@@ -455,9 +601,10 @@ pub async fn merge_snapshots_with_rule(
                 } else {
                     // Standard edit-vs-edit divergence — both real entities.
                     // The per-call half first (H-7), else the cascade.
-                    let strategy = match &rule.strategy {
-                        Some(s) => s.clone(),
-                        None => {
+                    let strategy = match (&rule.strategy, base_rule) {
+                        (Some(s), _) => s.clone(),
+                        (None, Some(record)) => record.strategy_for(path),
+                        (None, None) => {
                             find_merge_strategy(
                                 path,
                                 None,
@@ -478,8 +625,13 @@ pub async fn merge_snapshots_with_rule(
                             merged.insert(path.clone(), *l);
                         }
                         MergeStrategy::ThreeWay => {
-                            // The one-sided cases were classified above;
-                            // what reaches here is a real divergence.
+                            // The one-sided cases were classified above; what
+                            // reaches here is a real divergence, which §5.2
+                            // merges by field before it is a conflict (B-530).
+                            if let Some(h) = three_way_fields(store, base_hash, l, r).await? {
+                                merged.insert(path.clone(), h);
+                                continue;
+                            }
                             conflicts.push(ConflictInfo {
                                 path: path.clone(),
                                 base: base_hash.copied(),
@@ -491,15 +643,31 @@ pub async fn merge_snapshots_with_rule(
                             merged.insert(path.clone(), *l);
                         }
                         MergeStrategy::KeepBoth => {
-                            // R4: KeepBoth only for edit-vs-edit. Local
-                            // keeps original path; remote gets alternate.
-                            merged.insert(path.clone(), *l);
-                            let hash_prefix: String = r.digest()[0..4]
+                            // H-8 (§3d.3 item 1): field by field first; both
+                            // are kept only where a NAMED field conflicts.
+                            let (first, second) = if local_first { (l, r) } else { (r, l) };
+                            if let Some(h) = keep_both_fields_merge(
+                                store,
+                                base_hash,
+                                first,
+                                second,
+                                keep_both_fields,
+                            )
+                            .await?
+                            {
+                                merged.insert(path.clone(), h);
+                                continue;
+                            }
+                            // R4: KeepBoth only for edit-vs-edit. The side
+                            // ranked first keeps the path; the other gets the
+                            // alternate, named from its own hash.
+                            merged.insert(path.clone(), *first);
+                            let hash_prefix: String = second.digest()[0..4]
                                 .iter()
                                 .map(|b| format!("{:02x}", b))
                                 .collect();
                             additional_bindings
-                                .push((format!("{}.keep-both-{}", path, hash_prefix), *r));
+                                .push((format!("{}.keep-both-{}", path, hash_prefix), *second));
                         }
                         // `manual` always conflicts by definition. `lww` is the
                         // v3.10 [MUST]: a strategy this peer accepts but cannot
@@ -538,6 +706,180 @@ pub async fn merge_snapshots_with_rule(
         conflicts,
         additional_bindings,
     })
+}
+
+/// §5.2's three-way merge **by field**: the entity both sides changed
+/// differently, merged key by key against the base's — `l == r` takes `l`, a
+/// side equal to the base takes the other, and two different changes to one
+/// key leave the path a conflict (`None`). The merged entity is authored and
+/// put here, as §5.2's pseudocode puts it, and its hash is what the path binds.
+///
+/// As REVISION DRAFT 2 Amendment 1 §11.1 (R-7) rules it:
+/// - **each key is compared as `(present, value)`**, values by their ECF
+///   bytes, and the merged entity binds a key exactly when the chosen side
+///   does: a key one side removed and the other left alone is omitted, and a
+///   key bound to `null` is not a removed one;
+/// - **the three types must be equal**, and the merged entity takes that type;
+///   a field means what its type says, and `local` is only the side the hash
+///   order put first;
+/// - **no field merge** (`None`, a conflict as before) where there is no base,
+///   the base binds the deletion marker (a delete then two creates), a body is
+///   not held, or any side's `data` is not a map with text keys that re-encodes
+///   to its own bytes. The last is byte fidelity: a value is compared, and
+///   carried into the merged entity, by its ECF bytes, so only data already in
+///   canonical form is merged and nothing is silently re-encoded.
+///
+/// A dry run passes a store that keeps nothing (`RevisionHandler`'s `Unkept`),
+/// so its merged entity is named and never stored (§11.1 item 4).
+async fn three_way_fields(
+    store: &dyn ContentStore,
+    base: Option<&Hash>,
+    local: &Hash,
+    remote: &Hash,
+) -> Result<Option<Hash>, StoreError> {
+    match plan_fields(store, base, local, remote).await? {
+        Some(plan) if plan.conflicts.is_empty() => plan.author(store, &[]).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// H-8's `keep-both`, field by field first (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-
+/// BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` §3d.3 item 1). `Some` is
+/// the one entity the path binds; `None` keeps both sides, whole.
+///
+/// - the field merge as `three-way` runs it ([`plan_fields`]); where it does
+///   not apply (no base, a type change, data that is not canonical map), both
+///   are kept, as before H-8;
+/// - a conflict on a field `named` lists (absent: every field) keeps both;
+/// - ⚠ **a conflict only on fields the list does NOT name** takes each such
+///   field from `first`, the side the deterministic order ranks first, and
+///   every other field as the field merge decided it (interim `A-RV-7`: H-8
+///   says where both are kept, not what an unnamed conflict binds; taking the
+///   whole `first` would drop the other side's change to a named field).
+async fn keep_both_fields_merge(
+    store: &dyn ContentStore,
+    base: Option<&Hash>,
+    first: &Hash,
+    second: &Hash,
+    named: Option<&[String]>,
+) -> Result<Option<Hash>, StoreError> {
+    let Some(plan) = plan_fields(store, base, first, second).await? else {
+        return Ok(None);
+    };
+    let names_one = |key: &String| named.is_none_or(|n| n.contains(key));
+    if plan.conflicts.iter().any(|(key, _)| names_one(key)) {
+        return Ok(None);
+    }
+    let from_first: Vec<(String, Option<ciborium::Value>)> = plan.conflicts.clone();
+    plan.author(store, &from_first).map(Some)
+}
+
+/// §5.2's field merge as a plan: each key's value where the rule decides it,
+/// and each key it cannot (both sides changed it two ways) with `local`'s
+/// value. `None` where the field merge does not apply (see
+/// [`three_way_fields`]).
+struct FieldPlan {
+    entity_type: String,
+    /// Key → the value bound, or `None` for a key the chosen side omits.
+    decided: Vec<(String, Option<ciborium::Value>)>,
+    /// Key → `local`'s value (`None`: absent at `local`), for each conflict.
+    conflicts: Vec<(String, Option<ciborium::Value>)>,
+}
+
+impl FieldPlan {
+    /// The merged entity: every decided key, plus `resolved` (conflicting
+    /// keys with the value chosen for each), authored in the home format and
+    /// put — §5.2's pseudocode stores it; a dry run's store keeps nothing.
+    fn author(
+        self,
+        store: &dyn ContentStore,
+        resolved: &[(String, Option<ciborium::Value>)],
+    ) -> Result<Hash, StoreError> {
+        let merged = self
+            .decided
+            .into_iter()
+            .chain(resolved.iter().cloned())
+            .filter_map(|(k, v)| v.map(|v| (k, v)));
+        let data = entity_ecf::to_ecf(&entity_ecf::map_from_iter(merged));
+        let entity = Entity::new(&self.entity_type, data)
+            .map_err(|e| StoreError::Internal(format!("field-merged entity: {e}")))?;
+        store.put(entity)
+    }
+}
+
+async fn plan_fields(
+    store: &dyn ContentStore,
+    base: Option<&Hash>,
+    local: &Hash,
+    remote: &Hash,
+) -> Result<Option<FieldPlan>, StoreError> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    if *base == canonical_deletion_marker_hash() {
+        return Ok(None);
+    }
+    let (Some(a), Some(l), Some(r)) = (
+        store.load(base).await?,
+        store.load(local).await?,
+        store.load(remote).await?,
+    ) else {
+        return Ok(None);
+    };
+    if a.entity_type != l.entity_type || l.entity_type != r.entity_type {
+        return Ok(None);
+    }
+    let (Some(af), Some(lf), Some(rf)) = (fields(&a.data), fields(&l.data), fields(&r.data)) else {
+        return Ok(None);
+    };
+    let keys: std::collections::BTreeSet<&String> =
+        af.keys().chain(lf.keys()).chain(rf.keys()).collect();
+    let bytes = |f: &BTreeMap<String, (Vec<u8>, ciborium::Value)>, k: &String| {
+        f.get(k).map(|(b, _)| b.clone())
+    };
+    let value = |f: &BTreeMap<String, (Vec<u8>, ciborium::Value)>, k: &String| {
+        f.get(k).map(|(_, v)| v.clone())
+    };
+    let mut plan = FieldPlan {
+        entity_type: l.entity_type.clone(),
+        decided: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    for key in keys {
+        let (av, lv, rv) = (bytes(&af, key), bytes(&lf, key), bytes(&rf, key));
+        if lv == rv || rv == av {
+            plan.decided.push((key.clone(), value(&lf, key)));
+        } else if lv == av {
+            plan.decided.push((key.clone(), value(&rf, key)));
+        } else {
+            plan.conflicts.push((key.clone(), value(&lf, key)));
+        }
+    }
+    Ok(Some(plan))
+}
+
+/// An entity's `data` as §5.2's fields — each top-level key with its value
+/// and that value's ECF bytes — or `None` where the field merge does not
+/// apply: not a map, a key that is not text, a key twice, or bytes that are
+/// not their own canonical encoding.
+fn fields(data: &[u8]) -> Option<BTreeMap<String, (Vec<u8>, ciborium::Value)>> {
+    let value: ciborium::Value = ciborium::from_reader(data).ok()?;
+    if entity_ecf::to_ecf(&value) != data {
+        return None;
+    }
+    let ciborium::Value::Map(entries) = value else {
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        let ciborium::Value::Text(k) = k else {
+            return None;
+        };
+        if out.insert(k, (entity_ecf::to_ecf(&v), v)).is_some() {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Look up `deletion_resolution` for a path. Currently scans the

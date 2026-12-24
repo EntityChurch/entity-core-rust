@@ -1961,6 +1961,28 @@ fn system_revision_merge_result() -> TypeDefinition {
         .build()
 }
 
+/// `system/revision/merge-config` (EXTENSION-REVISION §2.3): one path-scoped
+/// or type-scoped merge rule, and since REVISION DRAFT 2 §4.3 one entry of a
+/// rule record. §2.3 declares `pattern` required; a type-scoped config, keyed
+/// by its type in the tree path, is written without one (§4.4.18 V7).
+fn system_revision_merge_config() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/merge-config")
+        .field("pattern", t("system/tree/path"))
+        .field("strategy", t("primitive/string"))
+        .field("handler", opt("system/tree/path"))
+        .field("deletion_resolution", opt("primitive/string"))
+        .build()
+}
+
+/// `system/revision/merge-rule` (REVISION DRAFT 2 §4.3 item 1): the rule record
+/// a prefix binds at its top-level `.merge-rule`, read from the merge base.
+fn system_revision_merge_rule() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/merge-rule")
+        .field("rules", arr(t("system/revision/merge-config")))
+        .field("keep_both_fields", opt_arr(t("primitive/string")))
+        .build()
+}
+
 /// `system/revision/merge-params` (EXTENSION-REVISION §4.4.4), with H-7's
 /// `deletion_resolution` (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-
 /// AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX` DRAFT 4 §3c.3 item 2): the per-call
@@ -3123,6 +3145,8 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_cascade_warning(),
         system_revision_commit_params(),
         system_revision_commit_result(),
+        system_revision_merge_config(),
+        system_revision_merge_rule(),
         system_revision_merge_params(),
         system_revision_merge_result(),
         system_revision_fetch_entities_result(),

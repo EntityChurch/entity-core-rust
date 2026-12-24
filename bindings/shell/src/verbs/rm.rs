@@ -1,13 +1,13 @@
 //! `rm <path>` — remove the entity at a path, and say what happened.
 //!
-//! Awaits `PeerBinding::remove_entity_awaited` on the dispatcher's spawn and
-//! streams *removed*, *nothing there* or the failure. A binding that does not
-//! report the outcome (the trait default) prints `rm: <path>` as before.
+//! Awaits `PeerData::remove_entity` on the dispatcher's spawn and streams
+//! *removed*, *nothing there* or the failure. A binding that does not report
+//! the outcome prints `rm: <path>`.
 //!
-//! Factored per guide §8.1 four-layer model: `rm_op` is the typed
-//! verb-op (fire-and-forget, for non-shell consumers); `rm_op_awaited` is
-//! the one `rm` calls; `rm` is the verb-parser. Alias expansion happens at
-//! the dispatcher tier — `rm` receives an already-expanded path arg.
+//! Factored per guide §8.1 four-layer model: `rm_op` is the typed verb-op
+//! (awaited and reported — the fire-and-forget form is deleted, `-09-h` step
+//! 4 C5); `rm` is the verb-parser. Alias expansion happens at the dispatcher
+//! tier — `rm` receives an already-expanded path arg.
 
 use tokio::sync::mpsc;
 
@@ -28,31 +28,20 @@ fn check_target(target: &str) -> Result<(), ShellError> {
 }
 
 /// Verb-op (§8.1). Remove the entity at `target` (an absolute path —
-/// already alias-expanded by the dispatcher) without waiting for the
-/// outcome. The shell's `rm` uses [`rm_op_awaited`].
-pub fn rm_op(binding: &dyn PeerBinding, target: &str) -> Result<VerbOutput, ShellError> {
-    check_target(target)?;
-    binding.remove_entity(binding.peer_id(), target);
-    Ok(VerbOutput::Message(format!("rm: {}", target)))
-}
-
-/// [`rm_op`] that **waits for the remove and reports it** (entity-browser-rust
-/// `B-170`). The fire-and-forget form printed `rm: <path>` whatever happened,
+/// already alias-expanded by the dispatcher), and **wait for the remove and
+/// report it** (entity-browser-rust `B-170`). The fire-and-forget form
+/// (deleted in `-09-h` step 4 C5) printed `rm: <path>` whatever happened,
 /// so a shell bound to peer A told `rm @primary/…` (primary B) removed nothing
 /// from A's tree and looked as if it had. ⛔ *Nothing there* is a not-found
 /// failure, as `cat`'s is: a script, or a test, must be able to tell.
-pub fn rm_op_awaited<S>(
-    binding: &dyn PeerBinding,
-    target: &str,
-    spawn: S,
-) -> Result<VerbOutput, ShellError>
+pub fn rm_op<S>(binding: &dyn PeerBinding, target: &str, spawn: S) -> Result<VerbOutput, ShellError>
 where
     S: FnOnce(BoxFuture<'static, ()>),
 {
     check_target(target)?;
     let (tx, rx) = mpsc::channel::<StreamChunk>(4);
     let _ = tx.try_send(StreamChunk::Dispatched(format!("→ rm {target}")));
-    let remove = binding.remove_entity_awaited(binding.peer_id(), target);
+    let remove = binding.remove_entity(binding.peer_id(), target);
     let path = target.to_string();
     spawn(Box::pin(async move {
         let chunk = match remove.await {
@@ -69,7 +58,7 @@ where
 }
 
 /// Verb-parser (§8.1). Resolves the path arg against the shell's
-/// working directory, then calls [`rm_op_awaited`].
+/// working directory, then calls [`rm_op`].
 pub fn rm<S>(
     shell: &Shell,
     args: &[&str],
@@ -83,7 +72,7 @@ where
         .first()
         .ok_or_else(|| ShellError::usage("rm: usage: rm <path>"))?;
     let target = path::resolve(shell.wd(), target_arg);
-    rm_op_awaited(binding, &target, spawn)
+    rm_op(binding, &target, spawn)
 }
 
 #[cfg(test)]
@@ -120,7 +109,7 @@ mod tests {
         }
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -136,22 +125,22 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }
         fn get_entity(&self, _pid: &str, _path: &str) -> Option<EntityRead> {
             None
         }
-        fn remove_entity(&self, _pid: &str, path: &str) {
-            self.removed.borrow_mut().push(path.to_string());
-        }
-        fn remove_entity_awaited(
+        fn remove_entity(
             &self,
             pid: &str,
             path: &str,
         ) -> BoxFuture<'static, Result<Option<bool>, String>> {
             if !self.reports {
-                self.remove_entity(pid, path);
+                self.removed.borrow_mut().push(path.to_string());
                 return Box::pin(async { Ok(None) });
             }
             if self.fails {
@@ -231,8 +220,8 @@ mod tests {
         assert_eq!(rows[1], "FAILED Dispatch ✗ rm /alice/x: store refused");
     }
 
-    /// A binding that does not report the outcome (the trait default) still
-    /// removes, and prints what `rm` always printed.
+    /// A binding that does not report the outcome still removes, and prints
+    /// what it did.
     #[test]
     fn a_binding_that_does_not_report_keeps_the_old_message() {
         let mut b = StubBinding::new("alice", &[]);
@@ -243,17 +232,9 @@ mod tests {
     }
 
     #[test]
-    fn rm_op_removes_at_resolved_target() {
-        let b = StubBinding::new("alice", &[]);
-        let result = rm_op(&b, "/alice/notes/today").unwrap();
-        assert!(matches!(result, VerbOutput::Message(ref m) if m == "rm: /alice/notes/today"));
-        assert_eq!(b.removed.borrow().as_slice(), &["/alice/notes/today"]);
-    }
-
-    #[test]
     fn an_unqualified_target_is_a_usage_error() {
         let b = StubBinding::new("alice", &[]);
-        let err = rm_op_awaited(&b, "notes", |_| {}).unwrap_err();
+        let err = rm_op(&b, "notes", |_| {}).unwrap_err();
         assert_eq!(err.code, crate::result::ErrorCode::Usage);
     }
 }

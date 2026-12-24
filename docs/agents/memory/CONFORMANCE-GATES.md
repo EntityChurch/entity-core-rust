@@ -446,6 +446,12 @@ evidence, which fires with its own message so a regression does not read as *"th
 updating"*. Any addition, removal or rename fails, and the author must find the code's spec home
 in the same edit.
 
+⚠ **It scans TEST code too, so a row's `(STATUS_OK, "merged")` reads as an emitted code.** A
+`STATUS_*` constant followed, within its window, by a code-shaped literal is an emit site whoever
+wrote it. A row asserting a result value (a merge's `status`) beside the HTTP status reports a
+**NEW** spelling the tree never emits. Assert the two apart: `assert_eq!(r.status, STATUS_OK)`,
+then the value (the H-7 rows say so; B-530's rows tripped it, 2026-12-10).
+
 ⚠ **It follows the `CODE_*` constant indirection, and that is the load-bearing part.** Our
 `capacity_exhausted` reached the wire through `signaling::CODE_CAPACITY_EXHAUSTED`, so
 `entity-core-go`'s literal-only search reported it **"not settled"** against a tree that emits it

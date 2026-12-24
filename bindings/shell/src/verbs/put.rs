@@ -2,15 +2,15 @@
 //!
 //! Renamed from `set` per `GUIDE-SHELL-FRAMING.md` §4.5 (cross-impl
 //! 9-core convergence with `EXTENSION-TREE` primitive ops). Awaits
-//! `PeerBinding::put_entity_awaited` on the dispatcher's spawn and streams
-//! *kept*, or the failure; a binding that does not report the outcome (the
-//! trait default) prints `put: <path> (type=…)` as before. JSON parsing of
-//! the optional body is the embedding's concern — see the trait docs.
+//! `PeerData::put_entity` on the dispatcher's spawn and streams *kept*, or
+//! the failure; a binding that does not report the outcome prints
+//! `put: <path> (type=…)`. JSON parsing of the optional body is the
+//! binding's concern — see the trait docs.
 //!
-//! Factored per guide §8.1 four-layer model: `put_op` is the typed
-//! verb-op (fire-and-forget, for non-shell consumers); `put_op_awaited` is
-//! the one `put` calls; `put` is the verb-parser. Alias expansion happens at
-//! the dispatcher tier — `put` receives an already-expanded path arg.
+//! Factored per guide §8.1 four-layer model: `put_op` is the typed verb-op
+//! (awaited and reported — the fire-and-forget form is deleted, `-09-h`
+//! step 4 C5); `put` is the verb-parser. Alias expansion happens at the
+//! dispatcher tier — `put` receives an already-expanded path arg.
 
 use tokio::sync::mpsc;
 
@@ -32,27 +32,11 @@ fn check_target(target: &str) -> Result<(), ShellError> {
 
 /// Verb-op (§8.1). Write a `type_name`-typed entity at `target` (an
 /// absolute path — already alias-expanded by the dispatcher), with an
-/// optional CBOR body parsed by the embedding.
-pub fn put_op(
-    binding: &dyn PeerBinding,
-    target: &str,
-    type_name: &str,
-    params_text: Option<String>,
-) -> Result<VerbOutput, ShellError> {
-    check_target(target)?;
-    binding
-        .put_entity(binding.peer_id(), target, type_name, params_text)
-        .map_err(|e| ShellError::dispatch(format!("put: {}", e)))?;
-    Ok(VerbOutput::Message(format!(
-        "put: {} (type={})",
-        target, type_name
-    )))
-}
-
-/// [`put_op`] that **waits for the write and reports it** (entity-browser-rust
-/// `B-176`). The fire-and-forget form printed `put: <path>` whatever happened,
-/// as `rm` did before `B-170`.
-pub fn put_op_awaited<S>(
+/// optional JSON body the binding parses, and **wait for the write and
+/// report it** (entity-browser-rust `B-176`). The fire-and-forget form it
+/// replaces printed `put: <path>` whatever happened, as `rm` did before
+/// `B-170`.
+pub fn put_op<S>(
     binding: &dyn PeerBinding,
     target: &str,
     type_name: &str,
@@ -65,7 +49,7 @@ where
     check_target(target)?;
     let (tx, rx) = mpsc::channel::<StreamChunk>(4);
     let _ = tx.try_send(StreamChunk::Dispatched(format!("→ put {target}")));
-    let writing = binding.put_entity_awaited(binding.peer_id(), target, type_name, params_text);
+    let writing = binding.put_entity(binding.peer_id(), target, type_name, params_text);
     let (path, type_name) = (target.to_string(), type_name.to_string());
     spawn(Box::pin(async move {
         let chunk = match writing.await {
@@ -80,7 +64,7 @@ where
 
 /// Verb-parser (§8.1). Resolves the path arg against the shell's
 /// working directory, joins any trailing args into a JSON body, then
-/// calls [`put_op_awaited`].
+/// calls [`put_op`].
 pub fn put<S>(
     shell: &Shell,
     args: &[&str],
@@ -108,7 +92,7 @@ where
     } else {
         None
     };
-    put_op_awaited(binding, &target, type_name, params_text, spawn)
+    put_op(binding, &target, type_name, params_text, spawn)
 }
 
 #[cfg(test)]
@@ -121,11 +105,11 @@ mod tests {
         bound: String,
         writes: RefCell<Vec<(String, String, Option<String>)>>,
         err: Option<String>,
-        /// `false` leaves the trait default (dispatched, not reported).
+        /// `false` answers *dispatched, not reported*.
         reports: bool,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -141,6 +125,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }
@@ -153,25 +140,19 @@ mod tests {
             path: &str,
             entity_type: &str,
             params_text: Option<String>,
-        ) -> Result<(), String> {
-            if let Some(e) = &self.err {
-                return Err(e.clone());
-            }
-            self.writes
-                .borrow_mut()
-                .push((path.to_string(), entity_type.to_string(), params_text));
-            Ok(())
-        }
-        fn put_entity_awaited(
-            &self,
-            pid: &str,
-            path: &str,
-            entity_type: &str,
-            params_text: Option<String>,
         ) -> BoxFuture<'static, Result<bool, String>> {
-            let done = self.put_entity(pid, path, entity_type, params_text);
-            let reports = self.reports;
-            Box::pin(async move { done.map(|()| reports) })
+            let done = match &self.err {
+                Some(e) => Err(e.clone()),
+                None => {
+                    self.writes.borrow_mut().push((
+                        path.to_string(),
+                        entity_type.to_string(),
+                        params_text,
+                    ));
+                    Ok(self.reports)
+                }
+            };
+            Box::pin(async move { done })
         }
     }
 
@@ -215,9 +196,8 @@ mod tests {
         assert_eq!(err.code, crate::result::ErrorCode::Usage);
     }
 
-    /// ⭐ `B-176`: a binding that reports says *kept*; the default (no report)
-    /// keeps the old line, so an embedding that never implemented the awaited
-    /// form reads exactly as before.
+    /// ⭐ `B-176`: a binding that reports says *kept*; one that does not says
+    /// what it did.
     #[test]
     fn a_reporting_binding_says_kept_and_the_default_says_what_it_did_before() {
         let b = stub(None, true);
@@ -249,7 +229,7 @@ mod tests {
     }
 
     /// A refused or failed write is a dispatch failure in the stream, never a
-    /// *kept* line, on both the reporting and the default road.
+    /// *kept* line, whether or not the binding reports.
     #[test]
     fn binding_error_becomes_a_dispatch_failure() {
         for reports in [true, false] {
@@ -266,7 +246,13 @@ mod tests {
     #[test]
     fn put_op_writes_at_resolved_target() {
         let b = stub(None, false);
-        put_op(&b, "/alice/notes/today", "app/note", None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        put_op(&b, "/alice/notes/today", "app/note", None, |f| {
+            rt.block_on(f)
+        })
+        .unwrap();
         let writes = b.writes.borrow();
         assert_eq!(writes[0].0, "/alice/notes/today");
         assert_eq!(writes[0].1, "app/note");

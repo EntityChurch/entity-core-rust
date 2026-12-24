@@ -49,6 +49,10 @@ pub struct LocalFilesHandler {
     /// instance so a watcher-driven cache entry suppresses the
     /// reverse-write rechunk on the loop-back path and vice versa.
     pub(crate) stat_cache: Arc<crate::stat_cache::StatCache>,
+    /// Which file systems keep modes (FILES A14-4 Q2): where the owner-execute
+    /// bit is read from a fresh stat, and where the flag comes from the bound
+    /// entry instead ([`Self::with_mode_probe`]).
+    pub(crate) modes: Arc<crate::modes::ModeProbe>,
 }
 
 impl LocalFilesHandler {
@@ -69,7 +73,16 @@ impl LocalFilesHandler {
             roots: Arc::new(RwLock::new(HashMap::new())),
             watchers: Arc::new(RwLock::new(HashMap::new())),
             stat_cache: Arc::new(crate::stat_cache::StatCache::new()),
+            modes: Arc::new(crate::modes::ModeProbe::new()),
         }
+    }
+
+    /// Which file systems keep modes: probed per file system by default
+    /// ([`crate::ModeProbe::new`]); [`crate::ModeProbe::fixed`] for a deployment
+    /// that knows its mounts. Set before any root is watched.
+    pub fn with_mode_probe(mut self, modes: crate::modes::ModeProbe) -> Self {
+        self.modes = Arc::new(modes);
+        self
     }
 
     /// ⭐ Write through the awaited write pipeline (PLAN-2026-11-18-a step 4):
@@ -105,6 +118,17 @@ impl LocalFilesHandler {
                 .own_code_pipeline
                 .clone()
                 .unwrap_or_else(|| self.pipeline.clone()),
+        }
+    }
+
+    /// What a watcher of this handler flushes with: its own code's road.
+    pub(crate) fn watcher_bridge(&self) -> crate::watcher::Bridge {
+        crate::watcher::Bridge {
+            content_store: self.content_store.clone(),
+            writes: self.watcher_writes(),
+            local_peer_id: self.local_peer_id.clone(),
+            stat_cache: self.stat_cache.clone(),
+            modes: self.modes.clone(),
         }
     }
 
@@ -182,16 +206,10 @@ impl LocalFilesHandler {
             .get(root_name)
             .cloned()
             .ok_or_else(|| format!("root {root_name:?} not registered"))?;
-        let watcher = crate::watcher::Watcher::start_writes(
-            root,
-            debounce_ms,
-            self.content_store.clone(),
-            self.watcher_writes(),
-            self.local_peer_id.clone(),
-            self.stat_cache.clone(),
-        )
-        .await
-        .map_err(|e| format!("start watcher: {e}"))?;
+        let watcher =
+            crate::watcher::Watcher::start_writes(root, debounce_ms, self.watcher_bridge())
+                .await
+                .map_err(|e| format!("start watcher: {e}"))?;
         let mut ws = self.watchers.write().unwrap();
         if let Some(old) = ws.remove(root_name) {
             old.stop();
@@ -338,11 +356,30 @@ impl Handler for LocalFilesHandler {
         // §3.1: four grants — tree get/put on local/files/*, subscription
         // subscribe/unsubscribe, content ingest/get, tree put on
         // system/content/descriptor/* (gated per-root by publish_descriptors).
+        //
+        // ⛔ Plus tree get/put on `files/*`, FILES' person folders (Am. 14
+        // A14-7 mounts there; our `-10-s` R-10s-1, built ahead of the ruling).
+        // The watcher's flush and its declarations are this handler's own
+        // writes (core `-C` Am. 8 §14), so without it a root mounted at
+        // `files/{id}/` binds nothing. A fixed tree, not one entry per
+        // configured root: this grant is minted at start, so a root added
+        // while running would be refused until a restart; the bridge writes
+        // only under a configured root either way. Changing this scope
+        // re-mints the stored grant at the next start (§14.4).
         Some(vec![
             GrantEntry {
                 readable: true,
                 handlers: PathScope::new(vec!["system/tree".into()]),
                 resources: PathScope::new(vec!["local/files/*".into()]),
+                operations: IdScope::new(vec!["get".into(), "put".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            GrantEntry {
+                readable: true,
+                handlers: PathScope::new(vec!["system/tree".into()]),
+                resources: PathScope::new(vec!["files/*".into()]),
                 operations: IdScope::new(vec!["get".into(), "put".into()]),
                 peers: None,
                 constraints: None,

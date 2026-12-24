@@ -409,3 +409,91 @@ async fn a_failed_exec_asks_the_ladder_and_retries_once() {
     );
     assert_eq!(ladder.asked.len(), 1, "asked once, never a third attempt");
 }
+
+/// A cold `inspect dump` **reads** the body (`-09-h` step 4 C5): a synchronous read of it answers
+/// nothing, and `dump` awaits it as `cat` does. It said *no entity with hash …* for every body on
+/// disk after a boot.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_inspect_dump_reads_the_body() {
+    let store = disk();
+    let h = host(store.clone());
+    let (me, ctx) = (h.me.clone(), h.ctx.clone());
+    let binding = ShellBinding::new(h);
+    let path = format!("/{me}/app/test/cold-dump");
+    run(
+        &binding,
+        &format!(r#"put {path} app/test/record "dumped from disk""#),
+    )
+    .await;
+    let hash = ctx.store().hash_at(&path).expect("bound");
+    store.slow.store(true, Ordering::SeqCst);
+    assert!(
+        entity_sdk_dispatch::dispatch_handle::DispatchHandle::Direct(ctx.clone())
+            .content_get(&hash)
+            .is_none(),
+        "the rig: a synchronous read by hash answers nothing"
+    );
+
+    for spelled in [hash.to_string(), hash.to_hex()] {
+        let out = run(&binding, &format!("inspect dump {spelled}")).await;
+        assert!(has(&out, "type:  app/test/record"), "{spelled}: {out:?}");
+        assert!(has(&out, "dumped from disk"), "{spelled}: {out:?}");
+        assert!(!has(&out, "no entity with hash"), "{spelled}: {out:?}");
+    }
+}
+
+/// `execute_with` sends the **caller's** `ExecuteOptions` (entity-browser-rust `BR-10q-1`): a host
+/// whose dispatch names a resource runs it through the same ladder as `exec`, with no driver of
+/// its own. `system/tree:get` answers the entity at the request's resource, so the options are
+/// seen in the answer; the same call with default options answers something else.
+#[tokio::test(flavor = "current_thread")]
+async fn execute_with_sends_the_callers_options() {
+    let h = host(disk());
+    let (me, ctx) = (h.me.clone(), h.ctx.clone());
+    let binding = ShellBinding::new(h);
+    let path = format!("/{me}/app/test/by-resource");
+    run(
+        &binding,
+        &format!(r#"put {path} app/test/record "named by the resource""#),
+    )
+    .await;
+    let want = ctx.store().hash_at(&path).expect("bound");
+
+    let send = |opts: entity_handler::ExecuteOptions| {
+        let target = Target {
+            peer_id: me.clone(),
+            handler_uri: "system/tree".into(),
+            operation: "get".into(),
+            resource: Some(path.clone()),
+        };
+        entity_shell_port::execute_with(
+            entity_sdk_dispatch::dispatch_handle::DispatchHandle::Direct(ctx.clone()),
+            target,
+            entity_shell_port::json::empty_params(),
+            opts,
+            Box::new(entity_shell::NoRetry),
+        )
+    };
+    let named = send(entity_handler::ExecuteOptions {
+        resource: Some(entity_capability::ResourceTarget {
+            targets: vec![path.clone()],
+            exclude: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("answered");
+    assert_eq!(named.status, 200);
+    assert_eq!(
+        named.result.content_hash, want,
+        "the answer is the entity the caller's resource names"
+    );
+
+    let unnamed = send(entity_handler::ExecuteOptions::default())
+        .await
+        .expect("answered");
+    assert_ne!(
+        unnamed.result.content_hash, want,
+        "control: without the options the same call answers something else"
+    );
+}

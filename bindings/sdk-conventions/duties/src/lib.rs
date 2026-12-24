@@ -8,8 +8,7 @@
 //! | duty | package | what |
 //! |---|---|---|
 //! | `ShareSync` | `files-host` | re-authors the share policy and finishes a withdrawal (`B-164`) |
-//! | `KeptSync` | `files-host` | keeps every folder this peer keeps (`B-122`; FILES Am. 10) |
-//! | `KeptCurrent` over [`standard_kinds`] | `exchange-host` + each kind's package | keeps every other kept subject current (DX §6.0) |
+//! | `KeptCurrent` over [`standard_kinds`] | `exchange-host` + each kind's package | keeps every kept subject current (DX §6.0): a followed feed, a kept folder (`B-122`, FILES Am. 10; its own `KeptSync` until `B-358`), a kept conversation |
 //!
 //! ⭐ **A host adds a kind only as a NAMED extra** ([`Duties::new`]'s `extra`), and the page has exactly
 //! one: adopted apps' catalogs, whose records are still the app crate's (`B-341` step 3 moves them).
@@ -23,7 +22,6 @@ use std::rc::Rc;
 
 use entity_sdk_exchange::declarations::KeptSubject;
 use entity_sdk_exchange::kept_current::{HostPorts, KeptCurrent, KeptKind, Status};
-use entity_sdk_files::folder_sync::KeptSync;
 use entity_sdk_files::share::reconcile::ShareSync;
 use entity_sdk_port::port::HostPeer;
 
@@ -31,15 +29,14 @@ use entity_sdk_port::port::HostPeer;
 pub fn standard_kinds() -> Vec<Rc<dyn KeptKind<HostPorts>>> {
     vec![
         Rc::new(entity_sdk_feed::kept::FeedKind),
-        Rc::new(entity_sdk_files::kept::FolderKind),
-        Rc::new(entity_sdk_chat::kept::ConversationKind),
+        Rc::new(entity_sdk_files::kept::FolderKind::new()),
+        Rc::new(entity_sdk_chat::kept::ConversationKind::new()),
     ]
 }
 
 /// The duties of one peer.
 pub struct Duties {
     share: ShareSync,
-    folders: KeptSync,
     current: KeptCurrent,
 }
 
@@ -52,7 +49,6 @@ impl Duties {
         kinds.extend(extra);
         Duties {
             share: ShareSync::new(port),
-            folders: KeptSync::new(port),
             current: KeptCurrent::new(port, kinds),
         }
     }
@@ -62,7 +58,6 @@ impl Duties {
     /// guards its own in-flight pass, so two clocks never start two passes.
     pub fn tick(&mut self, port: &dyn HostPeer, now: f64) {
         self.share.tick(port);
-        self.folders.tick(port, now);
         if let Some(pass) = self.current.plan(port, now) {
             entity_sdk_port::spawn::run_local(pass);
         }
@@ -71,6 +66,13 @@ impl Duties {
     /// The kinds this peer keeps current, standard first.
     pub fn kinds(&self) -> Vec<&'static str> {
         self.current.kinds()
+    }
+
+    /// ⭐ **Queue one kept subject for a pass now** (DX §6.6's *a consumer's need*): a surface that needs it
+    /// (a conversation opened, a message sent, *Reconnect*) asks here and never runs a pass beside the duty.
+    /// It runs at the next [`tick`](Self::tick), after any pass already running (`KeptCurrent::raise`).
+    pub fn raise(&mut self, subject: KeptSubject, trigger: entity_sdk::exchange::Trigger) {
+        self.current.raise(subject, trigger);
     }
 
     /// Every kept subject's last pass, for a surface.

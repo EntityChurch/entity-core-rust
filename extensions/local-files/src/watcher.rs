@@ -1,20 +1,28 @@
 //! Filesystem watcher (DOMAIN-LOCAL-FILES §6).
 //!
 //! On startup the watcher performs an initial scan of the watched
-//! filesystem root and produces a `fsCreated` event for every regular file
-//! found — without this seed, only post-mount edits would reach the tree.
-//! Future filesystem changes flow through `notify`-emitted events. All
-//! events are coalesced through a debounce window (default 2000 ms) per
-//! §6.3 before flushing to the tree.
+//! filesystem root and produces a `fsCreated` event for every file, link
+//! and directory found — without this seed, only post-mount edits would
+//! reach the tree. Future filesystem changes flow through `notify`-emitted
+//! events. All events are coalesced through a debounce window (default
+//! 2000 ms) per §6.3 before flushing to the tree.
+//!
+//! ⭐ **What a flush binds is FILES Amendment 14's** ([`crate::entry`]): a file
+//! entry with its flag, a link as written, an empty directory as `{}`, and a
+//! directory that has filled unbound from `directory`. A directory created
+//! under the root is watched from its first event, and what it already holds is
+//! seeded, so a directory moved in is indexed like one created.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
-use entity_content::create_blob;
 use entity_store::ContentStore;
 
+use crate::entry::{bind_entry, bound_at, file_entry, Declare, Seen, SeenFile};
+use crate::modes::{is_probe_name, ModeProbe};
+use crate::types::{entry_floor_key, BundleEntry};
 use crate::writes::TreeWrites;
 use notify::{
     event::{CreateKind, ModifyKind, RemoveKind},
@@ -24,7 +32,6 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::config::{file_skipped, matches_exclude, RootMapping};
-use crate::types::AppFileData;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -42,9 +49,22 @@ enum FsEvent {
     Deleted,
 }
 
+type Pending = Arc<Mutex<HashMap<PathBuf, FsEvent>>>;
+
+/// What every flush of one watcher shares: where blobs are stored and
+/// bindings written, the stat cache, and which file systems keep modes.
+#[derive(Clone)]
+pub(crate) struct Bridge {
+    pub(crate) content_store: Arc<dyn ContentStore>,
+    pub(crate) writes: TreeWrites,
+    pub(crate) local_peer_id: String,
+    pub(crate) stat_cache: Arc<crate::stat_cache::StatCache>,
+    pub(crate) modes: Arc<ModeProbe>,
+}
+
 /// A running watcher. Holds the notify handle and a shutdown signal.
 pub struct Watcher {
-    _notify: RecommendedWatcher,
+    _notify: Arc<Mutex<RecommendedWatcher>>,
     shutdown_tx: mpsc::Sender<()>,
 }
 
@@ -52,42 +72,39 @@ impl Watcher {
     /// Start watching `root`. The async event loop runs as a tokio task;
     /// when this `Watcher` is dropped or `stop()` is called the loop exits.
     /// Every flush — the seed flush here and the task's — goes through
-    /// `writes`' awaited pipeline.
+    /// `bridge`'s awaited pipeline.
     pub(crate) async fn start_writes(
         root: RootMapping,
         debounce_ms: u64,
-        content_store: Arc<dyn ContentStore>,
-        writes: TreeWrites,
-        local_peer_id: String,
-        stat_cache: Arc<crate::stat_cache::StatCache>,
+        bridge: Bridge,
     ) -> Result<Self, WatcherError> {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
         let event_tx_for_cb = event_tx.clone();
-        let mut notify_watcher = notify::recommended_watcher(move |res| {
+        let notify_watcher = Arc::new(Mutex::new(notify::recommended_watcher(move |res| {
             let _ = event_tx_for_cb.send(res);
-        })?;
+        })?));
 
         // Walk the root and add each subdirectory as a watch target,
         // skipping excluded directories entirely so we never produce
         // events under a pruned subtree.
-        walk_and_watch(&mut notify_watcher, &root.fs_root, &root.exclude)?;
+        if root.fs_root.exists() {
+            walk_and_watch(&notify_watcher, &root.fs_root, &root.exclude)?;
+        }
 
-        let pending: Arc<Mutex<HashMap<PathBuf, FsEvent>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let debounce = Duration::from_millis(debounce_ms.max(1));
 
-        // Initial scan: seed `Created` events for every existing regular
-        // file. Without this, pre-existing content stays invisible to the
-        // tree until the file is touched externally.
-        seed_initial_scan(&root, &pending);
+        // Initial scan: seed `Created` events for everything already there.
+        // Without this, pre-existing content stays invisible to the tree
+        // until it is touched externally.
+        scan_into(&root, &root.fs_root, &pending, FsEvent::Created);
 
         let root_for_task = root.clone();
         let pending_for_task = pending.clone();
-        let cs_for_task = content_store.clone();
-        let writes_for_task = writes.clone();
-        let peer_for_task = local_peer_id.clone();
-        let cache_for_task = stat_cache.clone();
+        let bridge_for_task = bridge.clone();
+        let notify_for_task = notify_watcher.clone();
 
         tokio::spawn(async move {
             let mut flush_timer: Option<tokio::time::Instant> = None;
@@ -100,15 +117,7 @@ impl Watcher {
                 };
                 tokio::select! {
                     _ = shutdown_rx.recv() => {
-                        flush_scoped(
-                            &root_for_task,
-                            &pending_for_task,
-                            &cs_for_task,
-                            &writes_for_task,
-                            &peer_for_task,
-                            &cache_for_task,
-                        )
-                        .await;
+                        flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         break;
                     }
                     maybe_event = event_rx.recv() => {
@@ -124,20 +133,30 @@ impl Watcher {
                                 // the event stream itself. We must do a
                                 // full rescan of the watched root and
                                 // seed Updated events; the stat-cache
-                                // (L7, pending) will make the rescan
-                                // cheap. Without recovery, on-disk
-                                // edits during the overflow window stay
-                                // invisible to the tree until something
-                                // else touches the path — a sync-
-                                // correctness regression.
+                                // (L7) makes the rescan cheap. Without
+                                // recovery, on-disk edits during the
+                                // overflow window stay invisible to the
+                                // tree until something else touches the
+                                // path — a sync-correctness regression.
                                 if evt.need_rescan() {
                                     tracing::warn!(
                                         root = ?root_for_task.fs_root,
                                         "watcher overflow detected — rescanning root (v1.3 §10.2 L9)"
                                     );
-                                    rescan_after_overflow(&root_for_task, &pending_for_task);
+                                    let seeded = scan_into(
+                                        &root_for_task,
+                                        &root_for_task.fs_root,
+                                        &pending_for_task,
+                                        FsEvent::Updated,
+                                    );
+                                    tracing::info!(seeded, "watcher rescan complete");
                                 } else {
-                                    handle_notify_event(evt, &root_for_task, &pending_for_task);
+                                    handle_notify_event(
+                                        evt,
+                                        &root_for_task,
+                                        &pending_for_task,
+                                        &notify_for_task,
+                                    );
                                 }
                                 flush_timer = Some(tokio::time::Instant::now() + debounce);
                             }
@@ -148,15 +167,7 @@ impl Watcher {
                         }
                     }
                     _ = tokio::time::sleep(sleep_for), if flush_timer.is_some() => {
-                        flush_scoped(
-                            &root_for_task,
-                            &pending_for_task,
-                            &cs_for_task,
-                            &writes_for_task,
-                            &peer_for_task,
-                            &cache_for_task,
-                        )
-                        .await;
+                        flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         flush_timer = None;
                     }
                 }
@@ -168,15 +179,7 @@ impl Watcher {
         // caller's road (it joins that road's write scope).
         let seeded = !pending.lock().unwrap().is_empty();
         if seeded {
-            flush_pending_async(
-                &root,
-                &pending,
-                &content_store,
-                &writes,
-                &local_peer_id,
-                &stat_cache,
-            )
-            .await;
+            flush_pending_async(&root, &pending, &bridge).await;
         }
 
         Ok(Watcher {
@@ -191,18 +194,15 @@ impl Watcher {
     }
 }
 
+/// Watch `dir` and every directory below it that is not excluded.
 fn walk_and_watch(
-    watcher: &mut RecommendedWatcher,
-    fs_root: &Path,
+    watcher: &Mutex<RecommendedWatcher>,
+    dir: &Path,
     exclude: &[String],
 ) -> Result<(), notify::Error> {
-    if !fs_root.exists() {
-        // Watching a nonexistent root is a no-op; the handler may have
-        // pre-registered the mapping before the directory exists.
-        return Ok(());
-    }
-    watcher.watch(fs_root, RecursiveMode::NonRecursive)?;
-    let mut stack = vec![fs_root.to_path_buf()];
+    let mut w = watcher.lock().unwrap();
+    w.watch(dir, RecursiveMode::NonRecursive)?;
+    let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
@@ -218,7 +218,7 @@ fn walk_and_watch(
                 Ok(ft) => ft,
                 Err(_) => continue,
             };
-            if file_type.is_dir() && watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+            if file_type.is_dir() && w.watch(&path, RecursiveMode::NonRecursive).is_ok() {
                 stack.push(path);
             }
         }
@@ -226,17 +226,23 @@ fn walk_and_watch(
     Ok(())
 }
 
-/// v1.3 §10.2 L9 — overflow recovery rescan.
+/// Seed `event` for everything at and below `from` this root indexes — a file
+/// the include patterns pass, a link, a directory (so an empty one is bound) —
+/// coalesced per §6.3 with what is pending. Returns how many were seeded.
 ///
-/// Walks the watched root and seeds `Updated` events (not `Created`,
-/// since most files probably existed before the overflow). The
-/// debounce-flush will re-ingest each file; with the L7 stat-cache the
-/// common case (file unchanged) is a single stat per file with no
-/// rechunk. Without the cache, every file is re-read and re-chunked —
-/// expensive, but still better than silent desync.
-fn rescan_after_overflow(root: &RootMapping, pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>) {
-    let mut stack = vec![root.fs_root.clone()];
+/// The seed (`Created`) and the overflow rescan (`Updated`; v1.3 §10.2 L9:
+/// with the L7 stat-cache the common case is one stat per file) share it, and
+/// so does a directory that appears under the root.
+fn scan_into(root: &RootMapping, from: &Path, pending: &Pending, event: FsEvent) -> usize {
     let mut seeded = 0usize;
+    let mut stack = vec![from.to_path_buf()];
+    let mut seed = |path: PathBuf| {
+        let mut map = pending.lock().unwrap();
+        if let Some(ev) = coalesce(map.get(&path).copied(), event) {
+            map.insert(path, ev);
+            seeded += 1;
+        }
+    };
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
@@ -245,7 +251,7 @@ fn rescan_after_overflow(root: &RootMapping, pending: &Arc<Mutex<HashMap<PathBuf
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if matches_exclude(&name, &root.exclude) {
+            if is_probe_name(&name) || matches_exclude(&name, &root.exclude) {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -253,76 +259,55 @@ fn rescan_after_overflow(root: &RootMapping, pending: &Arc<Mutex<HashMap<PathBuf
                 Err(_) => continue,
             };
             if file_type.is_dir() {
-                stack.push(path);
+                stack.push(path.clone());
+                seed(path);
+            } else if file_type.is_symlink() {
+                seed(path);
             } else if file_type.is_file() {
                 if file_skipped(&name, &root.exclude, &root.include) {
                     continue;
                 }
-                // Use Updated (not Created): existing pending Created
-                // events for the same path coalesce per §6.3 (Created +
-                // Updated = Created); new entries become Updated.
-                let mut map = pending.lock().unwrap();
-                let new_event = coalesce(map.get(&path).copied(), FsEvent::Updated);
-                if let Some(ev) = new_event {
-                    map.insert(path, ev);
-                    seeded += 1;
-                }
+                seed(path);
             }
         }
     }
-    tracing::info!(seeded, "watcher rescan complete");
-}
-
-fn seed_initial_scan(root: &RootMapping, pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>) {
-    let mut stack = vec![root.fs_root.clone()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if matches_exclude(&name, &root.exclude) {
-                continue;
-            }
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            if file_type.is_dir() {
-                stack.push(path);
-            } else if file_type.is_file() {
-                if file_skipped(&name, &root.exclude, &root.include) {
-                    continue;
-                }
-                pending.lock().unwrap().insert(path, FsEvent::Created);
-            }
-        }
-    }
+    seeded
 }
 
 fn handle_notify_event(
     evt: notify::Event,
     root: &RootMapping,
-    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
+    pending: &Pending,
+    watcher: &Mutex<RecommendedWatcher>,
 ) {
     let event_kind = classify(&evt.kind);
+    let may_be_new_dir = matches!(
+        evt.kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
     for path in evt.paths {
         let name = match path.file_name().and_then(|s| s.to_str()) {
             Some(n) => n.to_string(),
             None => continue,
         };
-        if matches_exclude(&name, &root.exclude) {
+        if is_probe_name(&name) || matches_exclude(&name, &root.exclude) {
             continue;
         }
-
-        let is_dir = path.is_dir();
-        if is_dir {
+        let here = std::fs::symlink_metadata(&path).ok();
+        let is_dir = here.as_ref().is_some_and(|m| m.is_dir());
+        // The include patterns pass over FILES; a link, a directory and a
+        // path already gone (whatever it was) are not theirs to filter.
+        let is_file = here.as_ref().is_some_and(|m| m.is_file());
+        if is_file && !crate::config::matches_include(&name, &root.include) {
             continue;
         }
-        if !crate::config::matches_include(&name, &root.include) {
-            continue;
+        // A directory that appeared — made here or moved in — is watched from
+        // now, and what it already holds is seeded.
+        if is_dir && may_be_new_dir {
+            if let Err(e) = walk_and_watch(watcher, &path, &root.exclude) {
+                tracing::warn!(path = %path.display(), error = %e, "local-files: a new directory could not be watched");
+            }
+            scan_into(root, &path, pending, FsEvent::Created);
         }
 
         let mut map = pending.lock().unwrap();
@@ -343,12 +328,16 @@ fn handle_notify_event(
 
 fn classify(kind: &EventKind) -> Option<FsEvent> {
     match kind {
-        EventKind::Create(CreateKind::File | CreateKind::Any) => Some(FsEvent::Created),
+        EventKind::Create(CreateKind::File | CreateKind::Folder | CreateKind::Any) => {
+            Some(FsEvent::Created)
+        }
         EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Metadata(_)) => {
             Some(FsEvent::Updated)
         }
         EventKind::Modify(ModifyKind::Name(_)) => Some(FsEvent::Deleted),
-        EventKind::Remove(RemoveKind::File | RemoveKind::Any) => Some(FsEvent::Deleted),
+        EventKind::Remove(RemoveKind::File | RemoveKind::Folder | RemoveKind::Any) => {
+            Some(FsEvent::Deleted)
+        }
         _ => None,
     }
 }
@@ -376,23 +365,8 @@ fn coalesce(prev: Option<FsEvent>, next: FsEvent) -> Option<FsEvent> {
 /// unscoped a flush is visible before it is kept, one commit per binding on a
 /// deferred store (`PLAN-2026-11-18-a` step 1). The seed flush in
 /// [`Watcher::start_writes`] runs on its caller's road and joins that road's scope.
-async fn flush_scoped(
-    root: &RootMapping,
-    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
-    content_store: &Arc<dyn ContentStore>,
-    writes: &TreeWrites,
-    local_peer_id: &str,
-    stat_cache: &Arc<crate::stat_cache::StatCache>,
-) {
-    let ((), kept) = entity_store::scope::run(flush_pending_async(
-        root,
-        pending,
-        content_store,
-        writes,
-        local_peer_id,
-        stat_cache,
-    ))
-    .await;
+async fn flush_scoped(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
+    let ((), kept) = entity_store::scope::run(flush_pending_async(root, pending, bridge)).await;
     if let Err(e) = kept {
         tracing::warn!(root = ?root.fs_root, error = %e, "local-files watcher: flush not kept");
     }
@@ -401,209 +375,266 @@ async fn flush_scoped(
 /// What one flush does to the tree, decided once for both appliers: the
 /// drained events, read off the disk, as binds and unbinds.
 enum FlushAction {
-    /// The file is provably gone: unbind it, then forget its cached state.
+    /// The path is provably gone: unbind it, then forget its cached state.
     Unbind { qualified: String, fs_path: PathBuf },
-    /// The file's blob is stored: bind its record unless the bytes are the
-    /// ones already bound (L-2), then record the post-ingest state so the
-    /// next event for this path (and the reverse-write that follows from the
-    /// tree-change emit) hits the stat-cache fast path.
-    Index {
-        qualified: String,
+    /// A file, read: bind its entry unless the entry already bound is the same
+    /// (F-3), then record the post-ingest state so the next event for this
+    /// path (and the reverse-write that follows from the tree-change emit)
+    /// hits the stat-cache fast path.
+    File {
+        bare: String,
         fs_path: PathBuf,
-        metadata: Box<std::fs::Metadata>,
-        record: AppFileData,
+        seen: Box<SeenFile>,
     },
+    /// A link, as written; or an empty directory.
+    Entry { bare: String, entry: BundleEntry },
+    /// A directory with something in it: a `directory` entry bound there is
+    /// redundant now, and the producer binds one only at an empty directory.
+    Filled { qualified: String },
 }
 
 /// Drain `pending` and decide what each event does to the tree. Stores the
 /// blobs; binds nothing.
-fn plan_flush(
-    root: &RootMapping,
-    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
-    content_store: &Arc<dyn ContentStore>,
-    local_peer_id: &str,
-    stat_cache: &Arc<crate::stat_cache::StatCache>,
-) -> Vec<FlushAction> {
+fn plan_flush(root: &RootMapping, pending: &Pending, bridge: &Bridge) -> Vec<FlushAction> {
     let drained: Vec<(PathBuf, FsEvent)> = {
         let mut map = pending.lock().unwrap();
         map.drain().collect()
     };
+    // A path's coming or going can change whether its directory is empty.
+    let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut planned: BTreeSet<PathBuf> = BTreeSet::new();
     let mut actions = Vec::new();
     for (fs_path, event) in drained {
-        let relative = match fs_path.strip_prefix(&root.fs_root) {
-            Ok(p) => p.to_string_lossy().to_string(),
-            Err(_) => continue,
-        };
-        // Tree paths use `/`; normalize Windows-style backslashes if any.
-        let relative = relative.replace('\\', "/");
-        let bare_path = format!("{}{}", root.prefix, relative);
-        let qualified = format!("/{}/{}", local_peer_id, bare_path);
-
-        if event == FsEvent::Deleted {
-            // A rename INTO the watched dir surfaces on Linux as inotify
-            // IN_MOVED_TO → notify `Modify(Name(To))`, which `classify` maps to
-            // `Deleted` even though the file just APPEARED. The handler writes
-            // every file via `atomic_write` (temp file + rename into place), so
-            // honoring such a "delete" blindly makes the handler's own writes
-            // self-destruct one debounce window later — the "upload vanishes"
-            // bug (a cross-peer write lands, then the watcher deletes it). Only
-            // honor the delete when the file is genuinely gone; if it still
-            // exists this was a rename-into-place (or an unrelated concurrent
-            // recreate), so fall through and ingest it as a write instead.
-            //
-            // ⛔ **An unbind needs positive evidence that the file is gone**
-            // (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §8, L-3 / A-57). `!exists()` is
-            // also true for a root that is unplugged or unmounted and for a
-            // path the peer may not stat (EACCES): a drive pulled mid-session
-            // surfaced as a delete per file and unbound the folder, and the
-            // deletion synced on. Neither present nor provably gone: no change.
-            match disk_says_gone(&root.fs_root, &fs_path) {
-                Some(true) => {
-                    actions.push(FlushAction::Unbind { qualified, fs_path });
-                    continue;
-                }
-                Some(false) => {} // present — an arrival, ingested below.
-                None => {
-                    tracing::warn!(
-                        path = %fs_path.display(),
-                        "local-files: delete event on a disk view that could not be \
-                         confirmed (root absent or unreadable, or the path cannot be \
-                         stat'd) — nothing unbound (A-57)"
-                    );
-                    continue;
-                }
+        if let Some(parent) = fs_path.parent() {
+            if parent != root.fs_root && parent.starts_with(&root.fs_root) {
+                parents.insert(parent.to_path_buf());
             }
         }
-
-        // v1.3 §8.3 callsite MUST: watcher flush also routes through the
-        // resolver. notify gives us in-root paths by construction, but a
-        // symlink-at-leaf placed inside the root produces real events
-        // for changes to the link's target — we must not silently ingest
-        // through that link.
-        let resolved = match crate::config::resolve_fs_path_relative(root, &relative) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(path = %fs_path.display(), error = %e, "watcher flush rejected by path defense");
-                continue;
-            }
-        };
-
-        let metadata = match std::fs::symlink_metadata(&resolved) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if metadata.is_dir() {
-            continue;
-        }
-        // Use the resolved path (post-defense) for the rest of the flush.
-        let fs_path = resolved;
-
-        // L7 stat-cache fast path: if the cache says the bytes on disk
-        // haven't changed since we last ingested this file, skip the
-        // rechunk entirely. This is the load-bearing optimization for
-        // sync-driven loops — reverse-write writes the file, the
-        // watcher fires for our own write, the cache hits, we skip the
-        // re-ingest. Note: the in-memory tree binding may not yet
-        // reflect the cached hash if the bind hasn't landed — but
-        // since the cached entry came from a successful prior
-        // ingest/write, the binding will be (or already is) correct.
-        if let crate::stat_cache::ProbeResult::Hit(_) = stat_cache.probe(&fs_path, &metadata) {
-            continue;
-        }
-        let raw = match std::fs::read(&fs_path) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(path = %fs_path.display(), error = %e, "watcher read failed");
-                continue;
-            }
-        };
-        let blob_hash = match create_blob(content_store, &raw) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(error = %e, "watcher build blob failed");
-                continue;
-            }
-        };
-        // L-1: F-2's record. Nobody declared a media type for a file found on
-        // a disk; the disk's time is the writer's, taken when the bytes are
-        // new — and they are new only if L-2 says so, in the applier.
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64);
-        let record = AppFileData {
-            content: blob_hash,
-            size: raw.len() as u64,
-            media_type: None,
-            modified_at,
-        };
-        actions.push(FlushAction::Index {
-            qualified,
-            fs_path,
-            metadata: Box::new(metadata),
-            record,
-        });
+        planned.insert(fs_path.clone());
+        plan_one(root, &fs_path, event, bridge, &mut actions);
+    }
+    for dir in parents.difference(&planned) {
+        plan_one(root, dir, FsEvent::Updated, bridge, &mut actions);
     }
     actions
 }
 
-/// One flush through `writes`, awaited. ⛔ **A write that did not land
+fn plan_one(
+    root: &RootMapping,
+    fs_path: &Path,
+    event: FsEvent,
+    bridge: &Bridge,
+    actions: &mut Vec<FlushAction>,
+) {
+    let relative = match fs_path.strip_prefix(&root.fs_root) {
+        Ok(p) => p.to_string_lossy().to_string(),
+        Err(_) => return,
+    };
+    // Tree paths use `/`; normalize Windows-style backslashes if any.
+    let relative = relative.replace('\\', "/");
+    let bare = format!("{}{}", root.prefix, relative);
+    let qualified = format!("/{}/{}", bridge.local_peer_id, bare);
+
+    // ⛔ F-1, A14-2: nothing at or below a folder's `.folder` is a file. A disk
+    // entry there is a conflict, reported and never indexed: binding it would
+    // replace the folder's record or a declaration.
+    if crate::entry::is_reserved(&bare) {
+        tracing::warn!(path = %fs_path.display(), "local-files: a disk entry at its folder's reserved name; not indexed (F-1)");
+        return;
+    }
+
+    if event == FsEvent::Deleted {
+        // A rename INTO the watched dir surfaces on Linux as inotify
+        // IN_MOVED_TO → notify `Modify(Name(To))`, which `classify` maps to
+        // `Deleted` even though the file just APPEARED. The handler writes
+        // every file via `atomic_write` (temp file + rename into place), so
+        // honoring such a "delete" blindly makes the handler's own writes
+        // self-destruct one debounce window later — the "upload vanishes"
+        // bug (a cross-peer write lands, then the watcher deletes it). Only
+        // honor the delete when the file is genuinely gone; if it still
+        // exists this was a rename-into-place (or an unrelated concurrent
+        // recreate), so fall through and ingest it as a write instead.
+        //
+        // ⛔ **An unbind needs positive evidence that the file is gone**
+        // (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §8, L-3 / A-57). `!exists()` is
+        // also true for a root that is unplugged or unmounted and for a
+        // path the peer may not stat (EACCES): a drive pulled mid-session
+        // surfaced as a delete per file and unbound the folder, and the
+        // deletion synced on. Neither present nor provably gone: no change.
+        match disk_says_gone(&root.fs_root, fs_path) {
+            Some(true) => {
+                actions.push(FlushAction::Unbind {
+                    qualified,
+                    fs_path: fs_path.to_path_buf(),
+                });
+                return;
+            }
+            Some(false) => {} // present — an arrival, ingested below.
+            None => {
+                tracing::warn!(
+                    path = %fs_path.display(),
+                    "local-files: delete event on a disk view that could not be \
+                     confirmed (root absent or unreadable, or the path cannot be \
+                     stat'd) — nothing unbound (A-57)"
+                );
+                return;
+            }
+        }
+    }
+
+    // v1.3 §8.3 callsite MUST: watcher flush also routes through the
+    // resolver. notify gives us in-root paths by construction, but a link on
+    // a PARENT component would make every path below it another place's. A
+    // link at the leaf is read as a link (A14-1), never followed.
+    let resolved = match crate::config::resolve_fs_path_relative_to_leaf(root, &relative) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(path = %fs_path.display(), error = %e, "watcher flush rejected by path defense");
+            return;
+        }
+    };
+
+    // L7 stat-cache fast path: if the cache says the bytes and mode on disk
+    // haven't changed since we last ingested this file, skip the rechunk
+    // entirely. This is the load-bearing optimization for sync-driven loops
+    // — reverse-write writes the file, the watcher fires for our own write,
+    // the cache hits, we skip the re-ingest.
+    if let Ok(md) = std::fs::symlink_metadata(&resolved) {
+        if md.is_file() {
+            if let crate::stat_cache::ProbeResult::Hit(_) = bridge.stat_cache.probe(&resolved, &md)
+            {
+                return;
+            }
+        }
+    }
+    match crate::entry::see(root, &resolved, &bridge.content_store, &bridge.modes) {
+        Ok(Some(Seen::File(seen))) => actions.push(FlushAction::File {
+            bare,
+            fs_path: resolved,
+            seen,
+        }),
+        Ok(Some(Seen::Link(target))) => actions.push(FlushAction::Entry {
+            bare,
+            entry: BundleEntry::Link { target },
+        }),
+        Ok(Some(Seen::EmptyDir)) => actions.push(FlushAction::Entry {
+            bare,
+            entry: BundleEntry::Directory,
+        }),
+        Ok(Some(Seen::Dir)) => actions.push(FlushAction::Filled { qualified }),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(path = %resolved.display(), error = %e, "local-files: not indexed (§3.2 report)");
+        }
+    }
+}
+
+/// One flush through `bridge.writes`, awaited. ⛔ **A write that did not land
 /// changes no cached state**: the stat-cache is what lets the next event skip
 /// a re-ingest, so recording a bind the tree never took would make the file
 /// invisible to every later flush. It is logged and left for the next event
 /// to retry.
-async fn flush_pending_async(
-    root: &RootMapping,
-    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
-    content_store: &Arc<dyn ContentStore>,
-    writes: &TreeWrites,
-    local_peer_id: &str,
-    stat_cache: &Arc<crate::stat_cache::StatCache>,
-) {
-    for action in plan_flush(root, pending, content_store, local_peer_id, stat_cache) {
+async fn flush_pending_async(root: &RootMapping, pending: &Pending, bridge: &Bridge) {
+    let writes = &bridge.writes;
+    let cs = bridge.content_store.as_ref();
+    let pid = bridge.local_peer_id.as_str();
+    for action in plan_flush(root, pending, bridge) {
         match action {
-            FlushAction::Unbind { qualified, fs_path } => match writes.unbind(&qualified).await {
-                Ok(()) => stat_cache.forget(&fs_path),
-                Err(_) => {
-                    tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays")
-                }
-            },
-            FlushAction::Index {
-                qualified,
-                fs_path,
-                metadata,
-                record,
-            } => {
-                if let Some(bound) = crate::bound::unchanged(
-                    writes.pipeline.as_ref(),
-                    content_store.as_ref(),
-                    &qualified,
-                    &fs_path,
-                    record.content,
-                    crate::bound::LOCAL_DEFAULT,
-                )
-                .await
-                {
-                    stat_cache.record(&fs_path, &metadata, bound);
+            FlushAction::Unbind { qualified, fs_path } => {
+                // Nothing bound, nothing to unbind (a directory that was never
+                // empty, a file the include patterns passed over).
+                if let Ok(None) = writes.pipeline.lookup(&qualified).await {
+                    bridge.stat_cache.forget(&fs_path);
                     continue;
                 }
-                let hash = match record.to_entity().map(|e| content_store.put(e)) {
-                    Ok(Ok(h)) => h,
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "watcher put file record failed");
-                        continue;
+                match writes.unbind(&qualified).await {
+                    Ok(()) => bridge.stat_cache.forget(&fs_path),
+                    Err(_) => {
+                        tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays")
                     }
+                }
+            }
+            FlushAction::File {
+                bare,
+                fs_path,
+                seen,
+            } => {
+                let qualified = format!("/{pid}/{bare}");
+                let (current, bound) = match bound_at(writes.pipeline.as_ref(), cs, &qualified)
+                    .await
+                {
+                    Ok(v) => v,
                     Err(e) => {
-                        tracing::warn!(error = %e, "watcher build file record failed");
+                        tracing::warn!(path = %qualified, error = %e, "local-files watcher: the bound entry could not be read; the next event retries");
                         continue;
                     }
                 };
-                match writes.bind(&qualified, hash).await {
-                    Ok(()) => stat_cache.record(&fs_path, &metadata, record.content),
-                    Err(_) => {
-                        tracing::warn!(path = %qualified, "local-files watcher: bind refused; the next event retries")
+                let entry = file_entry(&seen, bound.as_ref(), &bare);
+                let BundleEntry::File { executable, .. } = entry else {
+                    continue;
+                };
+                let declare = Declare::over(
+                    bound.as_ref(),
+                    Declare {
+                        media_type: None,
+                        modified_at: seen.modified_at,
+                    },
+                );
+                match bind_entry(
+                    writes,
+                    cs,
+                    pid,
+                    &bare,
+                    current,
+                    &entry,
+                    seen.floor_key(executable),
+                    declare,
+                )
+                .await
+                {
+                    Ok(_) => bridge
+                        .stat_cache
+                        .record(&fs_path, &seen.metadata, seen.content),
+                    Err(e) => {
+                        tracing::warn!(path = %qualified, error = ?e, "local-files watcher: bind refused; the next event retries")
                     }
+                }
+            }
+            FlushAction::Entry { bare, entry } => {
+                let qualified = format!("/{pid}/{bare}");
+                let current = match writes.pipeline.lookup(&qualified).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(path = %qualified, error = %e, "local-files watcher: the binding could not be read");
+                        continue;
+                    }
+                };
+                let key = entry_floor_key(&entry);
+                if let Err(e) = bind_entry(
+                    writes,
+                    cs,
+                    pid,
+                    &bare,
+                    current,
+                    &entry,
+                    key,
+                    Declare::default(),
+                )
+                .await
+                {
+                    tracing::warn!(path = %qualified, error = ?e, "local-files watcher: bind refused; the next event retries");
+                }
+            }
+            FlushAction::Filled { qualified } => {
+                let Ok((Some(_), Some(bound))) =
+                    bound_at(writes.pipeline.as_ref(), cs, &qualified).await
+                else {
+                    continue;
+                };
+                if bound == crate::entry::BoundFile::Entry(BundleEntry::Directory)
+                    && writes.unbind(&qualified).await.is_err()
+                {
+                    tracing::warn!(path = %qualified, "local-files watcher: unbind refused; the binding stays");
                 }
             }
         }
@@ -633,9 +664,24 @@ mod tests {
     // Rows plant and read fixtures through the index's synchronous primitives
     // (`LocationIndex::{get, set, list, ...}`), which step 5 keeps.
     #![allow(clippy::disallowed_methods)]
-    use super::{disk_says_gone, flush_pending_async, FsEvent};
+    use super::{disk_says_gone, flush_pending_async, Bridge, FsEvent};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    fn bridge(
+        cs: Arc<dyn entity_store::ContentStore>,
+        pipeline: Arc<dyn entity_store::WritePipeline>,
+        pid: &str,
+        cache: Arc<crate::stat_cache::StatCache>,
+    ) -> Bridge {
+        Bridge {
+            content_store: cs,
+            writes: crate::writes::TreeWrites { pipeline },
+            local_peer_id: pid.to_string(),
+            stat_cache: cache,
+            modes: Arc::new(crate::modes::ModeProbe::new()),
+        }
+    }
 
     /// ⛔ **The watcher's task flushes in its own write scope**
     /// (`PLAN-2026-11-18-a` step 1). Driven through [`super::Watcher::start_writes`]
@@ -659,12 +705,12 @@ mod tests {
         let watcher = super::Watcher::start_writes(
             mapping,
             10,
-            Arc::new(entity_store::MemoryContentStore::new()),
-            crate::writes::TreeWrites {
-                pipeline: Arc::new(entity_store::Unhooked::new(probe.clone())),
-            },
-            pid.to_string(),
-            Arc::new(crate::stat_cache::StatCache::new()),
+            bridge(
+                Arc::new(entity_store::MemoryContentStore::new()),
+                Arc::new(entity_store::Unhooked::new(probe.clone())),
+                pid,
+                Arc::new(crate::stat_cache::StatCache::new()),
+            ),
         )
         .await
         .unwrap();
@@ -689,9 +735,9 @@ mod tests {
         );
     }
 
-    /// ⛔ **L-1 and L-2 on the watcher's road** (§11a; F-2, F-3). A flush
-    /// binds an `app/files/file` with no guessed `media_type`; a second flush
-    /// of the same bytes, under a new disk time and a COLD stat cache (so the
+    /// ⛔ **A14-1 and F-3 on the watcher's road.** A flush binds a file-bundle
+    /// entry — the canonical blob, no time, no media type; a second flush of
+    /// the same bytes, under a new disk time and a COLD stat cache (so the
     /// fast path cannot answer for it, as after a restart or a reverse
     /// write's racy miss), rebinds nothing. Control: changed bytes rebind.
     #[tokio::test]
@@ -703,9 +749,8 @@ mod tests {
             Arc::new(entity_store::MemoryContentStore::new());
         let li: Arc<dyn entity_store::LocationIndex> =
             Arc::new(entity_store::MemoryLocationIndex::new());
-        let writes = crate::writes::TreeWrites {
-            pipeline: Arc::new(entity_store::Unhooked::new(li.clone())),
-        };
+        let pipeline: Arc<dyn entity_store::WritePipeline> =
+            Arc::new(entity_store::Unhooked::new(li.clone()));
         let mapping = crate::config::RootMapping {
             name: "l2".into(),
             prefix: "local/files/l2/".into(),
@@ -723,7 +768,8 @@ mod tests {
                 FsEvent::Updated,
             )])));
             let cold = Arc::new(crate::stat_cache::StatCache::new());
-            flush_pending_async(&mapping, &pending, &cs, &writes, pid, &cold).await;
+            let b = bridge(cs.clone(), pipeline.clone(), pid, cold);
+            flush_pending_async(&mapping, &pending, &b).await;
             li.get(&qualified).expect("the flush bound the file")
         };
         let set_mtime = |secs: u64| {
@@ -739,13 +785,22 @@ mod tests {
         set_mtime(1_700_000_000);
         let first = flush().await;
         let record = cs.load(&first).await.unwrap().unwrap();
-        let decoded = crate::types::AppFileData::from_entity(&record)
-            .expect("L-1: the flush bound an app/files/file");
+        let decoded = crate::types::BundleEntry::from_entity(&record)
+            .expect("A14-1: the flush bound a file-bundle entry");
+        let canonical = entity_content::blob_hash_of(
+            b"# the same bytes\n",
+            entity_types::CONTENT_CHUNKING_FASTCDC,
+            1 << 20,
+        )
+        .unwrap();
         assert_eq!(
-            decoded.media_type, None,
-            "F-2: a guessed media type was bound"
+            decoded,
+            crate::types::BundleEntry::File {
+                content: canonical,
+                executable: false
+            },
+            "the entry is the canonical blob and the flag, and nothing a disk observed"
         );
-        assert_eq!(decoded.modified_at, Some(1_700_000_000_000));
 
         set_mtime(1_700_000_100);
         assert_eq!(
@@ -777,9 +832,8 @@ mod tests {
             Arc::new(entity_store::MemoryLocationIndex::new());
         let stat = Arc::new(crate::stat_cache::StatCache::new());
         let qualified = format!("/{pid}/local/files/a57/f");
-        let writes = crate::writes::TreeWrites {
-            pipeline: Arc::new(entity_store::Unhooked::new(li.clone())),
-        };
+        let pipeline: Arc<dyn entity_store::WritePipeline> =
+            Arc::new(entity_store::Unhooked::new(li.clone()));
         let flush = async |root: &std::path::Path| {
             li.set(&qualified, entity_hash::Hash::compute("t", b"f"));
             let mapping = crate::config::RootMapping {
@@ -795,7 +849,8 @@ mod tests {
                 root.join("f"),
                 FsEvent::Deleted,
             )])));
-            flush_pending_async(&mapping, &pending, &cs, &writes, pid, &stat).await;
+            let b = bridge(cs.clone(), pipeline.clone(), pid, stat.clone());
+            flush_pending_async(&mapping, &pending, &b).await;
             li.get(&qualified).is_some()
         };
         assert!(
@@ -878,10 +933,12 @@ mod tests {
         let watcher = super::Watcher::start_writes(
             mapping,
             10,
-            Arc::new(entity_store::MemoryContentStore::new()),
-            crate::writes::TreeWrites { pipeline },
-            pid.to_string(),
-            cache,
+            bridge(
+                Arc::new(entity_store::MemoryContentStore::new()),
+                pipeline,
+                pid,
+                cache,
+            ),
         )
         .await
         .unwrap();

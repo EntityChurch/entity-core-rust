@@ -240,6 +240,15 @@ pub mod conversions;
 /// the version handshake. See the worker-migration design notes
 /// (Appendix D) for the landed history.
 ///
+/// **v21:** a **remote** subscribe crosses the boundary (`entity-browser-rust` `B-294` S4).
+/// `Request::SubscribeRemote { sub_id, peer_id, remote, pattern, open_only }` subscribes `peer_id` (local)
+/// to `pattern` at `remote` (`PeerContext::subscribe_at_with_options`, `open_connection_only` from
+/// `open_only`); `Response::SubscribeRemote` answers whether it is held; each notification is one
+/// `Event::RemoteChange { sub_id, path }` (the path `None` when the subscriber holds no tree `get` on
+/// it). Nothing is mirrored: a remote subscribe is a doorbell. `Request::Unsubscribe` with the same
+/// `sub_id` drops it, as for a local one. Before v21 the page's Worker arm had no doorbell at all, so a
+/// kept conversation or folder there waited on its timer.
+///
 /// **v6:** `Request::Subscribe` gains explicit `peer_id`.
 /// The host previously hardcoded `default_peer_id` regardless of which
 /// peer the subscription targeted, so any non-primary-peer window saw
@@ -277,7 +286,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -794,6 +803,21 @@ pub enum Request {
         remote_peer_id: String,
     },
 
+    /// ⭐ Subscribe `peer_id` (local) to `pattern` at `remote`: a remote
+    /// subscription whose notifications arrive as `Event::RemoteChange` for
+    /// `sub_id`. `open_only`: opens no connection (`K-82`). Dropped by
+    /// `Request::Unsubscribe { sub_id }`. v21+. Not in
+    /// [`REQUEST_VARIANT_NAMES`] (as `ConnectPeer`): the L1 coverage check is
+    /// about the mirrored surface, and nothing here is mirrored.
+    SubscribeRemote {
+        request_id: RequestId,
+        sub_id: SubId,
+        peer_id: String,
+        remote: String,
+        pattern: String,
+        open_only: bool,
+    },
+
     /// `connect:renew` (core §4.4) from `peer_id` (local) over its pooled
     /// connection to `remote_peer_id`: ask for the grant the remote's policy
     /// gives us now, and present it from here on. v15+.
@@ -1042,6 +1066,12 @@ pub enum Response {
         result: Option<WireError>,
     },
 
+    /// `None`: the remote subscription is held (v21+).
+    SubscribeRemote {
+        request_id: RequestId,
+        result: Option<WireError>,
+    },
+
     /// The renewed token's content hash, hex, on success.
     RenewPeer {
         request_id: RequestId,
@@ -1286,6 +1316,11 @@ pub enum Event {
     /// restart, transport drop). Proxy responds by invalidating cache and
     /// re-establishing subscriptions.
     SubscriptionLost { sub_id: SubId, reason: String },
+
+    /// ⭐ A remote subscription's notification (v21+, `Request::SubscribeRemote`): `remote` changed
+    /// something under the subscribed pattern. `path` is `None` when the subscriber holds no tree `get`
+    /// on it (the event is told, the path withheld). A doorbell: nothing is applied to any mirror.
+    RemoteChange { sub_id: SubId, path: Option<String> },
 
     /// Worker → main marshalled substrate hook fact for `peer_id` (v9+).
     /// Routed by the proxy to inspect sinks registered on that peer.

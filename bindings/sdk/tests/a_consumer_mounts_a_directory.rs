@@ -154,14 +154,14 @@ async fn start_local_watcher_seeds_the_tree_from_disk_and_refuses_an_unmounted_r
              `start_local_watcher` did not reach the handler",
     );
 
-    // ⭐ **`app/files/file`, not `local/files/file`** — measured here, and the
-    // distinction is the convention's: the watcher's flush binds the
-    // `APP-CONVENTION-FILES` record (`AppFileData`), while `local/files/file`
-    // (`FileData`, the older shape carrying its own `path`) is still accepted
-    // on the READ side — `types.rs`'s blob-and-size decode takes either. A
-    // consumer reading what a watcher bound wants the app tag.
+    // ⭐ **`app/file-bundle/file`** — measured here: since FILES Amendment 14
+    // the watcher's flush binds a file-bundle entry (`BundleEntry`), while the
+    // retired `app/files/file` and v1.5's `local/files/file` are still read
+    // (a stored or pulled one still reaches the disk). A consumer reading what
+    // a watcher bound reads the bundle's type.
     assert_eq!(
-        entity.entity_type, "app/files/file",
-        "the seed flush bound something that is not a file record"
+        entity.entity_type,
+        entity_peer::local_files::TYPE_BUNDLE_FILE,
+        "the seed flush bound something that is not a file entry"
     );
 }

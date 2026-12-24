@@ -13,6 +13,10 @@
 /// from open windows (DX §6.6, `AP77`).
 pub mod declarations;
 
+/// ⭐ A kind's doorbell: a remote subscription whose ring raises one subject (`B-294`; every kind since
+/// `B-358`).
+pub mod doorbell;
+
 /// ⭐ The duty that keeps the kept set current: triggers, self-spacing and one
 /// status per subject. The kinds are the host's ([`kept_current::Keeper`]).
 pub mod kept_current;

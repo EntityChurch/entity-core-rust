@@ -836,6 +836,28 @@ pub async fn pull_file(
     .await
 }
 
+/// ⭐ **The size a blob declares — its `total_size`, from the blob entity
+/// alone, with no chunk** (FILES A14-1: *a file's size is its blob's
+/// `total_size`*; F-14's second leg reads it first). Through `holder`'s grant,
+/// as a walk would be, so a file shared through its folder is sized through
+/// its path. For a listing of a file-bundle entry, which carries no size.
+pub async fn declared_size(
+    dispatch: &DispatchHandle,
+    holder: Holder<'_>,
+    namespace: &str,
+    blob: &Hash,
+) -> Result<u64, HoldError> {
+    let head: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let namespace = namespace_resource_for(&holder.pid(dispatch), namespace);
+    fetch_into(dispatch, holder, &namespace, &head, &[*blob]).await?;
+    if !head.has(blob) {
+        return Err(HoldError::Missing {
+            text: format!("{NOT_SERVED} ({})", blob.to_hex()),
+        });
+    }
+    Ok(sized_chunks(&load_blob(&head, blob).await?)?.0)
+}
+
 /// [`pull_offer`], reporting progress as `(chunks_held, chunks_total)` after
 /// every batch.
 ///

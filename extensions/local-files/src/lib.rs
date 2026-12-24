@@ -37,9 +37,13 @@ pub(crate) mod bound;
 pub mod config;
 pub mod domain_types;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod entry;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod get_request;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod handler;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod modes;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod operations;
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,11 +65,17 @@ pub use config::{file_skipped, matches_exclude, matches_include, resolve_fs_path
 #[cfg(not(target_arch = "wasm32"))]
 pub use handler::LocalFilesHandler;
 #[cfg(not(target_arch = "wasm32"))]
+pub use modes::ModeProbe;
+#[cfg(not(target_arch = "wasm32"))]
 pub use reverse::start_reverse_write;
 pub use types::{
-    decode_hash_record, file_record_content, value_to_u64, AppFileData, DeletedData, DirectoryData,
+    declared_prefix, decode_hash_record, entry_floor_key, floor_hex, folder_of, is_folder_reserved,
+    lowest_declaration, value_to_u64, BundleEntry, DeclarationData, DeletedData, DirectoryData,
     DirectoryEntryData, FileData, GetRequestData, RootConfigData, WatchRequestData,
-    WatcherConfigData, WriteRequestData, HANDLER_PATTERN, TYPE_APP_FILE, TYPE_DELETED,
-    TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_GET_REQUEST, TYPE_ROOT_CONFIG,
-    TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST, TYPE_WRITE_REQUEST,
+    WatcherConfigData, WriteRequestData, DECLARED_DIR, FOLDER_RESERVED, HANDLER_PATTERN,
+    TYPE_APP_FILE, TYPE_BUNDLE_DIRECTORY, TYPE_BUNDLE_FILE, TYPE_BUNDLE_LINK, TYPE_DELETED,
+    TYPE_DIRECTORY, TYPE_DIRECTORY_ENTRY, TYPE_FILE, TYPE_FILE_DECLARATION, TYPE_GET_REQUEST,
+    TYPE_ROOT_CONFIG, TYPE_WATCHER_CONFIG, TYPE_WATCH_REQUEST, TYPE_WRITE_REQUEST,
 };
+#[allow(deprecated)]
+pub use types::{file_record_content, AppFileData};

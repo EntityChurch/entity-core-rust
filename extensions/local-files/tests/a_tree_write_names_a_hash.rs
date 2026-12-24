@@ -22,6 +22,9 @@
 //! barrier's file lands, the refused event has been handled.
 
 #![allow(clippy::disallowed_methods)]
+// `AppFileData`: the record FILES Amendment 14 retires is still put here, since
+// a stored or pulled one must still reach the disk.
+#![allow(deprecated)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -264,6 +267,18 @@ impl Rig {
         doc: Entity,
         supplied: &[(Hash, Entity)],
     ) {
+        self.put_at(caller, &self.tree_path(file), doc, supplied)
+            .await
+    }
+
+    /// [`Rig::put_record`] at the qualified tree path `path`.
+    async fn put_at(
+        &self,
+        caller: &CapabilityToken,
+        path: &str,
+        doc: Entity,
+        supplied: &[(Hash, Entity)],
+    ) {
         let doc_data: Value = ciborium::from_reader(doc.data.as_slice()).unwrap();
         let params = Entity::new(
             "system/tree/put-params",
@@ -290,7 +305,7 @@ impl Rig {
             .operation("put")
             .request_id("put")
             .resource_target(ResourceTarget {
-                targets: vec![self.tree_path(file)],
+                targets: vec![path.to_string()],
                 exclude: vec![],
             })
             .principal_capability(caller.clone())
@@ -306,7 +321,7 @@ impl Rig {
             "fixture: the tree write lands — the refusal under test is the disk's"
         );
         assert_eq!(
-            self.pipeline.lookup(&self.tree_path(file)).await.unwrap(),
+            self.pipeline.lookup(path).await.unwrap(),
             Some(doc.content_hash),
             "fixture: the file entity is bound where the reverse write reads it"
         );
@@ -802,5 +817,220 @@ async fn the_circuit_breaker_recompute_hashes_and_stores_no_chunk() {
     assert!(
         rig.cs.load(&tiny_chunks[0]).await.unwrap().is_none(),
         "the circuit breaker's recompute persisted a chunk of the local file"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FILES Amendment 14 at the reverse write (A14-1, A14-3, A14-4 Q2, A14-6's
+// third row): an entry reaches the disk as a file with its flag, a link as
+// written, an empty directory; a record with no flag keeps the disk's mode;
+// a flag-only change reaches the disk; a folder's reservation never does.
+// ---------------------------------------------------------------------------
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// Wait until `ok` holds, or fail naming `what`.
+async fn until(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} never happened");
+}
+
+fn supplied_all(all: &[Entity]) -> Vec<(Hash, Entity)> {
+    all.iter().map(|e| (e.content_hash, e.clone())).collect()
+}
+
+fn entry(e: entity_local_files::BundleEntry) -> Entity {
+    e.to_entity().unwrap()
+}
+
+/// ⛔ **Row 6: a file entry reaches the disk with its flag, a link as written
+/// (never resolved: its target is outside the root and does not exist), and an
+/// empty directory as a directory.**
+///
+/// **Mutation:** in `reverse_write_file`, pass `None` for the flag to the
+/// atomic write — the file lands `0644` and this goes red.
+#[tokio::test]
+async fn a_reverse_write_applies_the_flag_and_writes_links() {
+    use entity_local_files::BundleEntry;
+    use std::os::unix::ffi::OsStrExt;
+    let rig = Rig::new().await;
+    let raw = payload(0x5EED_0A14);
+    let (blob, all) = blob_of(&raw).await;
+    rig.put_record(
+        &rig.caller(&[]),
+        "run.sh",
+        entry(BundleEntry::File {
+            content: blob,
+            executable: true,
+        }),
+        &supplied_all(&all),
+    )
+    .await;
+    rig.lands("run.sh", &raw).await;
+    assert_ne!(
+        mode_of(&rig.tmp.path().join("run.sh")) & 0o100,
+        0,
+        "the flag reached the disk"
+    );
+
+    let target = b"../../no/such/place".to_vec();
+    rig.put_record(
+        &rig.caller(&[]),
+        "link",
+        entry(BundleEntry::Link {
+            target: target.clone(),
+        }),
+        &[],
+    )
+    .await;
+    let at = rig.tmp.path().join("link");
+    until("the link", || {
+        std::fs::read_link(&at).is_ok_and(|t| t.as_os_str().as_bytes() == target.as_slice())
+    })
+    .await;
+    assert!(std::fs::symlink_metadata(&at)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    rig.put_record(
+        &rig.caller(&[]),
+        "empty",
+        entry(BundleEntry::Directory),
+        &[],
+    )
+    .await;
+    let dir = rig.tmp.path().join("empty");
+    until("the empty directory", || dir.is_dir()).await;
+}
+
+/// ⛔ **Row 7, reverse half (A14-4 Q2): a record with no flag replaces a file
+/// and keeps its mode.** A pre-Amendment-14 record carries no flag; the
+/// `0755` file it replaces is still `0755`.
+///
+/// **Mutation:** delete `carry_mode`'s call in `atomic_write_flagged` — the
+/// rename leaves the temp file's `0644` and this goes red.
+#[tokio::test]
+async fn a_record_with_no_flag_keeps_the_disks_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new().await;
+    rig.plant("tool");
+    let path = rig.tmp.path().join("tool");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let raw = payload(0x5EED_0A15);
+    let (blob, all) = blob_of(&raw).await;
+    rig.put(
+        &rig.caller(&[]),
+        "tool",
+        blob,
+        raw.len(),
+        &supplied_all(&all),
+    )
+    .await;
+    rig.lands("tool", &raw).await;
+    assert_eq!(
+        mode_of(&path),
+        0o755,
+        "the replacing write dropped the mode"
+    );
+}
+
+/// ⛔ **Row 8 (A14-3): a flag-only change reaches the disk.** The same blob,
+/// bound again with `executable: true`, sets the owner-execute bit on a file
+/// whose bytes already match — the circuit breaker compares the entry, not
+/// only the blob. Written within the echo window of the first write, so the
+/// tracker's narrowing is in this row too.
+///
+/// **Mutation:** set `flag_differs` to `false` — the bytes match, nothing is
+/// written, and this goes red.
+#[tokio::test]
+async fn a_flag_only_change_reaches_the_disk() {
+    use entity_local_files::BundleEntry;
+    let rig = Rig::new().await;
+    let raw = payload(0x5EED_0A16);
+    let (blob, all) = blob_of(&raw).await;
+    let put = async |executable: bool| {
+        rig.put_record(
+            &rig.caller(&[]),
+            "flag.sh",
+            entry(BundleEntry::File {
+                content: blob,
+                executable,
+            }),
+            &supplied_all(&all),
+        )
+        .await;
+    };
+    put(false).await;
+    rig.lands("flag.sh", &raw).await;
+    let path = rig.tmp.path().join("flag.sh");
+    assert_eq!(mode_of(&path) & 0o111, 0, "fixture: not executable");
+    put(true).await;
+    until("the flag", || mode_of(&path) & 0o100 != 0).await;
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+}
+
+/// ⛔ **Row 11, reverse half (F-1, A14-2): an entry bound at or below a
+/// folder's `.folder` never reaches the disk.** A second root mounted at
+/// `files/fid/`; a file entry put at `files/fid/.folder/x` is not written, and
+/// one put at `files/fid/ok` is (the barrier, and the control).
+///
+/// **Mutation:** delete the `is_reserved` return in `process_event` — the
+/// entry lands at `.folder/x` and this goes red.
+#[tokio::test]
+async fn an_entry_in_a_folders_reservation_never_reaches_the_disk() {
+    use entity_local_files::BundleEntry;
+    let rig = Rig::new().await;
+    let folder = tempfile::tempdir().unwrap();
+    rig.files
+        .add_root_async(
+            "folder",
+            RootConfigData {
+                prefix: "files/fid/".into(),
+                filesystem_root: folder.path().to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut caller = rig.caller(&[]);
+    caller.grants[0].resources = PathScope::new(vec![format!("/{}/files/fid/*", rig.peer)]);
+    let raw = payload(0x5EED_0A17);
+    let (blob, all) = blob_of(&raw).await;
+    let doc = entry(BundleEntry::File {
+        content: blob,
+        executable: false,
+    });
+    rig.put_at(
+        &caller,
+        &format!("/{}/files/fid/.folder/x", rig.peer),
+        doc.clone(),
+        &supplied_all(&all),
+    )
+    .await;
+    rig.put_at(
+        &caller,
+        &format!("/{}/files/fid/ok", rig.peer),
+        doc,
+        &supplied_all(&all),
+    )
+    .await;
+    let ok = folder.path().join("ok");
+    until("the control", || std::fs::read(&ok).is_ok_and(|b| b == raw)).await;
+    assert!(
+        !folder.path().join(".folder").exists(),
+        "an entry in the folder's reservation was written to the disk"
     );
 }

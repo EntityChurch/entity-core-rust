@@ -89,3 +89,23 @@ fn ancestor_params_declares_the_required_prefix() {
         ],
     );
 }
+
+/// EXTENSION-REVISION §2.3's `merge-config`, which §11.4 installs and nothing
+/// here declared until R3, and REVISION DRAFT 2 §4.3 item 1's rule record that
+/// carries an array of them.
+#[test]
+fn the_rule_record_and_its_entry_are_declared() {
+    expect(
+        "system/revision/merge-config",
+        &[
+            ("pattern", false),
+            ("strategy", false),
+            ("handler", true),
+            ("deletion_resolution", true),
+        ],
+    );
+    expect(
+        "system/revision/merge-rule",
+        &[("rules", false), ("keep_both_fields", true)],
+    );
+}

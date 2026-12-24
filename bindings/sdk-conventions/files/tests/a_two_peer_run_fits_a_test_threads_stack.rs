@@ -2,8 +2,8 @@
 //! `entity-browser-rust` `-09-l` §3, §3b).
 //!
 //! Two SDK peers over in-memory transports: the follower F restarts holding no
-//! connection to the holder H, and start-up's run of [`KeptSync`] over a
-//! [`DirectPeer`] dials H and brings the folder, record and bytes. This is
+//! connection to the holder H, and the duty's start-up pass over the folder's
+//! kind ([`FolderKind`] under [`KeptCurrent`], `B-358`) on a [`DirectPeer`] dials H and brings the folder, record and bytes. This is
 //! browser-rust's `files_resumes_without_a_link`, moved here because every crate
 //! it touches is ours, and so is the growth that overflowed it: at `59b05bc6` and
 //! `881a7769` a frame on this road grew past 2 MiB in a debug build.
@@ -22,16 +22,16 @@ use entity_peer::PeerConfig;
 use entity_sdk::{PeerContext, PeerContextBuilder};
 use entity_sdk_convention::app_paths::{self, CONVENTION_NS};
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
-use entity_sdk_files::folder_sync::KeptSync;
+use entity_sdk_exchange::kept_current::{KeptCurrent, KeptKind};
+use entity_sdk_files::kept::FolderKind;
 use entity_sdk_files::port::DirectPeer;
 use entity_sdk_files::share::{self, AudienceMember, Share};
 use entity_sdk_files::{members, person_files};
 
 /// libtest's default for a test thread, and a host's.
 const STACK: usize = 2 * 1024 * 1024;
-/// The loop's first run is 3 s after start (`folder_sync`).
-const FIRST_MS: f64 = 3_000.0;
-const TIMER_MS: f64 = 30_000.0;
+/// A look of the duty after another.
+const LOOK_MS: f64 = 400.0;
 const BUDGET: Duration = Duration::from_secs(30);
 
 fn clock_ms() -> f64 {
@@ -135,10 +135,15 @@ async fn bytes_on(d: &DispatchHandle, folder: &str) -> Option<Vec<u8>> {
     person_files::read_bytes(d, folder, &record).await.ok()
 }
 
-/// One look of the loop at `now`, and its run to the end. ⚠ **Not boxed**: a
-/// host awaits the run in place, and boxing here would measure the row's
-/// remedy rather than the road's frames.
-async fn tick(ks: &mut KeptSync, port: &DirectPeer, now: f64) {
+/// The duty over the folder kind alone, as a host's roster holds it.
+fn duty(port: &DirectPeer) -> KeptCurrent {
+    let kinds: Vec<std::rc::Rc<dyn KeptKind<_>>> = vec![std::rc::Rc::new(FolderKind::new())];
+    KeptCurrent::new(port, kinds)
+}
+
+/// One look of the duty at `now`, and its pass to the end. ⚠ The pass is the
+/// duty's own future, boxed as a host's is, and awaited here in place.
+async fn tick(ks: &mut KeptCurrent, port: &DirectPeer, now: f64) {
     if let Some(job) = ks.plan(port, now) {
         tokio::time::timeout(Duration::from_secs(20), job)
             .await
@@ -160,11 +165,11 @@ async fn resumes_without_a_link() {
 
     as_a_host(async move {
         let port = DirectPeer::new(f.clone());
-        let mut ks = KeptSync::new(&port);
+        let mut ks = duty(&port);
         let t0 = clock_ms();
         tick(&mut ks, &port, t0).await;
         let started = Instant::now();
-        let mut now = t0 + FIRST_MS;
+        let mut now = t0 + LOOK_MS;
         let mut arrived = false;
         while started.elapsed() < BUDGET {
             tick(&mut ks, &port, now).await;
@@ -172,7 +177,7 @@ async fn resumes_without_a_link() {
                 arrived = true;
                 break;
             }
-            now += 400.0;
+            now += LOOK_MS;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(
@@ -250,25 +255,28 @@ async fn over_an_inbound_link() {
     let fd = DispatchHandle::Direct(f.clone());
     as_a_host(async move {
         let port = DirectPeer::new(f.clone());
-        let mut ks = KeptSync::new(&port);
+        let mut ks = duty(&port);
         let t0 = clock_ms();
         tick(&mut ks, &port, t0).await;
-        tick(&mut ks, &port, t0 + FIRST_MS).await;
+        tick(&mut ks, &port, t0 + LOOK_MS).await;
         let h_listens = listen(&h, &to_h);
-        for k in 1..=4 {
-            tick(&mut ks, &port, t0 + FIRST_MS + k as f64 * TIMER_MS + 1.0).await;
+        // Four timer passes with no link open: each skips H and dials nothing.
+        let mut now = t0 + LOOK_MS;
+        for _ in 0..4 {
+            now = ks.next_timer_at().expect("the timer is set") + 1.0;
+            tick(&mut ks, &port, now).await;
+            tick(&mut ks, &port, now + 1.0).await;
         }
         let dial_in = tokio::spawn(h.connect_to(&format!("memory://{f_pid}")));
         assert_eq!(
             dial_in.await.expect("the dial ran").expect("H reaches F"),
             f_pid
         );
-        let mut now = t0 + FIRST_MS + 4.0 * TIMER_MS + 2.0;
-        let next_timer = t0 + FIRST_MS + 5.0 * TIMER_MS + 1.0;
+        let next_timer = ks.next_timer_at().expect("the timer is set");
         let started = Instant::now();
         let mut arrived = false;
-        while started.elapsed() < BUDGET && now + 400.0 < next_timer {
-            now += 400.0;
+        while started.elapsed() < BUDGET && now + LOOK_MS < next_timer {
+            now += LOOK_MS;
             tick(&mut ks, &port, now).await;
             if bytes_on(&fd, &folder).await.as_deref() == Some(&b"from H"[..]) {
                 arrived = true;

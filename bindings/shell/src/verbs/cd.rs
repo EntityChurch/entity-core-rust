@@ -75,7 +75,7 @@ mod tests {
         peers: Vec<String>,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -91,6 +91,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<crate::binding::TreeListingEntry> {
             Vec::new()
         }

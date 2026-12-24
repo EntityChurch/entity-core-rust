@@ -610,3 +610,17 @@ a write is one.** Grep: `write_frame(` in `connection::handle_connection` not in
 (`core/peer/tests/the_pre_authentication_bounds_and_the_refusal_drain.rs`), over a writer that stops taking bytes
 after the first frame; red with the fix reverted (2026-12-03). ⚠ **Not covered:** the same shape on an established
 session's writer task (its own bounds, not §4.2's).
+
+## ⚠ An echo suppressor keyed on the PATH alone drops the next real change at that path (2026-12-10, L1)
+
+*Candidate (first occurrence).* The reverse write's `ReverseTracker` skipped **every** tree change at a path for five
+seconds after it wrote that path, to stop the watcher → tree → reverse-write loop. A second edit from a replica
+inside the window never reached the disk until something else touched the path. Nothing saw it, because every row
+waited out the window or wrote a fresh path. FILES A14's flag-only change (the same bytes, then `executable: true`)
+is exactly a second change inside the window. **Suppress an echo by its IDENTITY: the path AND the hash written**
+(`is_recently_written(path, hash)`). The content circuit breaker and F-3's entry compare already end the loop, so
+the tracker only saves work. **When a suppressor is keyed coarser than the thing it suppresses, it drops whatever
+else shares the key.** Grep: a `HashMap<String, Instant>` or a time window consulted before an event is read.
+
+**Enforcement:** `a_flag_only_change_reaches_the_disk` (`extensions/local-files/tests/a_tree_write_names_a_hash.rs`)
+writes the path twice inside the window. A mutation of the tracker back to path-only turns it red (2026-12-10).

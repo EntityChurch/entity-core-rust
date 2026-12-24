@@ -30,7 +30,36 @@ fn file() -> TypeDefinition {
         .build()
 }
 
-/// APP-CONVENTION-FILES F-2: the record this handler binds (§11a L-1).
+/// `APP-CONVENTION-FILE-BUNDLE` §2's three entries, which this handler binds
+/// since FILES Amendment 14 (A14-1). `executable` is written only when true;
+/// a link's `target` is bytes as the source holds them; a directory is `{}`.
+fn bundle_file() -> TypeDefinition {
+    TypeDefBuilder::new("app/file-bundle/file")
+        .field("content", t("system/hash"))
+        .field("executable", opt("primitive/bool"))
+        .build()
+}
+
+fn bundle_link() -> TypeDefinition {
+    TypeDefBuilder::new("app/file-bundle/link")
+        .field("target", t("primitive/bytes"))
+        .build()
+}
+
+fn bundle_directory() -> TypeDefinition {
+    TypeDefBuilder::new("app/file-bundle/directory").build()
+}
+
+/// FILES A14-2: the writer's declaration beside an entry in a person's folder.
+fn declaration() -> TypeDefinition {
+    TypeDefBuilder::new("app/files/declaration")
+        .field("media_type", opt("primitive/string"))
+        .field("modified_at", opt("primitive/uint"))
+        .build()
+}
+
+/// APP-CONVENTION-FILES F-2's record (§11a L-1). ⛔ Retired by FILES Amendment
+/// 14: no longer bound here, still read, so still described.
 fn app_file() -> TypeDefinition {
     TypeDefBuilder::new("app/files/file")
         .field("content", t("system/hash"))
@@ -111,13 +140,18 @@ fn watch_request() -> TypeDefinition {
         .build()
 }
 
-/// The 8 domain type definitions (§11), F-2's `app/files/file`, which the
-/// handler binds, and v1.6's `get-request` input — all registered at handler
-/// install.
+/// The 8 domain type definitions (§11), the file-bundle entries and the
+/// declaration this handler binds (FILES A14-1, A14-2), the retired
+/// `app/files/file` it still reads, and v1.6's `get-request` input — all
+/// registered at handler install.
 pub fn all_domain_types() -> Vec<TypeDefinition> {
     vec![
         directory_entry(),
         file(),
+        bundle_file(),
+        bundle_link(),
+        bundle_directory(),
+        declaration(),
         app_file(),
         directory(),
         deleted(),

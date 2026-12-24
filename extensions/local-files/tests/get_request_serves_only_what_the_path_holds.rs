@@ -22,7 +22,7 @@ use entity_entity::Entity;
 use entity_handler::{Handler, HandlerContext, HandlerResult};
 use entity_hash::Hash;
 use entity_local_files::{
-    AppFileData, FileData, GetRequestData, LocalFilesHandler, RootConfigData,
+    BundleEntry, FileData, GetRequestData, LocalFilesHandler, RootConfigData,
 };
 use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
 
@@ -117,13 +117,11 @@ async fn get_request_is_scoped_to_the_record_at_the_requests_path() {
     );
     assert!(res.included.is_empty());
 
-    // A record naming B's blob, bound at A as any tree writer could bind it,
+    // An entry naming B's blob, bound at A as any tree writer could bind it,
     // does not satisfy step 1: the check is against the disk, never the binding.
-    let forged = AppFileData {
+    let forged = BundleEntry::File {
         content: blob_b,
-        size: 44,
-        media_type: None,
-        modified_at: None,
+        executable: false,
     }
     .to_entity()
     .unwrap();

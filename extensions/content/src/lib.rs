@@ -27,8 +27,9 @@ pub mod miss_hook;
 pub mod verify;
 
 pub use chunker::{
-    blob_hash_of, create_blob, create_blob_fastcdc, create_blob_fastcdc_stream, create_blob_fixed,
-    create_blob_stream, ChunkerError, FastCdcChunker, CANONICAL_CHUNK_SIZE,
+    blob_hash_in_format, blob_hash_of, create_blob, create_blob_fastcdc,
+    create_blob_fastcdc_stream, create_blob_fixed, create_blob_stream, ChunkerError,
+    FastCdcChunker, CANONICAL_CHUNK_SIZE,
 };
 pub use closure::{at_peer, ensure_closure, EnsureClosureError, GET_BATCH_SIZE};
 pub use handler::{

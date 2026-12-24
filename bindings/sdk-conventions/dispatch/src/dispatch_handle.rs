@@ -86,6 +86,25 @@ pub async fn delay_ms(ms: u32) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+/// `fut`, or `None` if `ms` passes first: a bound on a step that may never answer (a subscribe, a sync).
+/// Here, beside [`delay_ms`], because every package that holds a doorbell or a pass needs it.
+pub async fn within<F: std::future::Future>(ms: u32, fut: F) -> Option<F::Output> {
+    use std::future::Future as _;
+    use std::task::Poll;
+    let mut fut = std::pin::pin!(fut);
+    let mut timer = std::pin::pin!(delay_ms(ms));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 #[derive(Clone)]
 pub enum DispatchHandle {
     /// Direct arm: the peer's own `PeerContext`, whose L1 methods already

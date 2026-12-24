@@ -179,58 +179,150 @@ pub async fn walk_history(
 // Common ancestor (spec §3.3)
 // ---------------------------------------------------------------------------
 
-/// Find the lowest common ancestor of two versions via alternating BFS.
+/// ⭐ **The merge base of two versions** (REVISION DRAFT 2 R-3, §3.3; Am. 1 §11.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeBase {
+    /// One version: of *M*, the common ancestors that are not an ancestor of another common
+    /// ancestor, the one whose hash is smallest compared as unsigned bytes. A function of the two
+    /// heads and the DAG, so every peer that holds the DAG computes the same one.
+    Base(Hash),
+    /// Every path from both heads reached a root and none met: independent histories.
+    Unrelated,
+    /// A walk reached a version whose parents are not all held before *M* was established, so
+    /// no base can be chosen here (`409 shallow_history`; `pull` deepens). The version named is,
+    /// of those, the one whose hash is smallest as unsigned bytes: one value at every kernel.
+    Shallow(Hash),
+}
+
+/// Every version reachable from `head` that this store holds, each with its parents, and those of
+/// them whose parents are not all held (a shallow boundary). A version that is not held, or does
+/// not decode as one, has no parents to give: the version that names it is the boundary.
+async fn ancestry(
+    store: &dyn ContentStore,
+    head: Hash,
+) -> Result<(HashMap<Hash, Vec<Hash>>, HashSet<Hash>), StoreError> {
+    let mut held: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    let mut boundary = HashSet::new();
+    let mut unheld = HashSet::new();
+    let mut queue = VecDeque::from([head]);
+    while let Some(v) = queue.pop_front() {
+        if held.contains_key(&v) || unheld.contains(&v) {
+            continue;
+        }
+        let entry = match store.load(&v).await? {
+            Some(e) => decode_revision_entry(&e),
+            None => None,
+        };
+        match entry {
+            Some(entry) => {
+                queue.extend(entry.parents.iter().copied());
+                held.insert(v, entry.parents);
+            }
+            None => {
+                unheld.insert(v);
+            }
+        }
+    }
+    for (v, parents) in &held {
+        if parents.iter().any(|p| unheld.contains(p)) {
+            boundary.insert(*v);
+        }
+    }
+    // A head that is not held is its own boundary: nothing below it can be walked.
+    if unheld.contains(&head) {
+        boundary.insert(head);
+    }
+    Ok((held, boundary))
+}
+
+/// ⭐ **The merge base of `a` and `b`** (R-3): *M* is the set of common ancestors that are not an
+/// ancestor of another common ancestor, and the base is its member with the smallest hash as
+/// unsigned bytes ([`Hash::to_bytes`]: `Hash`'s own order ranks the algorithm first). Any walk may
+/// be used; the answer does not depend on it.
+///
+/// **Shallow** when a boundary (a reached version whose parents are not all held) decides:
+/// - one that is **not** a common ancestor: a path from one head reached it without meeting the
+///   other's history, so *M* is not established;
+/// - ⛔ one that **is** common, when a member of the held *M* is not that boundary or a held
+///   descendant of it. Such a member may be an ancestor of the boundary through the versions not
+///   held, and then it is not maximal: `a → {B, P}`, `b → {B, Q}`, `B → Y1 → (not held) → z`,
+///   `P → z`, `Q → z` holds *M* = {B, z} where the whole DAG's is {B}, and a peer choosing by hash
+///   alone answers `z` where a peer holding everything answers `B` (`A-RV-6`).
+///
+/// A common boundary below every member of the held *M* decides nothing: what lies under it is
+/// below the base. The version named is the smallest **deciding** boundary, so a walk that stops
+/// once *M* is known names the same one. A held common ancestor's held ancestors are common too, so
+/// *M* is *C* less every parent of a member of *C*, exactly, wherever no boundary decides.
+pub async fn merge_base(
+    store: &dyn ContentStore,
+    a: Hash,
+    b: Hash,
+) -> Result<MergeBase, StoreError> {
+    let (from_a, boundary_a) = ancestry(store, a).await?;
+    let (from_b, boundary_b) = ancestry(store, b).await?;
+    let common: HashSet<Hash> = from_a
+        .keys()
+        .filter(|v| from_b.contains_key(*v))
+        .copied()
+        .collect();
+    let below: HashSet<Hash> = common
+        .iter()
+        .flat_map(|v| from_a[v].iter().copied())
+        .collect();
+    let maximal: Vec<Hash> = common
+        .iter()
+        .filter(|v| !below.contains(*v))
+        .copied()
+        .collect();
+    let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    for v in &common {
+        for p in &from_a[v] {
+            children.entry(*p).or_default().push(*v);
+        }
+    }
+    // `v` and every common version above it through held edges.
+    let at_or_above = |v: Hash| {
+        let mut seen = HashSet::from([v]);
+        let mut queue = VecDeque::from([v]);
+        while let Some(c) = queue.pop_front() {
+            for child in children.get(&c).into_iter().flatten() {
+                if seen.insert(*child) {
+                    queue.push_back(*child);
+                }
+            }
+        }
+        seen
+    };
+    let shallow = boundary_a
+        .union(&boundary_b)
+        .filter(|v| {
+            !common.contains(*v) || {
+                let above = at_or_above(**v);
+                maximal.iter().any(|m| !above.contains(m))
+            }
+        })
+        .min_by_key(|v| v.to_bytes());
+    if let Some(v) = shallow {
+        return Ok(MergeBase::Shallow(*v));
+    }
+    Ok(maximal
+        .iter()
+        .min_by_key(|v| v.to_bytes())
+        .map_or(MergeBase::Unrelated, |v| MergeBase::Base(*v)))
+}
+
+/// The merge base of `a` and `b` as an `Option`: [`merge_base`]'s base, `None` for unrelated
+/// histories **and for a shallow walk**. Kept for its callers outside this crate; a merge asks
+/// [`merge_base`], which tells the two `None`s apart.
 pub async fn find_common_ancestor(
     store: &dyn ContentStore,
     a: Hash,
     b: Hash,
 ) -> Result<Option<Hash>, StoreError> {
-    let mut ancestors_a: HashMap<Hash, usize> = HashMap::new();
-    let mut ancestors_b: HashMap<Hash, usize> = HashMap::new();
-
-    let mut queue_a: VecDeque<(Hash, usize)> = VecDeque::new();
-    let mut queue_b: VecDeque<(Hash, usize)> = VecDeque::new();
-
-    queue_a.push_back((a, 0));
-    queue_b.push_back((b, 0));
-
-    while !queue_a.is_empty() || !queue_b.is_empty() {
-        // Expand A
-        if let Some((current, depth)) = queue_a.pop_front() {
-            if ancestors_b.contains_key(&current) {
-                return Ok(Some(current));
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = ancestors_a.entry(current) {
-                e.insert(depth);
-                if let Some(entity) = store.load(&current).await? {
-                    if let Some(entry) = decode_revision_entry(&entity) {
-                        for parent in &entry.parents {
-                            queue_a.push_back((*parent, depth + 1));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Expand B
-        if let Some((current, depth)) = queue_b.pop_front() {
-            if ancestors_a.contains_key(&current) {
-                return Ok(Some(current));
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = ancestors_b.entry(current) {
-                e.insert(depth);
-                if let Some(entity) = store.load(&current).await? {
-                    if let Some(entry) = decode_revision_entry(&entity) {
-                        for parent in &entry.parents {
-                            queue_b.push_back((*parent, depth + 1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(None)
+    Ok(match merge_base(store, a, b).await? {
+        MergeBase::Base(h) => Some(h),
+        MergeBase::Unrelated | MergeBase::Shallow(_) => None,
+    })
 }
 
 // ---------------------------------------------------------------------------

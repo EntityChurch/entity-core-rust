@@ -32,7 +32,7 @@ pub mod sink;
 pub mod verbs;
 
 pub use action::{AppActionSink, PeerMode, ShellRequest, TailInfo};
-pub use binding::{EntityRead, PeerBinding, QueryMatch, QueryResults, TreeListingEntry};
+pub use binding::{EntityRead, PeerBinding, PeerData, QueryMatch, QueryResults, TreeListingEntry};
 pub use result::{
     DispatchChunk, EntityView, ErrorCode, InfoRow, ListingSection, ShellError, StreamChunk,
     TreeEntry, TreeView, VerbOutput,

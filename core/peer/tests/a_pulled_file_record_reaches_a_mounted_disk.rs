@@ -161,8 +161,9 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
         inner.set(&format!("/{pid}/system/content/{}", hex(&h)), h);
     }
 
-    // `pull` merges into a head (`400 no_head` otherwise), as a member that
-    // joined has one: a record of its own, committed.
+    // A member that joined has a head: a record of its own, committed, so
+    // this `pull` is a three-way merge (with none it would be §4.4.4's
+    // first-ever sync, a fast-forward).
     let own = ls
         .put(Entity::new("app/files/folder", b"\xa0".to_vec()).unwrap())
         .unwrap();

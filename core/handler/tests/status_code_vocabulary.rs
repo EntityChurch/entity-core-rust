@@ -399,6 +399,9 @@ const FROZEN: &[&str] = &[
     // `404 target_not_held` is the held check's answer, defined in the same
     // item.
     "signature_unverified",
+    // REVISION DRAFT 2 R-3 (§3.3 item 1) and Am. 1 §11.3: a merge base that a shallow
+    // boundary hides, `409` with member `version` (`merge`, `find-ancestor`).
+    "shallow_history",
     "snapshot_not_found",
     "stale_expected_hash",
     "stale_request",

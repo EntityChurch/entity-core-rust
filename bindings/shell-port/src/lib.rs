@@ -1,7 +1,8 @@
 //! ⭐⭐ **The shell's data half, implemented once** (`-09-h` step 4 C2, `DESIGN-2026-12-10-a`).
 //!
 //! A host supplies its session ([`entity_shell::PeerSession`]) and, for each of its peers, the app
-//! SDK's port ([`HostPeers`]); [`ShellBinding`] is then the whole [`PeerBinding`]. Every read, write,
+//! SDK's port ([`HostPeers`]); [`ShellBinding`] is then the whole [`PeerBinding`](entity_shell::PeerBinding): it forwards the
+//! session and implements [`PeerData`] once. Every read, write,
 //! query and dispatch a verb makes goes through the port and its [`DispatchHandle`], so a verb does
 //! the same thing on Godot, on the page's Direct arm and on its Worker arm. Before this, Godot wrote
 //! through L0 and reported nothing, refused JSON bodies, said *not found* for a cold body, and had no
@@ -11,8 +12,8 @@
 //! |---|---|
 //! | `tree_listing`, `get_entity`, `entity_header` | [`HostPeer::list`], [`HostPeer::read`], [`HostPeer::header`] |
 //! | `load_entity` | [`DispatchHandle::load_at`] |
-//! | `get_entity_by_hash` | [`DispatchHandle::content_get`] |
-//! | `put_entity_awaited`, `remove_entity_awaited` | [`DispatchHandle::put`], [`DispatchHandle::remove_reporting`] |
+//! | `get_entity_by_hash`, `load_entity_by_hash` | [`DispatchHandle::content_get`], [`DispatchHandle::content_load`] |
+//! | `put_entity`, `remove_entity` | [`DispatchHandle::put`], [`DispatchHandle::remove_reporting`] |
 //! | `query`, `count` | [`DispatchHandle::query`], [`DispatchHandle::count`] over [`entity_sdk::QueryExpression`] |
 //! | `execute` | [`DispatchHandle::execute`], driving the session's [`Attempts`] |
 //! | `compute_*` | [`DispatchHandle::execute`] with `entity_sdk::compute`'s request and result helpers |
@@ -28,7 +29,7 @@ use entity_sdk_dispatch::error::DispatchError;
 use entity_sdk_port::port::HostPeer;
 use entity_shell::runtime::BoxFuture;
 use entity_shell::{
-    BoxAttempts, EntityRead, Outcome, PeerBinding, PeerSession, QueryMatch, QueryResults, Retry,
+    BoxAttempts, EntityRead, Outcome, PeerData, PeerSession, QueryMatch, QueryResults, Retry,
     Target, TreeListingEntry,
 };
 
@@ -38,7 +39,7 @@ pub trait HostPeers {
     fn host_peer(&self, peer_id: &str) -> Option<Box<dyn HostPeer + '_>>;
 }
 
-/// ⭐ A [`PeerBinding`] over a host's session and ports. Construct one per verb call, as every
+/// ⭐ A [`PeerBinding`](entity_shell::PeerBinding) over a host's session and ports. Construct one per verb call, as every
 /// binding is.
 pub struct ShellBinding<S> {
     session: S,
@@ -110,11 +111,15 @@ pub fn outcome_of(r: &Result<entity_handler::HandlerResult, DispatchError>) -> O
 }
 
 /// ⭐ **One dispatch, driven through its ladder**: observed after every attempt, retried at most
-/// once and only when the session says so. What `exec` runs.
+/// once and only when the session says so. What `exec` runs, and what a host's own dispatches run
+/// through the same ladder: `opts` is sent on every attempt, so a caller that names a resource
+/// (`opts.resource`) needs no driver of its own (entity-browser-rust `BR-10q-1`). `target.resource`
+/// is the session's key for the ladder; a caller naming one sets both.
 pub async fn execute_with(
     handle: DispatchHandle,
     target: Target,
     params: Entity,
+    opts: entity_handler::ExecuteOptions,
     mut attempts: BoxAttempts,
 ) -> Result<entity_handler::HandlerResult, DispatchError> {
     let send = || {
@@ -122,7 +127,7 @@ pub async fn execute_with(
             target.handler_uri.clone(),
             target.operation.clone(),
             params.clone(),
-            entity_handler::ExecuteOptions::default(),
+            opts.clone(),
         )
     };
     let first = send().await;
@@ -149,9 +154,8 @@ fn body(entity_type: &str, params_text: Option<String>) -> Result<Entity, String
     Entity::new(entity_type, data).map_err(|e| format!("entity construction failed: {e}"))
 }
 
-impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {
-    // --- the session half: the host's ---
-
+/// The session half: the host's, forwarded.
+impl<S: PeerSession> PeerSession for ShellBinding<S> {
     fn peer_id(&self) -> &str {
         PeerSession::peer_id(&self.session)
     }
@@ -188,8 +192,13 @@ impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {
         self.session.connect_peer(from_peer, address)
     }
 
-    // --- the data half: once, over the port ---
+    fn attempts(&self, target: &Target) -> BoxAttempts {
+        self.session.attempts(target)
+    }
+}
 
+/// ⭐ The data half: once, over the port.
+impl<S: PeerSession + HostPeers> PeerData for ShellBinding<S> {
     fn tree_listing(&self, peer_id: &str, prefix: &str) -> Vec<TreeListingEntry> {
         self.session
             .host_peer(peer_id)
@@ -240,7 +249,27 @@ impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {
         self.handle(peer_id).ok()?.content_get(&hash).map(read_of)
     }
 
-    fn put_entity_awaited(
+    fn load_entity_by_hash(
+        &self,
+        peer_id: &str,
+        hash_hex: &str,
+    ) -> BoxFuture<'static, Result<Option<EntityRead>, String>> {
+        let Some(hash) = parse_hash(hash_hex) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let Ok(handle) = self.handle(peer_id) else {
+            return Box::pin(async { Ok(None) });
+        };
+        Box::pin(async move {
+            handle
+                .content_load(&hash)
+                .await
+                .map(|read| read.map(read_of))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn put_entity(
         &self,
         peer_id: &str,
         path: &str,
@@ -259,7 +288,7 @@ impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {
         Box::pin(async move { writing.await.map(|()| true).map_err(String::from) })
     }
 
-    fn remove_entity_awaited(
+    fn remove_entity(
         &self,
         peer_id: &str,
         path: &str,
@@ -351,10 +380,16 @@ impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {
         // Built now, while the session can be asked; driven after the first answer.
         let attempts = self.session.attempts(&target);
         Box::pin(async move {
-            execute_with(handle, target, params, attempts)
-                .await
-                .map(|r| format::handler_result(&r))
-                .map_err(String::from)
+            execute_with(
+                handle,
+                target,
+                params,
+                entity_handler::ExecuteOptions::default(),
+                attempts,
+            )
+            .await
+            .map(|r| format::handler_result(&r))
+            .map_err(String::from)
         })
     }
 

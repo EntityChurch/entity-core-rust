@@ -522,7 +522,7 @@ revert `133ae713` → reapply `9036ea41`, 25 minutes, 12-09). The design has two
 
 | lane | writes |
 |---|---|
-| `core/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{shell,shell-port,godot,ffi}` | **core-rust** |
+| `core/*`, `extensions/*`, `cmd/*`, `conformance/`, `docs/`, `Makefile`, the workspace's config beyond member lines, `bindings/{shell,shell-port,godot,ffi}` | **core-rust** |
 | `bindings/sdk-conventions/*` except `port`; `bindings/wasm-worker-*` | **browser-rust** |
 | **seams:** `bindings/sdk` (`entity_sdk`), `bindings/sdk-conventions/port` | **the seat that has CLAIMED it** |
 

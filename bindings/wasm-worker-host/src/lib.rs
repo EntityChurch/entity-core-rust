@@ -451,6 +451,26 @@ async fn dispatch(
             peer_id,
             remote_peer_id,
         } => handle_renew_peer(state, request_id, peer_id, remote_peer_id).await,
+        Request::SubscribeRemote {
+            request_id,
+            sub_id,
+            peer_id,
+            remote,
+            pattern,
+            open_only,
+        } => {
+            handle_subscribe_remote(
+                state,
+                request_id,
+                sub_id,
+                peer_id,
+                remote,
+                pattern,
+                open_only,
+                global.clone(),
+            )
+            .await
+        }
         Request::SetInspectEnabled {
             request_id,
             peer_id,
@@ -2494,6 +2514,64 @@ async fn handle_renew_peer(
         detail: None,
     });
     Response::RenewPeer { request_id, result }
+}
+
+/// ⭐ **A remote subscription, held in this worker** (v21, `entity-browser-rust` `B-294` S4): `peer_id`
+/// subscribes to `pattern` at `remote`, and each notification is posted as one `Event::RemoteChange`.
+/// Nothing is mirrored and no snapshot is sent: it is a doorbell. Held in the same map as a local
+/// subscription, so `Request::Unsubscribe { sub_id }` drops it the same way.
+#[allow(clippy::too_many_arguments)]
+async fn handle_subscribe_remote(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    sub_id: SubId,
+    peer_id: String,
+    remote: String,
+    pattern: String,
+    open_only: bool,
+    global: DedicatedWorkerGlobalScope,
+) -> Response {
+    let subscribe = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return Response::SubscribeRemote {
+                request_id,
+                result: Some(sdk_not_initialized()),
+            };
+        };
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return Response::SubscribeRemote {
+                request_id,
+                result: Some(peer_not_found(&peer_id)),
+            };
+        };
+        let options = entity_sdk::subscription::SubscribeOptions {
+            open_connection_only: open_only,
+            ..Default::default()
+        };
+        peer_ctx.subscribe_at_with_options(remote, pattern, options, move |ev| {
+            send_event(
+                &global,
+                &Event::RemoteChange {
+                    sub_id,
+                    path: ev.path,
+                },
+            );
+        })
+    };
+    match subscribe.await {
+        Ok(handle) => {
+            state.borrow_mut().subscriptions.insert(sub_id, handle);
+            Response::SubscribeRemote {
+                request_id,
+                result: None,
+            }
+        }
+        Err(e) => Response::SubscribeRemote {
+            request_id,
+            result: Some(WireError::from(e)),
+        },
+    }
 }
 
 /// What this worker holds: its own WebAssembly heap (the page's figure does not

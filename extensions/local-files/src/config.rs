@@ -94,6 +94,26 @@ pub fn resolve_fs_path_relative(root: &RootMapping, relative: &str) -> Result<Pa
     Ok(fs_path)
 }
 
+/// [`resolve_fs_path_relative`], admitting a link **at the leaf**: for the
+/// roads that read a link as a link (`readlink`) or replace it (rename over it,
+/// unlink it), and never follow it (FILES A14-1: a link is bound as written and
+/// written as bound). A link on any PARENT component is refused as before, so
+/// nothing reaches outside the root through one.
+pub(crate) fn resolve_fs_path_relative_to_leaf(
+    root: &RootMapping,
+    relative: &str,
+) -> Result<PathBuf, String> {
+    if !is_safe_relative(relative) {
+        return Err(format!("path traversal rejected: {relative}"));
+    }
+    let parent = relative
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("", |(p, _)| p);
+    reject_if_symlink_on_path(&root.fs_root, parent)?;
+    Ok(root.fs_root.join(relative))
+}
+
 /// Leaf-symlink rejection per v1.3 §8.3 (interim non-atomic form).
 ///
 /// Reject any target whose final component is a symlink. Existing-file

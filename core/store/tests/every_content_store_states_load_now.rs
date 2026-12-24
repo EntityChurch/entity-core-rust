@@ -161,6 +161,8 @@ fn the_scanner_sees_every_production_content_store() {
         "OpfsContentStore",
         "RefusesCommit",
         "SqliteContentStore",
+        // `entity-revision`'s dry-run merge store: keeps nothing, forwards every read.
+        "Unkept<'_>",
     ];
     want.sort();
     assert_eq!(seen, want);

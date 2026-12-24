@@ -109,6 +109,30 @@ pub fn blob_hash_of(raw: &[u8], chunking: u64, chunk_size: u64) -> Result<Hash, 
     }
 }
 
+/// [`blob_hash_of`] in the content-hash format `format`, every chunk reference
+/// inside the blob in it too, with nothing stored — the **derive-to-meet** half
+/// of a name computed at the floor on a peer whose home is another format
+/// (`APP-CONVENTION-FILE-BUNDLE` §2.2: *"floor hashes all the way down"*;
+/// `ENTITY-CORE-PROTOCOL` §1.2: nothing in that format is persisted).
+pub fn blob_hash_in_format(
+    raw: &[u8],
+    chunking: u64,
+    chunk_size: u64,
+    format: u8,
+) -> Result<Hash, ChunkerError> {
+    let size = usize::try_from(chunk_size)
+        .map_err(|_| ChunkerError::Invalid("chunk_size does not fit this host"))?;
+    let mut rehash = |e: Entity| {
+        Hash::compute_format(&e.entity_type, &e.data, format)
+            .map_err(|e| ChunkerError::Entity(e.to_string()))
+    };
+    match chunking {
+        CONTENT_CHUNKING_FIXED => chunk_fixed(raw, size, &mut rehash),
+        CONTENT_CHUNKING_FASTCDC => chunk_fastcdc(raw, size, &mut rehash),
+        _ => Err(ChunkerError::Invalid("unknown chunking")),
+    }
+}
+
 /// The one target every producer writes (CONTENT v3.9 §1.3, OC1): 1 MiB.
 pub const CANONICAL_CHUNK_SIZE: usize = CONTENT_DEFAULT_CHUNK_SIZE as usize;
 

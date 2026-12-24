@@ -1,12 +1,15 @@
-//! ⛔ **The shell's data half is implemented once** (`-09-h` step 4 C3): a host writes its session
-//! (`entity_shell::PeerSession` + `entity_shell_port::HostPeers`) and runs `ShellBinding`; it never
-//! implements `PeerBinding` itself. Godot did, and wrote through L0, reported nothing, refused JSON,
-//! and had no `exec`, `query` or `count` (A10).
+//! ⛔ **One implementation of `put_entity` in all trees** (`-09-h` step 4's done-when; C3's gate,
+//! widened by C5): the shell's data half, `entity_shell::PeerData`, is implemented once, by
+//! `ShellBinding`. A host writes its session (`entity_shell::PeerSession` +
+//! `entity_shell_port::HostPeers`) and runs `ShellBinding`; it implements neither `PeerData` nor
+//! `PeerBinding` (the two halves together, implemented for every type that has both) itself. Godot
+//! did, and wrote through L0, reported nothing, refused JSON, and had no `exec`, `query` or `count`
+//! (A10).
 //!
 //! Scans every `.rs` in the workspace, `bindings/godot` (outside `default-members`) included. **Whole
 //! files**: a cut at a file's first `#[cfg(test)]` hid sixteen files' production from every scanner
 //! once. The match spans whitespace and newlines, so a header `rustfmt` wraps is still found. Red with
-//! Godot's `impl PeerBinding for GodotPeerBinding` restored.
+//! Godot's `impl PeerBinding for GodotPeerBinding` restored, and with an `impl PeerData for` it.
 //!
 //! Allowed: `entity-shell` itself (the trait, and its verbs' test stubs) and `entity-shell-port`.
 
@@ -31,8 +34,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `impl … PeerBinding for …` in `src`, as the text from `impl` to `for`, whitespace collapsed.
-fn peer_binding_impls(src: &str) -> Vec<String> {
+/// Every `impl … PeerBinding for …` or `impl … PeerData for …` in `src`, as the text from `impl` to
+/// `for`, whitespace collapsed.
+fn data_half_impls(src: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = src;
     while let Some(at) = rest.find("impl") {
@@ -53,7 +57,7 @@ fn peer_binding_impls(src: &str) -> Vec<String> {
             let trait_part = header.split(" for ").next().unwrap_or("");
             if trait_part
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|word| word == "PeerBinding")
+                .any(|word| word == "PeerBinding" || word == "PeerData")
             {
                 found.push(header);
             }
@@ -64,7 +68,7 @@ fn peer_binding_impls(src: &str) -> Vec<String> {
 }
 
 #[test]
-fn only_entity_shell_and_entity_shell_port_implement_peer_binding() {
+fn only_entity_shell_and_entity_shell_port_implement_the_data_half() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = root.canonicalize().expect("workspace root");
     let mut files = Vec::new();
@@ -83,18 +87,18 @@ fn only_entity_shell_and_entity_shell_port_implement_peer_binding() {
     let offenders: Vec<String> = files
         .iter()
         .filter(|f| !allowed.iter().any(|a| f.starts_with(a)))
-        .filter(|f| !f.ends_with("tests/one_data_half.rs"))
+        .filter(|f| !f.ends_with("tests/one_put_entity_implementation.rs"))
         .flat_map(|f| {
             let src = std::fs::read_to_string(f).unwrap_or_default();
             let shown = f.strip_prefix(&root).unwrap_or(f).display().to_string();
-            peer_binding_impls(&src)
+            data_half_impls(&src)
                 .into_iter()
                 .map(move |h| format!("{shown}: {h}"))
         })
         .collect();
     assert!(
         offenders.is_empty(),
-        "a host implements PeerBinding itself; it writes PeerSession + HostPeers and runs ShellBinding:\n{}",
+        "a host implements the data half itself; it writes PeerSession + HostPeers and runs ShellBinding:\n{}",
         offenders.join("\n")
     );
 }
@@ -106,19 +110,21 @@ fn the_matcher_finds_every_shape_rustfmt_leaves() {
         "impl<'a> PeerBinding for PeersBinding<'a> {",
         "impl<S> entity_shell::PeerBinding\n    for Wrapped<S>\nwhere\n    S: Clone,\n{",
         "impl  PeerBinding  for\n  X {}",
+        "impl entity_shell::PeerData for GodotData {",
+        "impl<S: Clone>\n    PeerData\n    for Mine<S>\n{",
     ];
     for s in shapes {
-        assert_eq!(peer_binding_impls(s).len(), 1, "{s:?}");
+        assert_eq!(data_half_impls(s).len(), 1, "{s:?}");
     }
     let not = [
         "impl PeerSession for GodotSession {",
-        "impl<S: PeerSession + HostPeers> PeerBinding for ShellBinding<S> {",
+        "impl<S: PeerSession + HostPeers> PeerData for ShellBinding<S> {",
         "fn simple() { let x = 1; }",
         "// impl Foo for Bar {",
     ];
     // The second is a real impl and is found; the scan's allow-list is what admits its file.
-    assert_eq!(peer_binding_impls(not[0]).len(), 0);
-    assert_eq!(peer_binding_impls(not[1]).len(), 1);
-    assert_eq!(peer_binding_impls(not[2]).len(), 0);
-    assert_eq!(peer_binding_impls(not[3]).len(), 0);
+    assert_eq!(data_half_impls(not[0]).len(), 0);
+    assert_eq!(data_half_impls(not[1]).len(), 1);
+    assert_eq!(data_half_impls(not[2]).len(), 0);
+    assert_eq!(data_half_impls(not[3]).len(), 0);
 }

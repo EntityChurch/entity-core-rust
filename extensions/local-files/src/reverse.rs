@@ -21,11 +21,10 @@ use entity_store::{ChangeType, TreeChangeEvent};
 use tokio::sync::broadcast;
 
 use crate::handler::LocalFilesHandler;
-use crate::types::file_record_content;
+use crate::types::BundleEntry;
 
 const RECENT_WRITE_WINDOW: Duration = Duration::from_secs(5);
-/// L4 streaming cutoff per DOMAIN-LOCAL-FILES v1.3 §5.3 (RECOMMENDED 64 MiB).
-const STREAMING_THRESHOLD: u64 = 64 * 1024 * 1024;
+use crate::entry::STREAMING_THRESHOLD;
 
 /// Wire the reverse-write loop. Subscribes to `events`, filters down to
 /// changes inside configured root prefixes owned by this peer, and
@@ -75,7 +74,23 @@ async fn process_event(
     if root.read_only {
         return Ok(());
     }
-    if tracker.is_recently_written(bare) {
+    // ⛔ Only the echo of a binding this loop itself just wrote is skipped —
+    // the same path AND the same hash. A different binding at that path within
+    // the window is a new change (a second edit, a flag-only change) and is
+    // written; skipping every event at the path for the window lost it. The
+    // §5.5 circuit breaker below stops a loop either way.
+    if tracker.is_recently_written(bare, evt.hash) {
+        return Ok(());
+    }
+    let mark = Mark {
+        tracker,
+        path: bare,
+        hash: evt.hash,
+    };
+
+    // ⛔ A folder's reservation is never written to a disk (F-1, A14-2): its
+    // record and its declarations are the folder's, not files.
+    if crate::entry::is_reserved(bare) {
         return Ok(());
     }
 
@@ -89,7 +104,11 @@ async fn process_event(
     // these paths bypassing the resolver entirely — Rust had the same
     // bug. Reverse-write is the more critical defense surface (input is
     // incoming sync content, not a local user action).
-    let fs_path = match crate::config::resolve_fs_path_relative(&root, relative) {
+    //
+    // A link at the LEAF is admitted (A14-1): this road reads it as a link,
+    // replaces it or unlinks it, and never follows it. A link on a parent
+    // component is refused as before.
+    let fs_path = match crate::config::resolve_fs_path_relative_to_leaf(&root, relative) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(path = %evt.path, error = %e, "reverse write rejected by path defense");
@@ -101,10 +120,18 @@ async fn process_event(
         ChangeType::Deleted => {
             // Reverse-delete also goes through the resolver. NotFound is
             // benign here — sync may have produced a delete for a path
-            // we don't have on disk.
-            match std::fs::remove_file(&fs_path) {
+            // we don't have on disk. A link is unlinked, never followed; a
+            // directory goes only if it is empty (an unbound `directory`
+            // entry whose directory has since filled stays).
+            let removed = match std::fs::symlink_metadata(&fs_path) {
+                Ok(md) if md.is_dir() => std::fs::remove_dir(&fs_path),
+                Ok(_) => std::fs::remove_file(&fs_path),
+                Err(e) => Err(e),
+            };
+            match removed {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
                 Err(e) => {
                     tracing::warn!(path = %fs_path.display(), error = %e, "reverse delete failed");
                 }
@@ -118,18 +145,102 @@ async fn process_event(
                 .as_ref()
                 .and_then(|c| c.writer.as_ref())
                 .and_then(|w| w.get::<entity_handler::WriterSnapshot>());
-            reverse_write_file(
-                handler,
-                &root.fs_root,
-                &fs_path,
-                evt.hash,
-                writer,
-                tracker,
-                bare,
-            )
-            .await
+            let entity = match handler.content_store.load(&evt.hash).await {
+                Ok(Some(e)) => e,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(format!("the file entity could not be read: {e}")),
+            };
+            // A14-1's entries, and a record from before it (`app/files/file`,
+            // v1.5's `local/files/file`), so a stored or pulled one still
+            // reaches the disk. Any other type is not a file (F-8).
+            let Some(bound) = crate::entry::read_bound(&entity) else {
+                return Ok(());
+            };
+            // ⛔ **No writer, nothing written**, for every kind (§16.1): a
+            // binding no request placed never reaches the disk here.
+            let Some(writer) = writer else {
+                tracing::debug!(path = %bare, "reverse write: no writer, nothing admitted (§16.1)");
+                return Ok(());
+            };
+            match bound {
+                crate::entry::BoundFile::Entry(BundleEntry::Link { target }) => {
+                    write_link(handler, &fs_path, &target, &mark)
+                }
+                crate::entry::BoundFile::Entry(BundleEntry::Directory) => {
+                    write_directory(handler, &fs_path, &mark)
+                }
+                crate::entry::BoundFile::Entry(BundleEntry::File {
+                    content,
+                    executable,
+                }) => {
+                    reverse_write_file(handler, &fs_path, content, Some(executable), writer, &mark)
+                        .await
+                }
+                crate::entry::BoundFile::Legacy { content, .. } => {
+                    reverse_write_file(handler, &fs_path, content, None, writer, &mark).await
+                }
+            }
         }
     }
+}
+
+/// A14-1: a link entry is written as a link to exactly its target's bytes —
+/// never resolved, never followed — replacing whatever file or link is there
+/// (a directory in the way is reported and left). An identical link writes
+/// nothing.
+fn write_link(
+    handler: &LocalFilesHandler,
+    fs_path: &std::path::Path,
+    target: &[u8],
+    mark: &Mark<'_>,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(fs_path) {
+        Ok(md) if md.is_dir() => {
+            return Err("a directory is where the link goes; nothing written".into())
+        }
+        Ok(md) if md.file_type().is_symlink() && link_bytes(fs_path).as_deref() == Some(target) => {
+            return Ok(())
+        }
+        _ => {}
+    }
+    if let Some(parent) = fs_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+    }
+    crate::atomic::replace_with_link(fs_path, target).map_err(|e| format!("link: {e}"))?;
+    mark.written();
+    handler.stat_cache.forget(fs_path);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_bytes(fs_path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    std::fs::read_link(fs_path)
+        .ok()
+        .map(|t| t.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(not(unix))]
+fn link_bytes(_fs_path: &std::path::Path) -> Option<Vec<u8>> {
+    None
+}
+
+/// A14-1: an empty-directory entry makes the directory, replacing a file or a
+/// link at its path. A directory already there is left as it is.
+fn write_directory(
+    handler: &LocalFilesHandler,
+    fs_path: &std::path::Path,
+    mark: &Mark<'_>,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(fs_path) {
+        Ok(md) if md.is_dir() => return Ok(()),
+        Ok(_) => std::fs::remove_file(fs_path).map_err(|e| format!("unlink: {e}"))?,
+        Err(_) => {}
+    }
+    std::fs::create_dir_all(fs_path).map_err(|e| format!("mkdir: {e}"))?;
+    mark.written();
+    handler.stat_cache.forget(fs_path);
+    Ok(())
 }
 
 /// ⛔ `Err` when the file entity or its blob is held and could not be read —
@@ -152,28 +263,12 @@ async fn process_event(
 #[allow(clippy::too_many_arguments)]
 async fn reverse_write_file(
     handler: &LocalFilesHandler,
-    _root_fs: &std::path::Path,
     fs_path: &std::path::Path,
-    file_entity_hash: Hash,
-    writer: Option<&entity_handler::WriterSnapshot>,
-    tracker: &ReverseTracker,
-    bare_path: &str,
+    content: Hash,
+    executable: Option<bool>,
+    writer: &entity_handler::WriterSnapshot,
+    mark: &Mark<'_>,
 ) -> Result<(), String> {
-    let entity = match handler.content_store.load(&file_entity_hash).await {
-        Ok(Some(e)) => e,
-        Ok(None) => return Ok(()),
-        Err(e) => return Err(format!("the file entity could not be read: {e}")),
-    };
-    // The bound record is F-2's `app/files/file` (L-1); a v1.5 peer's
-    // `local/files/file` is read too, so its bytes still reach the disk. Any
-    // other type is not a file record (F-8), and nothing is written.
-    let Some((content, size)) = file_record_content(&entity) else {
-        return Ok(());
-    };
-    let Some(writer) = writer else {
-        tracing::debug!(path = %bare_path, "reverse write: no writer, nothing admitted (§16.1)");
-        return Ok(());
-    };
     if let Err(refused) = crate::operations::admit_content_blob(
         handler,
         crate::operations::Admitted::Writer(writer),
@@ -188,7 +283,7 @@ async fn reverse_write_file(
             ));
         }
         tracing::debug!(
-            path = %bare_path,
+            path = %mark.path,
             status = refused.status,
             "reverse write: the blob is not admitted for its writer; nothing written (§16.1)"
         );
@@ -214,7 +309,28 @@ async fn reverse_write_file(
     // performance-critical for sync-driven deployments under edit
     // churn. The recently-written tracker is still in place as a
     // belt-and-suspenders short-circuit ahead of even the cache probe.
-    if let Ok(md) = std::fs::symlink_metadata(fs_path) {
+    // ⛔ What is at the path decides what the breaker may read. A directory
+    // cannot be replaced by a file: reported, nothing written. A link is never
+    // read through (A14-1): it differs, and the rename below replaces the link
+    // itself.
+    let on_disk = std::fs::symlink_metadata(fs_path).ok();
+    if on_disk.as_ref().is_some_and(|md| md.is_dir()) {
+        return Err("a directory is where the file goes; nothing written".into());
+    }
+    // A14-3: the entry is content AND flag. Where the file system keeps modes,
+    // a disk whose owner-execute bit differs from the entry's is a change, and
+    // the file is written again with the flag — a flag-only change reaches the
+    // disk. A record with no flag (`executable: None`) keeps the disk's mode.
+    let flag_differs = match (&on_disk, executable) {
+        (Some(md), Some(flag)) if md.is_file() => {
+            flag != disk_owner_execute(md)
+                && fs_path
+                    .parent()
+                    .is_some_and(|dir| handler.modes.keeps_modes(dir))
+        }
+        _ => false,
+    };
+    if let Some(md) = on_disk.filter(|md| md.is_file() && !flag_differs) {
         let probed = handler.stat_cache.probe(fs_path, &md);
         // ⛔ **A cached hash that differs settles *differs* only when it was
         // chunked the way the incoming blob was** (C4). The cache holds a blob
@@ -270,7 +386,10 @@ async fn reverse_write_file(
     if let Some(parent) = fs_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    let total_size = size;
+    let total_size = match entity_content::blob_entity_chunk_hashes(&incoming_blob) {
+        Ok((total, _)) => total,
+        Err(e) => return Err(format!("the incoming blob: {e}")),
+    };
     if total_size >= STREAMING_THRESHOLD {
         let (mut file, tmp_path) =
             crate::atomic::open_stream_tmp(fs_path).map_err(|e| format!("write (stream): {e}"))?;
@@ -278,15 +397,16 @@ async fn reverse_write_file(
             .await
             .map(|_| ())
             .map_err(|e| std::io::Error::other(e.to_string()));
-        crate::atomic::finish_stream_tmp(fs_path, file, &tmp_path, filled)
+        crate::atomic::finish_stream_tmp_flagged(fs_path, file, &tmp_path, filled, executable)
             .map_err(|e| format!("write (stream): {e}"))?;
     } else {
         let bytes = reassemble_async(&handler.content_store, &content)
             .await
             .map_err(|e| format!("reassemble: {e}"))?;
-        crate::atomic::atomic_write(fs_path, &bytes).map_err(|e| format!("write: {e}"))?;
+        crate::atomic::atomic_write_flagged(fs_path, &bytes, executable)
+            .map_err(|e| format!("write: {e}"))?;
     }
-    tracker.mark_written(bare_path);
+    mark.written();
     // Update the stat-cache with the post-write state: the next reverse
     // event for this path hits the cache fast-path. Stat after the
     // rename so dev/ino/mtime match what subsequent probes will see.
@@ -294,6 +414,18 @@ async fn reverse_write_file(
         handler.stat_cache.record(fs_path, &md, content);
     }
     Ok(())
+}
+
+/// §3.1: the owner-execute bit of a regular file's fresh stat.
+#[cfg(unix)]
+fn disk_owner_execute(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    md.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn disk_owner_execute(_md: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Recompute the on-disk file's blob hash for the §5.5 circuit breaker, at
@@ -316,24 +448,38 @@ fn current_disk_blob_hash(
     blob_hash_of(&raw, chunking, chunk_size).map_err(|e| format!("blob: {e}"))
 }
 
+/// The binding one event is about, and where to record that it was written.
+struct Mark<'a> {
+    tracker: &'a ReverseTracker,
+    path: &'a str,
+    hash: Hash,
+}
+
+impl Mark<'_> {
+    fn written(&self) {
+        self.tracker.mark_written(self.path, self.hash);
+    }
+}
+
 #[derive(Default)]
 struct ReverseTracker {
-    written: Mutex<HashMap<String, Instant>>,
+    written: Mutex<HashMap<String, (Hash, Instant)>>,
 }
 
 impl ReverseTracker {
-    fn mark_written(&self, path: &str) {
+    fn mark_written(&self, path: &str, hash: Hash) {
         self.written
             .lock()
             .unwrap()
-            .insert(path.to_string(), Instant::now());
+            .insert(path.to_string(), (hash, Instant::now()));
     }
 
-    fn is_recently_written(&self, path: &str) -> bool {
+    /// Whether `hash` at `path` is the binding this loop wrote within the window.
+    fn is_recently_written(&self, path: &str, hash: Hash) -> bool {
         let mut map = self.written.lock().unwrap();
-        if let Some(when) = map.get(path) {
+        if let Some((wrote, when)) = map.get(path) {
             if when.elapsed() <= RECENT_WRITE_WINDOW {
-                return true;
+                return *wrote == hash;
             }
             map.remove(path);
         }

@@ -65,7 +65,7 @@ mod tests {
         labels: HashMap<String, String>,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -81,6 +81,9 @@ mod tests {
         fn peer_label(&self, pid: &str) -> Option<String> {
             self.labels.get(pid).cloned()
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }

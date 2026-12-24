@@ -225,6 +225,7 @@ pub const TYPE_TREE_SNAPSHOT_NODE: &str = "system/tree/snapshot/node";
 pub const TYPE_REVISION_ENTRY: &str = "system/revision/entry";
 pub const TYPE_REVISION_CONFLICT: &str = "system/revision/conflict";
 pub const TYPE_REVISION_MERGE_CONFIG: &str = "system/revision/merge-config";
+pub const TYPE_REVISION_MERGE_RULE: &str = "system/revision/merge-rule";
 pub const TYPE_REVISION_CONFIG: &str = "system/revision/config";
 pub const TYPE_REVISION_CONFIG_PARAMS: &str = "system/revision/config-params";
 pub const TYPE_REVISION_CONFIG_RESULT: &str = "system/revision/config-result";

@@ -191,9 +191,9 @@ fn refused(why: String) -> SyncReport {
 /// ⭐ **A join is the first run.** With no folder record here yet, this peer
 /// versions the prefix and takes the remote's folder record **verbatim** (the
 /// record travels with the folder, F-13), then pulls. A pull into a prefix with
-/// no head is `400 no_head`, so the record is what gives it one, and being the
-/// remote's own entity it merges with no conflict. Nothing else is written: no
-/// share, no new id. A remote whose record is not readable yet leaves nothing
+/// no head fast-forwards from the empty trie (`EXTENSION-REVISION` 3.17 §4.4.4,
+/// core-rust R1), and the record, being the remote's own entity, merges with no
+/// conflict either way. Nothing else is written: no share, no new id. A remote whose record is not readable yet leaves nothing
 /// here, and the next run tries again (K-5).
 pub async fn sync_member<R>(
     dispatch: &DispatchHandle,
@@ -241,50 +241,9 @@ where
         if let Err(e) = dispatch.put(ours, theirs).await {
             return refused(format!("the folder record was not written: {e}")); // i18n-ignore — a diagnostic
         }
-        if let Err(e) = ensure_head(dispatch, folder_id).await {
-            return refused(format!("the joined folder has no version: {e}")); // i18n-ignore — a diagnostic
-        }
         tracing::info!(folder_id, %remote, "folder-sync: joined the folder");
     }
     pull_and_sweep(dispatch, folder_id, remote, renew, on_conflict).await
-}
-
-/// ⭐ **A joined folder has a head before its first pull** — a pull into a prefix
-/// with none is `400 no_head`. The record write under the versioned prefix
-/// normally mints it (auto-version), and once in two `e2e-webrtc-doc-app` runs
-/// it did not (11-28 (f)): the person read *"…when {name} can be reached"* with
-/// the peer reachable. The suspected cause is the revision engine's config
-/// cache, which a load in flight can write back stale over an invalidation
-/// (`extensions/revision` `loaded_auto_version_configs`; core-rust's, routed).
-/// So the join does not depend on it: no head after the write ⇒ commit the
-/// prefix, the op `resolve` already calls. A head already there costs one read.
-pub async fn ensure_head(dispatch: &DispatchHandle, folder_id: &str) -> Result<(), String> {
-    if person_files::folder_head(dispatch, folder_id)
-        .await
-        .is_some()
-    {
-        return Ok(());
-    }
-    let prefix = person_files::folder_prefix(&dispatch.local_peer_id(), folder_id);
-    tracing::warn!(
-        folder_id,
-        "folder-sync: the record write minted no version; committing the prefix"
-    );
-    let committed = dispatch
-        .execute(
-            "system/revision".into(),
-            "commit".into(),
-            entity_sdk::revision::build_prefix_params("system/revision/commit-params", prefix),
-            Default::default(),
-        )
-        .await?;
-    if committed.status >= 400 {
-        return Err(format!("commit status {}", committed.status)); // i18n-ignore — a diagnostic
-    }
-    match person_files::folder_head(dispatch, folder_id).await {
-        Some(_) => Ok(()),
-        None => Err("the commit answered and there is still no head".into()), // i18n-ignore — a diagnostic
-    }
 }
 
 /// The pull from `remote`'s `files/{folder_id}/` into ours, then the byte sweep
@@ -512,7 +471,7 @@ struct Pass {
 /// not current* survives the holder being away.
 ///
 /// ⭐ **No link open is *did not look*, never *failed*** (`B-352`): a run that may
-/// not dial ([`RunCause::may_dial`]) asks through an open-only handle, and a holder
+/// not dial (the timer's, [`crate::kept::FolderKind`]) asks through an open-only handle, and a holder
 /// it could not ask is [`HoldError::NoOpenLink`] — that file, and every file after
 /// it that is not here, so a caller can say *not asked* of the whole pass.
 async fn byte_pass<F, Fut>(files: &[(String, FileRecord)], bound_ms: u32, mut hold: F) -> Pass
@@ -778,8 +737,11 @@ pub async fn hold(
     record: &FileRecord,
 ) -> Result<crate::file_offer::Held, HoldError> {
     // The record's size first, free: a file over the limit costs no round trip.
-    // `hold_into` checks the manifest's own size too, which is the authority.
-    crate::file_offer::admit_received(record.size)?;
+    // `hold_into` checks the manifest's own size too, which is the authority —
+    // and the only check for a bundle entry, which carries no size (A14-1).
+    if let Some(size) = record.size {
+        crate::file_offer::admit_received(size)?;
+    }
     if members.is_empty() {
         return held_here(dispatch, folder_id, record).await;
     }
@@ -1154,13 +1116,6 @@ impl Status {
     }
 }
 
-/// Where the subscription engine binds each remote subscription to our tree
-/// (`EXTENSION-SUBSCRIPTION`; `/{local}/system/subscription/{id}`). Watched, not
-/// read: a new one is when a peer started following something of ours.
-pub(crate) fn subscribers_prefix(peer_id: &str) -> String {
-    format!("/{peer_id}/system/subscription/")
-}
-
 /// The prefix a surface subscribes for [`status`] (`D27`).
 pub fn status_prefix(peer_id: &str) -> String {
     entity_sdk_convention::app_paths::folder_sync_status_prefix(
@@ -1169,23 +1124,8 @@ pub fn status_prefix(peer_id: &str) -> String {
     )
 }
 
-/// `fut`, or `None` if `ms` passes first.
-pub async fn within<F: std::future::Future>(ms: u32, fut: F) -> Option<F::Output> {
-    use std::future::Future as _;
-    use std::task::Poll;
-    let mut fut = std::pin::pin!(fut);
-    let mut timer = std::pin::pin!(entity_sdk_dispatch::dispatch_handle::delay_ms(ms));
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(v));
-        }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-    .await
-}
+/// `fut`, or `None` if `ms` passes first (the dispatch floor's, re-exported at its old path).
+pub use entity_sdk_dispatch::dispatch_handle::within;
 
 /// ⭐ **What a doorbell watches: the other peer's HEAD of the folder** —
 /// `system/revision/{H}/head`, FILES F-11's realization row (*"`subscribe` on the
@@ -1495,16 +1435,28 @@ async fn version_of(
     folder_id: &str,
     record: &FileRecord,
 ) -> Result<Version, String> {
-    let text = if record.size <= MAX_COMPARE_BYTES {
-        let bytes = person_files::read_bytes(dispatch, folder_id, record).await?;
-        String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'))
-    } else {
-        None
+    let as_text = |bytes: Vec<u8>| String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'));
+    let (size, text) = match record.size {
+        Some(size) if size > MAX_COMPARE_BYTES => (size, None),
+        Some(size) => (
+            size,
+            as_text(person_files::read_bytes(dispatch, folder_id, record).await?),
+        ),
+        // A bundle entry carries no size (A14-1): one bounded read answers both
+        // the size and, when it is small enough, the text.
+        None => {
+            let (bytes, size) =
+                person_files::read_range(dispatch, folder_id, record, 0, MAX_COMPARE_BYTES + 1)
+                    .await?;
+            (
+                size,
+                (size <= MAX_COMPARE_BYTES)
+                    .then(|| as_text(bytes))
+                    .flatten(),
+            )
+        }
     };
-    Ok(Version {
-        size: record.size,
-        text,
-    })
+    Ok(Version { size, text })
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,597 +1724,6 @@ async fn guarded(
 /// minute; this is for a sync that is waiting on nothing.
 const SYNC_GIVE_UP_MS: u32 = 10 * 60 * 1000;
 
-/// How often a kept folder is synced in the background, and how soon after
-/// boot or a new keep. Slow is acceptable (the operator's ruling); a person who
-/// wants it now presses *Sync now*. **Since `B-152` this is the FALLBACK**: the
-/// doorbell below brings one folder's sync forward when the other side writes,
-/// and the timer is what still runs when the doorbell cannot (the Worker arm, a
-/// refused or lost subscription, a direction a transport does not deliver).
-/// ⛔ **Since `B-320` it never dials** (FILES A13-1): it reaches only a member
-/// whose link is open ([`RunCause::Timer`]).
-const SYNC_EVERY_MS: f64 = 30_000.0;
-
-/// How soon after boot or a new keep the first background sync runs.
-pub const FIRST_SYNC_MS: f64 = 3_000.0;
-
-/// ⭐ **The doorbell's two bounds** (`B-152`). A ring waits `SETTLE` for the
-/// writes behind it — one file is several entities, and the first notification
-/// arrives before the last is written — and one folder's doorbell syncs start at
-/// least `MIN_GAP` apart, however often it rings. Rings in between coalesce into
-/// the next one, so a burst of writes is a sync or two, never a storm.
-const DOORBELL_SETTLE_MS: f64 = 300.0;
-
-const DOORBELL_MIN_GAP_MS: f64 = 1_500.0;
-
-/// A subscribe that has not answered in this long is given up (and asked again
-/// after the next sync that reaches them), so it can never hold a sync back.
-const DOORBELL_ASK_GIVE_UP_MS: u32 = 10_000;
-
-/// Where one kept folder's doorbell is.
-enum BellState {
-    /// Known, not asked: the subscribe needs a connection to them, so it waits
-    /// for a sync that reached them.
-    Idle,
-    /// A sync reached them; the next tick asks.
-    Wanted,
-    Asking,
-    /// Held. Dropping it unsubscribes (`L1SubscriptionHandle`'s `Drop`).
-    /// Boxed: the handle is most of the enum's size, and only this variant holds one.
-    Ringing {
-        _handle: Box<entity_sdk::subscription::L1SubscriptionHandle>,
-    },
-    /// Refused, failed or lost: asked again after the next sync that reaches
-    /// them. The timer covers the gap.
-    Deaf,
-    /// This arm has no remote subscribe (the Worker arm): the timer alone.
-    Unavailable,
-}
-
-/// ⭐⭐ **Why a run starts — and so whether it may dial** (FILES Amendment 13,
-/// `B-320`). Before, start-up, a member change and the 30 s timer were one
-/// `everything()` pass that nothing could tell apart: on the page the reach
-/// window refused all three after a reload (D4), and B, with no limit, dialed
-/// every member every 30 s (D5).
-///
-/// - **May dial**, and the host's own limit is lifted for it
-///   ([`port::HostPeer::arm_dial`](crate::port::HostPeer::arm_dial)):
-///   [`Startup`](Self::Startup), [`Changed`](Self::Changed) — data exchange's
-///   triggers (DX §6.6), and *no host limit refuses one* (A13-1's last sentence).
-/// - **Over a link already open**: [`ConnectionEvent`](Self::ConnectionEvent)
-///   (a member's link just opened), [`Doorbell`](Self::Doorbell) (a subscription
-///   rang), [`Timer`](Self::Timer) — which skips any member whose link is not
-///   open, and so never dials (A13-1's first sentence).
-///
-/// ⚠ **Between runs, not inside one** (DX §19-4): a link that drops mid-run is
-/// re-dialed by the kernel on the run's next request; no dispatch mode refuses
-/// instead yet (`K-82`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunCause {
-    /// The loop's first run on this peer (A10-1's restart rule).
-    Startup,
-    /// A member record came or went, or a member subscribed to our head.
-    Changed,
-    /// A member's link opened (the kernel's liveness record).
-    ConnectionEvent,
-    /// A member's head changed and its doorbell rang.
-    Doorbell,
-    /// The fallback re-read, over open links only.
-    Timer,
-}
-
-impl RunCause {
-    /// Whether a run with this cause may establish a connection.
-    pub(crate) fn may_dial(self) -> bool {
-        matches!(self, RunCause::Startup | RunCause::Changed)
-    }
-}
-
-/// `(our folder id, the peer it is pulled from)`. A member folder has one per
-/// remote, so everything the loop tracks is per pair; only [`RUNNING`] is per
-/// folder, because two pulls into one prefix must never overlap.
-type Pair = (String, String);
-
-struct Bell {
-    state: BellState,
-}
-
-#[derive(Default)]
-struct Bells {
-    by_pair: std::collections::BTreeMap<Pair, Bell>,
-    /// Pairs whose doorbell trouble has been said once at warn/info; after
-    /// that it is debug, so a peer that never grants it is not a log flood.
-    said: std::collections::BTreeSet<Pair>,
-}
-
-impl Bells {
-    /// What one finished sync says about the folder's bell. A sync that reached
-    /// them is the moment to ask (the connection exists). A **timer** sync that
-    /// brought work over while the bell was held means the bell did not ring for
-    /// it — lost on their side (a reload drops their engine's subscriptions) or
-    /// on the road — so it is asked for again.
-    fn after_sync(&mut self, pair: &Pair, report: &SyncReport, by_doorbell: bool) {
-        let folder = &pair.0;
-        let Some(bell) = self.by_pair.get_mut(pair) else {
-            return;
-        };
-        if matches!(report.pull, PullOutcome::Refused(_)) {
-            return;
-        }
-        let brought = matches!(&report.pull, PullOutcome::Merged { changed, removed, .. } if *changed > 0 || *removed > 0);
-        match bell.state {
-            BellState::Idle | BellState::Deaf => bell.state = BellState::Wanted,
-            BellState::Ringing { .. } if !by_doorbell && brought => {
-                tracing::info!(folder, from = %pair.1, "folder-sync: doorbell: the timer found work the doorbell did not announce; asking again");
-                bell.state = BellState::Wanted;
-            }
-            _ => {}
-        }
-    }
-
-    /// A subscribe answered. It lands only if the bell is still the one asked
-    /// for — a stop while it was in flight drops the handle here.
-    fn answered(
-        &mut self,
-        pair: &Pair,
-        result: Option<Result<entity_sdk::subscription::L1SubscriptionHandle, String>>,
-    ) {
-        let (folder, from) = (&pair.0, &pair.1);
-        let Some(bell) = self.by_pair.get_mut(pair) else {
-            return;
-        };
-        if !matches!(bell.state, BellState::Asking) {
-            return;
-        }
-        match result {
-            Some(Ok(handle)) => {
-                tracing::info!(folder, %from, "folder-sync: doorbell: ringing on their changes");
-                bell.state = BellState::Ringing {
-                    _handle: Box::new(handle),
-                };
-            }
-            failed => {
-                let why = match failed {
-                    Some(Err(e)) => e,
-                    _ => format!("no answer in {DOORBELL_ASK_GIVE_UP_MS} ms"),
-                };
-                if self.said.insert(pair.clone()) {
-                    tracing::warn!(folder, %from, %why, "folder-sync: doorbell: not subscribed; the folder syncs on the 30 s timer until it is");
-                } else {
-                    tracing::debug!(folder, %from, %why, "folder-sync: doorbell: still not subscribed");
-                }
-                bell.state = BellState::Deaf;
-            }
-        }
-    }
-}
-
-/// ⭐ **The background half: every (folder, member) this peer pulls, on a timer,
-/// whatever window is open** — `device_authorizations`' lesson, that a poll a
-/// surface drives is only correct while somebody is looking at it — **and a
-/// doorbell per pair, so a change at a member is synced in seconds, not ≤30 s**
-/// (`B-152`).
-///
-/// ⛔ `D27`: it holds its own subscription of [`crate::members::members_prefix`],
-/// so the list it syncs is populated on the Worker arm without any window open.
-///
-/// ⭐ **The doorbell** is a remote subscription on the other peer's copy
-/// ([`doorbell_pattern`], [`crate::port::HostPeer::subscribe_remote`]):
-/// when it fires, THAT folder's sync is due ([`DOORBELL_SETTLE_MS`],
-/// [`DOORBELL_MIN_GAP_MS`]). Nothing rides the notification and nothing is
-/// written at their paths — the sync is the same `pull` + byte pass the timer
-/// runs. It is dropped when the member record goes, and any failure to hold it
-/// is the timer, said once.
-/// ⚠ **Direct arm only**: the Worker arm has no remote subscribe and stays on
-/// the timer — logged once per folder.
-pub struct KeptSync {
-    watch: Box<dyn crate::port::Watch>,
-    peer_id: String,
-    next_at: f64,
-    bells: std::rc::Rc<std::cell::RefCell<Bells>>,
-    /// Pairs rung since the last tick — written by the subscription
-    /// callback, which may run on any thread natively, hence the lock.
-    rung: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Pair>>>,
-    /// Rung (or its link opened) and not yet served: when, and which —
-    /// [`RunCause::Doorbell`] or [`RunCause::ConnectionEvent`].
-    pending: std::collections::BTreeMap<Pair, (f64, RunCause)>,
-    /// When each pair's last doorbell sync started.
-    last_rung_sync: std::collections::BTreeMap<Pair, f64>,
-    doorbell: bool,
-    /// ⭐ `B-320`: the next full run may dial, and why — start-up until the
-    /// first one, then a change to the members. `None`: the next full run is
-    /// the timer's.
-    dial_due: Option<RunCause>,
-    /// A watch on who subscribes to our heads: brings a run forward, never a dial.
-    subscribers: Box<dyn crate::port::Watch>,
-    /// A watch on our liveness records: dirty on a connection event.
-    links: Box<dyn crate::port::Watch>,
-    /// The members' remotes whose link was open at the last look; `None`
-    /// before the first, which only records (start-up runs anyway).
-    open: Option<std::collections::BTreeSet<String>>,
-    /// Pairs the timer has skipped for want of an open link, said once each.
-    skipped_said: std::collections::BTreeSet<Pair>,
-}
-
-/// One background sync's worth of work: subscriptions to ask for, and syncs
-/// to run. Built by [`KeptSync::plan`] (which needs the port), run by
-/// [`SyncJob::run`] (which must not hold it).
-struct SyncJob {
-    asks: Vec<(Pair, crate::port::Subscribing)>,
-    syncs: Option<Syncs>,
-    bells: std::rc::Rc<std::cell::RefCell<Bells>>,
-}
-
-struct Syncs {
-    dispatch: DispatchHandle,
-    /// `(folder, remote, renew, rung)` — `rung`: the doorbell asked for it.
-    jobs: Vec<(String, String, crate::port::Renewing, bool)>,
-}
-
-impl SyncJob {
-    async fn run(self) {
-        for (pair, ask) in self.asks {
-            let result = within(DOORBELL_ASK_GIVE_UP_MS, ask).await;
-            self.bells.borrow_mut().answered(&pair, result);
-        }
-        let Some(s) = self.syncs else { return };
-        for (id, remote, renew, rung) in s.jobs {
-            if let Some((report, _)) =
-                sync_member_once(&s.dispatch, &id, &remote, renew, Hold::Respect).await
-            {
-                self.bells
-                    .borrow_mut()
-                    .after_sync(&(id, remote), &report, rung);
-            }
-        }
-    }
-}
-
-impl KeptSync {
-    pub fn new(port: &dyn crate::port::HostPeer) -> Self {
-        let peer_id = &port.peer_id();
-        let watch = port.watch(&[crate::members::members_prefix(peer_id)]);
-        // ⭐ `B-152`: a member that joins subscribes to our head (its doorbell),
-        // and that record is bound in OUR tree — the first sign it now holds the
-        // folder. It brings our own runs forward and nothing else: it names no
-        // pairing and no prefix (A7-2). Without it a joiner's FIRST edit waits on
-        // our 30 s timer: measured in two browsers, 24.7 s. ⛔ `B-320`: its own
-        // watch, because it is not a change to what we keep — the run it brings
-        // forward goes over open links (the subscriber's is one) and dials nobody.
-        let subscribers = port.watch(&[subscribers_prefix(peer_id)]);
-        let links = port.watch(&[crate::port::liveness_prefix(peer_id)]);
-        KeptSync {
-            watch,
-            subscribers,
-            peer_id: peer_id.to_string(),
-            next_at: 0.0,
-            bells: Default::default(),
-            rung: Default::default(),
-            pending: Default::default(),
-            last_rung_sync: Default::default(),
-            doorbell: true,
-            dial_due: Some(RunCause::Startup),
-            links,
-            open: None,
-            skipped_said: Default::default(),
-        }
-    }
-
-    /// The peer this loop runs as.
-    pub fn peer_id(&self) -> &str {
-        &self.peer_id
-    }
-
-    /// Called every frame, or on a host's interval. Cheap unless a sync is due.
-    /// The job runs on the host's spawner ([`crate::spawn::run_local`]).
-    pub fn tick(&mut self, port: &dyn crate::port::HostPeer, now: f64) {
-        if let Some(job) = self.plan(port, now) {
-            crate::spawn::run_local(job);
-        }
-    }
-
-    /// ⭐ **What is due at `now`**: the timer's sync of every kept folder, or the
-    /// doorbell's sync of the folders that rang, plus any subscription to ask
-    /// for, as ONE future that does it and borrows nothing — so the port is
-    /// needed to plan and never while it runs. Clock and spawn are the
-    /// caller's, so a native test awaits this very decision with a real clock
-    /// ([`tick`](Self::tick) spawns it).
-    pub fn plan(
-        &mut self,
-        port: &dyn crate::port::HostPeer,
-        now: f64,
-    ) -> Option<impl std::future::Future<Output = ()> + 'static> {
-        if self.next_at == 0.0 {
-            self.next_at = now + FIRST_SYNC_MS;
-        }
-        // A new member record (or a stop) dirties the prefix: run soon, not in
-        // 30 s — and that run may dial (FILES A13-1). The watch starts dirty, so
-        // the first look keeps `Startup`.
-        if self.watch.take_dirty() {
-            self.next_at = self.next_at.min(now + FIRST_SYNC_MS);
-            self.dial_due.get_or_insert(RunCause::Changed);
-        }
-        // A member subscribed to our head: run soon, over open links only.
-        if self.subscribers.take_dirty() {
-            self.next_at = self.next_at.min(now + FIRST_SYNC_MS);
-        }
-        if self.links.take_dirty() {
-            self.look_at_links(port, now);
-        }
-        let rung = std::mem::take(&mut *self.rung.lock().unwrap_or_else(|e| e.into_inner()));
-        if self.doorbell {
-            for id in rung {
-                self.pending.entry(id).or_insert((now, RunCause::Doorbell));
-            }
-        }
-        let (syncs, may_dial) = if now >= self.next_at {
-            self.next_at = now + SYNC_EVERY_MS;
-            let cause = self.dial_due.take().unwrap_or(RunCause::Timer);
-            (self.everything(port, cause), cause.may_dial())
-        } else {
-            (self.what_rang(port, now), false)
-        };
-        let asks = self.asks(port, may_dial);
-        if asks.is_empty() && syncs.is_none() {
-            return None;
-        }
-        Some(
-            SyncJob {
-                asks,
-                syncs,
-                bells: self.bells.clone(),
-            }
-            .run(),
-        )
-    }
-
-    /// A full run: every (folder, remote) this peer has a member record for —
-    /// or, for the [`Timer`](RunCause::Timer), every one whose link is open.
-    fn everything(&mut self, port: &dyn crate::port::HostPeer, cause: RunCause) -> Option<Syncs> {
-        let pairs = crate::members::list_members(port, &self.peer_id);
-        self.keep_bells_for(&pairs);
-        if pairs.is_empty() {
-            self.pending.clear();
-            return None;
-        }
-        let pairs = self.reachable(port, pairs, cause);
-        if pairs.is_empty() {
-            return None;
-        }
-        // ⭐ A run that may not dial holds a handle that cannot (DX §19-4, `B-343`): `reachable`'s
-        // `link_open` is a fast path, and a link that drops after it is not re-dialed by any request
-        // the run makes, its pull's sub-dispatches included.
-        let dispatch = port.dispatch()?;
-        let dispatch = if cause.may_dial() {
-            dispatch
-        } else {
-            dispatch.open_only()
-        };
-        // What rang is served by this sync — unless that folder is mid-sync,
-        // in which case the ring is for after it (the change may have landed
-        // after that sync read their head). A ring for a pair this run left
-        // out stays for its own run.
-        let mut rang = std::collections::BTreeSet::new();
-        self.pending.retain(|pair, (_, why)| {
-            if is_syncing(&pair.0) || !pairs.contains(pair) {
-                return true;
-            }
-            if *why == RunCause::Doorbell {
-                rang.insert(pair.clone());
-            }
-            false
-        });
-        let jobs = pairs
-            .into_iter()
-            .map(|pair| {
-                let renew = port.renew(&pair.1);
-                let by_doorbell = rang.contains(&pair);
-                (pair.0, pair.1, renew, by_doorbell)
-            })
-            .collect();
-        Some(Syncs { dispatch, jobs })
-    }
-
-    /// The doorbell's sync: only the folders that rang and are due.
-    fn what_rang(&mut self, port: &dyn crate::port::HostPeer, now: f64) -> Option<Syncs> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        let bells = self.bells.borrow();
-        // A ring for a pair no longer pulled is nobody's.
-        self.pending
-            .retain(|pair, _| bells.by_pair.contains_key(pair));
-        let due: Vec<Pair> = self
-            .pending
-            .iter()
-            .filter(|(pair, (rung_at, _))| {
-                now >= *rung_at + DOORBELL_SETTLE_MS
-                    && self
-                        .last_rung_sync
-                        .get(*pair)
-                        .is_none_or(|last| now >= last + DOORBELL_MIN_GAP_MS)
-                    && !is_syncing(&pair.0)
-            })
-            .map(|(pair, _)| pair.clone())
-            .collect();
-        drop(bells);
-        if due.is_empty() {
-            return None;
-        }
-        // A ring or a link opening: both arrive over an open link, and neither may dial (`may_dial`).
-        let dispatch = port.dispatch()?.open_only();
-        let jobs = due
-            .into_iter()
-            .map(|pair| {
-                let why = self
-                    .pending
-                    .remove(&pair)
-                    .map_or(RunCause::Doorbell, |(_, why)| why);
-                self.last_rung_sync.insert(pair.clone(), now);
-                tracing::debug!(folder = %pair.0, from = %pair.1, ?why, "folder-sync: syncing now");
-                let renew = port.renew(&pair.1);
-                (pair.0, pair.1, renew, why == RunCause::Doorbell)
-            })
-            .collect();
-        Some(Syncs { dispatch, jobs })
-    }
-
-    /// ⭐ **What a full run may reach** (FILES A13-1). A run that may dial arms
-    /// the host's dial limit for each remote and keeps every pair; the timer
-    /// keeps only the pairs whose link is open and says the rest once each.
-    /// `link_open` is asked once per remote.
-    fn reachable(
-        &mut self,
-        port: &dyn crate::port::HostPeer,
-        pairs: Vec<Pair>,
-        cause: RunCause,
-    ) -> Vec<Pair> {
-        if cause.may_dial() {
-            let remotes: std::collections::BTreeSet<&str> =
-                pairs.iter().map(|p| p.1.as_str()).collect();
-            for remote in remotes {
-                port.arm_dial(remote);
-            }
-            tracing::debug!(
-                ?cause,
-                pairs = pairs.len(),
-                "folder-sync: a run that may dial"
-            );
-            return pairs;
-        }
-        let mut remotes = std::collections::BTreeMap::new();
-        let (open, skipped): (Vec<Pair>, Vec<Pair>) = pairs.into_iter().partition(|pair| {
-            *remotes
-                .entry(pair.1.clone())
-                .or_insert_with(|| port.link_open(&pair.1))
-        });
-        for pair in &skipped {
-            if self.skipped_said.insert(pair.clone()) {
-                tracing::info!(folder = %pair.0, from = %pair.1, "folder-sync: the timer does not dial; no link is open to this member, so it syncs at start-up, on a change, or when the link opens (FILES A13-1)");
-            } else {
-                tracing::debug!(folder = %pair.0, from = %pair.1, "folder-sync: timer: still no open link");
-            }
-        }
-        for pair in &open {
-            self.skipped_said.remove(pair);
-        }
-        open
-    }
-
-    /// ⭐ **A connection event** (DX §6.6): a member whose link was not open at
-    /// the last look and is now gets a run, as a ring does — over the link that
-    /// just opened. The first look only records: start-up runs anyway.
-    fn look_at_links(&mut self, port: &dyn crate::port::HostPeer, now: f64) {
-        let pairs = crate::members::list_members(port, &self.peer_id);
-        let remotes: std::collections::BTreeSet<String> =
-            pairs.iter().map(|p| p.1.clone()).collect();
-        let open: std::collections::BTreeSet<String> =
-            remotes.into_iter().filter(|r| port.link_open(r)).collect();
-        if let Some(before) = &self.open {
-            for pair in pairs
-                .iter()
-                .filter(|p| open.contains(&p.1) && !before.contains(&p.1))
-            {
-                tracing::info!(folder = %pair.0, from = %pair.1, "folder-sync: a member's link opened; syncing over it");
-                self.pending
-                    .entry(pair.clone())
-                    .or_insert((now, RunCause::ConnectionEvent));
-            }
-        }
-        self.open = Some(open);
-    }
-
-    /// One bell per (folder, remote) pulled now. A pair no longer pulled loses its
-    /// bell, and the handle's `Drop` unsubscribes.
-    fn keep_bells_for(&mut self, pairs: &[Pair]) {
-        let mut bells = self.bells.borrow_mut();
-        bells.by_pair.retain(|pair, bell| {
-            let still = pairs.contains(pair);
-            if !still && matches!(bell.state, BellState::Ringing { .. }) {
-                tracing::info!(folder = %pair.0, from = %pair.1, "folder-sync: doorbell: no longer pulled; unsubscribed");
-            }
-            still
-        });
-        for pair in pairs {
-            bells.by_pair.entry(pair.clone()).or_insert_with(|| Bell {
-                state: BellState::Idle,
-            });
-        }
-    }
-
-    /// Build the subscribe for every bell that wants one.
-    /// ⭐ **A doorbell's subscribe is a request of this tick, so it dials only if the tick may**
-    /// (DX §19-4, `B-343`): otherwise it is asked open-only, and only of a member whose link is open
-    /// (the fast path). A refused one is `Deaf`, asked again after the next sync that reaches them.
-    fn asks(
-        &mut self,
-        port: &dyn crate::port::HostPeer,
-        may_dial: bool,
-    ) -> Vec<(Pair, crate::port::Subscribing)> {
-        if !self.doorbell {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut bells = self.bells.borrow_mut();
-        let Bells { by_pair, said } = &mut *bells;
-        for (pair, bell) in by_pair.iter_mut() {
-            if !matches!(bell.state, BellState::Wanted) {
-                continue;
-            }
-            if !may_dial && !port.link_open(&pair.1) {
-                continue;
-            }
-            let rung = self.rung.clone();
-            let ours = pair.clone();
-            let ring = move |_path: Option<String>| {
-                rung.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(ours.clone());
-            };
-            match port.subscribe_remote(
-                &pair.1,
-                doorbell_pattern(&pair.0, &pair.1),
-                Box::new(ring),
-                !may_dial,
-            ) {
-                Some(ask) => {
-                    bell.state = BellState::Asking;
-                    out.push((pair.clone(), ask));
-                }
-                None => {
-                    bell.state = BellState::Unavailable;
-                    if said.insert(pair.clone()) {
-                        tracing::info!(folder = %pair.0, from = %pair.1, "folder-sync: doorbell: this arm has no remote subscribe; the folder syncs on the 30 s timer");
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// How many doorbells are held now.
-    #[cfg(any(test, feature = "test-rig"))]
-    pub fn ringing(&self) -> usize {
-        self.bells
-            .borrow()
-            .by_pair
-            .values()
-            .filter(|b| matches!(b.state, BellState::Ringing { .. }))
-            .count()
-    }
-
-    /// The control arm: no doorbell, the timer alone (what shipped before `B-152`).
-    #[cfg(any(test, feature = "test-rig"))]
-    pub fn without_doorbell(mut self) -> Self {
-        self.doorbell = false;
-        self
-    }
-
-    #[cfg(any(test, feature = "test-rig"))]
-    pub fn next_timer_sync_at(&self) -> f64 {
-        self.next_at
-    }
-}
-
 #[cfg(test)]
 mod within_tests {
     #[tokio::test]
@@ -2380,7 +1741,8 @@ mod within_tests {
                     format!("f{i}"),
                     super::FileRecord {
                         content: blob.content_hash,
-                        size: 6,
+                        size: Some(6),
+                        executable: false,
                         media_type: None,
                         modified_at: None,
                     },

@@ -28,13 +28,20 @@
 //!
 //! **Self-spacing**: the next timer pass is measured from the END of the last pass, so a long pass never
 //! stacks a second one. A pass that changed something or left work tightens the interval; a quiet one
-//! backs it off.
+//! backs it off. ⭐ **A partial pass** (a raised subject, a link that opened) **that left work brings the
+//! next timer pass to the floor too** (`entity-browser-rust` `B-294` S4): it is often the only pass that
+//! learns of the work — a kept conversation's doorbell refused over a link that just opened, before
+//! the other member's share exists — and a timer backed off to half an hour would sit on it. Only full
+//! passes back the interval off.
 //!
 //! ⭐ **A connection event** (DX §6.6): when the kernel's liveness record says a link to a kept subject's
 //! peer opened, the subjects kept from THAT peer get a pass with [`Trigger::ConnectionEvent`] at the
 //! next look, over the link that just opened, instead of waiting for the timer. It leaves the timer's
 //! spacing alone; a full pass covers every subject, so it takes any connection event still waiting. The
-//! first look only records which links are open: the start-up pass runs anyway.
+//! first look only records which links are open: the start-up pass runs anyway. ⭐ **A link is one
+//! connection** ([`KeepHost::link_epoch`]): a link that closed and opened again between two looks is a
+//! connection event too. A responder writes nothing when a link closes normally, so a kept peer's
+//! restart reads `connected` before and after and changed only its epoch (`entity-browser-rust` 12-10 (f)).
 //!
 //! ⭐ **A raised subject** (DX §6.6's *a consumer's need*; `entity-browser-rust` `B-294`): one subject
 //! queued for a pass with a trigger of the raiser's, by a consumer ([`KeptCurrent::raise`]) or by a kind's
@@ -67,6 +74,13 @@ pub trait KeepHost {
     fn watch(&self, prefixes: &[String]) -> Box<dyn Watch>;
     /// Whether a link to `remote` is open now: the kernel's liveness record (`system/peer/status`).
     fn link_open(&self, remote: &str) -> bool;
+    /// ⭐ **Which connection to `remote` is open now**: a value that changes at every handshake (the
+    /// liveness record's `connected_at`), `None` when no link is open. The duty compares it across looks,
+    /// so a link that closed and opened again between two of them is a connection event. By default a
+    /// host knows only open or not, and such a reopening is not seen.
+    fn link_epoch(&self, remote: &str) -> Option<u64> {
+        self.link_open(remote).then_some(0)
+    }
 }
 
 /// ⭐ **The host's port, by the lifetime of one borrow.** A host names its port type once
@@ -80,6 +94,13 @@ pub trait PortFamily {
 /// reaches a duty.
 pub fn liveness_prefix(me: &str) -> String {
     format!("/{me}/{}/", entity_peer::peer_status::TYPE_PEER_STATUS)
+}
+
+/// Where the subscription engine binds every subscription on `me`'s tree (`EXTENSION-SUBSCRIPTION`,
+/// `/{me}/system/subscription/{id}`). Watched, never read: a new one is when another peer started
+/// following something of ours.
+pub fn subscribers_prefix(me: &str) -> String {
+    format!("/{me}/system/subscription/")
 }
 
 /// One thing this peer keeps current: which kind, the kind's own id for it, and the peer it is kept
@@ -263,11 +284,23 @@ pub struct KeptCurrent<F: PortFamily> {
     running: Rc<Cell<bool>>,
     /// Set by a full pass when it ends; the next [`Self::plan`] reads it with its clock.
     ended: Rc<Cell<Option<bool>>>,
+    /// Set by a partial pass that left work or changed something; the next [`Self::plan`] brings the
+    /// timer to the floor.
+    partial_busy: Rc<Cell<bool>>,
     status: Rc<RefCell<BTreeMap<KeptSubject, Status>>>,
     /// A watch on this peer's liveness records: dirty when a link may have opened or closed.
     links: Box<dyn Watch>,
-    /// The kept peers whose link was open at the last look; `None` before the first, which only records.
-    open: Option<BTreeSet<String>>,
+    /// ⭐ A watch on who subscribes to this peer's tree (`B-152`, a duty's since `B-358`): a kept peer
+    /// that subscribes to us (its doorbell on our folder, or on our side of a conversation) has just
+    /// taken what we hold, and its link is open. Each kept peer whose link is open gets a pass over that
+    /// link, as for a connection event: the subscription names no peer we could read cheaply, and a
+    /// pass over an open link that finds nothing new is one round trip. Without it, a joiner's first edit
+    /// waited on our timer (measured in two browsers, 24.7 s), and so did a conversation the other
+    /// member opened after us (the timer's floor, 30 s).
+    subscribers: Box<dyn Watch>,
+    /// The kept peers whose link was open at the last look, each with its connection's epoch; `None`
+    /// before the first, which only records.
+    open: Option<BTreeMap<String, u64>>,
     /// Kept peers whose link opened since the last pass that covered them.
     opened: BTreeSet<String>,
     /// Subjects raised since the last pass that covered them, each with its (merged) trigger.
@@ -287,8 +320,10 @@ impl<F: PortFamily> KeptCurrent<F> {
             interval_ms: START_INTERVAL_MS,
             running: Rc::new(Cell::new(false)),
             ended: Rc::new(Cell::new(None)),
+            partial_busy: Rc::new(Cell::new(false)),
             status: Rc::default(),
             links: port.watch(&[liveness_prefix(&port.peer_id())]),
+            subscribers: port.watch(&[subscribers_prefix(&port.peer_id())]),
             open: None,
             opened: BTreeSet::new(),
             raised: BTreeMap::new(),
@@ -314,6 +349,11 @@ impl<F: PortFamily> KeptCurrent<F> {
         port: &'p F::Port<'p>,
         now: f64,
     ) -> Option<LocalBoxFuture<'static, ()>> {
+        if self.partial_busy.take() {
+            self.interval_ms = MIN_INTERVAL_MS;
+            let floor = now + MIN_INTERVAL_MS;
+            self.next_timer_at = Some(self.next_timer_at.map_or(floor, |at| at.min(floor)));
+        }
         if let Some(busy) = self.ended.take() {
             self.interval_ms = if busy {
                 MIN_INTERVAL_MS
@@ -331,6 +371,21 @@ impl<F: PortFamily> KeptCurrent<F> {
             // A newly declared peer whose link is already open is recorded, not raised: the
             // declaration's own pass reaches it.
             self.look_at_links(port, !declared);
+        }
+        if self.subscribers.take_dirty() && self.open.is_some() {
+            // The first look records links and passes everything; after it, a new subscriber is a
+            // pass over every kept peer whose link is open, as a connection event.
+            let open: Vec<String> = reach_set(&kept_set::<F>(port, &self.kinds))
+                .into_iter()
+                .filter(|p| port.link_open(p))
+                .collect();
+            if !open.is_empty() {
+                tracing::debug!(
+                    peers = open.len(),
+                    "kept-current: a peer subscribed to ours; a pass over the open links"
+                );
+            }
+            self.opened.extend(open);
         }
         // Every kind's doorbell, at every look: what rang during a pass waits in `raised` for the next.
         let rung: Vec<(KeptSubject, Trigger)> =
@@ -393,9 +448,10 @@ impl<F: PortFamily> KeptCurrent<F> {
             passes = jobs.len(),
             "kept-current: a pass"
         );
-        let (running, ended, status) = (
+        let (running, ended, partial_busy, status) = (
             self.running.clone(),
             self.ended.clone(),
+            self.partial_busy.clone(),
             self.status.clone(),
         );
         running.set(true);
@@ -415,25 +471,37 @@ impl<F: PortFamily> KeptCurrent<F> {
             })
             .await;
             running.set(false);
-            // A pass over raised subjects and opened links covers some subjects only: the timer's spacing
-            // is the full passes'.
+            // A pass over raised subjects and opened links covers some subjects only: it never backs the
+            // timer off, but work it found brings the next timer pass to the floor.
             if full.is_some() {
                 ended.set(Some(busy.get()));
+            } else if busy.get() {
+                partial_busy.set(true);
             }
         }))
     }
 
-    /// ⭐ **A connection event** (DX §6.6): a kept peer whose link was not open at the last look and is
-    /// now is queued for a [`Trigger::ConnectionEvent`] pass, when `raise`. The first look only records.
+    /// ⭐ **A connection event** (DX §6.6): a kept peer whose link is open now on a connection that was
+    /// not open at the last look (none was, or another one: [`KeepHost::link_epoch`]) is queued for a
+    /// [`Trigger::ConnectionEvent`] pass, when `raise`. The first look only records.
     fn look_at_links<'p>(&mut self, port: &'p F::Port<'p>, raise: bool) {
-        let open: BTreeSet<String> = reach_set(&kept_set::<F>(port, &self.kinds))
+        let open: BTreeMap<String, u64> = reach_set(&kept_set::<F>(port, &self.kinds))
             .into_iter()
-            .filter(|p| port.link_open(p))
+            .filter_map(|p| port.link_epoch(&p).map(|epoch| (p, epoch)))
             .collect();
         if let (true, Some(before)) = (raise, &self.open) {
-            for peer in open.difference(before) {
-                tracing::info!(%peer, "kept-current: a kept peer's link opened; a pass over it");
-                self.opened.insert(peer.clone());
+            for (peer, epoch) in &open {
+                match before.get(peer) {
+                    Some(was) if was == epoch => {}
+                    Some(_) => {
+                        tracing::info!(%peer, "kept-current: a kept peer's link opened again on a new connection; a pass over it");
+                        self.opened.insert(peer.clone());
+                    }
+                    None => {
+                        tracing::info!(%peer, "kept-current: a kept peer's link opened; a pass over it");
+                        self.opened.insert(peer.clone());
+                    }
+                }
             }
         }
         self.open = Some(open);
@@ -479,6 +547,8 @@ mod tests {
     struct FakePort {
         watches: Watches,
         open: RefCell<BTreeSet<String>>,
+        /// Each open link's connection; 0 until it [`reconnects`](Self::reconnects).
+        epochs: RefCell<BTreeMap<String, u64>>,
     }
 
     impl FakePort {
@@ -486,11 +556,21 @@ mod tests {
             FakePort {
                 watches: Rc::default(),
                 open: RefCell::default(),
+                epochs: RefCell::default(),
             }
         }
         /// The kernel's liveness record for `peer` says `connected`, and the record's watch rings.
         fn link_opens(&self, peer: &str) {
             self.open.borrow_mut().insert(peer.to_string());
+            self.ring(&liveness_prefix("ME"));
+        }
+        /// `peer`'s link closed and opened again between two looks: still `connected`, a new connection.
+        fn reconnects(&self, peer: &str) {
+            *self
+                .epochs
+                .borrow_mut()
+                .entry(peer.to_string())
+                .or_default() += 1;
             self.ring(&liveness_prefix("ME"));
         }
         fn ring(&self, prefix: &str) {
@@ -516,6 +596,10 @@ mod tests {
         fn link_open(&self, remote: &str) -> bool {
             self.open.borrow().contains(remote)
         }
+        fn link_epoch(&self, remote: &str) -> Option<u64> {
+            self.link_open(remote)
+                .then(|| self.epochs.borrow().get(remote).copied().unwrap_or(0))
+        }
     }
 
     struct Fake;
@@ -529,6 +613,8 @@ mod tests {
         peers: RefCell<Vec<&'static str>>,
         log: Rc<RefCell<Vec<(String, Trigger)>>>,
         bell: RefCell<Vec<(KeptSubject, Trigger)>>,
+        /// What every pass says it left.
+        work_left: Cell<bool>,
     }
 
     impl LoggingKind {
@@ -537,6 +623,7 @@ mod tests {
                 peers: RefCell::new(peers),
                 log,
                 bell: RefCell::default(),
+                work_left: Cell::new(false),
             }
         }
     }
@@ -572,7 +659,7 @@ mod tests {
                 trigger,
                 looked: true,
                 changed: false,
-                work_left: false,
+                work_left: self.work_left.get(),
                 outcome: "current".into(),
                 at: now,
             })))
@@ -642,6 +729,93 @@ mod tests {
         assert!(
             duty.plan(&port, 4.0).is_none(),
             "a liveness change that opens no kept link runs nothing"
+        );
+    }
+
+    /// ⭐ **A kept peer's link that closed and opened again between two looks is a connection event**
+    /// (`entity-browser-rust` 12-10 (f)): the liveness record says `connected` at both looks, on a new
+    /// connection, as a responder's does when the dialer restarts (it writes nothing at a normal close).
+    /// One pass over that peer, with `ConnectionEvent`; the other kept peer is untouched. Falsifier:
+    /// `look_at_links` comparing open SETS (red: nothing due, the timer minutes away).
+    #[tokio::test]
+    async fn a_kept_peers_link_reopened_between_two_looks_is_a_connection_event() {
+        let port = FakePort::new();
+        port.open.borrow_mut().insert("A".into());
+        port.open.borrow_mut().insert("B".into());
+        let (mut duty, _, log) = started(&port, vec!["A", "B"]).await;
+
+        port.reconnects("A");
+        duty.plan(&port, 1.0)
+            .expect("A's new connection is a connection event")
+            .await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("A".to_string(), Trigger::ConnectionEvent)],
+            "one pass, over the peer that reconnected"
+        );
+        port.ring(&liveness_prefix("ME"));
+        assert!(
+            duty.plan(&port, 2.0).is_none(),
+            "the same connection at the next look is no event"
+        );
+    }
+
+    /// ⭐ **`B-358`: a peer subscribing to ours is a pass over every kept peer whose link is open**, as a
+    /// connection event (`B-152`'s trigger, `KeptSync`'s until it retired): a joiner's doorbell on our
+    /// folder is the first sign it holds the folder, and its first edit must not wait on our timer. A
+    /// kept peer with no open link is not reached, and the timer is left alone. Falsifier: drop the
+    /// `subscribers` block in `plan` (red: nothing due).
+    #[tokio::test]
+    async fn a_peer_subscribing_to_ours_is_a_pass_over_the_open_kept_links() {
+        let port = FakePort::new();
+        port.open.borrow_mut().insert("OPEN".into());
+        let (mut duty, _, log) = started(&port, vec!["OPEN", "CLOSED"]).await;
+        let timer = duty.next_timer_at();
+
+        port.ring(&subscribers_prefix("ME"));
+        duty.plan(&port, 1.0)
+            .expect("a peer subscribed to ours")
+            .await;
+        assert_eq!(
+            *log.borrow(),
+            vec![("OPEN".to_string(), Trigger::ConnectionEvent)],
+            "one pass, over the open link only"
+        );
+        assert_eq!(duty.next_timer_at(), timer, "the timer is where it was");
+        assert!(duty.plan(&port, 2.0).is_none(), "nothing else is due");
+    }
+
+    /// ⭐ **`B-294` S4: a partial pass that left work brings the next timer pass to the floor**, and one
+    /// that left none leaves the timer where it was. A kept conversation's doorbell refused over a link
+    /// that just opened is learned of by a connection event's pass, and nothing else would look again
+    /// before a backed-off timer. Falsifier: `partial_busy` never set (the timer stays far out).
+    #[tokio::test]
+    async fn a_partial_pass_that_left_work_brings_the_timer_to_its_floor() {
+        let port = FakePort::new();
+        let (mut duty, kind, _log) = started(&port, vec!["A"]).await;
+        let far = duty.next_timer_at().expect("armed after start-up");
+        assert!(
+            far > 0.5 + MIN_INTERVAL_MS,
+            "fixture: a quiet start-up backs the timer off"
+        );
+
+        duty.raise(subject("A"), Trigger::Need);
+        duty.plan(&port, 1.0).expect("the raised pass").await;
+        assert!(duty.plan(&port, 1.5).is_none(), "nothing else is due");
+        assert_eq!(
+            duty.next_timer_at(),
+            Some(far),
+            "a quiet partial pass leaves the timer"
+        );
+
+        kind.work_left.set(true);
+        duty.raise(subject("A"), Trigger::Need);
+        duty.plan(&port, 2.0).expect("the raised pass").await;
+        assert!(duty.plan(&port, 2.5).is_none(), "nothing else is due yet");
+        assert_eq!(
+            duty.next_timer_at(),
+            Some(2.5 + MIN_INTERVAL_MS),
+            "a partial pass that left work brings the timer to its floor"
         );
     }
 

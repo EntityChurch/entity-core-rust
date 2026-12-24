@@ -21,7 +21,8 @@
 //!
 //! ## What the body checks, and only this
 //!
-//! 1. The entity bound at the path is an `app/files/file` record — else `404`.
+//! 1. The entity bound at the path is a file of either generation
+//!    (`app/files/file`, or A14-1's `app/file-bundle/file`) — else `404`.
 //! 2. The record's `content` is the `blob_hash` asked — else every hash asked
 //!    is `missing`.
 //! 3. Every requested hash is that blob or one of its chunks — else that hash
@@ -67,7 +68,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use entity_capability::{GrantEntry, IdScope, PathScope};
-use entity_ecf::{bytes as ecf_bytes, integer, text, to_ecf, Value};
+use entity_ecf::{bytes as ecf_bytes, text, to_ecf, Value};
 use entity_entity::Entity;
 use entity_handler::{
     error_entity, require_single_resource_path, HandlerContext, HandlerResult, STATUS_BAD_REQUEST,
@@ -453,7 +454,17 @@ fn decode_params(params: &Entity) -> Result<(Hash, Vec<Hash>), String> {
 /// `app/files/file` — a file record, bound at the file's path (F-2).
 pub const FILE_TYPE: &str = "app/files/file";
 
-/// F-2's file record: **its bytes, and nothing a disk observed.**
+/// What a reader gets for a file in a person's folder, **whichever generation
+/// is bound there** (FILES Amendment 14, `B-328` step 1).
+///
+/// Two generations are bound at a file's path, and every reader takes both:
+/// - **`app/files/file`** ([`FILE_TYPE`]): F-2's record, `{content, size, ?
+///   media_type, ? modified_at}`. Every file written before A14, and every file
+///   this host wrote until `B-328` step 3. Read, never written again.
+/// - **`app/file-bundle/file`** ([`BUNDLE_FILE_TYPE`]): A14-1's entry, `{content,
+///   ? executable: true}` — **what the disk bridge binds from core-rust's L1 on.**
+///   No size (the blob's `total_size`), and the writer's time and media type sit
+///   beside it as a [`Declaration`], which a listing attaches.
 ///
 /// ⛔ There is no `path`, no `name` and no `written` here, and that is the
 /// record's whole content. The file's name is the last segment of the path it is
@@ -466,8 +477,16 @@ pub const FILE_TYPE: &str = "app/files/file";
 pub struct FileRecord {
     /// The `system/content/blob` carrying the bytes.
     pub content: Hash,
-    /// The blob's `total_size`.
-    pub size: u64,
+    /// The blob's `total_size` — **`None` is *not known yet***, never `0`.
+    ///
+    /// A legacy record carries it, so it is always `Some` there. A bundle entry
+    /// does not (A14-1: *"size is read from the blob"*), so it is `Some` only
+    /// where a reader with a store held the blob and filled it in; *"a host that
+    /// does not hold it yet says the size is not known yet."*
+    pub size: Option<u64>,
+    /// The writer's statement that the file runs (A14-1). Always `false` for a
+    /// legacy record, which cannot carry it.
+    pub executable: bool,
     /// **Declared** by whoever wrote the file — absent when nobody declared one.
     ///
     /// ⛔ A host that infers a media type from an extension does so **at display
@@ -485,34 +504,51 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
-    /// Encode F-2's record.
-    ///
-    /// ⭐ `content` is a bstr of `Hash::to_bytes()` — **the encoding
-    /// `entity-local-files` already writes for the same field**
-    /// (`hash_to_record`), so the bridge's records and ours are byte-comparable.
-    /// Their encoder is `pub(crate)`, so the spelling is restated here and the
-    /// *decode* calls theirs ([`Self::from_entity`]).
-    pub fn to_entity(&self) -> Result<Entity, String> {
-        let mut fields = vec![
-            (text("content"), ecf_bytes(self.content.to_bytes())),
-            (text("size"), integer(self.size as i64)),
-        ];
-        // Absent, never null/empty — their encoder omits an absent optional and
-        // a decoder that required the key reports every bare file as malformed.
-        if let Some(mt) = &self.media_type {
-            fields.push((text("media_type"), text(mt.clone())));
+    /// The entry a writer binds for this file (A14-1): its bytes and its flag,
+    /// nothing else. ⛔ **There is no encoder for `app/files/file`** — `B-328`
+    /// step 3 retired it, so no road in this host can write one; its
+    /// `media_type`/`modified_at` go beside the entry as a [`Declaration`].
+    pub fn entry(&self) -> BundleEntry {
+        BundleEntry::File {
+            content: self.content,
+            executable: self.executable,
         }
-        if let Some(ms) = self.modified_at {
-            fields.push((text("modified_at"), integer(ms as i64)));
-        }
-        let data = to_ecf(&Value::Map(fields));
-        Entity::new(FILE_TYPE, data).map_err(|e| e.to_string())
     }
 
-    /// Decode a file record. Type checked first (F-8); `content` and `size` are
-    /// **required**, because a file row with no content and `size: 0` is a
-    /// nameless empty file in a listing, which is a worse answer than an error.
+    /// The writer's declaration for this file (A14-2), or `None` when it
+    /// declares nothing — an empty declaration is not written.
+    pub fn declaration(&self) -> Option<Declaration> {
+        (self.media_type.is_some() || self.modified_at.is_some()).then(|| Declaration {
+            media_type: self.media_type.clone(),
+            modified_at: self.modified_at,
+        })
+    }
+
+    /// Read a file of **either generation** (F-8: the type is checked first, and
+    /// anything else is an error).
+    ///
+    /// - Legacy: `content` and `size` are **required**, because a file row with
+    ///   no content and `size: 0` is a nameless empty file in a listing, which
+    ///   is a worse answer than an error.
+    /// - Bundle: [`BundleEntry::from_entity`]'s W2 check; `size`, `media_type` and
+    ///   `modified_at` are `None` here, for a listing to fill.
     pub fn from_entity(entity: &Entity) -> Result<Self, String> {
+        if entity.entity_type == BUNDLE_FILE_TYPE {
+            let BundleEntry::File {
+                content,
+                executable,
+            } = BundleEntry::from_entity(entity)?
+            else {
+                unreachable!("a file entry decodes as a file")
+            };
+            return Ok(FileRecord {
+                content,
+                size: None,
+                executable,
+                media_type: None,
+                modified_at: None,
+            });
+        }
         let value = body_of(entity, FILE_TYPE)?;
         let content = field(&value, "content")
             .ok_or_else(|| "file record has no content".to_string())
@@ -522,11 +558,64 @@ impl FileRecord {
             .ok_or_else(|| "file record has no size".to_string())?;
         Ok(FileRecord {
             content,
-            size,
+            size: Some(size),
+            executable: false,
             media_type: field(&value, "media_type").and_then(|v| v.as_text().map(str::to_string)),
             modified_at: field(&value, "modified_at")
                 .and_then(entity_local_files::types::value_to_u64),
         })
+    }
+
+    /// Is this the bundle generation, whose declaration a listing reads beside it?
+    /// (A legacy record carries its own `media_type`/`modified_at`.)
+    pub fn is_bundle_entry(entity: &Entity) -> bool {
+        entity.entity_type == BUNDLE_FILE_TYPE
+    }
+
+    /// Take a writer's declaration into the read view (A14-2). Only fields the
+    /// declaration states are taken; a legacy record's own stand.
+    pub fn declared(mut self, declaration: &Declaration) -> Self {
+        if declaration.media_type.is_some() {
+            self.media_type = declaration.media_type.clone();
+        }
+        if declaration.modified_at.is_some() {
+            self.modified_at = declaration.modified_at;
+        }
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FILES Amendment 14 — the file bundle's three entries and the writer's
+// declaration beside them (`APP-CONVENTION-FILE-BUNDLE` §2, §2.1; FILES A14-1,
+// A14-2), **through core-rust's one codec** in `entity_local_files::types`
+// (`CR-10s-1`): the bridge that binds them from a disk and every reader and
+// writer here state each rule once. Ours was deleted in `B-328` step 3 after a
+// row showed both gave the same bytes; `a14_tests::the_codec_writes_the_bytes_
+// step_1_wrote` keeps those bytes.
+// ---------------------------------------------------------------------------
+
+pub use entity_local_files::types::{
+    declared_prefix, entry_floor_key, floor_hex, lowest_declaration, BundleEntry,
+    DeclarationData as Declaration, DECLARED_DIR, FOLDER_RESERVED,
+    TYPE_BUNDLE_DIRECTORY as BUNDLE_DIRECTORY_TYPE, TYPE_BUNDLE_FILE as BUNDLE_FILE_TYPE,
+    TYPE_BUNDLE_LINK as BUNDLE_LINK_TYPE, TYPE_FILE_DECLARATION as DECLARATION_TYPE,
+};
+
+/// The `{entry_hex}` / `{declaration_hex}` segment of A14-2's key for a bound
+/// entity: [`entry_floor_key`] for a bundle entry, [`floor_hex`] for anything
+/// else (a declaration keys itself by its own floor hash).
+///
+/// `None` for a bundle entry that does not decode, or a file entry whose
+/// `content` is in another format (its blob's closure would have to be
+/// re-derived at the floor first, which this host does not do: its home is the
+/// floor, so it writes none).
+pub fn floor_key(entity: &Entity) -> Option<String> {
+    match entity.entity_type.as_str() {
+        BUNDLE_FILE_TYPE | BUNDLE_LINK_TYPE | BUNDLE_DIRECTORY_TYPE => {
+            entry_floor_key(&BundleEntry::from_entity(entity).ok()?)
+        }
+        _ => floor_hex(&entity.entity_type, &entity.data).ok(),
     }
 }
 
@@ -544,4 +633,234 @@ pub fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
         .iter()
         .find(|(k, _)| k.as_text() == Some(key))
         .map(|(_, v)| v)
+}
+
+#[cfg(test)]
+mod a14_tests {
+    //! FILES Amendment 14 here: the codec's rows as this package reads and
+    //! writes through it (`B-328` steps 1 and 3). W2's own refusals are the
+    //! codec's rows, in `entity-local-files`. The listing and writer rows drive a
+    //! peer and live in `entity-sdk-files`' and entity-browser-rust's tests.
+    use super::*;
+    use entity_ecf::integer;
+
+    fn blob() -> Hash {
+        Hash::compute_format(
+            "system/content/blob",
+            b"\xa0",
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .unwrap()
+    }
+
+    fn entity(ty: &str, fields: Vec<(Value, Value)>) -> Entity {
+        Entity::new(ty, to_ecf(&Value::Map(fields))).unwrap()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A pre-A14 record, spelled by hand: nothing in this host encodes one now.
+    fn legacy(size: u64, media_type: Option<&str>, modified_at: Option<u64>) -> Entity {
+        let mut fields = vec![
+            (text("content"), ecf_bytes(blob().to_bytes())),
+            (text("size"), integer(size as i64)),
+        ];
+        if let Some(mt) = media_type {
+            fields.push((text("media_type"), text(mt)));
+        }
+        if let Some(ms) = modified_at {
+            fields.push((text("modified_at"), integer(ms as i64)));
+        }
+        entity(FILE_TYPE, fields)
+    }
+
+    #[test]
+    fn both_generations_read_as_one_file_and_only_the_legacy_one_carries_a_size() {
+        let read = FileRecord::from_entity(&legacy(5, Some("text/plain"), Some(7))).unwrap();
+        assert_eq!(
+            read,
+            FileRecord {
+                content: blob(),
+                size: Some(5),
+                executable: false,
+                media_type: Some("text/plain".into()),
+                modified_at: Some(7),
+            }
+        );
+
+        let entry = BundleEntry::File {
+            content: blob(),
+            executable: true,
+        }
+        .to_entity()
+        .unwrap();
+        let read = FileRecord::from_entity(&entry).unwrap();
+        assert_eq!(read.content, blob());
+        assert!(read.executable);
+        assert_eq!(
+            read.size, None,
+            "a bundle entry's size is not known until its blob is"
+        );
+        assert_eq!((read.media_type, read.modified_at), (None, None));
+        assert!(FileRecord::is_bundle_entry(&entry));
+    }
+
+    /// ⭐ **`B-328` step 3: what a writer binds is the entry, and what it
+    /// declares goes beside it.** The record's size, media type and time never
+    /// reach the entry, so the same bytes are one entity whoever wrote them and
+    /// whenever (`FILES-RECORD-PORTABLE`).
+    #[test]
+    fn a_writer_binds_the_entry_and_declares_the_rest_beside_it() {
+        let at = |media_type: Option<&str>, modified_at: Option<u64>| FileRecord {
+            content: blob(),
+            size: Some(1),
+            executable: false,
+            media_type: media_type.map(String::from),
+            modified_at,
+        };
+        let early = at(Some("text/plain"), Some(1));
+        let late = at(None, Some(2));
+        assert_eq!(
+            early.entry().to_entity().unwrap().content_hash,
+            late.entry().to_entity().unwrap().content_hash,
+            "two writers of the same bytes bound two entities"
+        );
+        assert_eq!(early.entry().entity_type(), BUNDLE_FILE_TYPE);
+        assert_eq!(
+            early.declaration(),
+            Some(Declaration {
+                media_type: Some("text/plain".into()),
+                modified_at: Some(1)
+            })
+        );
+        assert_eq!(at(None, None).declaration(), None, "an empty declaration");
+        let runs = FileRecord {
+            executable: true,
+            ..early
+        };
+        assert_ne!(
+            runs.entry().to_entity().unwrap().content_hash,
+            late.entry().to_entity().unwrap().content_hash,
+            "the flag is in the entry"
+        );
+    }
+
+    /// ⭐ **`CR-10s-1`: the codec writes exactly the bytes step 1's copy wrote.**
+    /// Before the copy was deleted, both encoded every case below and agreed
+    /// byte for byte; these are those bytes, so an entry or a declaration a
+    /// person already holds keeps its key.
+    #[test]
+    fn the_codec_writes_the_bytes_step_1_wrote() {
+        let entry = |executable| BundleEntry::File {
+            content: blob(),
+            executable,
+        };
+        let plain = entry(false).to_entity().unwrap();
+        assert_eq!(
+            hex(&plain.data),
+            "a167636f6e74656e74582100d300cd4b987d6086bb4ed282879224944048a39946cf6d4a31586717aa152d47"
+        );
+        assert_eq!(
+            floor_key(&plain).unwrap(),
+            "002bd43eb8a65466f53e12f3a98e68819c89c04ce0f710087e2d70fee6e078b7da"
+        );
+        let runs = entry(true).to_entity().unwrap();
+        assert_eq!(
+            hex(&runs.data),
+            "a267636f6e74656e74582100d300cd4b987d6086bb4ed282879224944048a39946cf6d4a31586717aa152d476a65786563757461626c65f5"
+        );
+        assert_eq!(
+            floor_key(&runs).unwrap(),
+            "001c518deadb8ea0b9a3a0d7d50b99186896ad688583f7f3e87bbf289ce2bc29e8"
+        );
+        let declared = Declaration {
+            media_type: Some("text/x-sh".into()),
+            modified_at: Some(1_765_000_000_000),
+        }
+        .to_entity()
+        .unwrap();
+        assert_eq!(
+            hex(&declared.data),
+            "a26a6d656469615f7479706569746578742f782d73686b6d6f6469666965645f61741b0000019af232b200"
+        );
+        assert_eq!(
+            floor_key(&declared).unwrap(),
+            "00a92d32ddab4cee5e6051260e0e36f2df311c15260b39b6c44a61089449d859b4"
+        );
+        let link = BundleEntry::Link {
+            target: b"../a".to_vec(),
+        };
+        assert_eq!(hex(&link.data()), "a166746172676574442e2e2f61");
+        assert_eq!(hex(&BundleEntry::Directory.data()), "a0");
+    }
+
+    #[test]
+    fn an_entry_that_breaks_w2_is_not_a_file() {
+        let content = || (text("content"), ecf_bytes(blob().to_bytes()));
+        let cases = [
+            (
+                "executable: false",
+                vec![content(), (text("executable"), Value::Bool(false))],
+            ),
+            ("an extra key", vec![content(), (text("size"), integer(1))]),
+            ("no content", vec![]),
+        ];
+        for (what, fields) in cases {
+            assert!(
+                FileRecord::from_entity(&entity(BUNDLE_FILE_TYPE, fields)).is_err(),
+                "{what} read as a file"
+            );
+        }
+    }
+
+    #[test]
+    fn the_declaration_key_is_the_floor_hash_of_the_entry_in_66_digits() {
+        let entry = BundleEntry::File {
+            content: blob(),
+            executable: false,
+        }
+        .to_entity()
+        .unwrap();
+        let key = floor_key(&entry).unwrap();
+        let by_hand = Hash::compute_format(
+            BUNDLE_FILE_TYPE,
+            &entry.data,
+            entity_hash::HASH_ALGORITHM_SHA256,
+        )
+        .unwrap();
+        assert_eq!(key, by_hand.to_hex());
+        assert_eq!(key.len(), 66);
+        assert_eq!(
+            declared_prefix("/p/files/f/", &key),
+            format!("/p/files/f/.folder/declared/{key}/")
+        );
+
+        // An entry whose content is not at the floor has no key this host computes.
+        let other = Hash::compute_format(
+            "system/content/blob",
+            b"\xa0",
+            entity_hash::HASH_ALGORITHM_SHA384,
+        )
+        .unwrap();
+        let entry = BundleEntry::File {
+            content: other,
+            executable: false,
+        }
+        .to_entity()
+        .unwrap();
+        assert_eq!(floor_key(&entry), None);
+    }
+
+    #[test]
+    fn a_declaration_takes_only_what_it_states() {
+        let read = FileRecord::from_entity(&legacy(1, Some("text/plain"), Some(9))).unwrap();
+        let declared = read.declared(&Declaration {
+            media_type: None,
+            modified_at: Some(3),
+        });
+        assert_eq!(declared.media_type.as_deref(), Some("text/plain"));
+        assert_eq!(declared.modified_at, Some(3));
+    }
 }

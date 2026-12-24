@@ -238,7 +238,13 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 #[derive(Default)]
 struct SubscriptionRegistry {
     entries: HashMap<SubId, SubscriptionEntry>,
+    /// Remote subscriptions (v21): each `Event::RemoteChange` for a `sub_id` here calls its ring.
+    remote: HashMap<SubId, RemoteRing>,
 }
+
+/// What a remote subscription calls on each notification: the changed path, `None` when the
+/// subscriber holds no tree `get` on it.
+pub type RemoteRing = Rc<dyn Fn(Option<String>)>;
 
 /// Main-thread proxy. Generic over `Transport` for testability; the
 /// production wiring uses `WebTransport` (real `web_sys::Worker`), and
@@ -740,6 +746,16 @@ async fn demultiplex(
                 // notify_tx → consumer's NotifyChannel observes channel
                 // close on next poll.
                 reg.entries.remove(&sub_id);
+                reg.remote.remove(&sub_id);
+            }
+            Event::RemoteChange { sub_id, path } => {
+                // v21: a doorbell. Clone the ring and release the registry before calling it, as for an
+                // inspect sink: a ring that drops its own handle would otherwise re-borrow it.
+                let ring = reg.remote.get(&sub_id).cloned();
+                drop(reg);
+                if let Some(ring) = ring {
+                    ring(path);
+                }
             }
             Event::Inspect { peer_id, fact } => {
                 // PROTOCOL v9 inspect-hook routing. Clone the per-peer
@@ -1507,6 +1523,31 @@ impl<T: Transport> Drop for SubHandle<T> {
     }
 }
 
+/// A remote subscription held through the worker ([`WorkerProxy::subscribe_remote`]). Dropping it
+/// stops the ring here at once and unsubscribes in the worker, as [`SubHandle`] does.
+pub struct RemoteSubHandle<T: Transport> {
+    sub_id: SubId,
+    transport: Rc<T>,
+    next_request_id: Rc<Cell<RequestId>>,
+    subscriptions: Rc<RefCell<SubscriptionRegistry>>,
+    terminated: Rc<Cell<bool>>,
+}
+
+impl<T: Transport> Drop for RemoteSubHandle<T> {
+    fn drop(&mut self) {
+        self.subscriptions.borrow_mut().remote.remove(&self.sub_id);
+        if self.terminated.get() {
+            return;
+        }
+        let request_id = self.next_request_id.get();
+        self.next_request_id.set(request_id.wrapping_add(1));
+        drop(self.transport.send_request(Request::Unsubscribe {
+            request_id,
+            sub_id: self.sub_id,
+        }));
+    }
+}
+
 /// Notification channel: wake-up signal for "something changed in this
 /// subscription's prefix; re-read the cache."
 ///
@@ -1653,6 +1694,55 @@ impl<T: Transport + 'static> WorkerProxy<T> {
             terminated: self.terminated.clone(),
         };
         Ok((handle, NotifyChannel { rx: notify_rx }))
+    }
+
+    /// ⭐ **Subscribe `peer_id` (local) to `pattern` at `remote`** (v21, `entity-browser-rust` `B-294` S4):
+    /// `ring` is called with the changed path on each of `remote`'s notifications. A doorbell: nothing
+    /// is mirrored, no snapshot. `open_only`: the subscribe opens no connection (`K-82`). The returned
+    /// [`RemoteSubHandle`] holds it; dropping it unsubscribes.
+    ///
+    /// Invariant #1 as for [`observe`](Self::observe): the ring is routable before the request goes.
+    pub async fn subscribe_remote(
+        &self,
+        peer_id: String,
+        remote: String,
+        pattern: String,
+        open_only: bool,
+        ring: RemoteRing,
+    ) -> Result<RemoteSubHandle<T>, ProxyError> {
+        if self.terminated.get() {
+            return Err(ProxyError::Terminated);
+        }
+        let sub_id = self.alloc_sub_id();
+        self.subscriptions.borrow_mut().remote.insert(sub_id, ring);
+        let request_id = self.alloc_id();
+        let rx = self.transport.send_request(Request::SubscribeRemote {
+            request_id,
+            sub_id,
+            peer_id,
+            remote,
+            pattern,
+            open_only,
+        });
+        let failed = match rx.await {
+            Ok(Response::SubscribeRemote { result: None, .. }) => None,
+            Ok(Response::SubscribeRemote {
+                result: Some(e), ..
+            }) => Some(ProxyError::from(e)),
+            Ok(other) => Some(ProxyError::UnexpectedResponse(format!("{:?}", other))),
+            Err(_) => Some(ProxyError::Cancelled),
+        };
+        if let Some(e) = failed {
+            self.subscriptions.borrow_mut().remote.remove(&sub_id);
+            return Err(e);
+        }
+        Ok(RemoteSubHandle {
+            sub_id,
+            transport: self.transport.clone(),
+            next_request_id: self.next_request_id.clone(),
+            subscriptions: self.subscriptions.clone(),
+            terminated: self.terminated.clone(),
+        })
     }
 
     /// Like [`observe`](Self::observe) but delivers per-event

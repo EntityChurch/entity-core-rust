@@ -159,7 +159,7 @@ where
         // get alias expansion within the verb-parser via `path::resolve`,
         // matching `cat` / `ls` / `tree` rather than the dispatcher-tier
         // helper (the subcommand sits at position 0, not the path).
-        "inspect" => verbs::inspect(shell, &args, binding, action_sink),
+        "inspect" => verbs::inspect(shell, &args, binding, action_sink, spawn),
         _ => return None,
     };
     Some(result)
@@ -270,7 +270,7 @@ mod tests {
     use crate::binding::{EntityRead, TreeListingEntry};
 
     struct StubBinding;
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             "alice"
         }
@@ -286,6 +286,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }

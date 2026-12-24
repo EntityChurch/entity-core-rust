@@ -62,7 +62,7 @@ mod tests {
         arm: &'static str,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -78,14 +78,17 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+        fn primary_arm(&self) -> &'static str {
+            self.arm
+        }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }
         fn get_entity(&self, _pid: &str, _path: &str) -> Option<EntityRead> {
             None
-        }
-        fn primary_arm(&self) -> &'static str {
-            self.arm
         }
     }
 
@@ -118,7 +121,7 @@ mod tests {
     #[test]
     fn default_arm_is_local() {
         struct Minimal;
-        impl PeerBinding for Minimal {
+        impl crate::PeerSession for Minimal {
             fn peer_id(&self) -> &str {
                 "x"
             }
@@ -134,6 +137,9 @@ mod tests {
             fn peer_label(&self, _pid: &str) -> Option<String> {
                 None
             }
+        }
+
+        impl crate::PeerData for Minimal {
             fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
                 Vec::new()
             }

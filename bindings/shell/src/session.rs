@@ -93,8 +93,8 @@ pub type BoxAttempts = Box<dyn Attempts + Send>;
 #[cfg(target_arch = "wasm32")]
 pub type BoxAttempts = Box<dyn Attempts>;
 
-/// ⭐ **What a host supplies besides its port.** Every method here is
-/// [`PeerBinding`](crate::PeerBinding)'s method of the same name and contract.
+/// ⭐ **What a host supplies besides its port**: the session half of a
+/// [`PeerBinding`](crate::PeerBinding), whose data half is [`PeerData`](crate::PeerData).
 pub trait PeerSession {
     /// The shell's bound peer: the default tree-scope for verbs.
     fn peer_id(&self) -> &str;

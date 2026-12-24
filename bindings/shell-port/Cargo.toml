@@ -31,4 +31,6 @@ serde_json.workspace = true
 # the binding's, so only the rows turn it on.
 entity-sdk = { path = "../sdk", default-features = false, features = ["query"] }
 entity-store = { path = "../../core/store" }
+# `ResourceTarget`, for the row that names a resource through `execute_with`'s options.
+entity-capability = { path = "../../core/capability" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }

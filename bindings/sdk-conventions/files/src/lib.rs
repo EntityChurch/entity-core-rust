@@ -3,7 +3,7 @@
 //! (`DESIGN-2026-11-27-j` §6 S3).
 //!
 //! Every leg is written against `DispatchHandle` or nothing at all, and the
-//! scheduler (`KeptSync`) against [`port::HostPeer`] (S4.1). B's side of
+//! folder's kind under the duty ([`kept::FolderKind`], `B-358`) against [`port::HostPeer`] (S4.1). B's side of
 //! the port is one impl over its `PeerContext` (S4.2); the page's is the app's,
 //! over its `Peers` façade. What takes a `WriterHandle`, a window watch or the app's
 //! words is still in the app, which re-exports each module at its old path.

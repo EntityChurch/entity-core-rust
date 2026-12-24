@@ -286,7 +286,7 @@ pub struct MergeResult {
 
 /// Decoded result of `system/revision:fetch` per `EXTENSION-REVISION
 /// §4.4.7`. The handler walks history backwards from HEAD up to
-/// `depth` entries (default 50) optionally stopping at `since`, and
+/// `depth` entries (default unlimited, §4.4.6) optionally stopping at `since`, and
 /// ships back the version entries + their root trie nodes via the
 /// `system/envelope` carrier.
 ///
@@ -834,9 +834,10 @@ impl<'a> RevisionOps<'a> {
     /// - `strategy` — `"three-way"` (default), `"source-wins"`,
     ///   `"target-wins"`, `"keep-both"`, `"manual"`. The handler
     ///   defaults to `"three-way"` when `None`.
-    /// - `dry_run = true` — compute the outcome without writing;
-    ///   status becomes `would_merge` / `would_conflict` and no
-    ///   version is created.
+    /// - `dry_run = true` — compute the outcome without writing; a
+    ///   three-way's status becomes `would_merge` / `would_conflict`, a
+    ///   fast-forward's stays `fast_forward` (§4.4.4), and no version is
+    ///   created.
     /// - `merge_order` — `"deterministic"` (default) or
     ///   `"caller-perspective"`; usually left `None` to inherit the
     ///   prefix config.
@@ -1084,7 +1085,7 @@ impl<'a> RevisionOps<'a> {
     /// Fetch the version chain + root trie nodes under `prefix` from
     /// HEAD backwards. Per `EXTENSION-REVISION §4.4.7`.
     ///
-    /// `depth` caps the walk (handler default 50 when `None`);
+    /// `depth` caps the walk (unlimited when `None`, §4.4.6);
     /// `since` stops the walk at a known anchor (use the last hash
     /// from a prior `fetch` to paginate).
     ///
@@ -3039,12 +3040,13 @@ mod tests {
         assert!(!log.has_more, "two commits fit under default limit");
     }
 
-    /// `merge` against a prefix with no HEAD returns 400 `no_head`.
-    /// Probes dispatch + merge-params shape on the error path before
-    /// the wrapper has to exercise three-way merge against a real
-    /// remote (which needs a cross-peer connection).
+    /// `merge` against a prefix with no HEAD, of a version it holds nowhere,
+    /// is refused by admission: `404 version_not_found`. A prefix with no
+    /// head is §4.4.4's first-ever sync, never `400 no_head` (B-530); only a
+    /// version this peer may admit reaches it. Probes dispatch +
+    /// merge-params shape on the error path.
     #[tokio::test(flavor = "current_thread")]
-    async fn merge_no_head_returns_400() {
+    async fn merge_with_no_head_is_refused_by_admission_never_no_head() {
         let ctx = make_ctx();
         let pid = ctx.peer_id().to_string();
         let prefix = format!("/{}/never-committed-merge/", pid);
@@ -3054,8 +3056,12 @@ mod tests {
             .merge(prefix, remote, None, false, None)
             .await;
         match r {
-            Err(SdkError::BadRequest { status: 400, .. }) => {}
-            other => panic!("expected 400 no_head, got {:?}", other),
+            Err(SdkError::NotFound {
+                status: 404,
+                code: Some(ref c),
+                ..
+            }) if c == "version_not_found" => {}
+            other => panic!("expected 404 version_not_found, got {:?}", other),
         }
     }
 

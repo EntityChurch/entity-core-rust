@@ -147,7 +147,7 @@ mod tests {
     /// Holds one entity it cannot read synchronously (its body is on disk).
     struct OnDisk;
 
-    impl PeerBinding for OnDisk {
+    impl crate::PeerSession for OnDisk {
         fn peer_id(&self) -> &str {
             "alice"
         }
@@ -163,6 +163,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for OnDisk {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }
@@ -177,7 +180,7 @@ mod tests {
     /// Holds the same entity on disk, and its awaited read returns it.
     struct OnDiskReadable;
 
-    impl PeerBinding for OnDiskReadable {
+    impl crate::PeerSession for OnDiskReadable {
         fn peer_id(&self) -> &str {
             "alice"
         }
@@ -193,6 +196,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for OnDiskReadable {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }
@@ -280,7 +286,7 @@ mod tests {
         assert_eq!(err.code, crate::result::ErrorCode::NotFound);
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -296,6 +302,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, _prefix: &str) -> Vec<TreeListingEntry> {
             Vec::new()
         }

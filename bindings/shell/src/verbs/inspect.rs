@@ -47,8 +47,10 @@ use crate::action::{AppActionSink, ShellRequest};
 use crate::binding::PeerBinding;
 use crate::format;
 use crate::path;
-use crate::result::{InfoRow, ListingSection, ShellError, VerbOutput};
+use crate::result::{InfoRow, ListingSection, ShellError, StreamChunk, VerbOutput};
+use crate::runtime::BoxFuture;
 use crate::shell::Shell;
+use tokio::sync::mpsc;
 
 /// Default cap on `inspect find` results to avoid dumping thousands of
 /// rows into the shell for one-character substrings. Override via
@@ -56,12 +58,16 @@ use crate::shell::Shell;
 const FIND_DEFAULT_LIMIT: usize = 200;
 
 /// Verb-parser (§8.1). Top-level sub-op router for inspect.
-pub fn inspect(
+pub fn inspect<S>(
     shell: &Shell,
     args: &[&str],
     binding: &dyn PeerBinding,
     action_sink: &dyn AppActionSink,
-) -> Result<VerbOutput, ShellError> {
+    spawn: S,
+) -> Result<VerbOutput, ShellError>
+where
+    S: FnOnce(BoxFuture<'static, ()>),
+{
     let (sub, rest) = args.split_first().ok_or_else(|| {
         ShellError::usage(
             "inspect: usage: inspect <chain|under|errors|entity|dump|find|tap|help> [args...]",
@@ -72,7 +78,7 @@ pub fn inspect(
         "under" => under(shell, rest, binding),
         "errors" => Ok(errors_op(shell.peer_id(), binding)),
         "entity" => entity(shell, rest, binding),
-        "dump" => dump(shell, rest, binding),
+        "dump" => dump(shell, rest, binding, spawn),
         "find" => find(shell, rest, binding),
         "tap" => Ok(tap_op(shell.peer_id(), action_sink)),
         "help" => Ok(help_op()),
@@ -383,11 +389,15 @@ pub fn dump_op(
     VerbOutput::Listing { sections }
 }
 
-fn dump(
-    _shell: &Shell,
+fn dump<S>(
+    shell: &Shell,
     args: &[&str],
     binding: &dyn PeerBinding,
-) -> Result<VerbOutput, ShellError> {
+    spawn: S,
+) -> Result<VerbOutput, ShellError>
+where
+    S: FnOnce(BoxFuture<'static, ()>),
+{
     let mut hash_hex: Option<&str> = None;
     let mut with_paths = false;
     for arg in args {
@@ -410,7 +420,70 @@ fn dump(
             "inspect dump: hash must be hex or <format>:<hex>, as `inspect entity` prints it (got '{hash_hex}')",
         )));
     }
-    Ok(dump_op(binding, _shell.peer_id(), hash_hex, with_paths))
+    Ok(dump_op_awaited(
+        binding,
+        shell.peer_id(),
+        hash_hex,
+        with_paths,
+        spawn,
+    ))
+}
+
+/// [`dump_op`] that **waits for a body on disk** (`-09-h` step 4 C5), as `cat` does: a
+/// synchronous hit answers at once; a miss awaits [`PeerData::load_entity_by_hash`] on `spawn` and
+/// streams what [`dump_op`] would have shown. Since core step 5 (e) every body is on disk after a
+/// boot, so a miss is the ordinary road. ⚠ `--paths` compares the bodies this binding reads
+/// synchronously, so on the awaited road it says it did not list them rather than print an empty
+/// list that reads as *bound nowhere*.
+///
+/// [`PeerData::load_entity_by_hash`]: crate::PeerData::load_entity_by_hash
+pub fn dump_op_awaited<S>(
+    binding: &dyn PeerBinding,
+    peer_id: &str,
+    hash_hex: &str,
+    with_paths: bool,
+    spawn: S,
+) -> VerbOutput
+where
+    S: FnOnce(BoxFuture<'static, ()>),
+{
+    if binding.get_entity_by_hash(peer_id, hash_hex).is_some() {
+        return dump_op(binding, peer_id, hash_hex, with_paths);
+    }
+    let (tx, rx) = mpsc::channel::<StreamChunk>(256);
+    let _ = tx.try_send(StreamChunk::Dispatched(format!(
+        "→ dump {hash_hex} (reading from disk)"
+    )));
+    let load = binding.load_entity_by_hash(peer_id, hash_hex);
+    let (hash, peer) = (hash_hex.to_string(), peer_id.to_string());
+    spawn(Box::pin(async move {
+        let last = match load.await {
+            Ok(Some(entity)) => {
+                let _ = tx.send(StreamChunk::Line(format!("dump {hash}"))).await;
+                for row in render_entity_dump_rows("(hash-keyed)", &entity) {
+                    let _ = tx.send(StreamChunk::Line(row)).await;
+                }
+                if with_paths {
+                    let _ = tx
+                        .send(StreamChunk::Line(
+                            "(--paths not listed: this body was read from disk, and --paths \
+                             compares the bodies this binding reads without waiting)"
+                                .into(),
+                        ))
+                        .await;
+                }
+                StreamChunk::Complete("← read from disk".into())
+            }
+            Ok(None) => StreamChunk::Complete(format!(
+                "(no entity with hash {hash} reachable from peer {peer})"
+            )),
+            Err(e) => StreamChunk::Failed(ShellError::dispatch(format!(
+                "✗ dump {hash}: held, and could not be read: {e}"
+            ))),
+        };
+        let _ = tx.send(last).await;
+    }));
+    VerbOutput::Lines(rx)
 }
 
 /// Bare hex, or `<format>:<hex>` — the spelling `inspect entity` prints a hash in, so a hash read
@@ -648,7 +721,7 @@ mod tests {
         entities: Vec<(String, EntityRead)>,
     }
 
-    impl PeerBinding for StubBinding {
+    impl crate::PeerSession for StubBinding {
         fn peer_id(&self) -> &str {
             &self.bound
         }
@@ -664,6 +737,9 @@ mod tests {
         fn peer_label(&self, _pid: &str) -> Option<String> {
             None
         }
+    }
+
+    impl crate::PeerData for StubBinding {
         fn tree_listing(&self, _pid: &str, prefix: &str) -> Vec<TreeListingEntry> {
             self.bindings
                 .iter()
@@ -1072,7 +1148,8 @@ mod tests {
             .entries
             .iter()
             .any(|r| r == &format!("hash:  {printed}")));
-        let VerbOutput::Listing { sections } = dump(&shell, &[printed], &binding).unwrap() else {
+        let VerbOutput::Listing { sections } = dump(&shell, &[printed], &binding, |_| {}).unwrap()
+        else {
             panic!("expected Listing");
         };
         assert!(sections[0].entries.iter().any(|r| r == "type:  app/note"));
@@ -1086,7 +1163,7 @@ mod tests {
         let binding = display_spelled_fixture();
         let shell = Shell::with_wd("PEER1", "/PEER1/");
         let VerbOutput::Listing { sections } =
-            dump(&shell, &["aaaa1111bbbb", "--paths"], &binding).unwrap()
+            dump(&shell, &["aaaa1111bbbb", "--paths"], &binding, |_| {}).unwrap()
         else {
             panic!("expected Listing");
         };
@@ -1106,7 +1183,7 @@ mod tests {
         let binding = dump_fixture();
         let shell = Shell::with_wd("PEER1", "/PEER1/");
         for bad in ["sha256:", ":abcd", "sha256:zz", "a b:12"] {
-            let err = dump(&shell, &[bad], &binding).unwrap_err();
+            let err = dump(&shell, &[bad], &binding, |_| {}).unwrap_err();
             assert_eq!(err.code, crate::result::ErrorCode::Usage, "{bad}");
         }
     }
@@ -1125,7 +1202,7 @@ mod tests {
     fn inspect_dump_parser_rejects_non_hex_hash() {
         let binding = dump_fixture();
         let shell = Shell::with_wd("PEER1", "/PEER1/");
-        let err = dump(&shell, &["zzz"], &binding).unwrap_err();
+        let err = dump(&shell, &["zzz"], &binding, |_| {}).unwrap_err();
         assert_eq!(err.code, crate::result::ErrorCode::Usage);
         assert!(err.message.contains("hex"));
     }

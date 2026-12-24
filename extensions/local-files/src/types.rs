@@ -23,7 +23,8 @@ pub const HANDLER_PATTERN: &str = "local/files";
 /// binds it. A replica still reads it, from a peer that has not built L-1.
 pub const TYPE_FILE: &str = "local/files/file";
 /// The record bound at every path under a mapped prefix (§11a L-1,
-/// APP-CONVENTION-FILES F-2). See [`AppFileData`].
+/// APP-CONVENTION-FILES F-2). ⛔ Retired by FILES Amendment 14: read, never
+/// written. See [`BundleEntry`].
 pub const TYPE_APP_FILE: &str = "app/files/file";
 pub const TYPE_DIRECTORY: &str = "local/files/directory";
 pub const TYPE_DIRECTORY_ENTRY: &str = "local/files/directory/entry";
@@ -84,11 +85,17 @@ impl FileData {
 }
 
 /// APP-CONVENTION-FILES F-2 — the file record bound at a path: its bytes, and
-/// nothing a disk observed. The name is the last segment of the path, so there
+/// nothing a disk observed. ⛔ **Retired by FILES Amendment 14** (A14-1): a path
+/// binds a [`BundleEntry`], and `media_type`/`modified_at` are a
+/// [`DeclarationData`] beside it. Still read, since stored and pulled records
+/// remain; this bridge no longer writes it. The name is the last segment of the path, so there
 /// is no `path`. `media_type` is present only where a writer declared one,
 /// never an extension guess. `modified_at` is the writer's time, which an
 /// indexing bridge takes from the disk once, when it indexes new bytes (F-3
 /// holds it after that). The disk's own observations stay in the stat cache.
+#[deprecated(
+    note = "FILES Amendment 14: a path binds a BundleEntry; read-only, kept for stored records"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppFileData {
     pub content: Hash,
@@ -97,6 +104,7 @@ pub struct AppFileData {
     pub modified_at: Option<u64>,
 }
 
+#[allow(deprecated)]
 impl AppFileData {
     pub fn to_entity(&self) -> Result<Entity, String> {
         let mut entries: Vec<(Value, Value)> = Vec::with_capacity(4);
@@ -125,9 +133,12 @@ impl AppFileData {
     }
 }
 
-/// The blob a bound file record names, and its `size`: an `app/files/file`,
-/// or v1.5's `local/files/file` from a peer that has not built L-1. `None`
-/// for any other type (F-8), a record that does not decode, or a zero hash.
+/// The blob a bound **pre-Amendment-14** file record names, and its `size`: an
+/// `app/files/file`, or v1.5's `local/files/file`. `None` for any other type
+/// (F-8) — a [`BundleEntry`] included, which has no `size` — a record that does
+/// not decode, or a zero hash.
+#[deprecated(note = "FILES Amendment 14: read a BundleEntry; this reads only the retired records")]
+#[allow(deprecated)]
 pub fn file_record_content(e: &Entity) -> Option<(Hash, u64)> {
     let (content, size) = match e.entity_type.as_str() {
         TYPE_APP_FILE => AppFileData::from_entity(e)
@@ -449,6 +460,256 @@ impl WatchRequestData {
         out.debounce_ms = v.get("debounce_ms").and_then(value_to_u64);
         Ok(out)
     }
+}
+
+// ---------------------------------------------------------------------------
+// FILES Amendment 14: a file is a file-bundle entry, and the writer's
+// declarations sit beside it (`APP-CONVENTION-FILE-BUNDLE` §2, FILES A14-1,
+// A14-2). Pure vocabulary: one codec for every seat that binds or reads them.
+// ---------------------------------------------------------------------------
+
+/// `app/file-bundle/file` — `{content, ? executable: true}` (A14-1).
+pub const TYPE_BUNDLE_FILE: &str = "app/file-bundle/file";
+/// `app/file-bundle/link` — `{target: bstr}`, stored as written, never followed.
+pub const TYPE_BUNDLE_LINK: &str = "app/file-bundle/link";
+/// `app/file-bundle/directory` — `{}`, bound only at an empty directory's path.
+pub const TYPE_BUNDLE_DIRECTORY: &str = "app/file-bundle/directory";
+/// `app/files/declaration` — `{? media_type, ? modified_at}` (A14-2), bound only
+/// under a folder's [`DECLARED_DIR`].
+pub const TYPE_FILE_DECLARATION: &str = "app/files/declaration";
+/// The reserved segment at the top of a person's folder (F-1, widened by A14-2):
+/// nothing at or below `files/{id}/.folder` is a file.
+pub const FOLDER_RESERVED: &str = ".folder";
+/// Where a folder keeps its declarations, relative to the folder's prefix:
+/// `.folder/declared/{entry_hex}/{declaration_hex}` (A14-2).
+pub const DECLARED_DIR: &str = ".folder/declared/";
+
+/// One binding of a file bundle (`APP-CONVENTION-FILE-BUNDLE` §2): a file, a
+/// link, or an empty directory. It carries exactly what a materialized file
+/// system must reproduce for the files to behave the same, and nothing else —
+/// no time, owner, other mode bit, media type, size or name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleEntry {
+    /// `content` is the file's canonical `system/content/blob` (W6);
+    /// `executable` is the owner-execute bit, written only when true.
+    File { content: Hash, executable: bool },
+    /// The link's target **as bytes**, exactly as the source holds it. Never
+    /// resolved or followed by anyone who produces, binds or materializes it.
+    Link { target: Vec<u8> },
+    /// An empty directory.
+    Directory,
+}
+
+impl BundleEntry {
+    /// The entry's type tag.
+    pub fn entity_type(&self) -> &'static str {
+        match self {
+            BundleEntry::File { .. } => TYPE_BUNDLE_FILE,
+            BundleEntry::Link { .. } => TYPE_BUNDLE_LINK,
+            BundleEntry::Directory => TYPE_BUNDLE_DIRECTORY,
+        }
+    }
+
+    /// The entry's `data`: one encoding per state (`executable` only when true).
+    pub fn data(&self) -> Vec<u8> {
+        let fields = match self {
+            BundleEntry::File {
+                content,
+                executable,
+            } => {
+                let mut f = vec![(text("content"), hash_to_record(content))];
+                if *executable {
+                    f.push((text("executable"), Value::Bool(true)));
+                }
+                f
+            }
+            BundleEntry::Link { target } => vec![(text("target"), Value::Bytes(target.clone()))],
+            BundleEntry::Directory => vec![],
+        };
+        to_ecf(&Value::Map(fields))
+    }
+
+    /// The entry as this peer stores and binds it: **home** format.
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        Entity::new(self.entity_type(), self.data()).map_err(|e| e.to_string())
+    }
+
+    /// Decode a bound entry, refusing what W2 refuses (`APP-CONVENTION-FILE-BUNDLE`
+    /// §2.1): another type (F-8), another key, a `null`, and **`executable:
+    /// false`** (absent is the one encoding of false).
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let allowed: &[&str] = match e.entity_type.as_str() {
+            TYPE_BUNDLE_FILE => &["content", "executable"],
+            TYPE_BUNDLE_LINK => &["target"],
+            TYPE_BUNDLE_DIRECTORY => &[],
+            other => return Err(format!("not a file-bundle entry: {other}")),
+        };
+        let v = decode_record(e, e.entity_type.as_str())?;
+        exact_fields(&v, e.entity_type.as_str(), allowed)?;
+        Ok(match e.entity_type.as_str() {
+            TYPE_BUNDLE_FILE => BundleEntry::File {
+                content: decode_hash_record(required(&v, "content")?)?,
+                executable: match v.get("executable") {
+                    None => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(Value::Bool(false)) => {
+                        return Err(
+                            "W2: executable: false is not an encoding (absent means false)".into(),
+                        )
+                    }
+                    Some(_) => return Err("W2: executable is not a boolean".into()),
+                },
+            },
+            TYPE_BUNDLE_LINK => BundleEntry::Link {
+                target: required(&v, "target")?
+                    .as_bytes()
+                    .cloned()
+                    .ok_or("W2: a link's target is not bytes")?,
+            },
+            _ => BundleEntry::Directory,
+        })
+    }
+}
+
+/// A14-2's declaration: what the writer said about a file that does not change
+/// what it does. Keyed beside the entry it describes, never inside it, so the
+/// same bytes saved by two writers at two times are still one entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclarationData {
+    pub media_type: Option<String>,
+    /// ms since epoch: when the WRITER changed the content.
+    pub modified_at: Option<u64>,
+}
+
+impl DeclarationData {
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut fields = vec![];
+        if let Some(mt) = &self.media_type {
+            fields.push((text("media_type"), text(mt.clone())));
+        }
+        if let Some(ms) = self.modified_at {
+            fields.push((text("modified_at"), Value::Integer(ms.into())));
+        }
+        Entity::new(TYPE_FILE_DECLARATION, to_ecf(&Value::Map(fields))).map_err(|e| e.to_string())
+    }
+
+    /// Decode, refusing another type, another key and a `null` (W2's rule,
+    /// which the declaration's definition shares).
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        let v = decode_record(e, TYPE_FILE_DECLARATION)?;
+        exact_fields(&v, TYPE_FILE_DECLARATION, &["media_type", "modified_at"])?;
+        Ok(DeclarationData {
+            media_type: optional_text(&v, "media_type")?,
+            modified_at: optional_u64(&v, "modified_at")?,
+        })
+    }
+}
+
+/// ⭐ **A14-2's key segment: the hash of `(entity_type, data)` in the FLOOR
+/// format**, spelled as every path segment is ([`Hash::to_hex`]: the format
+/// byte and the digest, 66 digits for SHA-256). Derive-to-meet
+/// (`SPECIFICATION-FORMAT` §8.4.6), so two peers of different home formats find
+/// one key: the floor is named here by rule, never taken from the home default.
+///
+/// ⚠ For a file entry this is the floor key only when `content` is itself the
+/// floor hash of the blob — floor all the way down (`APP-CONVENTION-FILE-BUNDLE`
+/// §2.2). [`entry_floor_key`] checks that; a writer holding the bytes on a peer
+/// of another home derives the floor blob first and keys the entry built over it.
+pub fn floor_hex(entity_type: &str, data: &[u8]) -> Result<String, String> {
+    Hash::compute_format(entity_type, data, entity_hash::HASH_ALGORITHM_SHA256)
+        .map(|h| h.to_hex())
+        .map_err(|e| e.to_string())
+}
+
+/// The `{entry_hex}` of `entry`, or `None` for a file entry whose `content` is
+/// not in the floor format (its blob's closure would have to be re-derived at
+/// the floor first, which needs the bytes).
+pub fn entry_floor_key(entry: &BundleEntry) -> Option<String> {
+    if let BundleEntry::File { content, .. } = entry {
+        if content.format_code() != entity_hash::HASH_ALGORITHM_SHA256 {
+            return None;
+        }
+    }
+    floor_hex(entry.entity_type(), &entry.data()).ok()
+}
+
+/// The person's folder a bare tree path is in, and the path relative to it:
+/// `files/{id}/rest` → `Some(("files/{id}/", "rest"))`. `None` outside
+/// `files/`, and for `files/{id}` itself (an entity bound there is a folder's
+/// record, not a file in one).
+pub fn folder_of(bare_path: &str) -> Option<(&str, &str)> {
+    let rest = bare_path.strip_prefix("files/")?;
+    let slash = rest.find('/')?;
+    if slash == 0 {
+        return None;
+    }
+    let cut = "files/".len() + slash + 1;
+    Some((&bare_path[..cut], &bare_path[cut..]))
+}
+
+/// The folder's rule record, at its top level only (REVISION DRAFT 2 R-4 §4.3
+/// item 1: *"a convention that projects the prefix as files lists no binding at
+/// that path and refuses a person's file of that name there"*).
+pub const MERGE_RULE_RESERVED: &str = ".merge-rule";
+
+/// ⛔ **Nothing at or below `files/{id}/.folder` is a file** (F-1, widened by
+/// A14-2), **and neither is `files/{id}/.merge-rule`** (R-4): a disk file of that
+/// name, bound, would replace the folder's rule record, and from the next merge
+/// whose base held it each peer's local merge config would decide the folder.
+/// Only the top level: `notes/.merge-rule` is a file. `rel` is relative to the
+/// folder's prefix.
+pub fn is_folder_reserved(rel: &str) -> bool {
+    rel == FOLDER_RESERVED
+        || rel == MERGE_RULE_RESERVED
+        || rel
+            .strip_prefix(FOLDER_RESERVED)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The prefix holding one entry's declarations in one folder:
+/// `{folder_prefix}.folder/declared/{entry_hex}/` (`folder_prefix` ends in `/`).
+pub fn declared_prefix(folder_prefix: &str, entry_hex: &str) -> String {
+    format!("{folder_prefix}{DECLARED_DIR}{entry_hex}/")
+}
+
+/// Which of one entry's declarations a reader shows: **the lowest
+/// `{declaration_hex}`, compared as bytes** (A14-2), so every host shows the same
+/// one. A segment that is not a hash's hex is not a declaration and is skipped.
+pub fn lowest_declaration<'a>(segments: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    segments
+        .into_iter()
+        .filter_map(|s| {
+            let bytes = hex_bytes(s)?;
+            Hash::from_bytes(&bytes).ok().map(|h| (h.to_bytes(), s))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, s)| s)
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// W2: `v` holds only the keys `allowed` names, each text, none `null`.
+fn exact_fields(v: &Value, what: &str, allowed: &[&str]) -> Result<(), String> {
+    for (k, val) in v.as_map().into_iter().flatten() {
+        let key = k
+            .as_text()
+            .ok_or_else(|| format!("W2: {what} has a key that is not text"))?;
+        if !allowed.contains(&key) {
+            return Err(format!("W2: {what} has a field it does not define: {key}"));
+        }
+        if val.is_null() {
+            return Err(format!("W2: {what}.{key} is null"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

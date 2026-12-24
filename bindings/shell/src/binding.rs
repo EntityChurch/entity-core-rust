@@ -11,6 +11,8 @@
 //! `GUIDE-SHELL-FRAMING.md` §3.6: minimal surface — the crate gets
 //! what it needs to dispatch verbs, nothing more.
 
+use crate::session::PeerSession;
+
 /// One entry in a `tree_listing` result. Crate-side type so the
 /// `PeerBinding` trait does not force consumers to pull in
 /// `entity_store::LocationEntry` (which carries a `Hash` — extra
@@ -68,33 +70,15 @@ pub type ComputeListResult = Result<Vec<(String, String, String)>, String>;
 /// no subgraph is bound at the queried path ([`PeerBinding::compute_show`]).
 pub type ComputeShowResult = Result<Option<Vec<(String, String)>>, String>;
 
-/// Embedding adapter exposing peer-router state to crate-side verbs.
+/// ⭐ **The data half of a binding** (`-09-h` step 4 C5): reads, writes, query, execute, compute and
+/// bootstrap. Implemented once, by `entity-shell-port`'s `ShellBinding`, over a host's port; a host
+/// writes only [`PeerSession`] (gate `bindings/shell-port/tests/one_put_entity_implementation.rs`).
 ///
 /// The methods returning owned values (`Vec<String>`, `String`,
 /// `Option<String>`) avoid forcing the embedding into a particular
 /// borrow / locking shape — implementations are free to clone from
 /// a held mutex, read from a snapshot, or build on demand.
-pub trait PeerBinding {
-    /// The peer this binding represents — the shell's bound peer.
-    /// Used as the default tree-scope for verbs.
-    fn peer_id(&self) -> &str;
-
-    /// The session's primary peer id (the system peer; may equal
-    /// `peer_id()` for primary-bound shells).
-    fn primary_peer_id(&self) -> String;
-
-    /// All local peer ids in the session, including the primary.
-    /// Order is implementation-defined.
-    fn peer_ids(&self) -> Vec<String>;
-
-    /// Connected remote peer ids. May be empty when the embedding
-    /// has no notion of remote connections (standalone binary).
-    fn connected_peers(&self) -> Vec<String>;
-
-    /// Display label for `peer_id`, when one has been set. Used by
-    /// `@<alias>` resolution for case-insensitive label matching.
-    fn peer_label(&self, peer_id: &str) -> Option<String>;
-
+pub trait PeerData {
     /// List immediate children at `prefix` within `peer_id`'s tree.
     /// Empty `Vec` for missing or empty prefixes — verbs distinguish
     /// "empty directory" from "no such path" themselves (the location
@@ -133,111 +117,52 @@ pub trait PeerBinding {
     }
 
     /// Read the entity with `hash_hex` content hash from `peer_id`'s
-    /// store, or `None` when no such entity is reachable. Used by
+    /// store, or `None` when no such entity is reachable synchronously. Used by
     /// `inspect dump`. Default returns `None` so bindings without
     /// hash-keyed lookup don't need to override.
     fn get_entity_by_hash(&self, _peer_id: &str, _hash_hex: &str) -> Option<EntityRead> {
         None
     }
 
-    /// Display tag for the primary peer's transport arm
-    /// (`"Direct"` / `"Worker"` in egui's multi-SDK router; embeddings
-    /// without a meaningful arm distinction can return any short
-    /// identifier or `"local"`). Reported by the `info` verb. Default
-    /// implementation returns `"local"` so embeddings that don't care
-    /// about the distinction don't need to override.
-    fn primary_arm(&self) -> &'static str {
-        "local"
-    }
-
-    /// Remove `peer_id` from the embedding's connection registry. Used
-    /// by `disconnect`. Idempotent — calling for a peer not in the
-    /// registry is a no-op (the verb pre-checks `connected_peers` and
-    /// returns a friendly "no action" message in that case).
-    ///
-    /// Note: this is app-tier registry teardown only. Underlying
-    /// transport teardown is upstream-SDK work tracked separately; the
-    /// verb's user-facing message reflects that. Default
-    /// implementation is a no-op so embeddings without a connection
-    /// registry don't need to override.
-    fn remove_connection(&self, peer_id: &str) {
-        let _ = peer_id;
-    }
-
-    /// Open a connection from `from_peer` to a remote at `address`.
-    /// On success, the future resolves to the connected remote's
-    /// peer-id (the embedding records it in its connection registry
-    /// before completing). On failure, returns a user-facing error
-    /// string. Used by `connect`.
-    ///
-    /// Address parsing (`ws://`, `xworker://`, `memory://`, etc.) is
-    /// the embedding's responsibility — the verb passes the string
-    /// through unchanged. Default implementation returns an error so
-    /// embeddings without network support (e.g., a standalone REPL
-    /// against a local-only peer) don't need to override.
-    fn connect_peer(
+    /// [`Self::get_entity_by_hash`] through a read that may wait: what `inspect dump` awaits when
+    /// the synchronous read misses, so a body a store keeps on disk after a boot is found (`-09-h`
+    /// step 4 C5; `dump` said *not found* for a cold one, as `cat` did before A10). `Err` is *held
+    /// and could not be read*. Default: the synchronous read.
+    fn load_entity_by_hash(
         &self,
-        _from_peer: &str,
-        _address: String,
-    ) -> crate::runtime::BoxFuture<'static, Result<String, String>> {
-        Box::pin(async { Err("connect: not supported by this binding".into()) })
+        peer_id: &str,
+        hash_hex: &str,
+    ) -> crate::runtime::BoxFuture<'static, Result<Option<EntityRead>, String>> {
+        let read = self.get_entity_by_hash(peer_id, hash_hex);
+        Box::pin(async move { Ok(read) })
     }
 
-    /// Write an entity at `path` within `peer_id`'s tree. `params_text`
-    /// is an optional JSON-shaped body — the embedding parses it into
-    /// whatever shape its writer expects (CBOR-encoded entity body in
-    /// egui's case). When `None`, an empty/null body is written.
-    ///
-    /// Returns the user-facing error string on construction or JSON
-    /// parse failure; success returns `Ok(())`. Default returns an
-    /// error so embeddings without a writer don't need to override.
+    /// Write an entity at `path` within `peer_id`'s tree, **waited for and reported**
+    /// (entity-browser-rust `B-176`; the one form since `-09-h` step 4 C5 deleted the
+    /// fire-and-forget one). `params_text` is an optional JSON body, which the binding parses into
+    /// the entity's data (a null when `None`). `Ok(true)`: the write is kept. `Ok(false)`:
+    /// dispatched, outcome not reported. `Err`: refused, failed, or the body did not parse. `put`
+    /// turns these into `put: kept <path>`, `put: <path>` or the failure. Default: not supported.
     fn put_entity(
         &self,
         _peer_id: &str,
         _path: &str,
         _entity_type: &str,
         _params_text: Option<String>,
-    ) -> Result<(), String> {
-        Err("put: not supported by this binding".into())
-    }
-
-    /// [`Self::put_entity`], **waited for and reported** (entity-browser-rust
-    /// `B-176`, the `put` half of `B-170`). `Ok(true)`: the binding waited and
-    /// the write is kept. `Ok(false)`: dispatched, outcome not reported (this
-    /// default, over [`Self::put_entity`]). `Err`: refused or failed. `put`
-    /// goes through this, so a binding that reports turns `put: <path>` into
-    /// `put: kept <path>` or the failure.
-    fn put_entity_awaited(
-        &self,
-        peer_id: &str,
-        path: &str,
-        entity_type: &str,
-        params_text: Option<String>,
     ) -> crate::runtime::BoxFuture<'static, Result<bool, String>> {
-        let dispatched = self
-            .put_entity(peer_id, path, entity_type, params_text)
-            .map(|()| false);
-        Box::pin(async move { dispatched })
+        Box::pin(async { Err("put: not supported by this binding".into()) })
     }
 
-    /// Remove the entity at `path` within `peer_id`'s tree, without waiting
-    /// for the outcome. Embeddings without write capability can leave the
-    /// default (no-op). `rm` goes through [`Self::remove_entity_awaited`],
-    /// whose default calls this.
-    fn remove_entity(&self, _peer_id: &str, _path: &str) {}
-
-    /// [`Self::remove_entity`], awaited: what `rm` reports. `Ok(Some(true))`
-    /// is *removed*, `Ok(Some(false))` is *nothing was there*, and `Err` is
-    /// *the remove failed*. `Ok(None)` is *dispatched, outcome not reported*:
-    /// the default, which calls the fire-and-forget [`Self::remove_entity`],
-    /// so every binding (Godot's included) compiles and behaves unchanged.
-    fn remove_entity_awaited(
+    /// Remove the entity at `path` within `peer_id`'s tree, awaited: what `rm` reports.
+    /// `Ok(Some(true))` is *removed*, `Ok(Some(false))` is *nothing was there*, `Ok(None)` is
+    /// *dispatched, outcome not reported*, and `Err` is *the remove failed*. Default: not
+    /// supported.
+    fn remove_entity(
         &self,
-        peer_id: &str,
-        path: &str,
+        _peer_id: &str,
+        _path: &str,
     ) -> crate::runtime::BoxFuture<'static, Result<Option<bool>, String>> {
-        self.remove_entity(peer_id, path);
-        Box::pin(async move { Ok(None) })
+        Box::pin(async { Err("rm: not supported by this binding".into()) })
     }
 
     /// Query for entities matching `type_filter` (empty = no type
@@ -403,3 +328,9 @@ pub trait PeerBinding {
         Box::pin(async { Err("bootstrap import: not supported by this binding".into()) })
     }
 }
+
+/// What a verb takes: a binding's two halves, [`PeerSession`] (the host's) and [`PeerData`]
+/// (`ShellBinding`'s). Implemented for every type that has both; nothing implements it by hand.
+pub trait PeerBinding: PeerSession + PeerData {}
+
+impl<T: PeerSession + PeerData + ?Sized> PeerBinding for T {}

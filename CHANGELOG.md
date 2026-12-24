@@ -47,6 +47,24 @@ gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `enti
 published, because `system/tree:put` now answers a `system/hash`. `system/type:validate` now checks each member's type,
 so entities it called valid can now be invalid.
 
+**A mounted path binds a file-bundle entry** (`APP-CONVENTION-FILES` Amendment 14, the disk bridge's half). The
+`local/files` bridge now binds `app/file-bundle/file` `{content, ? executable: true}` at every file it indexes (the
+watcher's seed, events and rescan, `read`, `write`), `app/file-bundle/link` `{target}` at a link, read as written and
+never followed, and `app/file-bundle/directory` `{}` at an empty directory, where it bound `app/files/file`. A reader
+that decodes only `app/files/file` reads nothing at a path the bridge has indexed since. `size` leaves the bound
+entry (it is the blob's `total_size`); `modified_at` and a declared `media_type` move to an `app/files/declaration`
+bound beside the entry at `files/{id}/.folder/declared/{entry_hex}/{declaration_hex}`, written only inside a person's
+folder. `executable` is the owner-execute bit from a fresh stat on a file system a probe finds to keep modes, and
+otherwise the bound entry's flag. The bound `content` is always the canonical blob: a content-mode `write` naming a
+blob chunked otherwise binds the re-chunked one, while its result still names the blob the caller named. A stored or
+pulled `app/files/file` or `local/files/file` is still read and still reaches the disk, and is rebound once as an
+entry when the bridge next indexes its file. `entity_local_files::AppFileData` and `file_record_content` are deprecated;
+they still read the retired records. `read`, `write` and `delete` of a path at or below a folder's `.folder` answer
+`400 invalid_params`, and nothing there is indexed or written to a disk. `entity_local_files::atomic::atomic_write`
+and `finish_stream_tmp` now keep the mode of the file they replace. The `local/files` handler's own grant now also covers `get` and
+`put` on `files/*`, so a root mounted in a person's folder (`files/{id}/`) binds its entries and declarations there;
+a peer installed earlier is given the wider grant at its next start.
+
 **Content v3.9 changes every blob hash once.** `system/content/blob` gains a required `sizes`, and every producer
 writes FastCDC at 1 MiB, so every blob hash, and every hash built over a blob (a file tree, a site root), changes; a
 blob without `sizes` is refused for reassembly and chunk selection. `entity_content::VerifyError` gained two variants
@@ -57,10 +75,66 @@ and no longer with a struct literal. `HandlerContext::caller_capability` changed
 sub-dispatch: it is the sub-dispatch's own authority, no longer the chain initiator's. Several refusals changed their
 code: a chain link, leaf token or granter identity that does not decode is `403 capability_denied` (it was
 `400 verification_failed`); a `local/files` path with no root mapping is `404 root_mapping_not_found` (it was
-`no_root_mapping`); a `resume` at a path holding nothing is `404 not_found` (it was `500 internal_error`). In
+`no_root_mapping`); a `resume` at a path holding nothing is `404 not_found` (it was `500 internal_error`). `system/revision:merge` with no local head is no longer `400 no_head`: it fast-forwards from the empty trie when the version is admitted, and is `404 version_not_found` when it is not; `cherry-pick` and `revert` with no head are `400 no_head` (they were `400 invalid_params`). In
 `entity-sdk-files`, `file_offer::ChunkLengths` is removed and `file_offer::read_range_in` and
 `person_files::read_range` no longer take one: a blob's `sizes` say which chunks a range covers.
 
+- **The shell's binding is two halves, and its write and remove are always awaited** (`entity-shell`,
+  `entity-shell-port`, `entity-sdk-port`):
+  - `entity_shell::PeerBinding` is now `PeerSession + PeerData`, implemented for every type that has both. A binding
+    implements the two halves, never `PeerBinding` itself; a host writes `PeerSession` and runs
+    `entity_shell_port::ShellBinding`, which implements `PeerData` once.
+  - `PeerData::put_entity` and `remove_entity` are the awaited forms (they were `put_entity_awaited` and
+    `remove_entity_awaited`); the fire-and-forget forms are removed. So are the verb-ops `put_op` and `rm_op` that
+    used them, and `put_op_awaited`/`rm_op_awaited` take their names.
+  - `inspect dump` reads a body a store keeps on disk: `PeerData::load_entity_by_hash` is new, and
+    `entity_shell::verbs::inspect` takes a spawner.
+  - `entity_shell_port::execute_with` takes the `ExecuteOptions` it sends on every attempt.
+  - `entity_sdk_port::port::HostPeer::header` has no default; an implementor reads its store's header or delegates to
+    the port it wraps. The default read the body, so a cold body was *not found*.
+- **A disk file named `.merge-rule` at a person's folder's top is not a file** (REVISION DRAFT 2 R-4 §4.3 item 1).
+  The `local/files` bridge reserves it as it reserves `.folder`: a disk entry of that name is reported and never bound,
+  so it cannot replace the folder's rule record, and `read`, `write` and `delete` at it answer `400 invalid_params`.
+  `notes/.merge-rule` is an ordinary file. `entity_local_files::types::is_folder_reserved` answers `true` for it;
+  `MERGE_RULE_RESERVED` is new.
+- **A prefix's rule record decides its merge, read from the merge base** (REVISION DRAFT 2 R-4 and Amendment 1, and
+  `keep-both` as amended by H-8). A `merge`, or the `pull` that wraps one, whose merge base binds a
+  `system/revision/merge-rule` at the prefix's top-level `.merge-rule` decides each path both sides changed by the
+  record's first entry whose `pattern` matches it, and a path no entry matches by the default three-way. The
+  peer-local per-type and per-path configs are not read for that merge, so two peers configured differently make one
+  version; a per-call `strategy` or `deletion_resolution` still outranks the record. An entry is skipped when the
+  `merge-config` write would refuse it, when its `strategy` is absent or not a built-in one, and when it names a
+  handler (`strategy: "handler"`, a `handler` member, or a `deletion_resolution` that is not one of the four named
+  values), so a record another peer wrote never chooses a local handler. An entity of another type at `.merge-rule`,
+  or a `.merge-rule` below the top level, is no record. A base that binds a record this peer does not hold answers
+  `409 shallow_history` with `version` the merge base. A fast-forward, a first sync, unrelated histories,
+  `cherry-pick` and `revert` read no record. `keep-both` now merges the two entities field by field first and keeps
+  both only where a field the record's `keep_both_fields` names (every field when it names none) changed two ways;
+  where both are kept, the side whose version has the smaller hash keeps the path, which under the default
+  `deterministic` merge order is the side it already was. `system/revision/merge-config` and
+  `system/revision/merge-rule` are published type descriptors. `entity_revision::merge::merge_snapshots_with_rule`
+  takes the base's rule record (`Option<&BaseRule>`), which breaks a caller; `BaseRule` and `MERGE_RULE_PATH` are
+  new.
+- **`system/revision` merges on one merge base, and never across a history it does not hold** (REVISION DRAFT 2 R-3
+  and Amendment 1). The base of a three-way merge, and `find-ancestor`'s answer, is now the common ancestor that is not
+  an ancestor of another common ancestor, the smallest such hash as unsigned bytes where there are several, so two
+  peers merging one pair of versions choose one base. A merge or `find-ancestor` whose walk meets a version whose
+  parents are not held, before that base is known, answers `409 shallow_history` with member `version` (it merged on
+  no base, and every path both sides held conflicted). That includes a version both sides hold whose missing parents
+  could hide another common ancestor below it. `fetch` with no `depth` answers the whole history (it answered
+  50 versions). `entity_revision::dag::merge_base` and `MergeBase` are new; `find_common_ancestor` returns the same base,
+  and `None` for a shallow walk as for unrelated histories.
+- **`system/revision` merges into a prefix with no head, and the default three-way merges by field**
+  (`EXTENSION-REVISION` 3.17 §4.4.4, §5.1, §5.2). A `merge` or `pull` into a prefix with no head is the first-ever sync:
+  a fast-forward from the empty trie, which binds the version's paths and leaves every other live path alone. An entity
+  both sides changed, of one type on all three sides, is merged key by key against the merge base's: a key one side
+  changed takes that side's value, and a key one side removed is left out (a key bound to `null` is not a removed one).
+  Two different changes to one key, a type that differs between the sides, data that is not a map with text keys, or
+  data that is not in canonical form still give a conflict entity, and a dry run stores no merged entity. This applies on every road to the `three-way` strategy (the default, a per-type or per-path
+  config, a per-call `strategy`, `pull`, `cherry-pick`, `revert`), so a merge that answered `merged_with_conflicts`
+  can now answer `merged`. A dry-run fast-forward answers `fast_forward` (it answered `would_merge`).
+  `entity_revision::merge::merge_snapshots` and `merge_snapshots_with_rule` document the new behaviour; their
+  signatures are unchanged.
 - **`system/tree:put` answers the hash now bound at the path.** A successful `put` answers `200` with a `system/hash`
   entity whose data is that hash as a byte string: the written entity's content hash, or the zero hash after a removal.
   That is the value a following conditional `put` names in `expected_hash`. It used to answer a
@@ -301,9 +375,43 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   on them. `file_offer::is_not_served(&str)` and `is_refused(&str)`,
   which matched a sentence, are removed. Every message reads as it did, and `From<HoldError> for String` keeps a `?`
   into a `String` error compiling.
+- **API (`entity-sdk-files`, `-duties`, `-chat`, `-exchange`): a kept folder is kept by the shared duty, and
+  `KeptSync` is removed.** `entity_sdk_files::kept::FolderKind`'s pass is the folder's sync from one member
+  (`folder_sync::sync_member_once`: the pull, then the byte pass) under `KeptCurrent`, with its triggers, spacing and
+  connection events; `Duties` holds no folder duty of its own. `FolderKind` is built with `new()` (or
+  `without_doorbell()`) and holds its bells, so a caller naming the unit struct changes. Removed with
+  `KeptSync`: `folder_sync::FIRST_SYNC_MS`. The doorbell is every kind's: `entity_sdk_chat::doorbell` is now
+  `entity_sdk_exchange::doorbell::Doorbells`, which takes the pattern it watches per pass.
+  `folder_sync::within` is `entity_sdk_dispatch::dispatch_handle::within`, re-exported at its old path. **A behavior
+  change:** a folder's pass dials by the walker's rule (only the timer is open-only), where `KeptSync` also kept a
+  doorbell's run and a connection event's open-only. `KeptCurrent` (`entity_sdk::keep`) watches
+  `/{me}/system/subscription/` (`keep::subscribers_prefix`): a peer subscribing to ours is a `ConnectionEvent` pass
+  over every kept peer whose link is open, for every kind (`KeptSync` had it for folders). entity-browser-rust's lane
+  and the released seam (`B-358`; arch `-10-o` ask 4).
+- **A person's file is written as a file-bundle entry, and nothing writes `app/files/file` any more** (FILES
+  Amendment 14, A14-1/A14-2/A14-3/A14-6). `entity_sdk_files::person_files::place_bytes`/`place_stream` bind
+  `app/file-bundle/file` `{content, ? executable: true}`, keeping the bound entry's flag on a content edit, and
+  write the writer's `media_type`/`modified_at` as an `app/files/declaration` at
+  `.folder/declared/{entry_hex}/{declaration_hex}`, once per entry (a re-save, or the same bytes at a second name,
+  adds none); an empty directory is `app/file-bundle/directory`. The same bytes saved apart at two times are one
+  entity and no conflict, under either merge rule. `copy_peer_folder` carries the flag, links and the writer's time;
+  `read_peer_level` reads a bundle file's declaration and sizes it from its blob's manifest
+  (`file_offer::declared_size`, no chunk). **Breaking for a caller:** `FileRecord::to_entity` (the legacy
+  encoder) and the files handler's own `BundleFile`, `bundle_link_target` and `bundle_directory` are removed; the
+  handler re-exports `entity_local_files`' codec (`BundleEntry`, `DeclarationData` as `Declaration`, the key
+  functions), byte-identical to what it replaced. entity-browser-rust's lane (`B-328` step 3; `CR-10s-1`).
 
 ### Added
 
+- **FILES Amendment 14's vocabulary in `entity_local_files`** (every target, `make wasm`'s lane): `BundleEntry` (the
+  three `app/file-bundle/*` entries, W2-strict decode: another key, a `null` and `executable: false` are refused),
+  `DeclarationData`, `floor_hex` and `entry_floor_key` (A14-2's key, the floor hash as 66 hex digits), `folder_of`,
+  `is_folder_reserved`, `declared_prefix`, `lowest_declaration`, and their type tags. Their type descriptors are
+  registered with the handler's. One codec for every seat that binds or reads a person's files.
+- **`entity_local_files::ModeProbe` and `LocalFilesHandler::with_mode_probe`:** which file systems keep modes, probed
+  once per file system (git's `core.fileMode` probe), or fixed by a deployment that knows its mounts.
+- **`entity_content::blob_hash_in_format`:** a blob's hash in a named content-hash format, every chunk reference in
+  it too, storing nothing: the floor half of a name a non-floor peer derives to meet.
 - **`entity_sdk::QueryExpression`:** a `system/query/expression` built in one place, for `find` and `count`. Setters
   for `type_filter`, `path_prefix`, `path_filter`, `ref_filter`, `limit`, `cursor` and `include_entities`; a member not
   set is absent, and a text member set to `""` is not set.
@@ -350,6 +458,53 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   whose link opened and leaves the timer's spacing alone, or in a full pass with the raised trigger where that may reach
   further; never beside a running pass, and once however often it was raised. A raised subject no longer kept is
   dropped. Additive; from entity-browser-rust's patch (`B-294`, its `DESIGN-2026-12-10-e` S1).
+- **A kept conversation's doorbell (`entity_sdk_chat::doorbell`):** the conversation kind holds one remote
+  subscription per kept member on the member's messages prefix, asked open-only inside the kind's own pass when the
+  member's link is open, and a ring raises that one subject (`take_raised`), so a message arrives at ring latency on
+  every host (B with no page included) rather than at the next timer pass. A ring writes nothing: every message still
+  arrives by the pass and its verify. A bell belongs to one connection (the liveness record's `connected_at`) and is
+  asked again over a new one; a pass that finds messages the bell did not announce drops it and asks again.
+  `ConversationKind` is now built with `ConversationKind::new()`, and `Duties::raise` passes a surface's raise to the
+  duty. entity-browser-rust's lane (`B-294`, its `DESIGN-2026-12-10-e` S2).
+- **A kept peer's link that opened again on a new connection is a connection event (`entity_sdk::keep`):**
+  `KeepHost::link_epoch` (provided: open or not, as before) names which connection is open; `HostPeer::link_epoch`
+  (provided) answers it with the liveness record's `connected_at` (`entity_sdk_port::port::connected_at`) when the host
+  calls the link open, and a host may answer it itself. `KeptCurrent`
+  compares it across looks, so a link that closed and opened again between two of them runs a `ConnectionEvent` pass
+  over that peer. A responder writes nothing when a link closes normally, so a kept peer's restart read `connected`
+  before and after and ran no pass until the timer. `entity_sdk_chat::doorbell` keys its bell on the same function.
+  Additive; landed by entity-browser-rust in the released seam (its 12-10 (f), core-rust `-10-h`).
+- **A kept folder's connection event is a new connection, and its doorbell is asked again over it
+  (`entity_sdk_files::folder_sync::KeptSync`):** the loop's look keys open member links on `HostPeer::link_epoch`, so a
+  member whose link re-handshakes between two looks (a restart reads `connected` before and after) gets a
+  connection-event run, and a doorbell held over the old connection is dropped and asked again. entity-browser-rust's
+  lane (`B-356`).
+- **A held remote subscription is opaque (`entity_sdk_port::port::Held`), and a partial pass that left work brings
+  the keep loop's next timer pass to its floor (`entity_sdk::keep`):** `Subscribing` answers `Box<dyn Any>`, so a host
+  that is not the SDK (the page's Worker arm, through its worker) can hold one; `DirectPeer` boxes the SDK's handle.
+  `KeptCurrent` now lets a raised or connection-event pass that left work set the next timer pass at most
+  `MIN_INTERVAL_MS` away (only full passes back it off). A kept conversation's doorbell refused over a link (the other
+  member's share does not exist yet) is work left, so its conversation is looked at again within 30 s, not half an
+  hour. **Breaking** for a `HostPeer` implementor outside this tree: `subscribe_remote` returns `Held`.
+  entity-browser-rust (`B-294` S4).
+- **Worker protocol v21: a remote subscribe crosses the worker boundary (`entity-wasm-worker-*`):**
+  `Request::SubscribeRemote { sub_id, peer_id, remote, pattern, open_only }`, `Response::SubscribeRemote`, and
+  `Event::RemoteChange { sub_id, path }`; the host holds the SDK's subscription per `sub_id` and `Unsubscribe` drops
+  it; the proxy's `WorkerProxy::subscribe_remote` returns a `RemoteSubHandle` whose drop unsubscribes. A doorbell:
+  nothing is mirrored. **Breaking** for a v20 proxy or host (the version handshake refuses the pair). entity-browser-rust
+  (`B-294` S4).
+- **The person's files read both generations of a file (`entity_sdk_files_handler`, `entity_sdk_files::person_files`;
+  `APP-CONVENTION-FILES` Amendment 14):** a path in a person's folder may hold the legacy `app/files/file` record or a
+  file-bundle entry (`app/file-bundle/file {content, ? executable: true}`, `link {target}`, `directory {}`), and every
+  reader takes both: listings, the files handler's `get-request`, the delivery ledger's first admission. A bundle entry
+  is checked against the file-bundle convention's W2 (no other key, no `null`, no `executable: false`); a link is
+  listed with its target as bytes (`Record::Link`, `links` on every listing) and never followed; the writer's
+  `media_type`/`modified_at` are read from the lowest `app/files/declaration` at
+  `files/{id}/.folder/declared/{entry_hex}/`, keyed by the entry's floor-format hash (`floor_key`); and nothing at or
+  below `files/{id}/.folder` is listed as a file (`is_folder_reserved`). Nothing writes the new generation yet.
+  **Breaking** for a caller that builds `FileRecord` with a struct literal or reads its `size`: `size` is now
+  `Option<u64>` (`None` = not known until the blob is held; a bundle entry carries none) and `executable: bool` is new.
+  entity-browser-rust's lane (`B-328` step 1).
 - **`HostPeer::read_for_write` and `WriteBase` (`entity-sdk-port`), and `StoreAccess::bound_hash`:** what a
   read-modify-write may build on, `Here`, `Absent` or `NotYet`, a required method with no default derived from
   `read`. A native peer answers `Absent` only when nothing is bound at the path: a binding whose body the store does
@@ -415,6 +570,11 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **The `local/files` reverse write no longer drops a second change to a path it has just written.** It skipped every
+  tree change at that path for five seconds after a write, so a second edit from a replica inside the window never
+  reached the disk. It now skips only the echo of the binding it wrote.
+- **A file written into a mounted folder keeps its mode.** Every replacing write (the handler's `write` and the
+  reverse write) renamed a fresh temp file over the file, which reset its mode, so an executable lost its bit.
 - **The Godot shell writes, reads and dispatches the way every other host does.** Its `EntityShell` now runs
   `entity_shell_port::ShellBinding` over the peer's port. `put` and `rm` report the outcome (*kept*, *removed*,
   *nothing there*, or the refusal) where they reported nothing; `put` takes a JSON body, written as canonical ECF,
