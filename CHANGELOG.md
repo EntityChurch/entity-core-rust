@@ -41,6 +41,13 @@ Development lands on `dev`; `master` carries the last release.
   `paths` keep the order the file wrote. ⚠ **An image built from a step's `containerfile` under another digest than
   its stack names now refuses the step, naming both**, instead of running it on the image built (D3e): get the image
   by digest from a host that holds it.
+- ⚠ **A static publication of builds carries only what a build delivers, whole** (`builds-handler`
+  `publish::plan`). An output is published with its files only when a plan run of that repository names it as its
+  `deliverable` (`[deliver]`); every other output is published by its hash alone, its files kept by the builder. It
+  was every output no other step took as an input, so an image a step builds, which the steps above run on as their
+  environment and never take as an input, was published whole (3.9 GB of build image for one repository). A build
+  file that names no deliverable now publishes no output's files. `entity_sdk_repos::plan::deliverable_of` reads a
+  plan run's deliverable.
 
 ## [0.12.0] — 2026-12-21
 

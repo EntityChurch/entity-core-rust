@@ -264,6 +264,41 @@ impl PlanRun {
     }
 }
 
+/// ⭐ **The deliverable a plan run names** (its `deliverable`): the bytes its plan delivered, when the plan
+/// delivers one file and its step made it. `None`: a run of a plan that delivers nothing, or of a step asked by
+/// name. What a static publication carries whole ([`PlanRun::deliverable`]).
+pub fn deliverable_of(e: &Entity) -> Result<Option<Hash>, String> {
+    if e.entity_type != TYPE_PLAN_RUN {
+        return Err(format!("`{}` is not a {TYPE_PLAN_RUN}", e.entity_type));
+    }
+    let v: Value = ciborium::from_reader(e.data.as_slice())
+        .map_err(|e| format!("{TYPE_PLAN_RUN}: not CBOR: {e}"))?;
+    let m = v
+        .as_map()
+        .ok_or_else(|| format!("{TYPE_PLAN_RUN}: not a map"))?;
+    let at = |k: &str| {
+        m.iter()
+            .find(|(n, _)| n.as_text() == Some(k))
+            .map(|(_, v)| v)
+    };
+    if at("format").and_then(Value::as_text) != Some(PLAN_RUN_FORMAT) {
+        return Err(format!(
+            "{TYPE_PLAN_RUN}: its format is not `{PLAN_RUN_FORMAT}`"
+        ));
+    }
+    match at("deliverable") {
+        None => Ok(None),
+        Some(d) => {
+            let raw = d
+                .as_bytes()
+                .ok_or_else(|| format!("{TYPE_PLAN_RUN}: `deliverable` is not a byte string"))?;
+            Hash::from_bytes(raw)
+                .map(Some)
+                .map_err(|_| format!("{TYPE_PLAN_RUN}: `deliverable` is not a hash"))
+        }
+    }
+}
+
 /// `app/builds/{H}/plans/{plan_hex}`, absolute under `host` (D4).
 pub fn plan_path(host: &str, h: &str, plan: &Hash) -> String {
     format!("/{host}/app/builds/{h}/plans/{}", plan.to_hex())

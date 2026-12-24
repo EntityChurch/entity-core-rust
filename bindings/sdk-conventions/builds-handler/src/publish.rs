@@ -10,13 +10,18 @@
 //! - **bound**: every kept run at `app/builds/{H}/runs/{run_hex}` and its inputs index
 //!   `app/builds/{H}/inputs/…`; every `build-provenance` record about an output of those runs,
 //!   `app/builds/provenance/{P}/{att}`, with its detached signature at the kernel's invariant pointer.
-//! - **by hash**: each run's log, and each **final** output's closure (its trie nodes, entries, every
+//! - **by hash**: each run's log, and each **delivered** output's closure (its trie nodes, entries, every
 //!   blob and chunk), so its files and bytes read from the content route.
-//! - ⛔ **An intermediate output is its digest only** (the operator, 12-22; meta `-22-u` MB-22u-1): an
-//!   output another kept run of the same repository takes as an input (`deps` → `app`) is named by
-//!   hash in both runs' records, which are published, and its bodies stay with the builder. A `cargo
-//!   vendor` step's output is every crate of the lockfile, for every platform (958 MB, 80k files, the
-//!   lockfile's checksums already naming each); a reader re-fetches them from the lockfile and compares.
+//! - ⛔⛔ **Only what `[deliver]` names is published whole; every other output is its digest only** (the
+//!   operator, 12-22 and 12-24; meta `-22-u` MB-22u-1, `-24-a` MB-24a-1). An output is delivered when a
+//!   plan run of the same repository names it as its `deliverable` (BUILD-FILE D9,
+//!   [`entity_sdk_repos::plan::deliverable_of`]); the rest is named by hash in the runs' records, which
+//!   are published, and its bodies stay with the builder. A `cargo vendor` step's output is every crate of
+//!   the lockfile (958 MB, 80k files); an image step's is the build image (3.9 GB, a Debian userland and
+//!   its toolchains). The rule was *not taken as an input* until `-24-a`: an image is a step's
+//!   **environment**, never an input, so it read as final and published whole. ⇒ **It fails closed**: a
+//!   file that delivers nothing publishes no output whole, and a new way for one step to read another
+//!   cannot make an intermediate public.
 //!
 //! ⛔ **Only what is named is published.** `app/builds/{H}/started/` is not: a build's record names
 //! who asked for it, which is the asker's, not the release's. A run of a repository nobody named, a
@@ -31,6 +36,7 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_local_files::BundleEntry;
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
+use entity_sdk_repos::plan::deliverable_of;
 use entity_sdk_workload::records::Run;
 
 use crate::published::{kept_run_key, BUILDS_KEY};
@@ -53,7 +59,7 @@ pub struct Group {
     pub runs: usize,
     /// Every distinct output the group's runs made, final or intermediate.
     pub outputs: usize,
-    /// Of [`Group::outputs`], those another run took as an input: published as their digest only.
+    /// Of [`Group::outputs`], those no plan run delivers: published as their digest only.
     pub digest_only: usize,
     pub records: usize,
 }
@@ -121,8 +127,22 @@ pub async fn plan(
                 })?;
         let mut outputs: Vec<Hash> = Vec::new();
         let mut kept_runs: Vec<(String, String, Entity, Run)> = Vec::new();
+        // What some plan run of this repository delivered: the only outputs published whole.
+        let mut delivered: HashSet<Hash> = HashSet::new();
+        let plan_runs = format!("{BUILDS_KEY}{h}/plan-runs/");
         for (path, _) in bound {
             let key = rel(&me, &path);
+            if key.starts_with(&plan_runs) {
+                // Read, never bound: a plan run names the build record it was pressed by.
+                if let Some(e) = load_at(dispatch, &path).await? {
+                    let made = deliverable_of(&e).map_err(|why| PublishError::Malformed {
+                        at: path.clone(),
+                        why,
+                    })?;
+                    delivered.extend(made);
+                }
+                continue;
+            }
             let kept = kept_run_key(&key);
             if kept.is_none() && !key.starts_with(&format!("{BUILDS_KEY}{h}/inputs/")) {
                 continue; // `started/`: the asker's, not published
@@ -146,11 +166,6 @@ pub async fn plan(
             })?;
             kept_runs.push((path, key, e, run));
         }
-        // What some kept run of this repository took as an input: an intermediate output.
-        let consumed: HashSet<Hash> = kept_runs
-            .iter()
-            .flat_map(|(_, _, _, run)| run.inputs.values().copied())
-            .collect();
         for (path, key, e, run) in kept_runs {
             if let Some(log) = run.log {
                 blob_closure(
@@ -163,7 +178,7 @@ pub async fn plan(
                 .await?;
             }
             for (name, made) in &run.outputs {
-                if !outputs.contains(made) && consumed.contains(made) {
+                if !outputs.contains(made) && !delivered.contains(made) {
                     outputs.push(*made);
                     group.digest_only += 1;
                 } else if !outputs.contains(made) {

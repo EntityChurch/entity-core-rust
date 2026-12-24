@@ -12,6 +12,12 @@
 //! in some file under `docs/` (a tracker, `SPEC-AMBIGUITIES.md`, memory, a
 //! status doc). Deleting the doc line for an id the source still cites makes
 //! this red.
+//!
+//! The trackers live in `docs/status/`, which never publishes
+//! (`CANONICAL-DOCS.toml`: `publishes = false`), so on a published clone the
+//! directory is absent and the rule has nothing to resolve against: the test
+//! says so, naming the directory, and checks nothing. Where `docs/status/`
+//! exists, it runs in full.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -68,6 +74,22 @@ fn item_ids(text: &str) -> BTreeSet<String> {
 #[test]
 fn every_item_id_cited_in_source_occurs_under_docs() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    let status = root.join("docs/status");
+    if let Err(e) = std::fs::metadata(&status) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "{} is unreadable: {e}",
+            status.display()
+        );
+        eprintln!(
+            "SKIP: {} is absent: docs/status does not publish, so a published clone has no \
+             trackers to resolve an item id against",
+            status.display()
+        );
+        return;
+    }
 
     let mut sources = Vec::new();
     for dir in ["core", "extensions", "cmd", "bindings"] {

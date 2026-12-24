@@ -1,7 +1,8 @@
 //! ⭐ **A builder's builds, planned for a static publication** (browser-rust BLD-2's `builds` axis,
-//! `B-407` BR-18d-2): `publish::plan` over a host that walked a two-step build carries every kept run,
-//! the records about each output with their signatures, and each output's closure and log by hash —
-//! what `published` reads back — and not the build's own record, which names who asked.
+//! `B-407` BR-18d-2): `publish::plan` over a host that walked a three-step build carries every kept run,
+//! the records about each output with their signatures, each run's log by hash and **only the delivered
+//! output's closure** — what `published` reads back — and not the build's own record, which names who
+//! asked, nor its plan runs.
 //!
 //! The host fixture is `build_on_the_host.rs`'s: `app/repos`, `host/workload` on a scripted driver,
 //! `app/builds`, and one caller granted everything a build needs.
@@ -34,8 +35,9 @@ use entity_sdk_workload::{Cancel, Described, Driver, EndedBy, RunEnd, RunSpec, S
 
 const DIGEST: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
-/// Exits 0, prints a line, and writes `out/done` and a file of more than one chunk; a step given
-/// another's output (`app`, with its `deps` mount) writes `out/final` too, so the two outputs differ.
+/// Exits 0, prints a line, and writes `out/done`, `out/step` (its command, so no two steps' outputs are one
+/// bundle) and a file of more than one chunk; a step given another's output (`app`, with its `deps` mount)
+/// writes `out/final` too.
 struct Scripted;
 
 #[async_trait::async_trait]
@@ -62,6 +64,7 @@ impl Driver for Scripted {
         std::fs::write(&spec.log_path, b"step ran\n").unwrap();
         if let Some(out) = spec.mounts.get("out") {
             std::fs::write(out.join("done"), b"ok").unwrap();
+            std::fs::write(out.join("step"), spec.stack.command.join(" ")).unwrap();
             let big: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
             std::fs::write(out.join("big.bin"), big).unwrap();
             if spec.mounts.contains_key("deps") {
@@ -188,17 +191,21 @@ fn scratch(name: &str) -> std::path::PathBuf {
 fn build_file() -> String {
     let step = |name: &str, extra: &str| {
         format!(
-            "[steps.{name}]\ncommand = [\"sh\", \"x\"]\n{extra}\n\
+            "[steps.{name}]\ncommand = [\"sh\", \"{name}\"]\n{extra}\n\
              [steps.{name}.environment.container]\noci = \"{DIGEST}\"\n\
              [steps.{name}.mounts.src]\ndir = \"in\"\nat = \"/in/src\"\n\
              [steps.{name}.mounts.out]\ndir = \"out\"\nat = \"/out\"\n"
         )
     };
+    // `report` is taken by no step and delivered by none: an image step's place (meta `-24-a`), read only
+    // as another step's environment, which no run's inputs name.
     format!(
-        "{}{}[steps.app.mounts.deps]\ndir = \"in\"\nat = \"/in/deps\"\n\
-         [steps.app.inputs.deps]\nstep = \"fetch\"\n",
+        "{}{}{}[steps.app.mounts.deps]\ndir = \"in\"\nat = \"/in/deps\"\n\
+         [steps.app.inputs.deps]\nstep = \"fetch\"\n\
+         [deliver.app]\nstep = \"app\"\n",
         step("fetch", "network = true"),
-        step("app", "")
+        step("app", ""),
+        step("report", "")
     )
 }
 
@@ -213,9 +220,10 @@ impl Content for ByHash {
 
 /// ⭐ See the module doc.
 ///
-/// Falsify: `output_closure` skipped ⇒ the final output's files do not read from the bodies, RED; the
+/// Falsify: `output_closure` skipped ⇒ the delivered output's files do not read from the bodies, RED; the
 /// provenance pass skipped ⇒ no record, RED; `started/` not skipped ⇒ the asker's record is bound, RED;
-/// the intermediate's closure published ⇒ `fetch`'s output reads from the bodies, RED (meta `-22-u`).
+/// an undelivered closure published ⇒ `fetch`'s output (meta `-22-u`) or `report`'s, the rule before
+/// `-24-a` (*not taken as an input*), reads from the bodies, RED.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_who_asked() {
     let (to_host, back) = (
@@ -299,20 +307,25 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
     let g = &p.groups[0];
     assert_eq!(
         g.runs,
-        2,
-        "both steps' kept runs: {:?}",
+        3,
+        "every step's kept run: {:?}",
         p.keyed.keys().collect::<Vec<_>>()
     );
-    assert!(g.outputs >= 2 && g.records >= 1, "{g:?}");
+    assert!(g.outputs >= 3 && g.records >= 1, "{g:?}");
     assert_eq!(
-        g.digest_only, 1,
-        "`fetch`'s output, which `app` takes, is its digest only: {g:?}"
+        g.digest_only, 2,
+        "`fetch`'s output, which `app` takes, and `report`'s, which nothing delivers, are their digests only: {g:?}"
     );
 
     // Not who asked: the build's own record is not bound.
     assert!(
         !p.keyed.keys().any(|k| k.contains("/started/")),
         "the asker's record is published"
+    );
+    // Nor its plan runs, which name that record.
+    assert!(
+        !p.keyed.keys().any(|k| k.contains("/plan-runs/")),
+        "a plan run is published"
     );
     // Every key is under the builder's builds, or a record's signature.
     for k in p.keyed.keys() {
@@ -330,12 +343,16 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
             .map(|e| (e.content_hash, e.clone()))
             .collect(),
     );
-    let consumed: Vec<Hash> = p
+    // `[deliver.app]`: `app`'s output, the one run given `fetch`'s on its `deps` mount.
+    let delivered: Vec<Hash> = p
         .keyed
         .iter()
         .filter(|(k, _)| entity_sdk_builds_handler::published::kept_run_key(k).is_some())
-        .flat_map(|(_, e)| Run::from_entity(e).unwrap().inputs.into_values())
+        .map(|(_, e)| Run::from_entity(e).unwrap())
+        .filter(|run| run.inputs.contains_key("deps"))
+        .flat_map(|run| run.outputs.into_values())
         .collect();
+    assert_eq!(delivered.len(), 1, "one delivered output");
     let (mut outputs, mut digest_only) = (0, 0);
     for (k, e) in &p.keyed {
         let Some((_, kept)) = entity_sdk_builds_handler::published::kept_run_key(k) else {
@@ -353,10 +370,10 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
             let read = entity_sdk_repos::bundle::bundle_files_in(&bodies, made)
                 .await
                 .unwrap();
-            if consumed.contains(made) {
+            if !delivered.contains(made) {
                 assert!(
                     read.is_none(),
-                    "{k}: an intermediate output's bodies are not published"
+                    "{k}: an undelivered output's bodies are not published"
                 );
                 digest_only += 1;
             } else {
@@ -385,8 +402,8 @@ async fn a_builders_builds_are_planned_with_every_run_record_and_output_and_not_
         }
     }
     assert!(
-        outputs >= 1 && digest_only == 1,
-        "the final output read back, the intermediate not ({outputs}, {digest_only})"
+        outputs == 1 && digest_only == 2,
+        "the delivered output read back, the other two not ({outputs}, {digest_only})"
     );
 
     // Only what is named: nothing for no group, and a path is not a group.
