@@ -1,4 +1,4 @@
-//! `system/connection/{peer}` — the §3.13 operational connection-state
+//! `system/connection/{peer}/{session}` — the §3.13 operational connection-state
 //! entity: "how am I attached right now" (transport + address
 //! diagnostics), the read-on-demand complement to `system/peer/status`'s
 //! subscribe-for-liveness "is the peer here".
@@ -52,12 +52,22 @@ pub struct ConnectionData {
 }
 
 impl ConnectionData {
-    /// Tree path under the local peer's root where this entity lives.
-    /// Caller prefixes with `/{local_peer_id}/`. Same v7.64 §1.4
-    /// positional encoding as the sibling status/session entities:
-    /// lowercase hex of the remote peer's `system/peer` content_hash.
-    pub fn relative_path(remote_identity_hash: &Hash) -> String {
-        format!("{}/{}", TYPE_CONNECTION, remote_identity_hash.to_hex())
+    /// ⛔ **The prefix under which every session's record for one remote peer
+    /// is bound**, trailing slash included. Caller prefixes with
+    /// `/{local_peer_id}/`. Same v7.64 §1.4 positional encoding as the sibling
+    /// status/session entities: lowercase hex of the remote peer's
+    /// `system/peer` content_hash.
+    pub fn peer_prefix(remote_identity_hash: &Hash) -> String {
+        format!("{}/{}/", TYPE_CONNECTION, remote_identity_hash.to_hex())
+    }
+
+    /// ⛔ **Where one session's record lives** (§3.13: *"Stored at
+    /// `system/connection/{peer_id}/{session}` … two peers MAY hold more than
+    /// one session (§4.2), so the entity is keyed by session, not by peer"*).
+    /// It was keyed by peer alone, so a second session's record replaced the
+    /// first's (browser-rust CR-17d-2). `session` is [`new_session`]'s.
+    pub fn session_path(remote_identity_hash: &Hash, session: &str) -> String {
+        format!("{}{session}", Self::peer_prefix(remote_identity_hash))
     }
 
     /// Encode to a `system/connection` `Entity`. CBOR-map data with
@@ -196,6 +206,7 @@ pub(crate) async fn write_connection_active(
     if remote_peer_id == local_peer_id {
         return None;
     }
+    let session = new_session();
     let data = ConnectionData {
         peer_id: remote_peer_id.to_string(),
         transport: transport.to_string(),
@@ -212,7 +223,7 @@ pub(crate) async fn write_connection_active(
     let path = format!(
         "/{}/{}",
         local_peer_id,
-        ConnectionData::relative_path(remote_identity_hash)
+        ConnectionData::session_path(remote_identity_hash, &session)
     );
     match content_store.put(data.to_entity()) {
         Ok(hash) => {
@@ -249,21 +260,41 @@ pub(crate) async fn mark_connection_closed(
     local_peer_id: &str,
     remote_identity_hash: &Hash,
 ) {
-    let path = format!(
+    // ⚠ Every record under the peer's prefix: the seams that call this end the
+    // peer's link, and this peer holds one dialed session per remote peer (the
+    // pool's). A second concurrent session to one peer would need its own
+    // handle carried to its close.
+    let prefix = format!(
         "/{}/{}",
         local_peer_id,
-        ConnectionData::relative_path(remote_identity_hash)
+        ConnectionData::peer_prefix(remote_identity_hash)
     );
-    let (removed, cascade) = pipeline
-        .remove_async(&path, entity_store::ExecutionContext::default())
-        .await;
-    match entity_handler::refused_as_store_error(&cascade, &path) {
-        Ok(()) if removed.is_some() => {
-            tracing::debug!(path = %path, "connection-state record removed at close")
+    let entries = match entity_store::scan_all(pipeline, &prefix).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(prefix = %prefix, error = %e, "connection-state records could not be listed at close");
+            return;
         }
-        Ok(()) => {}
-        Err(e) => tracing::warn!(path = %path, error = %e, "connection-state removal refused"),
+    };
+    for entry in entries {
+        let path = entry.path;
+        let (removed, cascade) = pipeline
+            .remove_async(&path, entity_store::ExecutionContext::default())
+            .await;
+        match entity_handler::refused_as_store_error(&cascade, &path) {
+            Ok(()) if removed.is_some() => {
+                tracing::debug!(path = %path, "connection-state record removed at close")
+            }
+            Ok(()) => {}
+            Err(e) => tracing::warn!(path = %path, error = %e, "connection-state removal refused"),
+        }
     }
+}
+
+/// A fresh local identifier for one session: 64 random bits, lowercase hex
+/// (§3.13's `{session}`, *"the peer's local identifier for one session"*).
+pub fn new_session() -> String {
+    format!("{:016x}", rand::random::<u64>())
 }
 
 #[cfg(test)]
@@ -305,12 +336,50 @@ mod tests {
     }
 
     #[test]
-    fn connection_relative_path_uses_remote_identity_hex() {
+    fn a_session_path_is_the_remote_identity_hex_then_the_session() {
         let h = entity_hash::Hash::compute("test", b"remote-identity");
-        let p = ConnectionData::relative_path(&h);
-        assert_eq!(p, format!("system/connection/{}", h.to_hex()));
+        let p = ConnectionData::session_path(&h, "00ff00ff00ff00ff");
+        assert_eq!(
+            p,
+            format!("system/connection/{}/00ff00ff00ff00ff", h.to_hex())
+        );
         // 66-char format-byte-included hex (v7.64 §1.4).
-        assert_eq!(p.rsplit('/').next().unwrap().len(), 66);
+        assert_eq!(p.split('/').nth(2).unwrap().len(), 66);
+        let s = new_session();
+        assert_eq!(s.len(), 16);
+        assert!(s.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// ⛔ **A record is keyed by session, not by peer** (§3.13; browser-rust
+    /// CR-17d-2): two sessions with one peer hold two records, and the
+    /// peer's close removes both. **Mutation:** `session_path` returning the
+    /// peer's path alone (the old key) → the second write replaces the first,
+    /// RED.
+    #[tokio::test]
+    async fn two_sessions_with_one_peer_hold_two_records() {
+        let cs = entity_store::MemoryContentStore::new();
+        let li = entity_store::Unhooked::new(std::sync::Arc::new(
+            entity_store::MemoryLocationIndex::new(),
+        ));
+        let remote_hash = entity_hash::Hash::compute("test", b"remote");
+        let write = || {
+            write_connection_active(
+                &cs,
+                &li,
+                "localPeer",
+                "remotePeer",
+                &remote_hash,
+                "tcp",
+                "tcp://10.0.0.7:4040",
+                Some(entity_protocol::channel::CHANNEL_ECS),
+            )
+        };
+        let first = write().await.expect("first session's record");
+        let second = write().await.expect("second session's record");
+        assert_ne!(first, second, "one record per session");
+        assert!(li.get(&first).is_some() && li.get(&second).is_some());
+        mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
+        assert!(li.get(&first).is_none() && li.get(&second).is_none());
     }
 
     #[test]
@@ -346,9 +415,12 @@ mod tests {
         )
         .await
         .expect("active write");
-        assert_eq!(
-            path,
-            format!("/localPeer/{}", ConnectionData::relative_path(&remote_hash))
+        assert!(
+            path.starts_with(&format!(
+                "/localPeer/{}",
+                ConnectionData::peer_prefix(&remote_hash)
+            )),
+            "{path}"
         );
         assert!(
             li.get(&path).is_some(),
@@ -444,11 +516,11 @@ mod tests {
         let remote_hash = entity_hash::Hash::compute("test", b"never-established");
         mark_connection_closed(&cs, &li, "localPeer", &remote_hash).await;
         assert!(li
-            .get(&format!(
+            .list(&format!(
                 "/localPeer/{}",
-                ConnectionData::relative_path(&remote_hash)
+                ConnectionData::peer_prefix(&remote_hash)
             ))
-            .is_none());
+            .is_empty());
     }
 
     #[tokio::test]

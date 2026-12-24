@@ -279,6 +279,59 @@ impl BaseRule {
             .and_then(|e| e.deletion_resolution)
             .unwrap_or_default()
     }
+
+    /// H-8's field list; `None` is every field.
+    pub fn keep_both_fields(&self) -> Option<&[String]> {
+        self.keep_both_fields.as_deref()
+    }
+
+    /// FOLLOWING Am. 5's order field.
+    pub fn keep_both_order(&self) -> Option<&str> {
+        self.keep_both_order.as_deref()
+    }
+
+    /// KEPT §3r.1's beside path, already validated.
+    pub fn keep_both_order_beside(&self) -> Option<&str> {
+        self.keep_both_order_beside.as_deref()
+    }
+
+    /// ⛔ **The rule one path is decided by in a merge a person asks for**
+    /// (per-file §5): each per-call value outranks the record's, as REVISION
+    /// DRAFT 2 §4.3 item 3 orders them, and a value the call does not carry
+    /// is the record's for `path` (§2.3's default where there is no record).
+    /// One entry matching every path, built for `path` alone.
+    pub fn under_call(base: Option<&BaseRule>, call: &PerCallRule, path: &str) -> BaseRule {
+        let or = |b: Option<&BaseRule>, f: fn(&BaseRule) -> Option<&str>| {
+            b.and_then(f).map(str::to_string)
+        };
+        BaseRule {
+            entries: vec![RuleEntry {
+                pattern: "*".to_string(),
+                strategy: call.strategy.clone().unwrap_or_else(|| {
+                    base.map_or(MergeStrategy::ThreeWay, |b| b.strategy_for(path))
+                }),
+                deletion_resolution: Some(call.deletion_resolution.unwrap_or_else(|| {
+                    base.map_or_else(DeletionResolution::default, |b| {
+                        b.deletion_resolution_for(path)
+                    })
+                })),
+            }],
+            keep_both_fields: call
+                .keep_both_fields
+                .clone()
+                .or_else(|| base.and_then(|b| b.keep_both_fields.clone())),
+            keep_both_order: call
+                .keep_both_order
+                .clone()
+                .or_else(|| or(base, BaseRule::keep_both_order)),
+            keep_both_order_beside: call
+                .keep_both_order_beside
+                .as_deref()
+                .and_then(beside_path_of)
+                .map(str::to_string)
+                .or_else(|| or(base, BaseRule::keep_both_order_beside)),
+        }
+    }
 }
 
 impl RuleEntry {
@@ -1192,7 +1245,7 @@ async fn plan_fields(
 /// and that value's ECF bytes — or `None` where the field merge does not
 /// apply: not a map, a key that is not text, a key twice, or bytes that are
 /// not their own canonical encoding.
-fn fields(data: &[u8]) -> Option<BTreeMap<String, (Vec<u8>, ciborium::Value)>> {
+pub(crate) fn fields(data: &[u8]) -> Option<BTreeMap<String, (Vec<u8>, ciborium::Value)>> {
     let value: ciborium::Value = ciborium::from_reader(data).ok()?;
     if entity_ecf::to_ecf(&value) != data {
         return None;

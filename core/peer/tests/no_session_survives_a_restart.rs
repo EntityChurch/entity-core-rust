@@ -69,7 +69,10 @@ async fn a_restart_leaves_no_live_session_in_any_liveness_record() {
         let pid = peer.peer_id().to_string();
         let (cs, li) = (peer.content_store(), peer.location_index());
 
-        let conn_path = format!("/{pid}/{}", ConnectionData::relative_path(&was_connected));
+        let conn_path = format!(
+            "/{pid}/{}",
+            ConnectionData::session_path(&was_connected, "0123456789abcdef")
+        );
         let conn = ConnectionData {
             peer_id: "remote-connected".into(),
             transport: "tcp".into(),

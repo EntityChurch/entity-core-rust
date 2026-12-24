@@ -36,7 +36,16 @@ pub fn open_list_op(action_sink: &dyn AppActionSink) -> VerbOutput {
             )],
         };
     }
-    let rows: Vec<String> = windows.iter().map(|n| format!("  {}", n)).collect();
+    // A window's one-line description, when the host has one (browser-rust `window_about.<slug>`): the
+    // same line its menu shows and the Guide's reference will.
+    let width = windows.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let rows: Vec<String> = windows
+        .iter()
+        .map(|n| match action_sink.window_description(n) {
+            Some(d) if !d.is_empty() => format!("  {:<width$}  {}", n, d),
+            _ => format!("  {}", n),
+        })
+        .collect();
     VerbOutput::Listing {
         sections: vec![ListingSection::with_header(
             "open: available window types:",
@@ -168,6 +177,32 @@ mod tests {
             }
             other => panic!("unexpected variant: {:?}", other),
         }
+    }
+
+    #[test]
+    fn bare_open_shows_a_description_where_the_host_has_one() {
+        struct Described(StubSink);
+        impl AppActionSink for Described {
+            fn submit(&self, r: ShellRequest) {
+                self.0.submit(r)
+            }
+            fn available_windows(&self) -> Vec<String> {
+                self.0.available_windows()
+            }
+            fn window_description(&self, name: &str) -> Option<String> {
+                (name == "Settings").then(|| "Change how this app looks and behaves.".into())
+            }
+        }
+        let VerbOutput::Listing { sections } = open(&[], &StubBinding, &Described(sink())).unwrap()
+        else {
+            panic!("bare open lists");
+        };
+        let rows = &sections[0].entries;
+        assert_eq!(rows[0], "  Shell");
+        assert_eq!(
+            rows[2],
+            "  Settings     Change how this app looks and behaves."
+        );
     }
 
     #[test]

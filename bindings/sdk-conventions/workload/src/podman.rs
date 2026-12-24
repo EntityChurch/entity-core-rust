@@ -197,7 +197,7 @@ impl PodmanDriver {
             .first()
             .map(|a| a.as_ref().to_string_lossy().into_owned())
             .unwrap_or_default();
-        let child = Command::new(&self.program)
+        let child = Command::from(host_command(&self.program))
             .args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -297,10 +297,23 @@ struct Remove<'a> {
     armed: bool,
 }
 
+/// ⛔ **Every `podman` this driver starts starts here, with the host's environment**
+/// ([`entity_sdk::host_env::host_environment`]): this process's own, less what an AppImage bundle
+/// put in it. Inherited as it was, the bundle's `LD_LIBRARY_PATH` led podman to an older
+/// `libseccomp`, and podman died at `undefined symbol: seccomp_export_bpf_mem` (browser-rust
+/// `CR-17b-1`). Outside an AppImage it is the environment unchanged. Gate:
+/// `tests/podman_host_env.rs`, which also fails on a `Command::new` anywhere else in this file.
+fn host_command(program: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear()
+        .envs(entity_sdk::host_env::host_environment());
+    cmd
+}
+
 impl Drop for Remove<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::process::Command::new(self.program)
+            let _ = host_command(self.program)
                 .args(["rm", "-f", "-t", "0", "--ignore", &self.name])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -874,7 +887,7 @@ impl Driver for PodmanDriver {
                 return failed(&mut log, format!("the run's log cannot be handed on: {e}"));
             }
         };
-        let mut attach = match Command::new(&self.program)
+        let mut attach = match Command::from(host_command(&self.program))
             .args(["start", "--attach", &name])
             .stdin(Stdio::null())
             .stdout(out)

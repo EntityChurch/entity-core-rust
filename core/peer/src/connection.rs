@@ -5081,30 +5081,6 @@ async fn dispatch_request_unsaved(
     // thus canonicalizes to the granter's namespace and cannot reach this
     // peer's resources. Fail-closed (deny) if the granter is unresolvable.
     let local_pid = shared.keypair.peer_id();
-    // The union of the STORED `system/handler`'s `constraint_keys` and the
-    // COMPILED handler's — both are the peer's own statement, never the
-    // request's. Hoisted out of the call because rev 6's shape predicate below
-    // borrows it.
-    let declared_keys = {
-        let mut keys = entity_capability::declared_constraint_keys(resolved.manifest.as_ref());
-        if let Some(h) = resolved.handler.as_ref() {
-            for k in h.constraint_keys() {
-                if !keys.iter().any(|existing| existing == k) {
-                    keys.push((*k).to_string());
-                }
-            }
-        }
-        keys
-    };
-    let constraint_shape = |key: &str, value: &ciborium::Value| -> bool {
-        match resolved.handler.as_ref() {
-            Some(h) => h.constraint_value_understood(key, value),
-            // No compiled handler: an entity-native dispatch, which enforces no
-            // constraint value at all. Fail closed — the entry contributes
-            // nothing and takes nothing from its siblings.
-            None => false,
-        }
-    };
     // ⛔ **Every passing entry, in order** (core `-P` DRAFT 4 §5.2): admission is
     // "some entry passes"; which entry's TERMS apply is the handler's to select
     // (`entity_handler::authorizing_entry`), so it gets them all.
@@ -5113,9 +5089,9 @@ async fn dispatch_request_unsaved(
         local_pid.as_str(),
         |h| envelope.included.get(h),
     ) {
-        Some(granter_peer_id) => entity_capability::check_permission_passing(
+        Some(granter_peer_id) => passing_entries(
+            &resolved,
             &verified.operation,
-            &resolved.pattern,
             // §5.2: `target_peer = extract_peer(execute.data.uri, local)` — NOT
             // `local`. Passing `local` here made a grant scoped
             // `peers: {include: [local]}` — or absent, which defaults to the
@@ -5134,36 +5110,6 @@ async fn dispatch_request_unsaved(
             &verified.capability,
             local_pid.as_str(),
             &granter_peer_id,
-            // ⛔ **S-13: the declaration comes from the peer's own two
-            // sources, never from a manifest in the request.** A caller that
-            // could declare which of its own constraint keys the handler
-            // enforces would declare them all enforced, which restores the
-            // fail-open the item closes.
-            //
-            // The **union** of (1) the STORED `system/handler`
-            // (`resolved.manifest`, tree-loaded by `resolve_handler`, not
-            // anything the envelope carried) and (2) the compiled handler's
-            // own `constraint_keys()`.
-            //
-            // ⚠ **Both are needed, and the second was the measured gap.** A
-            // compiled built-in resolved from the registry has **no tree
-            // manifest** (`manifest: None`), so the stored source alone
-            // declared nothing for `system/query` — which has enforced
-            // `max_results` and `type_scope` since QUERY §5.5 — and four of
-            // go's `query.deleg_*` rows went red on grants that were correct.
-            // A union, not a precedence: both are the peer's own statement and
-            // they should agree, so a union fails toward availability rather
-            // than silently narrowing a grant the handler does honour.
-            // ⛔ **S-13 rev 6: the declaration is the key names AND the
-            // handler's own shape predicate.** *"A handler that declares a key
-            // whose value is structured declares that it understands every
-            // field of that value"* — and only the handler knows the shape, so
-            // `constraint_shape` is the handler's method, not a table here.
-            // Passing the names alone is the fail-open rev 6 closed:
-            // `system/compute`'s value is a map and `type_scope`'s is an
-            // id-scope, and an unknown field inside either was admitted at
-            // **every** seat.
-            entity_capability::ConstraintDeclaration::new(&declared_keys, &constraint_shape),
         ),
         None => Vec::new(),
     };
@@ -5828,6 +5774,87 @@ async fn dispatch_request_unsaved(
 /// Stable display name for a resolved handler — used in tracing / log fields.
 /// Compiled handlers report `Handler::name()`; tree-only manifests fall back
 /// to the matched pattern (e.g., `system/validate/entity-native/multi`).
+/// ⛔ **Every entry of `capability` that passes this dispatch, in order** (core
+/// §5.2 `check_permission`; `-P` DRAFT 4: admission is *"some entry passes"*,
+/// and which entry's terms apply is the handler's to select, so it gets them
+/// all). **One statement for both roads that judge a presented capability**:
+/// the wire entry's caller and an in-process dispatch armed with a principal
+/// (`ExecuteOptions::capability`). The child handler's constraint keys are
+/// declared by the peer's own two sources (S-13), never by the request.
+fn passing_entries(
+    resolved: &entity_handler::ResolvedHandler,
+    operation: &str,
+    target_peer: &str,
+    resource_target: Option<&entity_capability::ResourceTarget>,
+    capability: &entity_capability::CapabilityToken,
+    local_pid: &str,
+    granter_peer_id: &str,
+) -> Vec<entity_capability::GrantEntry> {
+    // The union of the STORED `system/handler`'s `constraint_keys` and the
+    // COMPILED handler's — both are the peer's own statement, never the
+    // request's. Hoisted out of the call because rev 6's shape predicate below
+    // borrows it.
+    let declared_keys = {
+        let mut keys = entity_capability::declared_constraint_keys(resolved.manifest.as_ref());
+        if let Some(h) = resolved.handler.as_ref() {
+            for k in h.constraint_keys() {
+                if !keys.iter().any(|existing| existing == k) {
+                    keys.push((*k).to_string());
+                }
+            }
+        }
+        keys
+    };
+    let constraint_shape = |key: &str, value: &ciborium::Value| -> bool {
+        match resolved.handler.as_ref() {
+            Some(h) => h.constraint_value_understood(key, value),
+            // No compiled handler: an entity-native dispatch, which enforces no
+            // constraint value at all. Fail closed — the entry contributes
+            // nothing and takes nothing from its siblings.
+            None => false,
+        }
+    };
+    entity_capability::check_permission_passing(
+        operation,
+        &resolved.pattern,
+        target_peer,
+        resource_target,
+        capability,
+        local_pid,
+        granter_peer_id,
+        // ⛔ **S-13: the declaration comes from the peer's own two
+        // sources, never from a manifest in the request.** A caller that
+        // could declare which of its own constraint keys the handler
+        // enforces would declare them all enforced, which restores the
+        // fail-open the item closes.
+        //
+        // The **union** of (1) the STORED `system/handler`
+        // (`resolved.manifest`, tree-loaded by `resolve_handler`, not
+        // anything the envelope carried) and (2) the compiled handler's
+        // own `constraint_keys()`.
+        //
+        // ⚠ **Both are needed, and the second was the measured gap.** A
+        // compiled built-in resolved from the registry has **no tree
+        // manifest** (`manifest: None`), so the stored source alone
+        // declared nothing for `system/query` — which has enforced
+        // `max_results` and `type_scope` since QUERY §5.5 — and four of
+        // go's `query.deleg_*` rows went red on grants that were correct.
+        // A union, not a precedence: both are the peer's own statement and
+        // they should agree, so a union fails toward availability rather
+        // than silently narrowing a grant the handler does honour.
+        // ⛔ **S-13 rev 6: the declaration is the key names AND the
+        // handler's own shape predicate.** *"A handler that declares a key
+        // whose value is structured declares that it understands every
+        // field of that value"* — and only the handler knows the shape, so
+        // `constraint_shape` is the handler's method, not a table here.
+        // Passing the names alone is the fail-open rev 6 closed:
+        // `system/compute`'s value is a map and `type_scope`'s is an
+        // id-scope, and an unknown field inside either was admitted at
+        // **every** seat.
+        entity_capability::ConstraintDeclaration::new(&declared_keys, &constraint_shape),
+    )
+}
+
 fn resolved_handler_name(resolved: &entity_handler::ResolvedHandler) -> &str {
     resolved
         .handler
@@ -8796,8 +8823,10 @@ fn make_execute_fn_marked(
                 let log_name = resolved_handler_name(&resolved).to_string();
 
                 // `caller_capability` is the sub-dispatch's authority (`-C` Am. 6
-                // row 64, set at the builder below). Internal dispatch — matching_grant intentionally absent
-                // (no capability constraints). `capability_hash` names the
+                // row 64, set at the builder below). The passing entries are an
+                // armed principal's, judged below, and none when unarmed: a
+                // handler's own grant is a ceiling and carries no terms (§5.2).
+                // `capability_hash` names the
                 // principal this dispatch was ARMED with, and only that: a
                 // child armed with none has none (B-466, below).
                 // ⛔ **A locally-armed principal arrives with NO ENVELOPE, so
@@ -8940,6 +8969,66 @@ fn make_execute_fn_marked(
                     }
                 }
 
+                // ⛔ **AN ARMED PRINCIPAL IS JUDGED AT THIS DISPATCH AS A WIRE
+                // CALLER IS AT ENTRY, AND ITS PASSING ENTRIES RIDE TO THE CHILD**
+                // (core §5.2, `-P` DRAFT 4; §5.2's *"the authorizing entry is
+                // always an entry of the presented capability"*; §6.2's *"every
+                // such dispatch also presents a capability"*). The dispatching
+                // handler's grant, checked above, is the gate (Level 1); the
+                // principal must admit the child's operation too (Level 2), and
+                // the entries that did are what the child selects its terms from
+                // (`authorizing_entry`). This step ran on the wire road only, so
+                // every handler that selects its caller's entry — the workload
+                // supervisor's `payload_kinds` — refused an in-process caller
+                // whatever it held, and a principal that granted no such
+                // operation still rode to the child as its row-1 authority
+                // (browser-rust CR-17l-1). After the verification above, so an
+                // armed capability both out of scope and revoked answers
+                // `capability_revoked` here and `capability_denied` on the wire.
+                // Gate `core/peer/tests/an_armed_dispatch_hands_its_child_the_principals_passing_entries.rs`.
+                //
+                // ⛔ **Not on a peer-root dispatch**: §6.8 row 3, *"the capability
+                // is informational"*, and -L *"a peer-root dispatch is not judged
+                // by it"* — a root dispatch spends no handler's grant, so there is
+                // no Level 1 for this to be the second level of. Witness:
+                // `a_root_content_get_presenting_a_capability_is_not_judged_by_it`
+                // (red without this arm, measured).
+                let principal_passing = match principal_token.as_ref() {
+                    Some(token) if matches!(ceiling, DispatchCeiling::Handler(_)) => {
+                        let passing = entity_capability::resolve_granter_peer_id(
+                            &token.granter,
+                            local_pid.as_str(),
+                            |h| child_included.get(h),
+                        )
+                        .map(|granter| {
+                            passing_entries(
+                                &resolved,
+                                &operation,
+                                &EntityUri::extract_peer(&qualified, local_pid.as_str()),
+                                resource_target.as_ref(),
+                                token,
+                                local_pid.as_str(),
+                                &granter,
+                            )
+                        })
+                        .unwrap_or_default();
+                        if passing.is_empty() {
+                            return Ok(entity_handler::HandlerResult::error(
+                                STATUS_FORBIDDEN,
+                                make_error_response_entity(
+                                    "capability_denied",
+                                    &format!(
+                                        "the capability armed for this dispatch does not grant \
+                                         {operation} on {qualified}"
+                                    ),
+                                ),
+                            ));
+                        }
+                        passing
+                    }
+                    _ => Vec::new(),
+                };
+
                 // ⛔ CONTINUATION §3.9's depth brake on the local road too — the
                 // same predicate and answer as the wire entry, after the grant
                 // checks above and before the child runs. A sub-dispatch inherits
@@ -9035,6 +9124,9 @@ fn make_execute_fn_marked(
                     }
                     if let Some(cap_entity) = principal_named {
                         builder = builder.capability_hash(cap_entity.content_hash);
+                    }
+                    if !principal_passing.is_empty() {
+                        builder = builder.passing_grants(principal_passing);
                     }
                     // §6.8's third row: a peer-root dispatch is the peer acting as
                     // tree owner and takes NO Level-2 check. The ceiling is the one

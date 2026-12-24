@@ -38,7 +38,8 @@ pub(crate) struct TransferParams<'a> {
     pub local_prefix: &'a str,
     /// The remote's prefix, as the remote is asked for it.
     pub remote_prefix: &'a str,
-    pub since: Option<Hash>,
+    /// What the caller holds (3.21 §4.4.6): a list, empty for none.
+    pub since: Vec<Hash>,
     pub depth: Option<usize>,
     /// The first page's cursor: a client-mode caller's, or the versions a deepening `pull` needs.
     pub frontier: Vec<Hash>,
@@ -324,7 +325,7 @@ impl RevisionHandler {
         if p.all_pages {
             while has_more {
                 let frontier = self
-                    .page_frontier(&versions, &received, &history, p.since)
+                    .page_frontier(&versions, &received, &history, &p.since)
                     .await?;
                 let Some((&want, declared_by)) = frontier.first().map(|f| (&f.0, f.1)) else {
                     // Every parent the received versions name is received or already here.
@@ -389,6 +390,25 @@ impl RevisionHandler {
         let to_admit = self
             .versions_to_admit_staged(&staged, head, &versions, &history)
             .await?;
+        // ⛔ Per-file §12.4 site 1: a derived version's tree is computed from its
+        // parents, never fetched; the writing versions' trees are admitted first.
+        #[cfg(feature = "perfile")]
+        let (to_admit, derived) = {
+            let mut writing = Vec::new();
+            let mut derived = Vec::new();
+            for (v, root) in to_admit {
+                let is_derived = received
+                    .get(&v)
+                    .and_then(crate::perfile::decode_entry)
+                    .is_some_and(|e| e.is_derived());
+                if is_derived {
+                    derived.push((v, root));
+                } else {
+                    writing.push((v, root));
+                }
+            }
+            (writing, derived)
+        };
         let local = self.locally_readable(ctx, p.local_prefix).await?;
         for (version, root) in &to_admit {
             if let Err(answer) = self
@@ -406,6 +426,67 @@ impl RevisionHandler {
                 return Ok(Err(answer));
             }
         }
+
+        // ⛔ Per-file §13.1: computed in order, oldest first, in one walk over
+        // what was received; a tree computed from admitted parents is admitted
+        // (§14.4). One that meets a shallow boundary is fetched (§12.4's one case).
+        #[cfg(feature = "perfile")]
+        let to_admit = {
+            let mut to_admit = to_admit;
+            if !derived.is_empty() {
+                let ds: Vec<Hash> = derived.iter().map(|(v, _)| *v).collect();
+                let (answer, made) = self
+                    .pf_walk(&received, |w| {
+                        let mut order: Vec<(u64, Hash)> =
+                            ds.iter().map(|d| (w.generation(*d), *d)).collect();
+                        order.sort();
+                        let mut shallow = Vec::new();
+                        for (_, d) in order {
+                            match w.check_derived(d) {
+                                Ok(None) => {}
+                                Ok(Some(m)) => return Ok(Err(m)),
+                                Err(crate::perfile::PfStop::Shallow(_)) => shallow.push(d),
+                                Err(stop) => return Err(stop),
+                            }
+                        }
+                        Ok(Ok(shallow))
+                    })
+                    .await?;
+                let shallow = match answer {
+                    Ok(Ok(shallow)) => shallow,
+                    Ok(Err(m)) => {
+                        return Ok(Err(crate::perfile::derived_mismatch_answer(&m)?));
+                    }
+                    Err(crate::perfile::PfStop::Incomplete(w)) => {
+                        return Ok(Err(incomplete_walk_result("pull", &w)?));
+                    }
+                    Err(crate::perfile::PfStop::Shallow(v)) => {
+                        return Ok(Err(crate::shallow_history_result(v)?));
+                    }
+                };
+                received.extend(made);
+                for (version, root) in &derived {
+                    if shallow.contains(version) {
+                        if let Err(answer) = self
+                            .admit_trie(
+                                &execute_fn,
+                                &remote_uri,
+                                &p,
+                                *version,
+                                *root,
+                                &local,
+                                &mut received,
+                            )
+                            .await?
+                        {
+                            return Ok(Err(answer));
+                        }
+                    }
+                }
+                to_admit.extend(derived);
+            }
+            to_admit
+        };
 
         // 3. The bound set, persisted as one step, before the first binding (§14.1).
         let bound = {
@@ -452,7 +533,7 @@ impl RevisionHandler {
         declared: Option<(Hash, Hash)>,
         received: &mut Supplied,
     ) -> Result<Result<Page, HandlerResult>, RevError> {
-        let params = build_fetch_params_entity(p.remote_prefix, p.since, p.depth, &frontier)?;
+        let params = build_fetch_params_entity(p.remote_prefix, &p.since, p.depth, &frontier)?;
         let outcome = execute_fn(
             remote_uri.to_string(),
             "fetch".to_string(),
@@ -518,7 +599,7 @@ impl RevisionHandler {
         versions: &[Hash],
         received: &Supplied,
         history: &HashSet<Hash>,
-        since: Option<Hash>,
+        since: &[Hash],
     ) -> Result<Vec<(Hash, Hash)>, RevError> {
         let mut out: HashMap<Hash, Hash> = HashMap::new();
         for v in versions {
@@ -530,7 +611,7 @@ impl RevisionHandler {
                     .get(&parent)
                     .and_then(decode_revision_entry)
                     .is_some();
-                if !have && !history.contains(&parent) && Some(parent) != since {
+                if !have && !history.contains(&parent) && !since.contains(&parent) {
                     out.entry(parent).or_insert(*v);
                 }
             }

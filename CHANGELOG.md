@@ -45,7 +45,8 @@ common ancestor, and `entity_revision::dag::find_common_ancestor` is removed: a 
 at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
-`system/protocol/error` are now exactly their core blocks. `system/continuation:resume` now runs the resumed
+`system/protocol/error` are now exactly their core blocks, and `since` on `system/revision/fetch-params` and
+`system/revision/pull-params` is now a list of hashes. `system/continuation:resume` now runs the resumed
 request under the resumer's capability, so a resume its caller's capability does not cover is refused. Two more public structs
 gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `entity_peer::remote::PendingEntry`
 (`audience`), and `entity_sdk_workload::driver::RunSpec` gained `reach`. `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
@@ -59,7 +60,10 @@ A `host/process` output log moved from beneath its record to `host/process-outpu
 `entity_sdk_process::client::output_log` now returns `Option<String>`. `Bridge::run`, `spawn`, `input`, `resize`,
 `signal` and `record_of` take the process's place beneath `host/process/` (`{prefix}{id}`) where they took its id.
 The host filesystem moved from `local/files` to `host/filesystem` (below), so its handler, its types, its
-configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed.
+configuration paths, `RootConfigData` (no `prefix`) and the `--files` flag all changed. A `system/connection` record is
+now stored per session, at `system/connection/{peer}/{session}`, as `ENTITY-CORE-PROTOCOL` §3.13 keys it, where it was
+one record per remote peer; `entity_peer::connection_state::ConnectionData::relative_path` is replaced by
+`peer_prefix` and `session_path`, and `new_session` names a session.
 
 **The host filesystem is `EXTENSION-HOST-FILESYSTEM` 0.4 at `host/filesystem`, which supersedes `local/files`.** Its
 handler, its types (`host/filesystem/file`, `…/directory`, `…/root-config` and the rest) and its paths move with it.
@@ -287,6 +291,18 @@ is not a stored version. Before, the base was whichever of them had the smallest
 both resolved the same way can still show a conflict, or under `keep-both` a second copy, and every peer shows the
 same one. `RevisionConflict::caller_sides` now reads the entity's `caller_side`; it
 read the version order, which no longer says which side was the caller's.
+
+**A version is now placed in history by the content versions under it, and `fetch`'s `since` is a list**
+(`EXTENSION-REVISION` 3.21 §3.4, §4.4.6, §4.4.8; the `FOLLOWING` amendment 15). When a peer that learned more moved
+from a cross-link `{A, B}` to `{A, B, C}`, the new head did not descend from the old one. So `merge` read a peer that
+held everything the other held as `diverged` instead of fast-forwarding, and a `pull` that passed its remote pointer as
+`since` named a version the remote could no longer place, and was served the remote's whole history. Now
+`check_relationship` places each head by the content versions under it. A `pull` with no `since` passes those content
+versions under its remote pointer, never the pointer itself. `fetch-params.since` and `pull-params.since` are `array_of
+system/hash` (the published type descriptors changed), sent as an array and read as an array or as 3.20's one hash, and
+a member the responder cannot place is dropped alone. A version is behind `since` when a member is it or descends from
+it, so a cross-link the caller may not hold is still served. Added: `entity_revision::dag::is_set_node`,
+`content_reached` and `content_under`. `entity_revision::dag::fetch_walk` takes `since` as a slice.
 
 **An `entity://` URI with no peer names no peer anywhere** (`ENTITY-CORE-PROTOCOL` §1.4's grammar
 `entity://{peer_id}/{path}`; §5.2 `extract_peer`). `EntityUri::qualify_path` no longer cleans an `entity://` URI, so
@@ -932,6 +948,18 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **Every shell verb is one record in a command registry** (`entity-shell`, `registry`; `GUIDE-SHELL-FRAMING` §5.2,
+  *every verb declares its parameter schema*). `SHELL_COMMANDS` gives each verb and each sub-op its name, aliases,
+  tier, one-line summary, parameters (path, peer, hash, choice, flag…), effect class (`Navigate`, `Act`, `Destroy` —
+  consent, never authority) and what it needs to be available (a handler, a host capability, a screen). `Registry`
+  is the crate's commands plus a host's: `register` takes Tier A only and refuses a name or alias already taken
+  (§4.3, *never rename*); `complete` offers verbs then sub-ops; `help` is derived from it. `help <verb> [<sub-op>]`
+  shows one command. Bare `open` shows each window's one-line description where the host supplies one, through
+  `AppActionSink::window_description` (default `None`, so an existing sink is unchanged). Gates hold the registry,
+  `dispatcher::VERBS`, the dispatcher's `match` and every verb's sub-op `match` equal. Deriving `help` fixed three
+  drifts in the hand-kept list: `inspect` had no row, `workload log` and `workload cat` were missing, and `query`
+  advertised a `[limit]` its parser ignores. Dispatch is unchanged: the `match` still routes.
+
 - **A `host/workload` run's log can be read while the run runs** (the `host/workload` draft, §3.6). The supervisor
   writes an append log at the run's path plus `/log` from before its inputs are laid out, follows the console as it
   grows, and ends it with the run's state once the run record is kept; the whole console is still the run's `log` at
@@ -1178,6 +1206,17 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   the host holds. `run_bytes` is the reader's half; `read_grant` is the entry a host gives whoever reads its builds.
   `entity_sdk_workload::client::kept_run_path`. `workload log <run>` and `workload cat <run> <output> [<path>]` run
   them from a line of text.
+- **`app/builds` `build`: one request starts a build of a repository's version on its host, and the host walks it**
+  (`entity-sdk-builds-handler`; the build-file draft's Amendments 1 and 2, browser-rust `B-381`). Before it answers,
+  the host reads the build file and resolves every input, then checks the caller's own capability: it may read every
+  repository the build binds, and its `host/workload` `apply` entries admit each step's payload kind and, for a step
+  given the network, its reach. A refusal names the step, and the input where one is unreadable, and writes nothing.
+  Otherwise the record is written at `app/builds/started/{id}`, the answer is `202` with it, and the host applies the
+  steps in order. **Before each step the caller's capability is verified again** (signatures, validity, revocation at
+  every link, through `stored_capability_verifies`) and the step re-judged, so a revoke during a build stops the next
+  step and the record ends `failed` there, naming the code. A repeated key answers its build; a build still walking
+  when the host starts is ended `failed`, and building again reuses every step that succeeded. `build` and
+  `read_started` are the caller's half; `build_grants` is what starting and following builds on a host takes.
 - **`entity-sdk-repos` follows REPOS Amendment 5**: `commits`, `listings` and `catalog` are never a `repo_id`. A writer
   refuses one, and a reader reads one as no repository: no catalog row, and a record naming one is refused.
 - **`entity-sdk-file-bundle`: a file bundle's name and checks, in a crate the page links** (FILE-BUNDLE §2.1, §2.2;
@@ -1398,6 +1437,14 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   authority's result to another; the evaluator consults no memo.
 
 ### Fixed
+
+**A build started from an AppImage-installed host now starts podman.** The workload driver started `podman` with this
+process's environment as it was, and under an AppImage that environment leads with the bundle's libraries: podman then
+loaded an older `libseccomp` and exited at `undefined symbol: seccomp_export_bpf_mem`. Every `podman` the driver starts
+(the control commands, the attached run, the cleanup on drop) now gets the host's environment, and so does `PATH` for a
+program `entity-sdk-process` starts. Outside an AppImage nothing changes. Added: `entity_sdk::host_env::host_environment`
+and `host_environment_from`, which remove what an AppImage set (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, `GTK_THEME`,
+`GDK_BACKEND`) and drop the bundle's entries from every path list, removing a list left empty.
 
 - **A put that lands while `checkout` runs is no longer overwritten** (`EXTENSION-REVISION` §4.4.4 invariant (2)).
   Each of checkout's bindings is now bound only where the path still holds the committed head's value, the check and

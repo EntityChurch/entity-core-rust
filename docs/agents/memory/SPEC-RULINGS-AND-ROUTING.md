@@ -990,3 +990,15 @@ target) is ours, the verb over it is theirs, and the packet says so to both (`-1
 
 **Enforcement point:** before building a routed ask, look up every path it names in `BUILD-AND-RUST.md`'s lane table
 (*Two seats, one tree*). A path in another lane goes back as a split, with our half built, never silently in full.
+
+## ⚠ A placement rule answers *where is its content*; a watermark asks *what does the caller hold* (candidate, 2026-12-17)
+
+**Symptom you arrive with:** a landed sentence lists one predicate for several sites, and one site's question is not the
+predicate's. 3.21 §3.4 (*a version's place in history is the content versions under it*) lists the relationship,
+`pull`'s start AND `fetch`'s `since`. The first two compare where content is. `since` says what the caller HOLDS, and a
+caller holding every content version under a set node need not hold the set node's entry: read as *at or behind*, the
+responder withholds it, and the caller's next page, which asks AT it, is behind `since` too (`REV-SINCE-BEHIND`).
+**Check:** for each site a definition lists, ask which question the site asks, holding or placing, before building it as
+listed. **Built:** ancestry for `since` (go's reading), the definition elsewhere; row
+`rev_since_serves_a_set_node_the_caller_lacks` is the only one that separates them (`rev_since_is_under` is green under
+both). Routed R-17a-1. Bit once: a candidate, not a rule.

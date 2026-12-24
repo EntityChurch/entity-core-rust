@@ -104,38 +104,15 @@ impl Authority {
     fn admits_kind(&self, kind: &str) -> bool {
         match self {
             Authority::PeerOwnAct => true,
-            // Am. 7 §15: some passing entry names the kind word, or `"*"` for every kind (Am. 6
-            // 14.1); its terms apply whole. None does: the first entry's refusal, the same `403`.
-            Authority::Caller { passing, .. } => matches!(
-                authorizing_entry(passing, |e| {
-                    if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind) {
-                        EntryJudgement::AdmitsAsAsked
-                    } else {
-                        EntryJudgement::Refuses(())
-                    }
-                }),
-                Some(Authorizing::AsAsked(_))
-            ),
+            Authority::Caller { passing, .. } => admits_kind(passing, kind),
         }
     }
 
-    /// `requests.reach`: some passing entry that admits `kind` also admits the reach in
-    /// `allowances.reach` (WORKLOAD Am. 12 §20; absent admits none). The peer's own act needs none.
+    /// `requests.reach` ([`admits_reach`]). The peer's own act needs none.
     fn admits_reach(&self, kind: &str) -> bool {
         match self {
             Authority::PeerOwnAct => true,
-            Authority::Caller { passing, .. } => matches!(
-                authorizing_entry(passing, |e| {
-                    if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind)
-                        && allows_reach(e)
-                    {
-                        EntryJudgement::AdmitsAsAsked
-                    } else {
-                        EntryJudgement::Refuses(())
-                    }
-                }),
-                Some(Authorizing::AsAsked(_))
-            ),
+            Authority::Caller { passing, .. } => admits_reach(passing, kind),
         }
     }
 
@@ -159,6 +136,38 @@ impl Authority {
             Authority::Caller { capability, .. } => *capability,
         }
     }
+}
+
+/// ⭐ **Am. 7 §15: some passing entry names the kind word, or `"*"` for every kind** (Am. 6 14.1); its
+/// terms apply whole. None does: refused. **One rule, read by two callers**: the supervisor at the
+/// `apply`, and a handler deciding a secondary `apply` from a caller's grants through the core's own
+/// check before it applies on that caller's word (`app/builds` `build`; core §5.2's last sentence).
+pub fn admits_kind(passing: &[GrantEntry], kind: &str) -> bool {
+    matches!(
+        authorizing_entry(passing, |e| {
+            if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind) {
+                EntryJudgement::AdmitsAsAsked
+            } else {
+                EntryJudgement::Refuses(())
+            }
+        }),
+        Some(Authorizing::AsAsked(_))
+    )
+}
+
+/// `requests.reach`: some passing entry that admits `kind` also admits the reach in
+/// `allowances.reach` (WORKLOAD Am. 12 §20; absent admits none). Read by the same two callers.
+pub fn admits_reach(passing: &[GrantEntry], kind: &str) -> bool {
+    matches!(
+        authorizing_entry(passing, |e| {
+            if payload_kinds(e).into_iter().any(|k| k == "*" || k == kind) && allows_reach(e) {
+                EntryJudgement::AdmitsAsAsked
+            } else {
+                EntryJudgement::Refuses(())
+            }
+        }),
+        Some(Authorizing::AsAsked(_))
+    )
 }
 
 /// 13.1's `allowances.payload_kinds` of one entry. Absent is the most restricted mode (core §3.6):

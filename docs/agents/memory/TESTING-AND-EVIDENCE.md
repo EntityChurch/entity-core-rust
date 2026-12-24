@@ -32,6 +32,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | a file's **production part** read as *"everything above its first `#[cfg(test)]`"*, and sixteen files with production code below one (a `mod tests;` line, a test-only `use` or method, an early inline test module) | **every** source-scan gate (thirteen) blind to those regions at once: 1,810 lines of COMPUTE, ATTESTATION's `verify_attestation_signature` calls, STORE's journal, ROLE/QUORUM/IDENTITY's re-exports, the policy entry's `minted_under` encoder. Found writing `stored_minted_under_homes.rs` (core `-G`/`-F` round, 2026-12-07; retired the same day by `-F` F11, when the naming came to read the field rather than a list of homes), whose count came up one short. Items moved to the files' ends; gate `the_production_part_ends_at_the_first_cfg_test.rs` |
 | `local/files`' own helpers `not_found(code, ..)` and `forbidden(code, ..)` | DOMAIN-LOCAL-FILES v1.4 renamed `no_root_mapping` to `root_mapping_not_found`, and four sites kept the withdrawn spelling, defined nowhere, with `status_code_vocabulary.rs` green; three more defined codes were invisible with it. The eighth and ninth carriers, word-bounded so `version_not_found("version")` stays out (CONTENT v3.9 round, 2026-12-09) |
 | a call argument spelled as a **constant** where the gate reads a string **literal** (`own_grant_pipeline(entity_local_files::HANDLER_PATTERN)`) | `every_hook_writes_under_its_handlers_grant.rs` reported the filesystem bridge's own-grant pipeline as **vanished** (host/filesystem move, 2026-12-13). Here it failed loudly only because the count was pinned per pattern; a floor-only gate would have stayed green. Fixed by spelling the literal at the call and saying why beside it. **Before replacing a literal with a constant, grep the gates for the literal** |
+| a source scan that **lists `src/` with one `read_dir`**, and a module in a **directory** | §14.3's `parent_reader_sites.rs` (written 2026-12-16) passed with **ten** unclassified parent readers in per-file's new `perfile/` (2026-12-17). Now recursive, with a control that it sees a nested file, and a `#[cfg(test)] mod name;` file excluded as an inline test module is; both mutation-checked. Swept: every other source-scan gate here already recursed (the flat `read_dir`s left are behavioural tests listing a fixture directory) |
 | a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
@@ -1358,6 +1359,15 @@ answered:
   separates the two guards; the honest report is "held already, the new branch is redundant"**,
   never "the row caught it".
 
+**Hit again 2026-12-17 (per-file DRAFT 7), a third shape: the mutation APPLIED and was
+coherent-looking, and the code's own bookkeeping undid it.** The frontier walk counts the
+uncovered versions it still holds and stops at zero. Mutating *"a write's coverage is not passed
+to its parents"* as `covered.insert(p, false)` left the counter's increment behind its `if
+!writes`, so the walk still believed the parent covered and stopped exactly where it had: the row
+SURVIVED. The coherent mutation (insert `false` **and** count it uncovered) went red at once.
+**Remedy: mutate the MEANING, and every statement of it the code keeps** — a flag and the counter
+that summarises it are one fact written twice.
+
 ---
 
 ## ⛔ A mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one
@@ -2430,3 +2440,93 @@ doc. A red rate of 0 over a branch reached 0 times says nothing about the branch
 Enforcement: none yet beyond the row's doc (`r4::two_mutual_follows_settle_after_a_burst_on_both_sides`, which records
 the count and both red rates). A second bite makes it a discipline.
 
+
+## ⛔ A HASH THIS PEER WILL DEREFERENCE IS HELD — a version only its maker has read has never been SERVED (2026-12-17, ratified: two shapes)
+
+*An instance of AGENTS.md's ratified ⛔ A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.* Per-file's commit binds
+the deletion marker at an open record when it writes the unit (§13.2's accept, `perfile::writer::writer_records`).
+**Storing the marker entity was wired into 3.21's road only** (`augment_bindings_with_markers`, which stores it for a
+path the live tree dropped). The commit bound an entity its peer did not hold, and every pull of that version was
+`502 incomplete_walk` naming the marker. **Six handler rows were green**: every one either never pulled from the
+peer that made the commit or had already stored the marker on another road. Our many-peer harness found it on its
+first run. Under S5/3, every pull after round 0 failed and the mesh never converged.
+
+**Do:** a row for a road that MINTS a version has a peer that did not make it PULL it, from a store that never
+held what the version binds through another road. Assert that store's absence in the row's setup. The fix is at the
+one statement both minting roads read (`perfile_writer_records`). Row
+`perfile_a_peer_serves_the_marker_its_commit_binds_at_a_record`, red without the store.
+
+**The second shape, same day: a hash KEPT across operations whose bytes nobody stored.** §5's asked merge is a
+version with two parents and no mark; its base state is the sync merge of its parents, a tree computed on a walk and
+stored by nobody. `PfWalk::base_root` kept that root by hash in `PfKept` (§12.1's cache), the walk's computed nodes
+were discarded, and a later operation's record check read a root that was never stored: `502 incomplete_walk`,
+`missing_hash == declared_by` (**a root that names itself as its declarer is a computed root nobody stored** — read
+that signature first). The harness's new S14/asked found it on its first run, 2/10. Every per-file row was green:
+none ran two operations over one asked version on one peer.
+
+**The rule, both shapes:** whatever this peer binds into a version, or keeps by hash for a later operation, it holds
+the bytes of — or it recomputes instead of keeping. **Enforced by:** the two rows above,
+`a_computed_base_is_recomputed_never_read_from_a_kept_hash`, and `perfile_s14_asked_holds` (S14/asked, 3 seeds, in
+`make test`'s per-file lane; red with the base kept). **Do:** when you add a cache keyed by hash, or a road that binds
+a computed entity, name where its bytes are stored, and drive a second operation (or a third peer) that dereferences
+it.
+
+## The many-peer harness: what it measures and how to read it (2026-12-17)
+
+`make harness` (`extensions/revision/src/tests/many_peer.rs`, `#[ignore]`d in `make test`) runs per-file, then 3.21
+as the control, at the same seeds. `MANY_PEER_ONLY=S14,S16`, `MANY_PEER_REPS`, `MANY_PEER_SEED`, `MANY_PEER_TRACE=1`
+(every operation in completion order). Each line prints the commit it measured, `-dirty` included.
+
+- **A seed is the whole schedule.** Latency is a seeded count of `yield_now`s, and the round's peer futures are
+  polled in index order by its own `join_all` (no spawn), so a red seed reproduces exactly. The report's
+  `reproduces` column re-runs rep 0 and compares the heads. A `NO` there means a scheduler choice crept in: find
+  it before trusting any rate.
+- **The checker shares no merge code.** It shares only the version decoder and the trie reader. It has its own
+  kept-copy name and record decoder, from the text. A ≥2-parent version writes `p` only where it binds the marker at
+  `.conflicts/{p}` (DRAFT 8 §15.2/§15.3: a derived root binds none there, §5's asked merge binds it at each unit it
+  decides), so under 3.21 it measures the per-file claim. A member-only write that omits `p` holds its parent's
+  binding there (§15.3). S14/asked (2026-12-17) drives §5: a round's pull asks one time in three, drawn from the seed
+  only in that scenario, so no other scenario's schedule moved. ⚠ **3.21 keeps its records in a peer-local store the checker does not
+  read**, so the control's K5 is an upper bound. It is still 10/10 at S14/`manual` and S16 at seeds 1000..1009,
+  as arch's §10.9 measured at go.
+- **Its liveness:** `many_peer_checker_sees_a_lost_write_and_each_way_it_is_held` (in `make test`), and a kernel
+  mutation (the record naming no edit) goes K5 3/3 at S14/`manual` and S16 while S14/`keep-both` stays clean.
+  **A harness change re-takes that mutation.**
+
+## ⚠ A SURVIVED mutation is often on ANOTHER ROAD than the row takes: find the branch the row's input reaches first (2026-12-17)
+
+*Three instances in two sessions (per-file DRAFT 7 rows), so a near-discipline.* (1) P2 named the ended-record step.
+It survived because a fast-forward to the accept unbinds by the accept's marker first. (2)
+`REV-RECORD-IS-COMPUTED` named `writer_records`' *base never bound it* arm. It survived because the row's base is
+an accept, which binds the marker at the record, so the copy meets the *other bytes* arm. (3)
+`REV-NO-SPURIOUS-CONFLICT` named `maximal`. It survived because `frontier_of` does its own supersession and never
+calls it. In each case the row was right and the mutation was elsewhere. **Do:** before naming a row's mutation,
+find which arm or function the row's own input reaches (a temporary print at the candidate site, reverted), and
+mutate that one. When the first one survives, say so in the row's doc and keep both names. Distinguish this from
+*equivalent* (the section above), where no input can reach the difference: `REV-SINCE-IS-A-COVER`'s
+"`since` as the pointer alone" is equivalent here, since `fetch_walk` excludes every ancestor of a member the
+remote holds. Enforcement: the mutation script (`mutate.py` pattern: assert the text applied exactly once, run,
+restore from git or a backup) plus the row's doc naming what was run.
+
+## ⛔ An armed in-process dispatch judged only the deputy's grant, so its child had no caller entry to select (2026-12-17, browser-rust CR-17l-1)
+
+*The sixteenth shape of AGENTS.md's ratified "a step wired into one road does not run on another".*
+
+**Symptom.** A handler acting for its caller in-process (`ExecuteOptions::capability` armed with the caller's
+capability) reaches a child that selects its terms from the caller's entry (`authorizing_entry`: the workload
+supervisor's `payload_kinds`, QUERY's `scope`), and the child refuses whatever the caller holds. Measured:
+`403 scope_not_authorized` with the admitting entry held.
+
+**Mechanism.** `-P` DRAFT 4's *every passing entry reaches the handler* was built on the wire road
+(`check_permission_passing` → `passing_grants`). The local branch of `make_execute_fn_marked` checked the
+dispatching handler's grant (Level 1), verified the armed capability and threaded it as the row-1 principal,
+and never judged it against the child's operation (Level 2). So it computed no entries, and a principal
+that granted no such operation still rode to the child as its authority. Every local row drove path
+checks (`check_caller_path`), and no handler in our tree read entry terms for an in-process caller until
+`app/builds`. go had built it (`-G` Am. 1 G4, `-P` DRAFT 3 in go's `core/protocol/local.go`).
+
+**Do.** When a dispatcher-side step is added on the wire, grep `make_execute_fn_marked`'s local branch
+for it the same day. **Fix:** one function, `passing_entries` (`connection.rs`), called by both roads. On the
+local road an armed principal that passes nothing is `403 capability_denied` before the child runs.
+**Enforcement:** `core/peer/tests/an_armed_dispatch_hands_its_child_the_principals_passing_entries.rs`, two rows, each
+red under its own mutation (entries not set → `scope_not_authorized`; empty set not refused → the pair moves).

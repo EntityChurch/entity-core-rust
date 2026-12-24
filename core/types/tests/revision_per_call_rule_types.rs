@@ -150,3 +150,35 @@ fn the_rule_record_and_its_entry_are_declared() {
         ],
     );
 }
+
+/// ⛔ 3.21 §4.4.6 (FOLLOWING §26): `since` is `array_of system/hash` on `fetch-params` and on
+/// `pull-params`, which carries it with the same meaning. A one-hash descriptor here is what go's
+/// reflected `type_system_*_match` reads as a WARN, while every category stays green.
+#[test]
+fn since_is_a_list_of_hashes_on_fetch_and_pull() {
+    for name in [
+        "system/revision/fetch-params",
+        "system/revision/pull-params",
+    ] {
+        let def = all_core_types()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is not registered"));
+        let since = def
+            .fields
+            .iter()
+            .find(|(f, _)| *f == "since")
+            .map(|(_, spec)| spec)
+            .unwrap_or_else(|| panic!("{name} declares no `since`"));
+        let element = since
+            .array_of
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name}.since is not an array (3.21 §4.4.6)"));
+        assert_eq!(
+            element.type_ref.as_deref(),
+            Some("system/hash"),
+            "{name}.since's element"
+        );
+        assert!(since.optional, "{name}.since is optional");
+    }
+}

@@ -74,6 +74,15 @@ const SELECTED_ENTRY_READERS: &[(&str, usize, &str)] = &[
 /// `file → (calls, why this runs admission's check and is not a handler re-deciding from grants)`.
 const ADMISSION_CHECK_CALLERS: &[(&str, usize, &str)] = &[
     (
+        "bindings/sdk-conventions/builds-handler/src/build_op.rs",
+        1,
+        "`app/builds` `build`'s door (browser-rust CR-17j-1): a secondary operation, each step's \
+         `host/workload` `apply` that the host makes as its own act on the caller's word, decided \
+         by the core's check over the caller's presented capability and then the supervisor's \
+         own selection (`admits_kind`, `admits_reach`), as core §5.2's last sentence names; \
+         nothing matched by hand. Rows `builds-handler/tests/build_on_the_host.rs`.",
+    ),
+    (
         "core/capability/src/lib.rs",
         1,
         "`check_permission_with_grant` is `check_permission_passing`'s first element: one loop, \

@@ -27,6 +27,9 @@
 /// wiring. Worker-arm parallel lives on
 /// `entity_wasm_worker_proxy::WorkerProxy`.
 pub mod body_copy;
+/// ⭐ The environment a program started on the host gets: this process's own, less what an
+/// AppImage bundle put in it. Every starter of a host program takes it from here.
+pub mod host_env;
 pub mod inspect;
 /// ⭐ The peer folders on disk (`peers/{name}/{keypair, config.toml, store.db}`): one layout and one
 /// ownership rule for every native host (`GUIDE-PERSISTENCE` §1, `SDK-OPERATIONS` §15).

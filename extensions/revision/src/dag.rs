@@ -9,7 +9,7 @@
 //! where the truth is *behind*. A version that is not
 //! held is skipped, as before.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -181,8 +181,8 @@ pub struct FetchWalk {
     /// The versions, in walk order: each after every walked version that names it as a parent
     /// (R18-1), breadth-first in Kahn's order.
     pub versions: Vec<Hash>,
-    /// ⛔ **Exact** (KEPT §3f.4): a version reachable from the walk's start, held, and not at or
-    /// behind `since`, was not returned. A parent this peer does not hold is no such version: it
+    /// ⛔ **Exact** (KEPT §3f.4; FOLLOWING §28.2): a version reachable from the walk's start, held,
+    /// and either listed in `frontier` or behind no member of `since`, was not returned. A parent this peer does not hold is no such version: it
     /// cannot be served, so naming it as more would send a follower round forever.
     pub more: bool,
 }
@@ -202,25 +202,43 @@ pub struct FetchWalk {
 /// - **Behind `since` is every ancestor of `since`, by any parent** (§3g.1). [`walk_history`]
 ///   ended the WHOLE walk at `since`, so a history with a merge returned less than it should, and
 ///   a version on the merge's other branch was never served.
-/// - **A `since` this peer does not hold walks as if absent** (H-15): it is a watermark the
-///   responder cannot place, never a fault.
-/// - `starts` is the head, or H-12's `frontier`; a start behind `since` returns nothing.
+/// - **`since` is a list, and a member this peer does not hold is dropped alone** (3.21 §4.4.6;
+///   H-15): a watermark the responder cannot place, never a fault, and never one that takes the
+///   other members with it.
+/// - ⛔ **Behind the list is every member and every version reachable from one by parent links**
+///   — ancestry, not §3.4's *at or behind*, and that is a reading we filed (SPEC-AMBIGUITIES
+///   `REV-SINCE-BEHIND`). `since` names what the caller HOLDS, and a caller holding the content
+///   versions under a set node need not hold the set node's own entry: read as *at or behind*, a
+///   writing version on a cross-link `X = {A, B}` that the caller never received is served with
+///   `X` withheld, the caller's next page asks AT `X` and is served nothing, and only a deepen
+///   with no `since` (§4.4.8) brings it — with all of `X`'s history. go's `behindSince` reads it
+///   so too. What §26 fixed is `pull`'s START (the content versions under its pointer, which
+///   ancestry places exactly); see `rev_since_is_under` and `rev_since_serves_a_set_node_the_caller_lacks`.
+/// - `starts` is the head, or H-12's `frontier` (`listed`). ⛔ **A listed version is returned even
+///   when it is behind `since`, and the walk from it still stops at `since`** (FOLLOWING Am. 16
+///   §28.2, `[MUST]`): a caller can hold a version and not its history (a shallow fetch, a
+///   bound), and a responder never refuses an explicit ask because it judges the caller to hold
+///   the version. Its parents are behind too (behind is closed under parents), so nothing past it
+///   is walked. The head is never listed: a head behind `since` returns nothing.
 pub async fn fetch_walk(
     store: &dyn ContentStore,
     starts: &[Hash],
-    since: Option<Hash>,
+    listed: bool,
+    since: &[Hash],
     limit: usize,
 ) -> Result<FetchWalk, StoreError> {
-    let behind = match since {
-        Some(s) => ancestors_inclusive(store, s).await?,
-        None => HashSet::new(),
-    };
+    let mut behind = HashSet::new();
+    for s in since {
+        if !behind.contains(s) {
+            behind.extend(ancestors_inclusive(store, *s).await?);
+        }
+    }
     // The walked set, in breadth-first discovery order (the tie-break among the ready).
     let mut walked: Vec<(Hash, Vec<Hash>)> = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut queue: VecDeque<Hash> = VecDeque::new();
     for s in starts {
-        if !s.is_zero() && !behind.contains(s) && seen.insert(*s) {
+        if !s.is_zero() && (listed || !behind.contains(s)) && seen.insert(*s) {
             queue.push_back(*s);
         }
     }
@@ -512,13 +530,19 @@ pub enum RelationshipAnswer {
 }
 
 /// ⛔ **The relationship between `local` and `remote`, and only from a walk that can give it**
-/// (§3.4; FOLLOWING Am. 4 §14.1 `[MUST]`). `in_sync`, `behind` and `ahead` are found: the walk
+/// (§3.4; FOLLOWING Am. 4 §14.1). `in_sync`, `behind` and `ahead` are found: the walk
 /// reached the other head, and nothing it did not reach can undo that. `diverged` is an absence,
 /// so it is an answer only when every version whose parents are not all held that either walk
 /// reached was reached by both (`EXTENSION-TREE` §3.8: *the absence of a node is never an answer*;
 /// FOLLOWING Am. 6 §16.2: a boundary both reach is an ancestor of both heads, so it hides
 /// neither). A follower whose fetch was shallower than its distance behind read `diverged` here,
 /// and three-way merged.
+///
+/// ⛔ **Each head is placed by the content versions under it** (3.21 §3.4 `[MUST]`; FOLLOWING
+/// §26): `local` is behind when the walk from `remote` reaches every one of [`placed_by`]`(local)`.
+/// A set node is named by its members, so when they grow the new one does not descend from the
+/// old: by ancestry a remote at `X1 = {A, B}` was `diverged` from a peer at `X2 = {A, B, C}`,
+/// which holds everything `X1` holds (`REV-RELATIONSHIP-IS-UNDER`).
 pub async fn check_relationship(
     store: &dyn ContentStore,
     local: Hash,
@@ -528,11 +552,13 @@ pub async fn check_relationship(
     if local == remote {
         return Ok(Found(Relationship::InSync));
     }
-    let (behind, from_remote) = walk_toward(store, remote, local).await?;
+    let under_local = placed_by(store, local).await?;
+    let (behind, from_remote) = walk_toward(store, remote, &under_local).await?;
     if behind {
         return Ok(Found(Relationship::Behind));
     }
-    let (ahead, from_local) = walk_toward(store, local, remote).await?;
+    let under_remote = placed_by(store, remote).await?;
+    let (ahead, from_local) = walk_toward(store, local, &under_remote).await?;
     if ahead {
         return Ok(Found(Relationship::Ahead));
     }
@@ -550,23 +576,26 @@ pub async fn check_relationship(
     )
 }
 
-/// Walk `from`'s ancestry for `target`: `true` when the walk reached it. Otherwise the walk was
-/// complete through what is held, and the set is the reached versions whose parents are not all
-/// held ([`ancestry`]'s boundary: `from` itself when it is not held).
+/// Walk `from`'s ancestry for every one of `targets`: `true` when the walk reached them all
+/// (`from` itself counts). Otherwise the walk was complete through what is held, and the set is
+/// the reached versions whose parents are not all held ([`ancestry`]'s boundary: `from` itself
+/// when it is not held).
 async fn walk_toward(
     store: &dyn ContentStore,
     from: Hash,
-    target: Hash,
+    targets: &BTreeSet<Hash>,
 ) -> Result<(bool, HashSet<Hash>), StoreError> {
+    let mut left = targets.clone();
     let mut held: HashMap<Hash, Vec<Hash>> = HashMap::new();
     let mut unheld = HashSet::new();
     let mut queue = VecDeque::from([from]);
     while let Some(v) = queue.pop_front() {
-        if v == target {
-            return Ok((true, HashSet::new()));
-        }
         if held.contains_key(&v) || unheld.contains(&v) {
             continue;
+        }
+        left.remove(&v);
+        if left.is_empty() {
+            return Ok((true, HashSet::new()));
         }
         match store
             .load(&v)
@@ -592,6 +621,127 @@ async fn walk_toward(
         boundary.insert(from);
     }
     Ok((false, boundary))
+}
+
+// ---------------------------------------------------------------------------
+// A version's place in history (EXTENSION-REVISION 3.21 §3.4; FOLLOWING §26)
+// ---------------------------------------------------------------------------
+
+/// ⛔ **Is `entry` a set node: a version named by the content versions under it** (3.21 §3.4
+/// `[MUST]`). A cross-link is a version with two or more parents each of whose `root` is its own;
+/// every other version is a content version. The test reads only the version and its parents'
+/// entries: `None` when a parent is not held, and the version cannot be classified here.
+///
+/// ⭐ **The one classifier.** Every placement reads it through [`content_reached`], so a new kind
+/// of set node is one edit there, never a site found later (per-file DRAFT 7 §14.3; gate
+/// `parent_reader_sites.rs`). Per-file's derived version is that edit: its mark is in the entity,
+/// which `content_reached` holds and this decoded entry does not.
+pub async fn is_set_node(
+    store: &dyn ContentStore,
+    entry: &RevisionEntryData,
+) -> Result<Option<bool>, StoreError> {
+    if entry.parents.len() < 2 {
+        return Ok(Some(false));
+    }
+
+    for p in &entry.parents {
+        match store
+            .load(p)
+            .await?
+            .as_ref()
+            .and_then(decode_revision_entry)
+        {
+            Some(pe) if pe.root == entry.root => {}
+            Some(_) => return Ok(Some(false)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(true))
+}
+
+/// The content versions reached from `starts` by descending through set nodes only (§3.4's
+/// `under`, before `maximal`): every one `maximal` keeps, and only ones each of those descends
+/// from or is, so *"every one is `h` or an ancestor of `h`"* reads the same over either set.
+/// `Err(v)`: `v`, or one of its parents, is not held, so `v` cannot be classified (§3.4's
+/// SHALLOW).
+pub async fn content_reached(
+    store: &dyn ContentStore,
+    starts: &[Hash],
+) -> Result<Result<BTreeSet<Hash>, Hash>, StoreError> {
+    let mut covered = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut stack = starts.to_vec();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let Some(entity) = store.load(&v).await? else {
+            return Ok(Err(v));
+        };
+        let Some(entry) = decode_revision_entry(&entity) else {
+            return Ok(Err(v));
+        };
+        // ⛔ Per-file DRAFT 7 §14.3: a derived version's parents are its cover,
+        // so it is placed by the content versions under it, as a cross-link is.
+        // Read from the mark (§9.2: classifying reads the mark).
+        #[cfg(feature = "perfile")]
+        if crate::perfile::decode_entry(&entity).is_some_and(|e| e.is_derived()) {
+            stack.extend(entry.parents.iter().copied());
+            continue;
+        }
+        match is_set_node(store, &entry).await? {
+            Some(true) => stack.extend(entry.parents.iter().copied()),
+            Some(false) => {
+                covered.insert(v);
+            }
+            None => return Ok(Err(v)),
+        }
+    }
+    Ok(Ok(covered))
+}
+
+/// The content versions under `starts` (§3.4's `under`, with `maximal`): the members of
+/// [`content_reached`] that no other member descends from, sorted as unsigned bytes.
+/// `Err(v)`: a version that cannot be classified, or a walk that met a shallow boundary, named as
+/// [`check_relationship`] names one.
+pub async fn content_under(
+    store: &dyn ContentStore,
+    starts: &[Hash],
+) -> Result<Result<Vec<Hash>, Hash>, StoreError> {
+    let covered = match content_reached(store, starts).await? {
+        Ok(c) => c,
+        Err(v) => return Ok(Err(v)),
+    };
+    let mut n = Vec::new();
+    for &a in &covered {
+        let mut descended_from = false;
+        for &b in covered.iter().filter(|&&b| b != a) {
+            match check_relationship(store, a, b).await? {
+                RelationshipAnswer::Found(Relationship::Behind) => {
+                    descended_from = true;
+                    break;
+                }
+                RelationshipAnswer::Found(_) => {}
+                RelationshipAnswer::Shallow(s) => return Ok(Err(s)),
+            }
+        }
+        if !descended_from {
+            n.push(a);
+        }
+    }
+    entity_tree::trie::sorted_parents(&mut n);
+    Ok(Ok(n))
+}
+
+/// What [`check_relationship`] places `v` by: the content versions under it (§3.4). A version
+/// this peer cannot classify is placed by itself, which is ancestry: that can only lose a found
+/// answer the cover would give (the walk then meets the same unheld parent and answers
+/// `Shallow`), never invent one, since a version's ancestors include everything under it.
+async fn placed_by(store: &dyn ContentStore, v: Hash) -> Result<BTreeSet<Hash>, StoreError> {
+    Ok(match content_reached(store, &[v]).await? {
+        Ok(c) => c,
+        Err(_) => BTreeSet::from([v]),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -629,66 +779,13 @@ pub async fn same_root_target(
     local: Hash,
     remote: Hash,
 ) -> Result<SameRootTarget, StoreError> {
-    let mut covered = std::collections::BTreeSet::new();
-    let mut seen = HashSet::new();
-    let mut stack = vec![local, remote];
-    while let Some(v) = stack.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
-        let Some(entry) = store
-            .load(&v)
-            .await?
-            .as_ref()
-            .and_then(decode_revision_entry)
-        else {
-            return Ok(SameRootTarget::Shallow(v));
-        };
-        // The test reads only the version and its parents' entries; one not held leaves the
-        // version unclassified.
-        let mut cross_link = entry.parents.len() >= 2;
-        if cross_link {
-            for p in &entry.parents {
-                match store
-                    .load(p)
-                    .await?
-                    .as_ref()
-                    .and_then(decode_revision_entry)
-                {
-                    Some(pe) => cross_link &= pe.root == entry.root,
-                    None => return Ok(SameRootTarget::Shallow(v)),
-                }
-            }
-        }
-        if cross_link {
-            stack.extend(entry.parents.iter().copied());
-        } else {
-            covered.insert(v);
-        }
-    }
-
-    let mut n = Vec::new();
-    for &a in &covered {
-        let mut descended_from = false;
-        for &b in covered.iter().filter(|&&b| b != a) {
-            match check_relationship(store, a, b).await? {
-                RelationshipAnswer::Found(Relationship::Behind) => {
-                    descended_from = true;
-                    break;
-                }
-                RelationshipAnswer::Found(_) => {}
-                RelationshipAnswer::Shallow(s) => return Ok(SameRootTarget::Shallow(s)),
-            }
-        }
-        if !descended_from {
-            n.push(a);
-        }
-    }
-
+    let n = match content_under(store, &[local, remote]).await? {
+        Ok(n) => n,
+        Err(v) => return Ok(SameRootTarget::Shallow(v)),
+    };
     if let [only] = n[..] {
         return Ok(SameRootTarget::Held(only));
     }
-    entity_tree::trie::sorted_parents(&mut n);
     let entity = build_revision_entry(&RevisionEntryData { root, parents: n })
         .map_err(StoreError::Internal)?;
     Ok(SameRootTarget::CrossLink(entity.content_hash, entity))
@@ -790,7 +887,7 @@ mod tests {
             let mut returned: Vec<Hash> = Vec::new();
             let mut starts = vec![head];
             loop {
-                let page = run(fetch_walk(&store, &starts, None, limit));
+                let page = run(fetch_walk(&store, &starts, false, &[], limit));
                 for v in &page.versions {
                     if returned.contains(v) {
                         repeats += 1;

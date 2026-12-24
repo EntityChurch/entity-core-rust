@@ -250,6 +250,9 @@ const FROZEN: &[&str] = &[
     // which keyed the content store on a constraint a delegate may add (core `-P` DRAFT 4 §1a).
     "content_store_requires_types",
     "delegate_excluded",
+    // Per-file DRAFT 7 §9.2, §10.4, §12.3 (behind entity-revision's `perfile`):
+    // a computed part of a version that does not recompute.
+    "derived_mismatch",
     "delegator_does_not_hold_role",
     "delegator_must_be_local_peer",
     "deliver_token_insufficient",

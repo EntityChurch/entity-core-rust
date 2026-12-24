@@ -1176,6 +1176,167 @@ pub fn sorted_parents(parents: &mut [Hash]) {
     parents.sort();
 }
 
+// ---------------------------------------------------------------------------
+// Structural diff
+// ---------------------------------------------------------------------------
+
+/// One path two tries bind differently: `(before, after)`, `None` where that
+/// trie binds nothing at the path. Never `(x, x)`.
+pub type TrieChange = (Option<Hash>, Option<Hash>);
+
+/// Why a [`trie_diff_async`] refused: the two answer differently, and the
+/// second names its cut point (EXTENSION-TREE §3.8 R3).
+#[derive(Debug)]
+pub enum TrieDiffError {
+    /// A node the store could not read: `500 storage_error` / `507`.
+    Unreadable(entity_store::StoreError),
+    /// A node the diff needed and the store does not hold, or that is not a
+    /// node: `502 incomplete_walk`, `declared_by` the node that names it.
+    Incomplete(IncompleteWalk),
+}
+
+impl std::fmt::Display for TrieDiffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "a trie node could not be read: {e}"),
+            Self::Incomplete(w) => write!(
+                f,
+                "the trie node {} declared by {} is not held: the walk is incomplete",
+                w.missing_hash, w.declared_by
+            ),
+        }
+    }
+}
+
+/// A node to read, with what declared it.
+fn read_declared(
+    read: NodeReader<'_>,
+    node: Hash,
+    declared_by: Hash,
+) -> Result<SnapshotNodeData, Box<IncompleteWalk>> {
+    load_trie_node_with(read, node).ok_or_else(|| {
+        Box::new(IncompleteWalk {
+            missing_hash: node,
+            declared_by,
+        })
+    })
+}
+
+/// What one entry at one position holds: its bucket's tuples, or every
+/// binding of the subtree it links, with [`collect_all_bindings_through`]'s
+/// cut point.
+fn entry_bindings_with(
+    read: NodeReader<'_>,
+    entry: &Entry,
+    declared_by: Hash,
+) -> Result<BTreeMap<String, Hash>, Box<IncompleteWalk>> {
+    match entry {
+        Entry::Bucket(b) => Ok(b.iter().cloned().collect()),
+        Entry::Link(sub) => collect_all_bindings_through(read, *sub, declared_by),
+    }
+}
+
+fn diff_maps(
+    a: &BTreeMap<String, Hash>,
+    b: &BTreeMap<String, Hash>,
+    out: &mut BTreeMap<String, TrieChange>,
+) {
+    for (k, va) in a {
+        match b.get(k) {
+            Some(vb) if vb == va => {}
+            other => {
+                out.insert(k.clone(), (Some(*va), other.copied()));
+            }
+        }
+    }
+    for (k, vb) in b {
+        if !a.contains_key(k) {
+            out.insert(k.clone(), (None, Some(*vb)));
+        }
+    }
+}
+
+/// ⛔ **The paths two tries bind differently, at the cost of the change, not
+/// the tree** (per-file DRAFT 7 §12.1: *"a tree diff costs the change"*).
+///
+/// Two equal links are skipped without reading either; differing links are
+/// read and compared position by position; a position one side holds and the
+/// other does not, or where one holds a bucket and the other a link, is
+/// compared by what each holds there. It reads nothing but the two tries, and
+/// it needs no canonical form: a position holds every key whose hash slice
+/// lands there, in a bucket or below a link, in either trie.
+///
+/// `a` or `b` `None` is the empty trie. `declared_by_a` / `declared_by_b` name
+/// what declares each root (the version entry), the cut point when the root
+/// itself does not resolve. **A node it needs and `read` does not answer is
+/// `Err`, never a shorter diff** (§13.1: a read it cannot make is no answer).
+pub fn trie_diff_with(
+    read: NodeReader<'_>,
+    a: Option<Hash>,
+    declared_by_a: Hash,
+    b: Option<Hash>,
+    declared_by_b: Hash,
+) -> Result<BTreeMap<String, TrieChange>, Box<IncompleteWalk>> {
+    let mut out = BTreeMap::new();
+    let all = |root: Hash, declared_by: Hash| collect_all_bindings_through(read, root, declared_by);
+    match (a, b) {
+        (None, None) => {}
+        (Some(x), Some(y)) if x == y => {}
+        (Some(x), None) => diff_maps(&all(x, declared_by_a)?, &BTreeMap::new(), &mut out),
+        (None, Some(y)) => diff_maps(&BTreeMap::new(), &all(y, declared_by_b)?, &mut out),
+        (Some(x), Some(y)) => {
+            // (node of a, its declarer), (node of b, its declarer)
+            let mut pending = vec![((x, declared_by_a), (y, declared_by_b))];
+            while let Some(((ha, da), (hb, db))) = pending.pop() {
+                let na = read_declared(read, ha, da)?;
+                let nb = read_declared(read, hb, db)?;
+                for p in 0..K {
+                    let (in_a, ia) = position(na.map, p);
+                    let (in_b, ib) = position(nb.map, p);
+                    match (in_a.then(|| &na.data[ia]), in_b.then(|| &nb.data[ib])) {
+                        (None, None) => {}
+                        (Some(Entry::Link(la)), Some(Entry::Link(lb))) => {
+                            if la != lb {
+                                pending.push(((*la, ha), (*lb, hb)));
+                            }
+                        }
+                        (ea, eb) => {
+                            let ma = match ea {
+                                Some(e) => entry_bindings_with(read, e, ha)?,
+                                None => BTreeMap::new(),
+                            };
+                            let mb = match eb {
+                                Some(e) => entry_bindings_with(read, e, hb)?,
+                                None => BTreeMap::new(),
+                            };
+                            diff_maps(&ma, &mb, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`trie_diff_with`] over a store that may wait, read through
+/// [`entity_store::load_for_sync_walk`]: one statement of the diff. A read
+/// the store fails is `Unreadable`; a node it does not hold, `Incomplete`.
+pub async fn trie_diff_async(
+    store: &dyn ContentStore,
+    a: Option<Hash>,
+    declared_by_a: Hash,
+    b: Option<Hash>,
+    declared_by_b: Hash,
+) -> Result<BTreeMap<String, TrieChange>, TrieDiffError> {
+    entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        trie_diff_with(read, a, declared_by_a, b, declared_by_b)
+    })
+    .await
+    .map_err(TrieDiffError::Unreadable)?
+    .map_err(|w| TrieDiffError::Incomplete(*w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

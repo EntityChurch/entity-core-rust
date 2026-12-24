@@ -44,7 +44,10 @@ RUN cargo install wasm-bindgen-cli --version 0.2.129 --locked \
 
 FROM toolchain AS builder
 COPY . .
-RUN cargo build --release -p entity-cli \
+# `CARGO_FEATURES`, empty by default: features for the `entity` binary, e.g. `perfile`
+# (`make build FEATURES=perfile`). Empty builds exactly what it always built.
+ARG CARGO_FEATURES=
+RUN cargo build --release -p entity-cli ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
  && install -Dm755 target/release/entity /out/entity
 
 FROM debian:bookworm-slim AS runtime
@@ -68,9 +71,14 @@ ENTRYPOINT ["entity"]
 # claim; `org.entity.git.dirty` carries the same fact machine-readably.
 #
 # Declared last so the changing value only rebuilds the metadata layer.
+#
+# `org.entity.cargo.features` names the features the binary was built with, so an
+# image built with `perfile` cannot be scored as the default kernel, or the reverse.
 ARG GIT_COMMIT=unknown
 ARG GIT_DIRTY=false
+ARG CARGO_FEATURES=
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.entity.git.commit="${GIT_COMMIT}" \
       org.entity.git.dirty="${GIT_DIRTY}" \
+      org.entity.cargo.features="${CARGO_FEATURES}" \
       org.opencontainers.image.source="https://github.com/EntityChurch/entity-core-rust"

@@ -25,6 +25,7 @@ pub mod dispatcher;
 pub mod display;
 pub mod format;
 pub mod path;
+pub mod registry;
 pub mod result;
 pub mod runtime;
 pub mod session;
@@ -34,6 +35,7 @@ pub mod verbs;
 
 pub use action::{AppActionSink, PeerMode, ShellRequest, TailInfo};
 pub use binding::{EntityRead, PeerBinding, PeerData, QueryMatch, QueryResults, TreeListingEntry};
+pub use registry::{Command, Effect, Kind, Needs, Param, RegisterError, Registry, Section, Tier};
 pub use result::{
     DispatchChunk, EntityView, ErrorCode, InfoRow, ListingSection, ShellError, StreamChunk,
     TreeEntry, TreeView, VerbOutput,

@@ -1682,10 +1682,11 @@ pub fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Ha
         fields.push((entity_ecf::text("depth"), entity_ecf::integer(n as i64)));
     }
     fields.push((entity_ecf::text("prefix"), entity_ecf::text(&prefix)));
+    // 3.21 §4.4.6: `since` is `array_of system/hash`; one held version is a list of one.
     if let Some(h) = since {
         fields.push((
             entity_ecf::text("since"),
-            ciborium::Value::Bytes(h.to_bytes().to_vec()),
+            ciborium::Value::Array(vec![ciborium::Value::Bytes(h.to_bytes().to_vec())]),
         ));
     }
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
@@ -1740,10 +1741,11 @@ pub fn build_pull_params(
     if let Some(rp) = remote_prefix.as_deref().filter(|s| !s.is_empty()) {
         fields.push((entity_ecf::text("remote_prefix"), entity_ecf::text(rp)));
     }
+    // 3.21 §4.4.6: `since` is `array_of system/hash`; one held version is a list of one.
     if let Some(h) = since {
         fields.push((
             entity_ecf::text("since"),
-            ciborium::Value::Bytes(h.to_bytes().to_vec()),
+            ciborium::Value::Array(vec![ciborium::Value::Bytes(h.to_bytes().to_vec())]),
         ));
     }
     let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));

@@ -229,6 +229,15 @@ fn named(path: &str) -> Option<ResourceTarget> {
 /// (the ceiling, which covers everything here; the tree's own grant before
 /// `A-466-2`) allows it — `200`, and this row reddens while the control below
 /// stays green.
+///
+/// ⚠ **Where the 403 lands moved** (browser-rust CR-17l-1): the dispatcher now
+/// judges an armed principal against the child's operation, as the wire judges
+/// a caller, so a principal covering nothing is refused at the dispatch
+/// (`capability_denied`) before the tree's `check_caller_path` runs. This row
+/// still witnesses the threading (the mutation above still reddens it); the
+/// access-site check is witnessed by `core/tree`'s rows, which hand the tree a
+/// principal directly, and the dispatch step by
+/// `an_armed_dispatch_hands_its_child_the_principals_passing_entries.rs`.
 #[tokio::test]
 async fn a_standing_principal_that_covers_nothing_refuses_the_path_it_was_armed_for() {
     let status = sub_dispatch(

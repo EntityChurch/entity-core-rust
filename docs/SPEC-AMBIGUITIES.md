@@ -8908,3 +8908,182 @@ entity, not `low`, at such a path: no strategy, field merge, deletion resolution
 every peer computes one virtual base from the DAG alone. Built: the fold (`base.rs`, `decide_nothing`) takes no
 context at all, so nothing the caller holds can reach it. Row `am13_rev_virtual_base_decides_nothing_under_a_handler`,
 red under §23.2's fold at *"resolves=true: one hash"*.
+
+## `REV-SINCE-BEHIND` — REVISION 3.21 §4.4.6: *"no version at or behind any member (§3.4)"* withholds a set node the caller does not hold
+
+**Passage.** §4.4.6 (`fetch-params.since`): *"Stop watermark: the walk returns no version at or behind any member
+(§3.4)."* Its bullet: *"Behind `since` is every version at or behind some member (§3.4): a version is placed by the
+content versions under it, never by its parents alone."* §3.4: *"`v` is at or behind `h` when every content version
+under `v` is `h` or an ancestor of `h`."*
+
+**Ambiguity.** `since` names what the caller HOLDS. *At or behind* says where a version's CONTENT is, and a caller
+holding every content version under a set node does not thereby hold the set node's own entry. Read literally, the walk
+withholds such a node. The case, reachable in 3.21: the responder's head is a writing version `W` on a cross-link
+`X = {A, B}`; the caller's `since` is `M`, a commit on `X2 = {A, B, C}`. `A` and `B` are under `M`, so `X` is *at or
+behind* `M` and is not served; `W` is, naming a parent the caller never received. The caller's next page asks AT `X`
+(H-12's frontier), and a start behind `since` returns nothing; only §4.4.8's deepen, which asks with no `since`, brings
+`X` — with all of its history, the O(history) re-send FOLLOWING §26 exists to end. Under per-file the same holds of a
+derived version, whose entry a receiver needs to compute its tree (§12.4 site 1).
+
+**Interim (built, `dag::fetch_walk`).** Behind the list is every member and every version reachable from one by
+parent links (ancestry), as go's `behindSince` builds it. Every row §26 names passes under it, since what fixed the
+dropped `since` is `pull`'s START, the content versions under its pointer, which ancestry places exactly. Rows
+`rev_since_is_under` (green under either reading) and `rev_since_serves_a_set_node_the_caller_lacks` (red under the
+literal reading). *Recommendation:* §4.4.6 reads *"the walk returns no member and no version reachable from one by
+parent links"*, and §3.4's sentence listing *"`fetch`'s `since`"* among the placements moves to `pull`'s start alone.
+What the literal reading would save (a replaced set node a later write sits on, re-served; go G-17a-3, measured small)
+is not worth a parent the caller lacks.
+
+*Routed again 2026-12-17 (rust `-17-c` R-17c-2), with py's alternative as a second clause: a version the caller names in
+`frontier` is served even when it is behind `since`, which closes the shallow caller ancestry alone leaves to the
+deepen. Rust's responder does not serve that yet (`dag::fetch_walk` drops a start behind the list); built with per-file
+slice 6.*
+
+**Ruled 2026-12-17: both clauses taken** (arch `-17-d` §2, FOLLOWING Am. 16 §28.1 and §28.2, relayed by go `-17-d` §3).
+§28.1 is our recommended wording; §28.2: *"A listed version is returned even when it is behind `since`. The walk from
+it still stops at `since`."* Both built: `dag::fetch_walk(.., listed, ..)`; rows `rev_since_serves_a_set_node_the_caller_lacks`
+(§28.1) and `rev_frontier_behind_since_is_served` (§28.2, go's `REV-FRONTIER-BEHIND-SINCE`, our one F at `e8bef2ea`).
+
+## `PF-RECORD-SHAPE` — per-file DRAFT 7 §4: the conflict record's members are not named
+
+**Passage.** §4: *"It is a `system/revision/conflict` entity naming each frontier write's version and entity (absent for
+a delete), sorted by version, and the entity shown at `p`."* §9.2's check compares roots byte for byte, and a derived
+root binds the record (§10.7).
+
+**Ambiguity.** The member names and nesting are not in the text, and two kernels that spell one record two ways compute
+two roots for one cover, and each refuses the other's derived versions at every open path (`409 derived_mismatch`).
+
+**Interim (built, `perfile::decide::Record`).** go's spike's shape, read as interop context so the two kernels mint one
+record: `{path: text, frontier: [{version: system/hash, entity?: system/hash}], shown?: system/hash}`, ECF order,
+`frontier` sorted by `version` as unsigned bytes, `entity` absent for a delete, `shown` absent where no edit is shown.
+An entity of that type with no `frontier` is no record (3.21's peer-local shape). *Recommendation:* state the shape in
+§4, and give `system/revision/conflict` its descriptor in the same fold.
+
+## `PF-DERIVED-FALSE` — per-file DRAFT 7 §9.2: a `derived` member that is not `true`
+
+**Passage.** §9.2: *"`derived: {type_ref: "primitive/bool", optional: true}`, written only when true."*
+
+**Ambiguity.** A version entry carrying `derived: false` (or any non-`true` value) is a second hash for a writing
+version's state. The text says how to write the mark, not what a receiver does with a mark written another way.
+
+**Interim (built, `perfile::Mark::Malformed`).** One value, one encoding: such a version is classified as writing (the
+mark is not `true`) and **refused when checked** (`409 derived_mismatch`, naming the version and no path), as §10.4
+refuses a derived version whose parents are not a cover. *Recommendation:* §9.2 adds *"a `derived` member with any
+other value is a mismatch."*
+
+## `PF-COPY-OVER-A-WRITE` — per-file DRAFT 7 §2.3, §11.3: a kept copy's name that is also a written path
+
+**Passage.** §2.3: *"Under `keep-both`: every other edit is bound beside the path, at §2.3's kept-copy name."* §4: a
+write to any member of a conflict unit is a write to the unit's path and each member. §11.3: a display that ended is
+unbound.
+
+**Ambiguity.** A path with the kept-copy shape can have writes of its own (a person edited the copy: it is an ordinary
+file from then on, §4) while the owner's open conflict still displays a copy there. The text does not say which binds.
+
+**Interim (built, `perfile::sync`, as go's spike reads it).** The path's own state, from its own frontier, binds; the
+display binds only where that state is unbound and not a delete. A record path always takes the display. A copy any
+member binds whose owner is decided, and that no conflict now shows, is unbound (the display ended). The copy's name is
+landed H-8's: the first four bytes of the entity's **native** digest, so one entity homed at two formats has two copy
+names (not new here). *Recommendation:* one sentence in §2.3.
+
+## `PF-MISMATCH-PATH` — per-file DRAFT 7 §9.2 with §12.4 site 1: the first differing path of a tree nobody fetched
+
+**Passage.** §9.2: *"going in answers `409 derived_mismatch`, naming the version and the first path, in byte order,
+where the two roots differ."* §12.4 site 1: *"a receiver never fetches a derived version's tree: it computes it."*
+
+**Ambiguity.** A receiver that computes instead of fetching holds only its own root; the claimed root's nodes are not
+held, so no path can be named without fetching the tree the rule says not to fetch.
+
+**Interim (built, `PfWalk::check_derived`).** Name the first differing path where the claimed tree is held to read;
+otherwise name the version and no path. *Recommendation:* *"…and, where it holds the claimed tree, the first path…"*.
+
+## `PF-ASKED-SIDE` — per-file DRAFT 8 §5: a side whose writes bind more than one entity
+
+**Passage.** §5: *"`source-wins` / `target-wins` take the frontier writes reachable only from the remote head, or only
+from the local one. Where every frontier write is reachable from both, there is no side to take, and the conflict stays
+open."* *"Each decision is a binding that differs from the sync merge's."*
+
+**Ambiguity.** A decision is one binding at `p`, and §5 says what to take as a set of writes. Where the writes reachable
+only from one head bind two entities (that side held its own open conflict at `p` when it was asked), "take" does not
+name one binding, and a writing version cannot carry a new record (§10.7: records are computed, never written; §12.3).
+
+**Interim (built, `PfWalk::asked_merge`, `side`).** Taken only where the side's writes bind one entity (the marker for
+a delete). Otherwise the conflict stays open, as where there is no side. *Recommendation:* §5 reads *"…take the entity
+the frontier writes reachable only from the remote head bind, where they bind one; where there is no such write, or
+they bind several, the conflict stays open."* Deciding among the side's own writes by the rule would be the rule's
+decision, not the caller's, and the caller can ask again after reading the side's record.
+
+## `PF-ASKED-ORDER` — per-file DRAFT 8 §5: `source-wins` under `merge_order: "deterministic"`
+
+**Passage.** §5: *"`caller-perspective` keeps its meaning here, because a caller exists."* `EXTENSION-REVISION` §4.4.4
+with FOLLOWING Am. 11 §22.3: under `"deterministic"` the two sides at a path are ordered by their entities, and
+`source-wins` takes the higher.
+
+**Ambiguity.** §5 states `caller-perspective`'s meaning and not `deterministic`'s. Read with §22.3, `source-wins` under
+`deterministic` would take the greater entity, whoever's it is; read with §5's own sentence it takes the remote's.
+
+**Interim (built).** By reachability under either value: the remote head's side is the source. *Recommendation:* §5
+says so (*"whatever `merge_order` says"*). `deterministic` exists so that two peers merging one pair of heads mint one
+version; a merge a person asks for is that person's write, and §5 already makes it one, so ordering its sides by
+content would answer a question the caller did not ask.
+
+## `PF-ASKED-COPIES` — per-file DRAFT 8 §5 with §11.3: a decided unit's kept copies
+
+**Passage.** §11.3: *"A kept copy and a record are displays… When the target's state no longer shows one, the display
+ended, and the apply unbinds it."* §5: the decisions are writes; §15.2: the version binds the marker at the decided
+unit's record.
+
+**Ambiguity.** Under `keep-both`, a unit decided by the caller has kept copies in the base state. The text does not say
+whether the asked version keeps them (as a person's accept by removing the record leaves them) or ends them.
+
+**Interim (built).** They end: the asked version unbinds the decided unit's kept copies, as a sync merge unbinds a
+display no state shows (§11.3). Kept, they would be files nobody wrote that no later merge ends (`unit_of` reads the
+record, which is now the marker), the folder drift §11.3 was written against; and a per-call `keep_both_fields` that
+resolves the conflict would still leave its copy (3.21's H-8 row `h8_a_per_call_keep_both_fields_outranks_the_records`
+read that way). The overridden side stays in history. *Recommendation:* §5 gains *"A decided conflict's displays end:
+its kept copies are unbound with its record."*
+
+## `PF-ASKED-OTHER-VALUES` — per-file DRAFT 8 §5: a per-call value other than `source-wins` / `target-wins`
+
+**Passage.** §5: *"`merge` or `pull` with a per-call `strategy` (H-7) … is the sync merge of §3 followed by the caller's
+decisions at each open conflict"*, and it names `source-wins`, `target-wins` and `caller-perspective`. §10.7: *"The
+conflict record is computed, never written"*; §12.3: a writing version's records are its base state's less its units.
+
+**Ambiguity.** 3.21's per-call table also carries `three-way`, `lww`, `manual`, `keep-both` (with H-8's
+`keep_both_fields`, `keep_both_order`, `keep_both_order_beside`) and `deletion_resolution`. §5 does not say what any of
+them decides. Two consequences follow from the text as it stands. (1) A per-call value never reaches a path the
+record's rule decided **without** a record: under `preserve-on-conflict`, a delete against an edit is decided (the
+edit), so a caller asking `deletion_resolution: deletion-wins` still gets the edit. (2) A per-call `keep-both` that
+would show copies and a record leaves a display a writing version cannot carry (§10.7, §12.3), so it cannot be honored
+as a display.
+
+**Interim (built, `PfWalk::asked_merge`, `BaseRule::under_call`).** At each open conflict the call's values outrank the
+record's for that path (REVISION DRAFT 2 §4.3 item 3's precedence). Where that rule decides without a record (a field
+merge under the call's `keep_both_fields`, a call's `deletion_resolution` at an open delete-against-edit), the decision
+is a write. Where it leaves a record, the conflict stays open as the sync merge shows it. Measured at rust: eight of
+3.21's per-call rows read differently under `perfile` (H-7 `deletion-wins` over `preserve-on-conflict`; H-8 and KEPT
+§3r.1's per-call `keep-both` copies and order; a 3.21 cross-link). None is in a per-file row, and per-file's own rows are
+green.
+
+*Recommendation:* §5 gains the table. `source-wins` / `target-wins` as written; any other value decides an open
+conflict where the rule with that value in it decides without a record, and otherwise leaves it open; **and a per-call
+value never reaches a path the rule decided**, said in so many words, since a caller reading 3.21's table will expect
+otherwise. If a per-call `keep-both` should mean something, the coherent one is a decision: `p` keeps what is shown,
+each other edit is bound at its kept-copy name **as a write**, and the record closes as the marker (the conflict is
+closed with both in view). That is a new meaning, so it is arch's to give or withhold. We have not built it.
+
+## `PF-MERGE-WORD` — per-file DRAFT 8 §3 step 4: `merged`, or 3.21's `merged_with_conflicts`
+
+**Passage.** §3 step 4: *"The answer is `200 merged` naming the version, with the paths whose conflict opened or
+closed."* `EXTENSION-REVISION` 3.21 §4.4.4's result: *`"merged" if len(conflicts) == 0 else
+"merged_with_conflicts"`*. The draft does not say it replaces that rule.
+
+**Ambiguity.** Read as a status string, a sync merge that opens a conflict answers the same word as one that opens
+none; read as "the merge succeeded", 3.21's rule stands. Both kernels list the path in `conflicts` either way. go read
+the second, we built the first at `d2e3673e`; go's wire score showed the split on three rows (go `-17-h` §2).
+
+**Interim (built, `merge_word` in `perfile/going_in.rs`).** 3.21's rule stands: a written merge is `merged`, or
+`merged_with_conflicts` where the version leaves a conflict open; the dry run is `would_merge` / `would_conflict` by the
+same test, through the same function. Our SDK already documents the split (`bindings/sdk/src/revision.rs`, the merge
+result's `status`), and a 3.21 client reads `status` to decide whether to show a conflict. Recommended to arch with go
+(G-17h-1). Row `perfile_a_merge_that_leaves_a_conflict_open_says_so`.

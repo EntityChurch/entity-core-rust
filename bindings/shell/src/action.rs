@@ -100,6 +100,13 @@ pub trait AppActionSink {
             .into_iter()
             .find(|name| normalize_window_token(name) == key)
     }
+
+    /// One line saying what a window type (an `available_windows` name) is for, in the person's
+    /// language: what bare `open` shows beside each name, and what a palette or a Guide shows. Default
+    /// `None` — the listing is then names alone, as before.
+    fn window_description(&self, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 fn normalize_window_token(s: &str) -> String {

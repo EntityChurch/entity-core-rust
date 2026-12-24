@@ -1884,6 +1884,7 @@ fn system_tree_snapshot_node() -> TypeDefinition {
 // Revision extension types (EXTENSION-REVISION §2)
 // ============================================================================
 
+#[cfg(not(feature = "perfile"))]
 fn system_revision_entry() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/entry")
         .field("parents", arr(t("system/hash")))
@@ -1891,6 +1892,29 @@ fn system_revision_entry() -> TypeDefinition {
         .build()
 }
 
+/// Per-file DRAFT 7 §9.2: `derived`, written only when true.
+#[cfg(feature = "perfile")]
+fn system_revision_entry() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/entry")
+        .field("derived", opt("primitive/bool"))
+        .field("parents", arr(t("system/hash")))
+        .field("root", t("system/hash"))
+        .build()
+}
+
+/// Per-file DRAFT 7 §4: the record names a frontier. ⚠ The element's members
+/// (`{version, entity?}`) are go's spike's and its named type is arch's to give
+/// (SPEC-AMBIGUITIES `PF-RECORD-SHAPE`), so it is described as `primitive/any`.
+#[cfg(feature = "perfile")]
+fn system_revision_conflict() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/conflict")
+        .field("frontier", arr(t("primitive/any")))
+        .field("path", t("primitive/string"))
+        .field("shown", opt("system/hash"))
+        .build()
+}
+
+#[cfg(not(feature = "perfile"))]
 fn system_revision_conflict() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/conflict")
         .field("base", opt("system/hash"))
@@ -2045,7 +2069,8 @@ fn system_revision_fetch_params() -> TypeDefinition {
         .field("prefix", t("system/tree/path"))
         .field("remote_prefix", opt("system/tree/path"))
         .field("remote", opt("primitive/string"))
-        .field("since", opt("system/hash"))
+        // 3.21 §4.4.6 (FOLLOWING §26): what the caller holds, a list.
+        .field("since", opt_arr(t("system/hash")))
         .field("depth", opt("primitive/uint"))
         .field("frontier", opt_arr(t("system/hash")))
         .build()
@@ -2066,7 +2091,7 @@ fn system_revision_pull_params() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/pull-params")
         .field("prefix", t("system/tree/path"))
         .field("remote_prefix", opt("system/tree/path"))
-        .field("since", opt("system/hash"))
+        .field("since", opt_arr(t("system/hash")))
         .field("depth", opt("primitive/uint"))
         .field("remote", opt("primitive/string"))
         .field("strategy", opt("primitive/string"))

@@ -126,24 +126,141 @@ impl std::error::Error for BuildError {}
 /// How often a step whose output a later step takes is read while it runs.
 const POLL_MS: u32 = 2_000;
 
-/// ⭐ **Build `version` of `author`'s `repo` on `author`**, under the caller's `key` (a caller that
-/// retries sends the key it made the first time, WL-3).
-///
-/// ⭐ **Every step of the build file, in order** ([`manifest::BuildFile::order`]). A step's inputs
-/// are the version (its one unbound `in` mount), versions of other repositories, and the outputs of
-/// the steps before it. A step whose stack and inputs are those of a run of its instance that already
-/// succeeded is not run again: that run stands for it. Otherwise it is applied under `{key}-{step}`,
-/// and when a later step takes its output, read until it ends; one that does not succeed stops the
-/// walk ([`BuildError::Step`]), and nothing after it starts. The last steps, whose outputs nothing
-/// here takes, are started and not waited on. Pressing again with a new key resumes: every step that
-/// succeeded is found, and the first that did not is run again.
-pub async fn start(
+/// ⭐ **A build file read and every name in it resolved, nothing applied yet** ([`prepare`]): what a
+/// caller, or a handler checking a caller at its door, knows before the first step. Walked by
+/// [`step`] and [`settle`], in [`Prepared::order`].
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    author: String,
+    repo: Repo,
+    version: Hash,
+    bundle: Hash,
+    file: manifest::BuildFile,
+    resolved: BTreeMap<(String, Option<Hash>), Source>,
+    others: BTreeMap<String, Source>,
+    /// Every repository the build reads: the version's own, then each step's repository inputs.
+    reads: Vec<Read>,
+}
+
+/// ⭐ **One repository a build reads, and what reads it** — so a caller refused it is told which step
+/// and which input (`APP-CONVENTION-BUILD-FILE` `BF-16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    /// The repository's versioned prefix (`create::versioned_prefix`).
+    pub prefix: String,
+    /// The step and the mount that bind it; `None` for the version being built, which every step reads.
+    pub by: Option<(String, String)>,
+}
+
+/// One step of a [`Prepared`] build, as the door sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedStep {
+    pub step: String,
+    /// The instance its runs are kept under ([`StepRun::instance`]).
+    pub instance: String,
+    /// The payload kind its `apply` asks for.
+    pub kind: String,
+    /// The step asks for the network (`requests.reach`).
+    pub network: bool,
+}
+
+impl Prepared {
+    /// The steps, in the order they are walked.
+    pub fn order(&self) -> Vec<String> {
+        self.file.order().into_iter().map(str::to_string).collect()
+    }
+
+    /// Every step, in order, with what its `apply` will ask.
+    pub fn steps(&self) -> Vec<PlannedStep> {
+        self.file
+            .order()
+            .into_iter()
+            .map(|name| PlannedStep {
+                step: name.to_string(),
+                instance: self.instance(name),
+                kind: KIND_CONTAINER_STACK.to_string(),
+                network: self.file.steps[name].network,
+            })
+            .collect()
+    }
+
+    /// ⭐ **The versioned prefix of every repository this build reads** (`create::versioned_prefix`),
+    /// the version's own first: what a caller must be able to read for the build to bind it.
+    pub fn reads(&self) -> &[Read] {
+        &self.reads
+    }
+
+    /// Every further input, by mount ([`Started::others`]).
+    pub fn others(&self) -> &BTreeMap<String, Source> {
+        &self.others
+    }
+
+    /// The peer whose repository it is, and that runs it.
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+
+    pub fn version(&self) -> Hash {
+        self.version
+    }
+
+    /// The version's bundle name, which the build is handed as its input.
+    pub fn bundle(&self) -> Hash {
+        self.bundle
+    }
+
+    /// Whether a later step takes `step`'s output, so the walk waits on it before going on.
+    pub fn is_taken(&self, step: &str) -> bool {
+        self.file
+            .steps
+            .values()
+            .flat_map(|s| s.inputs.values())
+            .any(|i| matches!(i, InputFrom::Step { step: from, .. } if from == step))
+    }
+
+    fn one(&self) -> bool {
+        self.file.is_one_step()
+    }
+
+    fn instance(&self, name: &str) -> String {
+        if self.one() {
+            self.repo.id.as_str().to_string()
+        } else {
+            format!("{}-{name}", self.repo.id.as_str())
+        }
+    }
+
+    fn declared(&self, name: &str) -> usize {
+        self.file.steps[name].stack.outputs().count()
+    }
+}
+
+/// What the steps walked so far made, by step and output: what a later step's inputs are read from.
+pub type Outputs = BTreeMap<String, BTreeMap<String, Hash>>;
+
+/// One step [`step`] started or found done.
+#[derive(Debug, Clone)]
+pub struct Stepped {
+    pub run: StepRun,
+    /// The apply's answer; `None` when an ended run stood for the step.
+    pub applied: Option<Applied>,
+    /// The run that stood for it, when one did: already ended.
+    pub ended: Option<Run>,
+}
+
+/// ⭐ **Read `version`'s build file on `author` and resolve every name in it** — the version, each
+/// further input's version and bundle — and refuse a file no stack can be read from, before anything
+/// is applied.
+pub async fn prepare(
     dispatch: &DispatchHandle,
     author: &str,
     repo: &Repo,
     version: &Hash,
-    key: &str,
-) -> Result<Started, BuildError> {
+) -> Result<Prepared, BuildError> {
     let files = live::fetch_version(dispatch, author, repo, version)
         .await
         .map_err(BuildError::Read)?;
@@ -169,130 +286,206 @@ pub async fn start(
     // Every repository input, read once per repository and version asked.
     let mut resolved: BTreeMap<(String, Option<Hash>), Source> = BTreeMap::new();
     let mut others = BTreeMap::new();
-    for step in file.steps.values() {
+    let mut reads = vec![Read {
+        prefix: crate::create::versioned_prefix(author, repo),
+        by: None,
+    }];
+    let mut prefixes: BTreeMap<(String, Option<Hash>), String> = BTreeMap::new();
+    for (name, step) in &file.steps {
         for (mount, from) in &step.inputs {
             if let InputFrom::Repository { id, version } = from {
                 let k = (id.clone(), *version);
                 if !resolved.contains_key(&k) {
-                    let found = resolve(dispatch, author, id, version.as_ref())
+                    let (found, prefix) = resolve(dispatch, author, id, version.as_ref())
                         .await
                         .map_err(|why| BuildError::Input(mount.clone(), why))?;
+                    prefixes.insert(k.clone(), prefix);
                     resolved.insert(k.clone(), found);
                 }
+                reads.push(Read {
+                    prefix: prefixes[&k].clone(),
+                    by: Some((name.clone(), mount.clone())),
+                });
                 others
                     .entry(mount.clone())
                     .or_insert_with(|| resolved[&k].clone());
             }
         }
     }
-    let taken: std::collections::BTreeSet<&str> = file
+    Ok(Prepared {
+        author: author.to_string(),
+        repo: repo.clone(),
+        version: *version,
+        bundle: files.bundle,
+        file,
+        resolved,
+        others,
+        reads,
+    })
+}
+
+/// ⭐ **Start step `name` of `prepared`, or find a run that stands for it.** Its inputs are the version,
+/// versions of other repositories, and `outputs` of the steps before it. A run of its instance that
+/// already succeeded with the same stack and inputs stands for it and nothing is applied; otherwise
+/// it is applied under `{key}-{name}` (`key` itself for a file of one step).
+pub async fn step(
+    dispatch: &DispatchHandle,
+    prepared: &Prepared,
+    outputs: &Outputs,
+    name: &str,
+    key: &str,
+) -> Result<Stepped, BuildError> {
+    let author = prepared.author.as_str();
+    let step = prepared
+        .file
         .steps
-        .values()
-        .flat_map(|s| s.inputs.values())
-        .filter_map(|i| match i {
-            InputFrom::Step { step, .. } => Some(step.as_str()),
-            InputFrom::Repository { .. } => None,
+        .get(name)
+        .ok_or_else(|| BuildError::File(format!("there is no step `{name}`")))?;
+    let instance = prepared.instance(name);
+    let mut inputs = BTreeMap::new();
+    for m in step.unbound() {
+        inputs.insert(m.to_string(), prepared.bundle);
+    }
+    for (mount, from) in &step.inputs {
+        let bundle = match from {
+            InputFrom::Repository { id, version } => {
+                prepared.resolved[&(id.clone(), *version)].bundle
+            }
+            InputFrom::Step { step: from, output } => *outputs
+                .get(from.as_str())
+                .and_then(|o| o.get(output))
+                .ok_or_else(|| BuildError::Step {
+                    step: from.clone(),
+                    run_path: String::new(),
+                    why: format!("it has no output `{output}`"),
+                })?,
+        };
+        inputs.insert(mount.clone(), bundle);
+    }
+    let source = step
+        .unbound()
+        .first()
+        .map(|m| m.to_string())
+        .or_else(|| step.stack.inputs().next().map(str::to_string))
+        .unwrap_or_default();
+    let supplied = client::describe_step(
+        step.stack.to_entity().map_err(BuildError::File)?,
+        step.network,
+    )
+    .map_err(BuildError::Apply)?;
+    let declared = prepared.declared(name);
+    let done = client::runs(dispatch, author, &instance)
+        .await
+        .map_err(BuildError::Apply)?
+        .into_iter()
+        .filter(|(_, r)| {
+            r.description == supplied.description && r.inputs == inputs && succeeded(r, declared)
         })
-        .collect();
-    let mut outputs: BTreeMap<&str, BTreeMap<String, Hash>> = BTreeMap::new();
+        .max_by_key(|(_, r)| r.ended_at);
+    let (run_path, applied, ended) = match done {
+        Some((at, r)) => (at, None, Some(r)),
+        None => {
+            // ⛔ **On its own peer, an apply is the peer's own act, and that reads the store, never
+            // what the request carried** (WORKLOAD Am. 9 17.1; the supervisor's `admitted`). So the
+            // host walking a build keeps the description and stack before it applies them.
+            if author == dispatch.local_peer_id() {
+                for e in &supplied.entities {
+                    dispatch.content_put_kept(e.clone()).await.map_err(|why| {
+                        BuildError::File(format!("could not keep the step: {why}"))
+                    })?;
+                }
+            }
+            let ask = JobAsk {
+                description: supplied.description,
+                inputs: inputs.clone(),
+                idempotency_key: if prepared.one() {
+                    key.to_string()
+                } else {
+                    format!("{key}-{name}")
+                },
+                timeout_ms: None,
+                build: Some(BuildStep {
+                    request: None,
+                    source,
+                    format: KIND_CONTAINER_STACK.into(),
+                    target: None,
+                }),
+                supplied: supplied.entities,
+            };
+            let applied = client::apply_job(dispatch, author, &instance, &ask)
+                .await
+                .map_err(BuildError::Apply)?;
+            let at = format!("{}{}", client::runs_prefix(author, &instance), applied.run);
+            (at, Some(applied), None)
+        }
+    };
+    Ok(Stepped {
+        run: StepRun {
+            step: name.to_string(),
+            instance,
+            reused: ended.is_some(),
+            run_path,
+            inputs,
+        },
+        applied,
+        ended,
+    })
+}
+
+/// ⭐ **Wait for `stepped` to end, and refuse one that did not succeed** ([`BuildError::Step`]). A
+/// success is recorded in `outputs`, for the steps after it.
+pub async fn settle(
+    dispatch: &DispatchHandle,
+    prepared: &Prepared,
+    outputs: &mut Outputs,
+    stepped: &Stepped,
+) -> Result<Run, BuildError> {
+    let name = stepped.run.step.as_str();
+    let run = match &stepped.ended {
+        Some(r) => r.clone(),
+        None => ended(dispatch, &prepared.author, &stepped.run.run_path).await?,
+    };
+    if !succeeded(&run, prepared.declared(name)) {
+        return Err(BuildError::Step {
+            step: name.to_string(),
+            run_path: stepped.run.run_path.clone(),
+            why: how_it_ended(&run),
+        });
+    }
+    outputs.insert(name.to_string(), run.outputs.clone());
+    Ok(run)
+}
+
+/// ⭐ **Build `version` of `author`'s `repo` on `author`**, under the caller's `key` (a caller that
+/// retries sends the key it made the first time, WL-3).
+///
+/// ⭐ **Every step of the build file, in order**: [`prepare`], then [`step`] each, [`settle`]-ing one
+/// whose output a later step takes; one that does not succeed stops the walk, and nothing after it
+/// starts. The last steps, whose outputs nothing here takes, are started and not waited on. Pressing
+/// again with a new key resumes: every step that succeeded is found, and the first that did not is
+/// run again.
+pub async fn start(
+    dispatch: &DispatchHandle,
+    author: &str,
+    repo: &Repo,
+    version: &Hash,
+    key: &str,
+) -> Result<Started, BuildError> {
+    let prepared = prepare(dispatch, author, repo, version).await?;
+    let mut outputs = Outputs::new();
     let mut walked: Vec<StepRun> = Vec::new();
     let mut last = None;
-    for name in file.order() {
-        let step = &file.steps[name];
-        let instance = if one {
-            repo.id.as_str().to_string()
-        } else {
-            format!("{}-{name}", repo.id.as_str())
-        };
-        let mut inputs = BTreeMap::new();
-        for m in step.unbound() {
-            inputs.insert(m.to_string(), files.bundle);
+    for name in prepared.order() {
+        let stepped = step(dispatch, &prepared, &outputs, &name, key).await?;
+        if prepared.is_taken(&name) {
+            settle(dispatch, &prepared, &mut outputs, &stepped).await?;
         }
-        for (mount, from) in &step.inputs {
-            let bundle = match from {
-                InputFrom::Repository { id, version } => resolved[&(id.clone(), *version)].bundle,
-                InputFrom::Step { step: from, output } => *outputs
-                    .get(from.as_str())
-                    .and_then(|o| o.get(output))
-                    .ok_or_else(|| BuildError::Step {
-                        step: from.clone(),
-                        run_path: String::new(),
-                        why: format!("it has no output `{output}`"),
-                    })?,
-            };
-            inputs.insert(mount.clone(), bundle);
-        }
-        let source = step
-            .unbound()
-            .first()
-            .map(|m| m.to_string())
-            .or_else(|| step.stack.inputs().next().map(str::to_string))
-            .unwrap_or_default();
-        let supplied = client::describe_step(
-            step.stack.to_entity().map_err(BuildError::File)?,
-            step.network,
-        )
-        .map_err(BuildError::Apply)?;
-        let declared = step.stack.outputs().count();
-        let done = client::runs(dispatch, author, &instance)
-            .await
-            .map_err(BuildError::Apply)?
-            .into_iter()
-            .filter(|(_, r)| {
-                r.description == supplied.description
-                    && r.inputs == inputs
-                    && succeeded(r, declared)
-            })
-            .max_by_key(|(_, r)| r.ended_at);
-        let (run_path, applied, reused, run) = match done {
-            Some((at, r)) => (at, None, true, Some(r)),
-            None => {
-                let ask = JobAsk {
-                    description: supplied.description,
-                    inputs: inputs.clone(),
-                    idempotency_key: if one {
-                        key.to_string()
-                    } else {
-                        format!("{key}-{name}")
-                    },
-                    timeout_ms: None,
-                    build: Some(BuildStep {
-                        request: None,
-                        source,
-                        format: KIND_CONTAINER_STACK.into(),
-                        target: None,
-                    }),
-                    supplied: supplied.entities,
-                };
-                let applied = client::apply_job(dispatch, author, &instance, &ask)
-                    .await
-                    .map_err(BuildError::Apply)?;
-                let at = format!("{}{}", client::runs_prefix(author, &instance), applied.run);
-                (at, Some(applied), false, None)
-            }
-        };
-        if taken.contains(name) {
-            let run = match run {
-                Some(r) => r,
-                None => ended(dispatch, author, &run_path).await?,
-            };
-            if !succeeded(&run, declared) {
-                return Err(BuildError::Step {
-                    step: name.to_string(),
-                    run_path,
-                    why: how_it_ended(&run),
-                });
-            }
-            outputs.insert(name, run.outputs.clone());
-        }
-        walked.push(StepRun {
-            step: name.to_string(),
-            instance: instance.clone(),
-            run_path: run_path.clone(),
-            reused,
-            inputs,
-        });
-        last = Some((instance, run_path, applied));
+        last = Some((
+            stepped.run.instance.clone(),
+            stepped.run.run_path.clone(),
+            stepped.applied,
+        ));
+        walked.push(stepped.run);
     }
     let (instance, run_path, applied) = last.expect("a build file has a step");
     Ok(Started {
@@ -304,8 +497,8 @@ pub async fn start(
             repeated: true,
         }),
         run_path,
-        bundle: files.bundle,
-        others,
+        bundle: prepared.bundle,
+        others: prepared.others,
         steps: walked,
     })
 }
@@ -368,14 +561,15 @@ async fn build_file(
         .map_err(BuildError::File)
 }
 
-/// The version a further input names on `author`, and its bundle name: the stated version, or the
+/// The version a further input names on `author`, its bundle name, and its repository's versioned
+/// prefix: the stated version, or the
 /// head of the repository's default branch now.
 async fn resolve(
     dispatch: &DispatchHandle,
     author: &str,
     id: &str,
     version: Option<&Hash>,
-) -> Result<Source, String> {
+) -> Result<(Source, String), String> {
     let id = RepoId::new(id).map_err(|e| format!("`{id}` is not a repository id: {e}"))?;
     let src = live::source(dispatch, author);
     let repo = read::repo(&src, &id)
@@ -398,11 +592,15 @@ async fn resolve(
     let files = live::fetch_version(dispatch, author, &repo, &version)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Source {
-        repo: id,
-        version,
-        bundle: files.bundle,
-    })
+    let prefix = crate::create::versioned_prefix(author, &repo);
+    Ok((
+        Source {
+            repo: id,
+            version,
+            bundle: files.bundle,
+        },
+        prefix,
+    ))
 }
 
 /// ⭐ **The version of `author`'s `repo` whose bundle name is `bundle`**: a build's input read back as

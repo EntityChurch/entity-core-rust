@@ -8,6 +8,7 @@ description = "Facade crate: re-exports Entity Core Protocol public API"
 default = ["entity-peer/default"]
 websocket = ["entity-peer/websocket"]
 sqlite = ["entity-peer/sqlite"]
+perfile = ["entity-peer/perfile"]
 
 [dependencies]
 entity-ecf.workspace = true

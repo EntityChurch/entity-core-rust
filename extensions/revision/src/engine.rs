@@ -287,10 +287,25 @@ impl RevisionEngine {
         let current = trie::collect_all_bindings_async(store, root)
             .await
             .map_err(|e| self.walk_halt(e, root))?;
+        #[cfg(not(feature = "perfile"))]
         if parent.keys().all(|p| current.contains_key(p)) {
             return Ok(root);
         }
+        #[cfg(feature = "perfile")]
+        let unchanged = current.clone();
         let augmented = crate::augment_bindings_with_markers(current, &parent, store);
+        // ⛔ Per-file §12.3: the version binds its base state's records, less
+        // the units it writes; `commit` reads the same function.
+        #[cfg(feature = "perfile")]
+        let augmented = {
+            let a = crate::perfile_writer_records(store, &parent, augmented)
+                .await
+                .map_err(|e| self.invariant_halt(e.to_string()))?;
+            if a == unchanged {
+                return Ok(root);
+            }
+            a
+        };
         trie::build_trie(store, &augmented).map_err(|e| self.invariant_halt(e))
     }
 

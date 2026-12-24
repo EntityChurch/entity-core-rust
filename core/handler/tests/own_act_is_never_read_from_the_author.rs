@@ -148,6 +148,14 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          holds no entry and starts none; an absent authority is refused `403`. Rows in \
          `a_grant_is_read_as_the_core_reads_it.rs` (2026-12-13).",
     ),
+    (
+        "bindings/sdk-conventions/builds-handler/src/build_op.rs",
+        1,
+        "`app/builds` `build`'s asker (browser-rust CR-17j-2): a peer-root dispatch is the host's \
+         own act and is not checked (row 3, `readable_is_judged`, read first); a caller's is \
+         checked at the door against its own capability; any other authority is refused `403`. \
+         Rows `builds-handler/tests/build_on_the_host.rs`.",
+    ),
 ];
 
 // ⚠ **Left this census: `core/tree`'s `admission_applies` and ATTESTATION's

@@ -16541,13 +16541,19 @@ mod tests {
             _home_format_guard,
         ) = a12_keepalive_pair(0x6a, short).await;
 
-        let conn_path = format!(
+        let conn_prefix = format!(
             "/{}/{}",
             client_shared.peer_id.as_str(),
-            connection_state::ConnectionData::relative_path(&server_hash)
+            connection_state::ConnectionData::peer_prefix(&server_hash)
         );
+        // The one session's record under the peer's prefix (§3.13 keys by session).
         let read_conn = async || {
-            let h = client_shared.location_index.get(&conn_path)?;
+            let mut under = client_shared.location_index.list(&conn_prefix);
+            assert!(
+                under.len() <= 1,
+                "one dialed session, one record: {under:?}"
+            );
+            let h = under.pop()?.hash;
             let e = client_shared.content_store.load(&h).await.unwrap()?;
             connection_state::ConnectionData::from_entity(&e).ok()
         };
@@ -16566,10 +16572,16 @@ mod tests {
         let status = liveness_status_of(&client_shared, &server_hash)
             .await
             .expect("connected baseline missing");
+        let conn_path = client_shared
+            .location_index
+            .list(&conn_prefix)
+            .pop()
+            .expect("the live session's record")
+            .path;
         assert_eq!(
             status.connection.as_deref(),
             Some(conn_path.as_str()),
-            "status `connection` field must point at the system/connection path"
+            "status `connection` field must point at the session's system/connection path"
         );
 
         // Close/failure transition: drop the server, let keepalive

@@ -48,6 +48,15 @@ use entity_sdk_workload::records::Run;
 use entity_store::ContentStore;
 use entity_tree::trie::{Entry, SnapshotNodeData};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod build_op;
+pub mod record;
+
+pub use record::{Started, State, Step, StepState, STARTED, TYPE_BUILD, TYPE_STARTED};
+
+/// ⭐ **`build`**: start a build of a repository's version on the host, walked there (`build_op`).
+pub const OP_BUILD: &str = "build";
+
 /// Where the handler is bound: `/{host}/app/builds` (PACKAGE's records live below it).
 pub const PATTERN: &str = "app/builds";
 
@@ -73,22 +82,63 @@ pub fn read_grant(host: &str) -> GrantEntry {
     }
 }
 
+/// ⭐ **What starting builds on `host` and following them takes**: `build` on [`PATTERN`], over the
+/// records it writes, and their reads (`system/tree` `get`, `system/subscription` `subscribe`). The
+/// host checks the rest of the caller's grant at the door: the `host/workload` `apply` entries the
+/// steps need, and reads of the repositories built. One entry per handler (K-24).
+pub fn build_grants(host: &str) -> Vec<GrantEntry> {
+    let records = format!("/{host}/{STARTED}*");
+    let entry = |handler: &str, ops: &[&str]| GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec![handler.into()]),
+        resources: PathScope::new(vec![records.clone()]),
+        operations: IdScope::new(ops.iter().map(|o| o.to_string()).collect()),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    };
+    vec![
+        entry(PATTERN, &[OP_BUILD]),
+        entry("system/tree", &["get"]),
+        entry("system/subscription", &["subscribe", "unsubscribe"]),
+    ]
+}
+
 /// Register `app/builds` on `ctx`. **Hold the registration for the peer's lifetime** — dropping it
 /// unregisters.
 pub async fn install_on(
     ctx: &Arc<PeerContext>,
     peer_id: &str,
 ) -> Result<RegisteredHandler, OpError> {
-    let spec = HandlerSpec::new(
-        PATTERN,
-        "builds",
-        vec![OperationSpec::new(GET_REQUEST)
-            .with_input(entity_sdk_content_handler::request_type(PATTERN))
-            .with_output(entity_sdk_content_handler::CONTENT_RESPONSE)],
-    )
-    .with_description(
-        "builds: a kept run's log and its outputs' files, to a caller who may read the run",
-    );
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut ops = vec![OperationSpec::new(GET_REQUEST)
+        .with_input(entity_sdk_content_handler::request_type(PATTERN))
+        .with_output(entity_sdk_content_handler::CONTENT_RESPONSE)];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ops.push(
+            OperationSpec::new(OP_BUILD)
+                .with_input(TYPE_BUILD)
+                .with_output(TYPE_STARTED),
+        );
+        // A build still walking when the host stopped is ended, before anyone can ask for it.
+        build_op::fail_interrupted(ctx, peer_id).await;
+    }
+    let spec = HandlerSpec::new(PATTERN, "builds", ops)
+        .with_description(
+            "builds: start a build of a repository's version, walked here; a kept run's log and its \
+             outputs' files, to a caller who may read the run",
+        )
+        // What `build`'s door may judge a caller against: reading a repository's versions here.
+        .with_internal_scope(vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/revision".into()]),
+            resources: PathScope::new(vec![format!("/{peer_id}/*")]),
+            operations: IdScope::new(vec!["fetch".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }]);
     ctx.register_handler(spec, body(Arc::downgrade(ctx), peer_id.to_string()))
         .await
         .map_err(|e| {
@@ -103,6 +153,30 @@ pub async fn install_on(
 /// **Weak**, because the handler lives in the peer's own registry.
 fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
     Arc::new(move |ctx: &HandlerContext| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if ctx.operation == OP_BUILD {
+            let params = record::decode_build_params(&ctx.params);
+            let peer = peer.upgrade();
+            let asker = peer
+                .as_ref()
+                .map(|p| build_op::Asker::of(ctx, p, &local_pid));
+            let local_pid = local_pid.clone();
+            return Box::pin(async move {
+                let (Some(peer), Some(asker)) = (peer, asker) else {
+                    return Ok(refuse(
+                        STATUS_INTERNAL_ERROR,
+                        "internal_error",
+                        "the peer is gone",
+                    ));
+                };
+                Ok(match params {
+                    Ok((repository, version, key)) => {
+                        build_op::serve(peer, local_pid, asker, repository, version, key).await
+                    }
+                    Err(why) => refuse(STATUS_BAD_REQUEST, "invalid_params", &why),
+                })
+            });
+        }
         let path = require_single_resource_path(
             ctx.resource_target.as_ref(),
             &local_pid,
@@ -271,6 +345,55 @@ pub async fn run_bytes(
     entity_content::reassemble_async(&store, blob)
         .await
         .map_err(|e| ClosureMiss::Failed(e.to_string()))
+}
+
+/// ⭐ **Start a build of `version` of `repository` on `host`, walked there** ([`OP_BUILD`]). `202`
+/// answers the record of a new build, `200` the one an earlier call with the same `key` started; a
+/// refusal is the host's, naming what the caller may not do. Follow the record at
+/// [`Started::path`] ([`read_started`]).
+pub async fn build(
+    dispatch: &DispatchHandle,
+    host: &str,
+    repository: &str,
+    version: &Hash,
+    key: &str,
+) -> Result<Started, OpError> {
+    let params = record::build_params(repository, version, key).map_err(OpError::Invalid)?;
+    let r = entity_sdk_dispatch::remote_read::remote_execute(
+        dispatch,
+        format!("entity://{host}/{PATTERN}"),
+        OP_BUILD.into(),
+        params,
+        entity_sdk_dispatch::remote_read::resource_opts(&format!("/{host}/{STARTED}")),
+    )
+    .await?;
+    match r.status {
+        200 | 202 => Started::from_entity(&r.result).map_err(OpError::Malformed),
+        _ => Err(OpError::answered(&r)),
+    }
+}
+
+/// The record of a build on `host`, as it stands. `None`: nothing is bound there.
+pub async fn read_started(
+    dispatch: &DispatchHandle,
+    host: &str,
+    at: &str,
+) -> Result<Option<Started>, OpError> {
+    let r = entity_sdk_dispatch::remote_read::remote_execute(
+        dispatch,
+        format!("entity://{host}/system/tree"),
+        "get".into(),
+        entity_sdk_dispatch::remote_read::empty_params(),
+        entity_sdk_dispatch::remote_read::resource_opts(at),
+    )
+    .await?;
+    match r.status {
+        200 => Started::from_entity(&r.result)
+            .map(Some)
+            .map_err(OpError::Malformed),
+        404 => Ok(None),
+        _ => Err(OpError::answered(&r)),
+    }
 }
 
 /// This peer's own blob and its chunks.

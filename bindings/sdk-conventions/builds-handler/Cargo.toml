@@ -10,7 +10,8 @@ description = "entity-core app SDK — a build's log and output files, served th
 publish = false
 
 [dependencies]
-entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+# `kernel-access`: the store and index `build` verifies a kept capability against before each step.
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["kernel-access"] }
 # CONTENT §4.2–§4.4's serve and the reader's fetch, shared with every convention handler that serves the bytes its records name.
 entity-sdk-content-handler = { path = "../content-handler" }
 entity-sdk-dispatch = { path = "../dispatch" }
@@ -25,6 +26,16 @@ entity-tree = { path = "../../../core/tree" }
 entity-content = { path = "../../../extensions/content" }
 # `BundleEntry`: an output's entries, the `app/file-bundle/*` vocabulary.
 entity-local-files = { path = "../../../extensions/local-files" }
+# `build`: the walk (`prepare`, `step`, `settle`) and the repository it reads.
+entity-sdk-repos = { path = "../repos" }
+entity-ecf = { path = "../../../core/ecf" }
+# `stored_capability_verifies`: a kept capability verified again before each step of a build (core §5.1).
+entity-protocol = { path = "../../../core/protocol" }
+ciborium = "0.2"
+tracing = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 async-trait = "0.1"

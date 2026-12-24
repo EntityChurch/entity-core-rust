@@ -4,6 +4,12 @@ version = "0.11.0"
 edition.workspace = true
 description = "system/revision handler + revision engine for versioning, merge, and sync"
 
+[features]
+# ⛔ Per-file DRAFT 7 (arch PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-…), off by
+# default: 3.21's pairwise merge stays the merge until the proposal folds. Its rows run
+# under `make test` through the Makefile's own `--features perfile` lane.
+perfile = ["entity-types/perfile"]
+
 [dependencies]
 entity-ecf.workspace = true
 entity-hash.workspace = true

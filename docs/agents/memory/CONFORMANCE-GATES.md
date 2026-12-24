@@ -799,20 +799,29 @@ defend in a packet.
 ### The recipe
 
 ```bash
-cd ../entity-core-go && go build -o ~/.cache/scratch/entity-core-rust-ab/validate-peer ./cmd/validate-peer   # builds OFFLINE
+S=~/.cache/scratch/entity-core-rust-ab
+(cd ../entity-core-go && go build -o $S/validate-peer ./cmd/validate-peer)        # builds OFFLINE
 
-# your build, and your commit's PARENT, on two ports
-ENTITY_HOME=~/.cache/scratch/entity-core-rust-ab/new  ./target/debug/entity peer init new  && \
-  ./target/debug/entity peer start new  -l 127.0.0.1:19777 --debug-grants --history '*' &
-git stash -u && cargo build -q -p entity-cli                 # the parent's binary
-ENTITY_HOME=~/.cache/scratch/entity-core-rust-ab/base ./target/debug/entity peer init base && \
-  ./target/debug/entity peer start base -l 127.0.0.1:19778 --debug-grants --history '*' &
-git stash pop
-
-for c in session_layer security connectivity type_system; do
-  ~/.cache/scratch/entity-core-rust-ab/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
+# each arm from ITS OWN worktree into ITS OWN target dir (never in-tree `target/`, never the shared key)
+for arm in new:HEAD base:HEAD~1; do n=${arm%%:*}; c=${arm#*:}
+  git worktree add --detach $S/$n-src $c
+  (cd $S/$n-src && CARGO_TARGET_DIR=$S/$n-target cargo build -q -p entity-cli) && cp $S/$n-target/debug/entity $S/entity-$n
 done
+grep -a -c '<a string only your change has>' $S/entity-new $S/entity-base   # the arms differ where you think
+
+# start each as a harness BACKGROUND task (one per arm), TaskStop it after:
+#   ENTITY_HOME=$S/home-new  $S/entity-new  peer init new;  … peer start new  -l 127.0.0.1:19777 --debug-grants --history '*'
+#   ENTITY_HOME=$S/home-base $S/entity-base peer init base; … peer start base -l 127.0.0.1:19778 --debug-grants --history '*'
+for c in session_layer security connectivity type_system; do
+  $S/validate-peer -addr 127.0.0.1:19777 -category $c -channel ecs   # then 19778
+done
+git worktree remove --force $S/new-src; git worktree remove --force $S/base-src; rm -rf $S
 ```
+
+⛔ **The recipe as first written built with host cargo into in-tree `target/` and the parent from a worktree into
+the SHARED key** (corrected 2026-12-17, after it did both): the first is the tree BND-2 retired, the second is
+`BUILD-AND-RUST.md`'s *a shared `CARGO_TARGET_DIR` serves another tree's build as `Fresh`* — an arm that can be the
+other arm's crates. Re-measured clean, the numbers held that day; that is luck, not a method.
 
 ⛔ **`--history '*'` is gate posture, and without it `history` reads 23 F.** `peer-manager start`
 defaults `--history "*"`; a hand-started arm without it fails exactly 23 `history` rows (34/34 with
@@ -832,8 +841,8 @@ RAM on this box, and two release binaries are half a gigabyte. The parent arm bu
 `git worktree add --detach <scratch>/parent-src <parent>`, with no stash of a dirty tree.
 
 ⭐ **A running peer already holds its binary in memory, so rebuilding on disk does not change
-it.** That is what lets one checkout serve both arms: start the new peer, stash, rebuild, start
-the baseline, pop.
+it.** ⚠ The stash-and-rebuild form this enabled is retired: it built in-tree. Copy each arm's binary out of its own
+target dir, as above.
 
 ⚠ **`validate-complete.sh` refuses a `git archive` export** (2026-12-09): it reads the go tree's
 git state to prove the tree did not change under the run. Run it from a scratch `git clone` of go checked out at the

@@ -52,10 +52,12 @@ pub(crate) fn start(spec: &Spec<'_>) -> std::io::Result<Started> {
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args)
         .env_clear()
+        // The host account's four as a host program should get them: under an AppImage, `PATH`
+        // without the bundle's entries (`entity_sdk::host_env`; browser-rust `CR-17b-1`).
         .envs(
-            FROM_THE_HOST_ACCOUNT
-                .iter()
-                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+            entity_sdk::host_env::host_environment()
+                .into_iter()
+                .filter(|(k, _)| FROM_THE_HOST_ACCOUNT.iter().any(|h| k == h)),
         )
         .envs(spec.env)
         .current_dir(start_dir(spec.cwd))

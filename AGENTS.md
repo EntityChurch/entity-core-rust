@@ -367,11 +367,11 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 15 shapes.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 16 shapes.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
 Ingestion: lazy, not `connect_to`. `-L`: `write`, not the reverse write. §6.8's absent grant: wire,
 not local. H1: chain verifier, not creator check. Revocation: dispatch, not compute's reactive one.
 §4.4's grant: held dialing, not accepting. a2-end: `ecs`, not `tls13`. §4.0 *Close*: accepted, not
-dialed. Proof end: handler, not a foreign `put`; a restart, not a live engine. **Name every road in (invoked, local,
+dialed. Proof end: handler, not a foreign `put`; a restart, not a live engine. Passing entries: wire, not armed local. **Name every road in (invoked, local,
 merge, handshake, each dial, binding, boot, a later consumer, a reactive re-run, another writer, a live engine) and row
 each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**

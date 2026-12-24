@@ -7,6 +7,8 @@ description = "Entity Core Protocol peer CLI"
 [features]
 default = ["sqlite"]
 sqlite = ["entity-core/sqlite"]
+# Per-file DRAFT 8 in the binary: `make build FEATURES=perfile` (go A-17g-1).
+perfile = ["entity-core/perfile"]
 
 [[bin]]
 name = "entity"

@@ -591,3 +591,14 @@ driver. It names every container `wl-*` and removes it; `podman ps -a --filter n
 *Candidate, bit once.* A `match` arm whose `format!` literal could not fit the width: `cargo fmt` rewrote the arm as
 `=> return Err(refused(…))`, and `cargo fmt --check` then asked for the block form. Each run flips it. **Fix the input:**
 shorten the literal, or bind it to a `let` first, so one form fits. Do not run `make fmt` twice and hope.
+
+## ⚠ A gate in a second worktree needs a second target key, and below 60 GB free the build refuses to make one (2026-12-17)
+
+**Symptom:** `make test` in a fresh worktree exits 2 at once: *"reclaim: 21 GB free, below the 60 GB floor: not
+creating …cargo-target-entity-core-rust-<key>"*. Every `make` verb exits the same way, which can read as four red
+lanes. **Cause:** the target key is per checkout path (`CHECKOUT_KEY`), so a worktree is a new key, and
+`scripts/reclaim.sh --auto` refuses to create one below `FLOOR_GB` (meta BND §3.6). That is the guard working. **Do:**
+run the gate in the main checkout and hold source edits until it ends, since `make test`'s later steps (the per-file
+lane, the stack row) and `lint` recompile what changed mid-run. Draft edits as patch scripts in
+`~/.cache/scratch/entity-core-rust-*` and apply them after. Read `make reclaim` for what is ours before assuming
+there is room.

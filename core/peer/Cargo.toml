@@ -15,6 +15,9 @@ continuation = ["dep:entity-continuation"]
 subscription = ["dep:entity-subscription"]
 clock = ["dep:entity-clock"]
 revision = ["dep:entity-revision"]
+# Per-file DRAFT 8 (`entity-revision`'s `perfile`): the proposal's merge in place of 3.21's, off by
+# default until it folds. On only for an image built to be scored (`make build FEATURES=perfile`).
+perfile = ["revision", "entity-revision/perfile"]
 query = ["dep:entity-query"]
 history = ["dep:entity-history"]
 compute = ["dep:entity-compute"]
