@@ -35,12 +35,23 @@
 //! - **Who can defeat it:** a principal with `put` over
 //!   `system/runtime/armed/` can re-arm a record this peer signed earlier, never
 //!   arm one it chose. Write authority there is administration.
+//! - ⛔ **Every committed write or removal at the record's path ends its proof,
+//!   whoever makes it** (§25.1, Amendment 12; G-13a-1). [`ArmedEndHook`], a
+//!   write-time consumer on the peer's pipeline, disarms whatever the path
+//!   bound before: the handler's own ends, a start-up sweep, a bind over a
+//!   bound record, and **another writer's `put` or removal**, which no handler
+//!   sees. Without it an owner's cancellation is undone by binding the old
+//!   bytes back (ARM-REPLAY-2). The sites' own `disarm` calls stay: a
+//!   deployment with no pipeline ([`entity_store::Unhooked`]) has no ender.
+
+use std::sync::{Arc, Weak};
 
 use entity_crypto::IdentityKeypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{
-    ContentStore, EmitContext, LocationIndex, Retentions, StoreError, WritePipeline,
+    CascadeHalt, ContentStore, EmitContext, ExecutionContext, LocationIndex, Retentions,
+    StoreError, SyncTreeHook, TreeChangeEvent, WritePipeline,
 };
 use entity_types::{PeerData, SignatureData};
 
@@ -187,6 +198,82 @@ pub async fn disarm_record_async(
     {
         Ok((_, cascade)) => crate::refused_as_store_error(&cascade, &armed),
         Err(_) => Ok(()),
+    }
+}
+
+/// ⛔ **§25.1's ender: a committed write or removal at a path ends the proof of
+/// what the path bound before**, whoever wrote. Register it on the peer's
+/// pipeline **first**: a consumer that halts skips every later one, and a
+/// skipped ender leaves a cancelled record armed.
+///
+/// What the path binds NOW is never touched: the validating operation arms
+/// the new record before binding it (`S(P, new)`), and the write ends
+/// `S(P, old)`. A write of the same hash commits no change and ends nothing.
+/// Its own removals land under [`ARMED_PREFIX`], which it skips.
+///
+/// ⚠ **Holds the pipeline weakly**: it is registered ON that pipeline, and a
+/// strong reference would be a cycle. A pipeline already dropped ends nothing,
+/// because nothing is left to read an armed binding.
+pub struct ArmedEndHook {
+    pipeline: Weak<dyn WritePipeline>,
+    local_peer_id: String,
+    armed_prefix: String,
+    pattern: String,
+}
+
+impl ArmedEndHook {
+    pub fn new(pipeline: &Arc<dyn WritePipeline>, local_peer_id: &str) -> Self {
+        Self {
+            pipeline: Arc::downgrade(pipeline),
+            local_peer_id: local_peer_id.to_string(),
+            armed_prefix: format!("/{local_peer_id}/{ARMED_PREFIX}"),
+            pattern: format!("/{local_peer_id}/system/runtime/armed"),
+        }
+    }
+}
+
+impl SyncTreeHook for ArmedEndHook {
+    fn on_tree_change_async<'a>(
+        &'a self,
+        event: &'a TreeChangeEvent,
+        _ctx: &'a mut ExecutionContext,
+    ) -> entity_store::PipelineFuture<'a, Result<(), CascadeHalt>> {
+        Box::pin(async move {
+            let Some(previous) = event.previous_hash else {
+                return Ok(());
+            };
+            if event.new_hash == Some(previous) || event.path.starts_with(&self.armed_prefix) {
+                return Ok(());
+            }
+            let Some(pipeline) = self.pipeline.upgrade() else {
+                return Ok(());
+            };
+            disarm_record_async(&self.local_peer_id, &event.path, &previous, pipeline.as_ref())
+                .await
+                .map_err(|e| {
+                    // ⛔ The write has committed; the proof could not be ended.
+                    // Report it, never a success (§6.7.6).
+                    tracing::error!(path = %event.path, error = %e, "armed end: the proof of the replaced record could not be ended");
+                    CascadeHalt {
+                        consumer_name: self.name().to_string(),
+                        error_code: 500,
+                        wire_code: "storage_error".to_string(),
+                        error_message: format!(
+                            "the proof of the record replaced at {} could not be ended: {e}",
+                            event.path
+                        ),
+                        is_error: true,
+                    }
+                })
+        })
+    }
+
+    fn name(&self) -> &str {
+        "armed/end"
+    }
+
+    fn handler_pattern(&self) -> &str {
+        &self.pattern
     }
 }
 
@@ -485,6 +572,97 @@ mod tests {
             .await
             .expect("arm under another identity");
         assert!(!f.armed(&f.path).await.unwrap());
+    }
+
+    /// A pipeline carrying [`ArmedEndHook`], as a peer's does, over `f`'s
+    /// content store.
+    fn ended(f: &F) -> Arc<dyn WritePipeline> {
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(|_| {}),
+        ));
+        let pipeline: Arc<dyn WritePipeline> = notifying.clone();
+        notifying.register_hook(Arc::new(ArmedEndHook::new(&pipeline, &f.pid)));
+        pipeline
+    }
+
+    async fn armed_on(f: &F, li: &dyn WritePipeline, path: &str, record: &Hash) -> bool {
+        is_armed_async(&f.pid, f.signer.identity(), path, record, &f.cs, li)
+            .await
+            .unwrap()
+    }
+
+    /// ⛔ **ARM-REPLAY-2 (§25.1), replaced by another writer.** An armed
+    /// record replaced by a write no handler made, then its old bytes bound
+    /// back: it arms nothing. Control: the record left in place arms.
+    ///
+    /// Mutation (executed 2026-12-13): the hook's `disarm_record_async` call
+    /// replaced by `Ok(())` → RED (the bound-back record arms).
+    #[tokio::test]
+    async fn arm_replay_2_a_record_another_writer_replaced_bound_back_arms_nothing() {
+        let f = f();
+        let li = ended(&f);
+        arm_record_async(&f.signer, &f.pid, &f.path, &f.record, &f.cs, li.as_ref())
+            .await
+            .unwrap();
+        let r = f.record.content_hash;
+        li.set_async(&f.path, r, EmitContext::default()).await;
+        assert!(
+            armed_on(&f, li.as_ref(), &f.path, &r).await,
+            "control: the record left in place arms"
+        );
+        let other = f
+            .cs
+            .put(Entity::new("test/record", entity_ecf::to_ecf(&entity_ecf::text("X"))).unwrap())
+            .unwrap();
+        li.set_async(&f.path, other, EmitContext::default()).await;
+        li.set_async(&f.path, r, EmitContext::default()).await;
+        assert!(
+            !armed_on(&f, li.as_ref(), &f.path, &r).await,
+            "an owner's overwrite undone by binding the old bytes back"
+        );
+    }
+
+    /// ⛔ **ARM-REPLAY-2 (§25.1), removed.** An armed record removed (by any
+    /// road), then its bytes bound back: it arms nothing.
+    #[tokio::test]
+    async fn arm_replay_2_a_removed_record_bound_back_arms_nothing() {
+        let f = f();
+        let li = ended(&f);
+        arm_record_async(&f.signer, &f.pid, &f.path, &f.record, &f.cs, li.as_ref())
+            .await
+            .unwrap();
+        let r = f.record.content_hash;
+        li.set_async(&f.path, r, EmitContext::default()).await;
+        li.remove_async(&f.path, EmitContext::default()).await;
+        li.set_async(&f.path, r, EmitContext::default()).await;
+        assert!(
+            !armed_on(&f, li.as_ref(), &f.path, &r).await,
+            "a cancellation undone by binding the removed bytes back"
+        );
+    }
+
+    /// The validating operation's own replace: it arms the new record BEFORE
+    /// binding it, so the ender ends the old and never the new. A write of
+    /// the same hash commits no change and ends nothing.
+    #[tokio::test]
+    async fn the_ender_ends_what_the_path_bound_before_and_never_what_it_binds_now() {
+        let f = f();
+        let li = ended(&f);
+        let old = f.record.clone();
+        let new = Entity::new("test/record", entity_ecf::to_ecf(&entity_ecf::text("N"))).unwrap();
+        for record in [&old, &new] {
+            f.cs.put(record.clone()).unwrap();
+            arm_record_async(&f.signer, &f.pid, &f.path, record, &f.cs, li.as_ref())
+                .await
+                .unwrap();
+            li.set_async(&f.path, record.content_hash, EmitContext::default())
+                .await;
+        }
+        li.set_async(&f.path, new.content_hash, EmitContext::default())
+            .await;
+        assert!(armed_on(&f, li.as_ref(), &f.path, &new.content_hash).await);
+        assert!(!armed_on(&f, li.as_ref(), &f.path, &old.content_hash).await);
     }
 
     /// S-11: the helper signs a statement about bytes it hashed itself. An

@@ -79,6 +79,22 @@ enum At {
 /// site inherits the first one's argument.
 const SITES: &[(&str, usize, At, &str)] = &[
     (
+        "bindings/sdk-conventions/process/src/authority.rs",
+        1,
+        At::NotAMint,
+        "`host/process` §4.1's literal check: the caller's verified capability cut to ONE literal \
+         entry, handed to `entity_capability::check_caller_path` and dropped. A probe judged \
+         against, never signed, stored or sent; it narrows what the caller already presented.",
+    ),
+    (
+        "bindings/sdk-conventions/workload/src/handler.rs",
+        1,
+        At::NotAMint,
+        "`host/workload` 13.1's `payload_kinds`: the caller's presented capability cut to ONE \
+         entry, judged by dispatch's own `check_permission_with_grant` and dropped, so the kinds \
+         are read from every entry that admits the apply. A probe, never signed, stored or sent.",
+    ),
+    (
         "bindings/sdk/src/register_handler.rs",
         1,
         At::PeerOwn,
@@ -322,6 +338,18 @@ fn every_caller_requested_mint_names_a_test_that_exists() {
 /// mint with an unsigned probe, and a per-file `contains` would let one stand
 /// for the other.
 const NONCE_EXEMPT: &[(&str, usize, &str)] = &[
+    (
+        "bindings/sdk-conventions/process/src/authority.rs",
+        1,
+        "`host/process`'s literal-entry probe for `check_caller_path`: the presented capability \
+         with one entry, never signed, so it keeps the presented token's own nonce",
+    ),
+    (
+        "bindings/sdk-conventions/workload/src/handler.rs",
+        1,
+        "`host/workload`'s one-entry probe for `check_permission_with_grant`: the presented \
+         capability with one entry, never signed, so it keeps the presented token's own nonce",
+    ),
     (
         "bindings/sdk/src/sdk.rs",
         1,

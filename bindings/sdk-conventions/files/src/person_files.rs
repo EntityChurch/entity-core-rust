@@ -2409,6 +2409,90 @@ pub async fn read_range(
     }
 }
 
+/// What [`rechunk_pre_v3_9`] did across this peer's folders.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Rechunked {
+    /// Files re-pointed at the blob their bytes make today.
+    pub converted: usize,
+    /// `folder_id/rel` of each pre-v3.9 file whose bytes could not be read here:
+    /// left as they are, for the reader (`crate::blob`) to answer while it lasts.
+    pub unreadable: Vec<String>,
+}
+
+/// ⭐⭐ **`B-373` half 2: every file in this peer's own folders whose blob was
+/// stored before CONTENT v3.9 is placed again**, so its record names the blob
+/// [`file_offer::ingest_stream`] makes of the same bytes today.
+///
+/// - **Only the current files of our own folders** (the operator, 12-13: the
+///   basic case). A past version, a post, a site or another peer's copy keeps
+///   its old blob, read by `crate::blob` until the reader is removed.
+/// - **Through [`place_bytes`], so it is an ordinary edit:** the bytes are
+///   delivered into the folder before the record, the flag and the declaration
+///   carry over, and a synced folder sends it as any edit. Two members that
+///   convert the same file make the same blob, so they bind the same entry.
+/// - **Idempotent.** A v3.9 file is read as far as its blob entity and left; a
+///   second run converts nothing.
+/// - `Err` when a listing or a write did not complete: run it again. A file
+///   whose bytes are not here is reported in [`Rechunked::unreadable`], never
+///   an error, so one missing chunk cannot hold every other file back.
+pub async fn rechunk_pre_v3_9(dispatch: &DispatchHandle) -> Result<Rechunked, String> {
+    let me = dispatch.local_peer_id();
+    let mut out = Rechunked::default();
+    let folders = list_children(dispatch, None, &domain_prefix(&me))
+        .await
+        .map_err(|e| format!("the folders could not be listed: {e}"))?;
+    for folder in folders.iter().filter(|c| valid_folder_id(&c.name)) {
+        let folder_id = folder.name.as_str();
+        let listing = read_own_folder(dispatch, folder_id)
+            .await
+            .map_err(|e| format!("folder {folder_id} could not be listed: {e}"))?;
+        if listing.truncated {
+            tracing::warn!(
+                folder_id,
+                "rechunk: the folder is larger than one walk; the rest waits for the next run"
+            );
+        }
+        for file in listing.files {
+            if !is_pre_v3_9(dispatch, folder_id, &file.record.content).await {
+                continue;
+            }
+            let bytes = match read_bytes(dispatch, folder_id, &file.record).await {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    tracing::warn!(folder_id, rel = %file.rel, %why, "rechunk: a pre-v3.9 file is not readable here");
+                    out.unreadable.push(format!("{folder_id}/{}", file.rel));
+                    continue;
+                }
+            };
+            place_bytes(
+                dispatch,
+                folder_id,
+                &file.rel,
+                &bytes,
+                file.record.media_type.clone(),
+                file.record.modified_at,
+                Some(&file.record),
+            )
+            .await
+            .map_err(|e| format!("{folder_id}/{} could not be placed again: {e}", file.rel))?;
+            out.converted += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `blob`, as our own reads of `folder_id` find it, is pre-v3.9. Not
+/// held in either namespace, or not decodable, is `false`: nothing to convert.
+async fn is_pre_v3_9(dispatch: &DispatchHandle, folder_id: &str, blob: &Hash) -> bool {
+    for namespace in own_namespaces(folder_id) {
+        if let Ok(Some(legacy)) = file_offer::own_blob_is_pre_v3_9(dispatch, &namespace, blob).await
+        {
+            return legacy;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod keep_both_name_tests {
     use super::keep_both_original;

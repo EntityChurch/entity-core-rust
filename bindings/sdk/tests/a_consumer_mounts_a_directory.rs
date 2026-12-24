@@ -66,6 +66,7 @@ async fn add_local_root_mounts_a_root_the_tree_then_holds() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let ctx = PeerContextBuilder::new()
         .generate_keypair()
+        .own_state(entity_peer::local_files::OwnState::nothing_on_disk())
         .build()
         .expect("a peer with the local-files extension");
     ctx.start_engines();
@@ -92,6 +93,7 @@ async fn an_overlapping_prefix_is_refused_through_the_verb() {
     let second = tempfile::tempdir().expect("a second temp dir");
     let ctx = PeerContextBuilder::new()
         .generate_keypair()
+        .own_state(entity_peer::local_files::OwnState::nothing_on_disk())
         .build()
         .expect("a peer with the local-files extension");
     ctx.start_engines();
@@ -122,6 +124,7 @@ async fn start_local_watcher_seeds_the_tree_from_disk_and_refuses_an_unmounted_r
 
     let ctx = PeerContextBuilder::new()
         .generate_keypair()
+        .own_state(entity_peer::local_files::OwnState::nothing_on_disk())
         .build()
         .expect("a peer with the local-files extension");
     ctx.start_engines();

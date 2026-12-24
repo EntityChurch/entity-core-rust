@@ -1,0 +1,659 @@
+//! The process record (§5.1, 13.1), every operation's params and answer, and the output log's item
+//! (§5.2).
+//!
+//! **The type tags are this build's** (§12 item 7: §5.1's names and fields are Band C, settled by the
+//! builds; `-13-i` §2 proposes them to go): params `host/process/run`, `…/spawn`, `…/input`, `…/resize`,
+//! `…/signal`; one answer `host/process/result` for `run` and `spawn`; `host/process/input-result`
+//! (go's); `host/process/record` at `host/process/{id}`, and the output log's
+//! `host/process/output-head` / `host/process/output-page`. `resize` and `signal` answer the record.
+
+use std::collections::BTreeMap;
+
+use ciborium::Value;
+use entity_entity::Entity;
+use entity_hash::Hash;
+
+pub const TYPE_RUN: &str = "host/process/run";
+pub const TYPE_SPAWN: &str = "host/process/spawn";
+pub const TYPE_INPUT: &str = "host/process/input";
+pub const TYPE_RESIZE: &str = "host/process/resize";
+pub const TYPE_SIGNAL: &str = "host/process/signal";
+pub const TYPE_INPUT_RESULT: &str = "host/process/input-result";
+pub const TYPE_RESULT: &str = "host/process/result";
+pub const TYPE_RECORD: &str = "host/process/record";
+pub const TYPE_OUTPUT_HEAD: &str = "host/process/output-head";
+pub const TYPE_OUTPUT_PAGE: &str = "host/process/output-page";
+
+/// §5.1's `state`.
+pub const STATE_STARTING: &str = "starting";
+pub const STATE_RUNNING: &str = "running";
+pub const STATE_EXITED: &str = "exited";
+pub const STATE_SIGNALLED: &str = "signalled";
+/// §5.4: a process a restarted peer cannot account for. Nothing else is asserted about it.
+pub const STATE_LOST: &str = "lost";
+
+/// §5.1's `ended_by`.
+pub const ENDED_BY_PROCESS: &str = "process";
+pub const ENDED_BY_TIMEOUT: &str = "timeout";
+pub const ENDED_BY_BRIDGE: &str = "bridge";
+pub const ENDED_BY_CALLER: &str = "caller";
+pub const ENDED_BY_HANGUP: &str = "hangup";
+
+/// The output channel of a process attached to a terminal (§5.2: *"a terminal has one channel"*).
+pub const CHANNEL_TERMINAL: &str = "terminal";
+
+/// A pseudo-terminal's size and type (§5.1 `terminal`). All three members are required: there is no
+/// default for two builds to disagree on (`-13-i` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terminal {
+    pub cols: u16,
+    pub rows: u16,
+    pub term: String,
+}
+
+impl Terminal {
+    fn decode(v: &Value) -> Result<Self, String> {
+        let Value::Map(m) = v else {
+            return Err("`terminal` is not a map".into());
+        };
+        let term = req_text(m, "term")?;
+        if term.is_empty() || term.contains(['\0', '=']) {
+            return Err("`terminal.term` is empty or holds NUL or `=`".into());
+        }
+        Ok(Terminal {
+            cols: size(m, "cols")?,
+            rows: size(m, "rows")?,
+            term,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        map(vec![
+            ("cols", Value::from(self.cols)),
+            ("rows", Value::from(self.rows)),
+            ("term", text(&self.term)),
+        ])
+    }
+}
+
+/// A terminal dimension: 1..=65535, the range the host's window-size call carries.
+fn size(m: &[(Value, Value)], key: &str) -> Result<u16, String> {
+    let n = get_uint(m, key)?.ok_or_else(|| format!("`{key}` is required"))?;
+    match u16::try_from(n) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("`{key}` {n} is outside 1..=65535")),
+    }
+}
+
+/// What starts a process, common to `run` and `spawn` (§5.1): `program`, `args`, `cwd`, `env`,
+/// `idempotency_key`.
+type Start = (
+    String,
+    Vec<String>,
+    Option<String>,
+    BTreeMap<String, String>,
+    String,
+);
+
+fn decode_start(m: &[(Value, Value)]) -> Result<Start, String> {
+    let args = match get(m, "args") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_text().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("`args` holds a member that is not text")?,
+        Some(_) => return Err("`args` is not an array".into()),
+    };
+    let env = match get(m, "env") {
+        None => BTreeMap::new(),
+        Some(Value::Map(e)) => e
+            .iter()
+            .map(|(k, v)| match (k.as_text(), v.as_text()) {
+                (Some(k), Some(v)) if is_env_name(k) => Ok((k.to_string(), v.to_string())),
+                _ => Err("`env` holds a member that is not name => text".to_string()),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("`env` is not a map".into()),
+    };
+    let program = req_text(m, "program")?;
+    if program.is_empty() || program.contains('\0') {
+        return Err("`program` is empty or holds a NUL".into());
+    }
+    Ok((
+        program,
+        args,
+        get_text(m, "cwd")?,
+        env,
+        req_text(m, "idempotency_key")?,
+    ))
+}
+
+fn start_entries<'a>(
+    program: &'a str,
+    args: &'a [String],
+    cwd: &'a Option<String>,
+    env: &'a BTreeMap<String, String>,
+    key: &'a str,
+) -> Vec<(&'static str, Value)> {
+    let mut e = vec![("idempotency_key", text(key)), ("program", text(program))];
+    if !args.is_empty() {
+        e.push(("args", Value::Array(args.iter().map(|a| text(a)).collect())));
+    }
+    if let Some(c) = cwd {
+        e.push(("cwd", text(c)));
+    }
+    if !env.is_empty() {
+        e.push((
+            "env",
+            Value::Map(env.iter().map(|(k, v)| (text(k), text(v))).collect()),
+        ));
+    }
+    e
+}
+
+/// `run`'s params (§5.1 with 13.1's `idempotency_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    /// Names and values; only the names are recorded (§5.1 `env_names`).
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: Option<u64>,
+    pub idempotency_key: String,
+}
+
+impl RunRequest {
+    pub fn decode(params: &Entity) -> Result<Self, String> {
+        let m = decode(params, TYPE_RUN)?;
+        let (program, args, cwd, env, idempotency_key) = decode_start(&m)?;
+        Ok(RunRequest {
+            program,
+            args,
+            cwd,
+            env,
+            // §5.4: required, and a timeout is what ends the process.
+            timeout_ms: get_uint(&m, "timeout_ms")?.ok_or("`timeout_ms` is required")?,
+            max_output_bytes: get_uint(&m, "max_output_bytes")?,
+            idempotency_key,
+        })
+    }
+
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut e = start_entries(
+            &self.program,
+            &self.args,
+            &self.cwd,
+            &self.env,
+            &self.idempotency_key,
+        );
+        e.push(("timeout_ms", Value::from(self.timeout_ms)));
+        if let Some(m) = self.max_output_bytes {
+            e.push(("max_output_bytes", Value::from(m)));
+        }
+        entity_of(TYPE_RUN, &map(e))
+    }
+
+    /// Whether `record` is what this request would have started (13.1: a repeat with different
+    /// parameters is refused). Judged on what the record keeps; the env's values and the bounds are
+    /// not persisted, so a repeat is compared on the program, its arguments, its directory and the
+    /// names of its variables.
+    pub fn matches(&self, record: &ProcessRecord) -> bool {
+        record.terminal.is_none()
+            && record.program == self.program
+            && record.args == self.args
+            && record.cwd == self.cwd
+            && record.env_names == self.env.keys().cloned().collect::<Vec<_>>()
+    }
+}
+
+/// The overflow a `spawn` may declare (append-log rule 8). Only `drop-oldest`: `pause` has no release a
+/// reader can perform (`A-HP-2` item 2, R-13i-2), so a watched process would stop at the bound for good.
+pub const OVERFLOW_DROP_OLDEST: &str = "drop-oldest";
+pub const OVERFLOW_PAUSE: &str = "pause";
+
+/// `spawn`'s params (§5.1, 13.1): a long-lived program, with pipes or a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub terminal: Option<Terminal>,
+    /// `(max_bytes, max_ms)`, within the peer's bounds.
+    pub cut: Option<(u64, u64)>,
+    /// `(max_bytes, overflow)`.
+    pub retain: Option<(u64, String)>,
+    /// Absent: none — detached, if the peer allows it (§5.4).
+    pub idle_hangup_ms: Option<u64>,
+    pub idempotency_key: String,
+}
+
+impl SpawnRequest {
+    pub fn decode(params: &Entity) -> Result<Self, String> {
+        let m = decode(params, TYPE_SPAWN)?;
+        let (program, args, cwd, env, idempotency_key) = decode_start(&m)?;
+        let pair = |key: &str, a: &str, b: &str| -> Result<Option<(Value, Value)>, String> {
+            match get(&m, key) {
+                None => Ok(None),
+                Some(Value::Map(p)) => Ok(Some((
+                    get(p, a)
+                        .cloned()
+                        .ok_or(format!("`{key}.{a}` is required"))?,
+                    get(p, b)
+                        .cloned()
+                        .ok_or(format!("`{key}.{b}` is required"))?,
+                ))),
+                Some(_) => Err(format!("`{key}` is not a map")),
+            }
+        };
+        let uint = |v: &Value, what: &str| -> Result<u64, String> {
+            v.as_integer()
+                .and_then(|i| u64::try_from(i128::from(i)).ok())
+                .ok_or(format!("`{what}` is not an unsigned integer"))
+        };
+        let cut = match pair("cut", "max_bytes", "max_ms")? {
+            None => None,
+            Some((b, t)) => Some((uint(&b, "cut.max_bytes")?, uint(&t, "cut.max_ms")?)),
+        };
+        let retain = match pair("retain", "max_bytes", "overflow")? {
+            None => None,
+            Some((b, o)) => Some((
+                uint(&b, "retain.max_bytes")?,
+                o.as_text()
+                    .ok_or("`retain.overflow` is not text")?
+                    .to_string(),
+            )),
+        };
+        Ok(SpawnRequest {
+            program,
+            args,
+            cwd,
+            env,
+            terminal: get(&m, "terminal").map(Terminal::decode).transpose()?,
+            cut,
+            retain,
+            idle_hangup_ms: get_uint(&m, "idle_hangup_ms")?,
+            idempotency_key,
+        })
+    }
+
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut e = start_entries(
+            &self.program,
+            &self.args,
+            &self.cwd,
+            &self.env,
+            &self.idempotency_key,
+        );
+        if let Some(t) = &self.terminal {
+            e.push(("terminal", t.to_value()));
+        }
+        if let Some((b, t)) = self.cut {
+            e.push((
+                "cut",
+                map(vec![
+                    ("max_bytes", Value::from(b)),
+                    ("max_ms", Value::from(t)),
+                ]),
+            ));
+        }
+        if let Some((b, o)) = &self.retain {
+            e.push((
+                "retain",
+                map(vec![("max_bytes", Value::from(*b)), ("overflow", text(o))]),
+            ));
+        }
+        if let Some(i) = self.idle_hangup_ms {
+            e.push(("idle_hangup_ms", Value::from(i)));
+        }
+        entity_of(TYPE_SPAWN, &map(e))
+    }
+
+    /// 13.1 for `spawn`: the record a repeated key caused is this request's.
+    pub fn matches(&self, record: &ProcessRecord) -> bool {
+        record.terminal == self.terminal
+            && record.program == self.program
+            && record.args == self.args
+            && record.cwd == self.cwd
+            && record.env_names == self.env.keys().cloned().collect::<Vec<_>>()
+    }
+}
+
+/// `input`'s params (§5.3): bytes for standard input, or its end, numbered by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRequest {
+    pub seq: u64,
+    pub bytes: Option<Vec<u8>>,
+    pub close: bool,
+}
+
+impl InputRequest {
+    pub fn decode(params: &Entity) -> Result<Self, String> {
+        let m = decode(params, TYPE_INPUT)?;
+        let bytes = match get(&m, "bytes") {
+            None => None,
+            Some(Value::Bytes(b)) => Some(b.clone()),
+            Some(_) => return Err("`bytes` is not a byte string".into()),
+        };
+        let close = match get(&m, "close") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`close` is not a boolean".into()),
+        };
+        if bytes.as_ref().is_none_or(|b| b.is_empty()) && !close {
+            return Err("`input` carries no bytes and does not close".into());
+        }
+        Ok(InputRequest {
+            seq: get_uint(&m, "seq")?.ok_or("`seq` is required")?,
+            bytes,
+            close,
+        })
+    }
+
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        let mut e = vec![("seq", Value::from(self.seq))];
+        if let Some(b) = &self.bytes {
+            e.push(("bytes", Value::Bytes(b.clone())));
+        }
+        if self.close {
+            e.push(("close", Value::Bool(true)));
+        }
+        entity_of(TYPE_INPUT, &map(e))
+    }
+}
+
+/// `resize`'s params (§5.1).
+pub fn decode_resize(params: &Entity) -> Result<(u16, u16), String> {
+    let m = decode(params, TYPE_RESIZE)?;
+    Ok((size(&m, "cols")?, size(&m, "rows")?))
+}
+
+pub fn resize_params(cols: u16, rows: u16) -> Result<Entity, String> {
+    entity_of(
+        TYPE_RESIZE,
+        &map(vec![
+            ("cols", Value::from(cols)),
+            ("rows", Value::from(rows)),
+        ]),
+    )
+}
+
+/// §5.1's signals, named by meaning, and the host signal each is.
+pub const SIGNALS: [(&str, i32); 4] = [
+    ("interrupt", libc::SIGINT),
+    ("terminate", libc::SIGTERM),
+    ("hangup", libc::SIGHUP),
+    ("kill", libc::SIGKILL),
+];
+
+/// `signal`'s params (§5.1): one of [`SIGNALS`] by name.
+pub fn decode_signal(params: &Entity) -> Result<(&'static str, i32), String> {
+    let m = decode(params, TYPE_SIGNAL)?;
+    let name = req_text(&m, "signal")?;
+    SIGNALS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .copied()
+        .ok_or_else(|| format!("`signal` `{name}` is none of interrupt, terminate, hangup, kill"))
+}
+
+pub fn signal_params(name: &str) -> Result<Entity, String> {
+    entity_of(TYPE_SIGNAL, &map(vec![("signal", text(name))]))
+}
+
+/// `input`'s answer (§5.1; go's shape, `-13-i` §2): accepted or not, the caller's next expected `seq`,
+/// and the state of a process that has ended.
+pub fn input_result_entity(
+    accepted: bool,
+    next_seq: u64,
+    state: Option<&str>,
+) -> Result<Entity, String> {
+    let mut m = vec![
+        ("accepted", Value::Bool(accepted)),
+        ("next_seq", Value::from(next_seq)),
+    ];
+    if let Some(s) = state {
+        m.push(("state", text(s)));
+    }
+    entity_of(TYPE_INPUT_RESULT, &map(m))
+}
+
+/// §4.4: a variable name a process may be given — the POSIX portable set, never `=` or NUL.
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The process record at `host/process/{id}` (§5.1, 13.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRecord {
+    pub id: String,
+    pub owner: String,
+    /// The capability the caller presented (§4.5). Every record this bridge writes has one: the peer's
+    /// own act is refused (§4.1). Optional only so a record written before that rule still decodes.
+    pub capability: Option<Hash>,
+    pub idempotency_key: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env_names: Vec<String>,
+    /// §5.1: the terminal a `spawn` attached, as it was started (a `resize` does not rewrite it).
+    pub terminal: Option<Terminal>,
+    pub started_at: u64,
+    pub state: String,
+    pub ended_at: Option<u64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<String>,
+    pub ended_by: Option<String>,
+}
+
+impl ProcessRecord {
+    pub fn is_ended(&self) -> bool {
+        self.ended_at.is_some()
+    }
+
+    /// The end fields, as the output log's `end` record carries them (§5.2: *"ends the log with the
+    /// process record's end fields"*).
+    pub fn end_value(&self) -> Value {
+        let mut m = vec![("state", text(&self.state))];
+        if let Some(t) = self.ended_at {
+            m.push(("ended_at", Value::from(t)));
+        }
+        if let Some(c) = self.exit_code {
+            m.push(("exit_code", Value::from(c)));
+        }
+        if let Some(s) = &self.signal {
+            m.push(("signal", text(s)));
+        }
+        if let Some(b) = &self.ended_by {
+            m.push(("ended_by", text(b)));
+        }
+        map(m)
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut m = vec![
+            ("id", text(&self.id)),
+            ("owner", text(&self.owner)),
+            ("idempotency_key", text(&self.idempotency_key)),
+            ("program", text(&self.program)),
+            (
+                "args",
+                Value::Array(self.args.iter().map(|a| text(a)).collect()),
+            ),
+            (
+                "env_names",
+                Value::Array(self.env_names.iter().map(|a| text(a)).collect()),
+            ),
+            ("started_at", Value::from(self.started_at)),
+            ("state", text(&self.state)),
+        ];
+        if let Some(h) = &self.capability {
+            m.push(("capability", Value::Bytes(h.to_bytes())));
+        }
+        if let Some(c) = &self.cwd {
+            m.push(("cwd", text(c)));
+        }
+        if let Some(t) = &self.terminal {
+            m.push(("terminal", t.to_value()));
+        }
+        if let Some(t) = self.ended_at {
+            m.push(("ended_at", Value::from(t)));
+        }
+        if let Some(c) = self.exit_code {
+            m.push(("exit_code", Value::from(c)));
+        }
+        if let Some(s) = &self.signal {
+            m.push(("signal", text(s)));
+        }
+        if let Some(b) = &self.ended_by {
+            m.push(("ended_by", text(b)));
+        }
+        map(m)
+    }
+
+    pub fn to_entity(&self) -> Result<Entity, String> {
+        entity_of(TYPE_RECORD, &self.to_value())
+    }
+
+    pub fn from_entity(e: &Entity) -> Result<Self, String> {
+        Self::from_map(&decode(e, TYPE_RECORD)?)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Map(m) => Self::from_map(m),
+            _ => Err("a process record is a map".into()),
+        }
+    }
+
+    fn from_map(m: &[(Value, Value)]) -> Result<Self, String> {
+        let texts = |key: &str| -> Result<Vec<String>, String> {
+            match get(m, key) {
+                None => Ok(Vec::new()),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|v| v.as_text().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| format!("`{key}` holds a member that is not text")),
+                Some(_) => Err(format!("`{key}` is not an array")),
+            }
+        };
+        let exit_code = match get(m, "exit_code") {
+            None => None,
+            Some(Value::Integer(i)) => {
+                Some(i64::try_from(i128::from(*i)).map_err(|_| "`exit_code` is out of range")?)
+            }
+            Some(_) => return Err("`exit_code` is not an integer".into()),
+        };
+        let capability = match get(m, "capability") {
+            None => None,
+            Some(Value::Bytes(b)) => {
+                Some(Hash::from_bytes(b).map_err(|e| format!("`capability`: {e}"))?)
+            }
+            Some(_) => return Err("`capability` is not a system/hash".into()),
+        };
+        Ok(ProcessRecord {
+            id: req_text(m, "id")?,
+            owner: req_text(m, "owner")?,
+            capability,
+            idempotency_key: req_text(m, "idempotency_key")?,
+            program: req_text(m, "program")?,
+            args: texts("args")?,
+            cwd: get_text(m, "cwd")?,
+            env_names: texts("env_names")?,
+            terminal: get(m, "terminal").map(Terminal::decode).transpose()?,
+            started_at: get_uint(m, "started_at")?.ok_or("`started_at` is required")?,
+            state: req_text(m, "state")?,
+            ended_at: get_uint(m, "ended_at")?,
+            exit_code,
+            signal: get_text(m, "signal")?,
+            ended_by: get_text(m, "ended_by")?,
+        })
+    }
+}
+
+/// An output item (§5.2): a byte segment naming its channel, inline. (A segment beyond a page's bound
+/// would be a blob by hash; a pipe read never exceeds the bound this bridge sets.)
+pub fn output_item(channel: &str, bytes: &[u8]) -> Value {
+    map(vec![
+        ("bytes", Value::Bytes(bytes.to_vec())),
+        ("channel", text(channel)),
+    ])
+}
+
+/// `run`'s answer: the process record, ended, with its output inline when the total is within
+/// `max_output_bytes`, and always the output log's prefix (§5.2's last bullet).
+pub fn result_entity(
+    record: &ProcessRecord,
+    log: &str,
+    output: Option<&[Value]>,
+) -> Result<Entity, String> {
+    let mut m = vec![("log", text(log)), ("record", record.to_value())];
+    if let Some(items) = output {
+        m.push(("output", Value::Array(items.to_vec())));
+    }
+    entity_of(TYPE_RESULT, &map(m))
+}
+
+// ── encoding helpers ──────────────────────────────────────────────────────────────────────────────
+
+pub(crate) fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+pub(crate) fn map(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(entries.into_iter().map(|(k, v)| (text(k), v)).collect())
+}
+
+pub(crate) fn entity_of(entity_type: &str, value: &Value) -> Result<Entity, String> {
+    Entity::new(entity_type, entity_ecf::to_ecf(value)).map_err(|e| format!("{entity_type}: {e}"))
+}
+
+pub(crate) fn decode(entity: &Entity, entity_type: &str) -> Result<Vec<(Value, Value)>, String> {
+    if entity.entity_type != entity_type {
+        return Err(format!(
+            "expected a {entity_type}, found a {}",
+            entity.entity_type
+        ));
+    }
+    match ciborium::from_reader::<Value, _>(entity.data.as_slice()) {
+        Ok(Value::Map(m)) => Ok(m),
+        Ok(_) => Err(format!("{entity_type}: data is not a map")),
+        Err(e) => Err(format!("{entity_type}: {e}")),
+    }
+}
+
+pub(crate) fn get<'a>(m: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
+    m.iter()
+        .find(|(k, _)| k.as_text() == Some(key))
+        .map(|(_, v)| v)
+        // A present CBOR null on an optional member is absent (core §1).
+        .filter(|v| !v.is_null())
+}
+
+fn get_text(m: &[(Value, Value)], key: &str) -> Result<Option<String>, String> {
+    match get(m, key) {
+        None => Ok(None),
+        Some(Value::Text(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` is not text")),
+    }
+}
+
+fn req_text(m: &[(Value, Value)], key: &str) -> Result<String, String> {
+    get_text(m, key)?.ok_or_else(|| format!("`{key}` is required"))
+}
+
+fn get_uint(m: &[(Value, Value)], key: &str) -> Result<Option<u64>, String> {
+    match get(m, key) {
+        None => Ok(None),
+        Some(Value::Integer(i)) => u64::try_from(i128::from(*i))
+            .map(Some)
+            .map_err(|_| format!("`{key}` is not an unsigned integer")),
+        Some(_) => Err(format!("`{key}` is not an unsigned integer")),
+    }
+}

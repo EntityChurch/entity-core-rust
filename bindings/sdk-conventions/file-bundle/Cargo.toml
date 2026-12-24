@@ -1,0 +1,16 @@
+[package]
+name = "entity-sdk-file-bundle"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — a file bundle's name and its well-formedness checks (APP-CONVENTION-FILE-BUNDLE §2.1, §2.2); pure, for the page, B and a CLI"
+publish = false
+
+# Pure: no peer, no I/O, no tokio, so a wasm32 page links it. `entity-sdk-workload` re-exports it and keeps the
+# I/O half (lifting, holding and presenting a bundle).
+[dependencies]
+entity-entity = { path = "../../../core/entity" }
+entity-hash = { path = "../../../core/hash" }
+entity-tree = { path = "../../../core/tree" }
+# `BundleEntry`: the `app/file-bundle/*` vocabulary, one definition.
+entity-local-files = { path = "../../../extensions/local-files" }

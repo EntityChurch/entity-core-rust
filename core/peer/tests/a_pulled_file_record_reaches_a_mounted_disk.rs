@@ -139,8 +139,13 @@ async fn a_pulled_file_record_reaches_a_mounted_disk() {
     ));
     let tmp = tempfile::tempdir().unwrap();
     let files = Arc::new(
-        LocalFilesHandler::new(pid.clone(), ls.clone(), pipeline.clone())
-            .with_pipeline(pipeline.clone()),
+        LocalFilesHandler::new(
+            pid.clone(),
+            ls.clone(),
+            pipeline.clone(),
+            entity_peer::local_files::OwnState::nothing_on_disk(),
+        )
+        .with_pipeline(pipeline.clone()),
     );
     files
         .add_root_async(

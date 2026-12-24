@@ -3,6 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::own_state::OwnState;
 use crate::types::RootConfigData;
 
 /// In-memory root mapping. The handler holds a name → `RootMapping` map.
@@ -17,10 +18,23 @@ pub struct RootMapping {
     pub exclude: Vec<String>,
     pub include: Vec<String>,
     pub publish_descriptors: bool,
+    /// ⛔ **L-10** (§11c): where this peer's own state lives, never reached
+    /// through this root ([`resolve_fs_path`] and its siblings refuse it).
+    pub own_state: OwnState,
 }
 
 impl RootMapping {
-    pub fn from_config(name: String, cfg: &RootConfigData) -> Result<Self, String> {
+    /// ⛔ Refused while `own_state` is [`OwnState::Undetermined`] (§11c: a peer
+    /// that cannot say where its state lives configures no root that could
+    /// contain it).
+    pub fn from_config(
+        name: String,
+        cfg: &RootConfigData,
+        own_state: &OwnState,
+    ) -> Result<Self, String> {
+        if let Some(why) = own_state.configuration_refusal() {
+            return Err(why.to_string());
+        }
         let mut prefix = cfg.prefix.clone();
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
@@ -44,8 +58,19 @@ impl RootMapping {
             exclude: cfg.exclude.clone(),
             include: cfg.include.clone(),
             publish_descriptors: cfg.publish_descriptors,
+            own_state: own_state.clone(),
         })
     }
+}
+
+/// ⛔ **L-10** (§11c): refuse `fs_path` when it is this peer's own state or
+/// beneath it, with the message a path outside the root gets — the refusal
+/// names no reason, so it does not tell a caller where the state lives.
+fn reject_if_own_state(root: &RootMapping, fs_path: &Path, asked: &str) -> Result<(), String> {
+    if root.own_state.contains(fs_path) {
+        return Err(format!("path traversal rejected: {asked}"));
+    }
+    Ok(())
 }
 
 /// Resolve a tree path inside a root mapping to (filesystem_path,
@@ -79,6 +104,7 @@ pub fn resolve_fs_path(root: &RootMapping, tree_path: &str) -> Result<(PathBuf, 
     }
     let fs_path = root.fs_root.join(relative);
     reject_if_symlink_on_path(&root.fs_root, relative)?;
+    reject_if_own_state(root, &fs_path, tree_path)?;
     Ok((fs_path, relative.to_string()))
 }
 
@@ -91,6 +117,7 @@ pub fn resolve_fs_path_relative(root: &RootMapping, relative: &str) -> Result<Pa
     }
     let fs_path = root.fs_root.join(relative);
     reject_if_symlink_on_path(&root.fs_root, relative)?;
+    reject_if_own_state(root, &fs_path, relative)?;
     Ok(fs_path)
 }
 
@@ -111,7 +138,9 @@ pub(crate) fn resolve_fs_path_relative_to_leaf(
         .rsplit_once('/')
         .map_or("", |(p, _)| p);
     reject_if_symlink_on_path(&root.fs_root, parent)?;
-    Ok(root.fs_root.join(relative))
+    let fs_path = root.fs_root.join(relative);
+    reject_if_own_state(root, &fs_path, relative)?;
+    Ok(fs_path)
 }
 
 /// Leaf-symlink rejection per v1.3 §8.3 (interim non-atomic form).
@@ -266,6 +295,7 @@ mod tests {
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
+            own_state: OwnState::nothing_on_disk(),
         }
     }
 
@@ -315,7 +345,8 @@ mod tests {
             filesystem_root: "/tmp/shared".to_string(),
             ..Default::default()
         };
-        let r = RootMapping::from_config("test".into(), &cfg).unwrap();
+        let r =
+            RootMapping::from_config("test".into(), &cfg, &OwnState::nothing_on_disk()).unwrap();
         assert_eq!(
             r.prefix, "local/files/shared/",
             "prefix is boundary-normalized"

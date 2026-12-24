@@ -994,6 +994,18 @@ re-armed when its bytes were put back. **When rowing a rule "every X that ends a
 ENDERS (every `remove`/`compare_and_remove` of an armed kind's path), not the callers of Y.** Row
 `arm_replay_1_the_sweep_removes_a_subscription_and_its_bytes_re_arm_nothing` (`04f47ba5`).
 
+⛔ **And the enders include writers NO HANDLER SEES — so an end stated over a PATH is enforced where every write
+to the path passes, once** (2026-12-13, binding-admits §25.1, arch `-13-a` G-13a-1; a 14th shape of the ratified *a
+step wired into one road does not run on another*). After the 12-12 sweep fix every site disarmed on its own ends, all
+rowed, and another principal's `tree:put` over an armed record, then a `put` of the old bytes, **re-armed it**: the
+owner's cancellation undone. go ended it; arch ruled go's reading the text. Per-site disarms cannot reach a writer
+outside the handler. **Fix: one consumer on the peer's write pipeline, registered FIRST** (`ArmedEndHook`, a halt
+skips every later consumer), ending `S(path, previous)` on any committed `Modified`/`Deleted`. Rows `arm_replay_2_*`
+(helper, and on a peer over the wire). ⚠ **Four continuation controls had asserted the withdrawn reading** ("the
+successor, bound BACK after the replay, is live"); on their hookless `Unhooked` fixtures they stayed green and would
+have kept saying it. Re-taken as *left in place, it arms*, measured before the foreign write. **When a ruling
+widens who ends something, grep the rows for a bind-back control.**
+
 ⚠ **A brace inside a doc comment unbalances every brace-counting scanner** (2026-12-12). A row's mutation note,
 ``(`if !opts.force {` → `if true {`)``, left `identity_bootstrap.rs`'s test module with two unmatched `{`.
 `floor_constructor_sites.rs`'s `strip_test_modules` then stopped stripping, read the whole module as production, and
@@ -2245,3 +2257,44 @@ first, so each row's `armed == 0` held for the new reason and no longer for its 
 new rule its own row through a second fixture (`plant_by_put`). Rename a row whose name claims the old premise
 (*"a planted record re-arms…"* became *"an armed record…"*). **Enforcement:** mutate one later check after the
 change and require its row to move.
+
+## ⚠ A "before X" row that reads at X's call is satisfied by ANY write on the road before X (2026-12-13, G10 WL-8)
+
+WORKLOAD WL-8: *the run record exists before the attempt starts*. The first row had the scripted driver look for the
+record when `run` was called. It passed with the pre-attempt write **deleted**, because the attempt itself rewrites
+the record as `running` just before calling the driver, so a record was always there by then. The row measured *some
+write on the road*, not *the write that guards the start*.
+
+**The discriminating row reads at the point only the guarded write can have reached**: on a `current_thread` runtime
+the attempt is `tokio::spawn`ed and not yet polled when `apply` returns, so the record must already be bound at that
+moment, in state `starting`. `the_run_record_is_bound_when_apply_answers_before_the_attempt_runs`
+(`bindings/sdk-conventions/workload/tests/supervisor.rs`); the mutation (skip the guarded write) now turns it red.
+**Grep before trusting an ordering row: every write to the same path between the guard and the observed point.**
+
+## ⛔ A replay rowed on the RESTART road says nothing about a RUNNING engine (2026-12-13, go `-13-c` §1)
+
+**What happened.** Every subscription replay row (`reload.rs`) re-armed through a restart: subscribe, end, bind the old
+bytes back, then a FRESH engine's boot load. All green. go's shared wire rows `subscription_arm_replay_1`/`_2` drove
+the same replays on a peer that never restarted, and both were FAIL here: the running engine delivers from its
+in-memory registration, and nothing ended it on another writer's put or removal, or on the renewal's replaced record.
+`ArmedEndHook` had ended the *proof* (G-13a-1), but the registration is a second consumer of the same state (ONE
+VALUE, EVERY CONSUMER). Continuations and compute re-read their armed record when they fire, so their rows passed.
+
+**Fix:** `Engine::register_bound(sub, record)` on both arming roads (`subscribe`, the boot load); `matched()` ends a
+registration on any write at its record path binding anything else, before cascade suppression. **Rows** (live road):
+`a_live_*_bound_back_*` ×3 and `a_booted_*` in `extensions/subscription/src/tests/reload.rs`, each red on the code
+before the fix. Falsified: the end call removed (4 red); the load registering unbound (the booted row red).
+
+**Do:** for any engine that caches what a record armed, row the replay on a peer that does NOT restart.
+
+## A rig that sends the address in the wrong FIELD makes the check it targets unreachable (2026-12-13)
+
+**What happened.** `host/process`'s wire rig passed `/{peer}/host/process/…` as the EXECUTE's `uri`, never as its
+resource target. The handler judges `run`'s resource from `ctx.resource_target`, which was therefore always empty: the
+"`run` names no process" refusal had no row that could reach it, and a new control row (`run` addressed at
+`…/host/process/someone`) answered `200`. A client sends the address as a resource target, as `host/workload`'s rows
+and go's client do.
+
+**Do:** when a rig builds the request, check that each field the handler reads is one the rig actually sets. A
+control row asserting the refusal (`400` for a resource naming a process) is what showed it.
+Gate: `a_wildcard_peer_naming_the_bridge_admits_and_the_namespace_may_end_in_a_slash`'s control.

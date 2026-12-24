@@ -118,8 +118,9 @@ pub async fn closure_through(
 ) -> Result<Vec<Entity>, ClosureMiss> {
     let mut first = ask(dispatch, peer, pattern, path, blob, &[*blob]).await?;
     let blob_entity = first.remove(blob).ok_or(ClosureMiss::NotServed)?;
-    let (_, chunks) = entity_content::blob_entity_chunk_hashes(&blob_entity)
-        .map_err(|e| ClosureMiss::Failed(format!("blob decode: {e}")))?;
+    let chunks = crate::layout::layout(&blob_entity)
+        .map_err(|e| ClosureMiss::Failed(format!("blob decode: {e}")))?
+        .chunks;
     let mut held: HashMap<Hash, Entity> = HashMap::new();
     let mut wanted: Vec<Hash> = chunks.clone();
     wanted.dedup();

@@ -12228,7 +12228,6 @@ mod tests {
         join.target = "app/planters-choice".into();
         let planted =
             Entity::new(entity_types::TYPE_CONTINUATION_JOIN, encode_join(&join)).unwrap();
-        let installed = h.location_index.get(&path).unwrap();
         h.location_index
             .set(&path, h.content_store.put(planted.clone()).unwrap());
 
@@ -12253,8 +12252,11 @@ mod tests {
             "the planted join was rebound (it would then be armed)"
         );
 
-        // Control: the installed join, bound back, takes the slot and fires.
-        h.location_index.set(&path, installed);
+        // Control (§22.3): the join through `install` takes the slot and
+        // fires. Not the installed bytes bound back: the plant's `put` ended
+        // their proof (§25.1), as it does on a peer.
+        let reinstalled = install_join(&h, &path, "app/sink", &["a"], None, None).await;
+        assert_eq!(reinstalled, author);
         assert_eq!(h.handle(&slot(&h)).await.unwrap().status, STATUS_OK);
         assert_eq!(
             params.lock().unwrap().len(),
@@ -12472,11 +12474,12 @@ mod tests {
     /// `advance`'s decrement replaces the record (count 2) with its successor
     /// (count 1). The count-2 bytes bound back by `put` arm nothing: the
     /// advance dispatches nothing and the record is neither consumed nor
-    /// rebound. The successor, bound back, runs the second execution and is
-    /// consumed: two installed, two run (go's kernel ran three).
+    /// rebound (go's kernel ran three).
     ///
     /// Control: the count-2 record, before the decrement replaced it, armed
-    /// and dispatched; the successor arms and runs.
+    /// and dispatched; the successor, left in place, arms. Never the successor
+    /// bound back after the replay: the replay's `put` replaced it, which ends
+    /// its proof too (§25.1, ARM-REPLAY-2).
     ///
     /// Mutation (executed 2026-12-12): drop the decrement's
     /// `self.disarm(path, &current_hash)` after its compare-and-swap →
@@ -12509,6 +12512,11 @@ mod tests {
             "control: the successor carries the decremented count"
         );
 
+        assert!(
+            h.armed(&path, &successor).await.unwrap(),
+            "control: the successor, left in place, arms"
+        );
+
         // A `put`-holder binds the pre-decrement bytes back.
         h.location_index.set(&path, installed.content_hash);
         assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
@@ -12522,20 +12530,6 @@ mod tests {
             h.location_index.get(&path),
             Some(installed.content_hash),
             "the replayed record is read as absent: neither consumed nor rebound"
-        );
-
-        // Control: the successor, bound back, is the live record.
-        h.location_index.set(&path, successor);
-        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
-        assert_eq!(
-            uris.lock().unwrap().len(),
-            2,
-            "control: the successor arms and runs the second execution"
-        );
-        assert_eq!(
-            h.location_index.get(&path),
-            None,
-            "control: the second execution consumed it"
         );
     }
 
@@ -12643,7 +12637,8 @@ mod tests {
     /// the round again on `b` alone).
     ///
     /// Control: the mid-round record, before the reset replaced it, armed and
-    /// fired; the reset record, bound back, serves a whole next round.
+    /// fired; the reset record, left in place, arms (never bound back after
+    /// the replay, whose `put` ended its proof: §25.1).
     ///
     /// Mutation (executed 2026-12-12): drop `store_join_on`'s
     /// `self.disarm(path, &old)` for the record it replaces → RED (the
@@ -12671,6 +12666,10 @@ mod tests {
             loaded_join(&h, &path).await.received.is_empty(),
             "control: the reset round holds no slot"
         );
+        assert!(
+            h.armed(&path, &reset).await.unwrap(),
+            "control: the reset record, left in place, arms"
+        );
 
         h.location_index.set(&path, mid_round);
         let _ = h.handle(&arrive(author, &path, "b", &fired)).await.unwrap();
@@ -12684,21 +12683,6 @@ mod tests {
             Some(mid_round),
             "the replayed round is read as absent: not reset or rebound"
         );
-
-        // Control: the reset record, bound back, is the live join.
-        h.location_index.set(&path, reset);
-        for slot in ["a", "b"] {
-            let r = h
-                .handle(&arrive(author, &path, slot, &fired))
-                .await
-                .unwrap();
-            assert_eq!(r.status, STATUS_OK);
-        }
-        assert_eq!(
-            fired.lock().unwrap().len(),
-            2,
-            "control: the reset record arms and serves its next round"
-        );
     }
 
     /// ⛔ **ARM-REPLAY-1 (d), `install` over an installed continuation**
@@ -12707,7 +12691,9 @@ mod tests {
     /// dispatch nothing.
     ///
     /// Control: the first record, before it was replaced, armed and
-    /// dispatched to its target; the second, bound back, dispatches to its own.
+    /// dispatched to its target; the second, left in place, dispatches to its
+    /// own (never bound back after the replay, whose `put` ended its proof:
+    /// §25.1).
     ///
     /// Mutation (executed 2026-12-12): drop `handle_install`'s
     /// `self.disarm(&qualified_path, &old)` for the record it replaces →
@@ -12729,31 +12715,27 @@ mod tests {
             1,
             "control: the first record arms and dispatches"
         );
-        let (_, second) = install_counted(&h, &path, "app/second", None).await;
+        let _ = install_counted(&h, &path, "app/second", None).await;
+        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
+        let dispatched = uris.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2, "{dispatched:?}");
+        assert!(
+            dispatched[1].ends_with("app/second"),
+            "control: the second record, left in place, arms and dispatches: {dispatched:?}"
+        );
 
         h.location_index.set(&path, first.content_hash);
         assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
         let dispatched = uris.lock().unwrap().clone();
         assert_eq!(
             dispatched.len(),
-            1,
+            2,
             "the record install replaced, bound again, dispatched: {dispatched:?}"
         );
         assert_eq!(
             h.location_index.get(&path),
             Some(first.content_hash),
             "the replaced record is read as absent: not rebound"
-        );
-
-        // Control: the second record, bound back, is the live one.
-        h.location_index.set(&path, second.content_hash);
-        assert_eq!(h.handle(&advance()).await.unwrap().status, STATUS_OK);
-        let dispatched = uris.lock().unwrap().clone();
-        assert_eq!(dispatched.len(), 2, "{dispatched:?}");
-        assert!(dispatched[0].ends_with("app/first"), "{dispatched:?}");
-        assert!(
-            dispatched[1].ends_with("app/second"),
-            "control: the second record arms and dispatches: {dispatched:?}"
         );
     }
 }

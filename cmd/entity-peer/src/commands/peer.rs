@@ -171,6 +171,7 @@ pub async fn start(
     keepalive_overrides: KeepaliveOverrides,
     relay_store_bounds: RelayStoreBounds,
     accept: AcceptBindings,
+    bridges: super::bridges::HostBridges,
 ) -> anyhow::Result<()> {
     // A serving scope is either a content namespace or closure-of-signed-root
     // (NETWORK §6.5.6 Amendment 10). Exactly one may be selected (clap enforces
@@ -225,6 +226,7 @@ pub async fn start(
              (it gates descriptor publication on a local-files root)"
         );
     }
+    bridges.check()?;
     let dir = config::peer_dir(name);
     if !dir.exists() {
         anyhow::bail!(
@@ -316,6 +318,15 @@ pub async fn start(
         println!("  seed policy: {} (§6.9a)", path);
     }
 
+    // `--host-process-grant`: §6.9a entries the file form cannot carry (`allowances`).
+    let process_seed = bridges.seed_entries(peer_id.as_str());
+    if !process_seed.is_empty() {
+        for (grantee, _) in &process_seed {
+            println!("  host/process grant: {grantee}");
+        }
+        builder = builder.with_seed_policy(process_seed);
+    }
+
     // EXTENSION-NETWORK §2.3 keepalive overrides. Zero-valued fields keep
     // their spec defaults, so an untouched CLI leaves the builder alone.
     if let Some(ka) = keepalive_overrides.resolve() {
@@ -339,6 +350,8 @@ pub async fn start(
         .or_else(|| peer_toml.storage.as_ref().map(|s| s.backend.clone()))
         .unwrap_or_else(|| "memory".to_string());
 
+    // ⛔ L-10: what this peer reads or writes as itself outside `peers/`.
+    let mut own_files: Vec<std::path::PathBuf> = seed_policy.map(Into::into).into_iter().collect();
     let storage_path;
     #[cfg(feature = "sqlite")]
     if storage_backend == "sqlite" {
@@ -348,12 +361,23 @@ pub async fn start(
             .and_then(|s| s.path.as_deref())
             .unwrap_or("store.db");
         storage_path = dir.join(db_file);
+        // The database and its journal, WAL and shared-memory files (L-10).
+        own_files.extend(entity_core::peer::local_files::OwnState::sqlite_files(
+            &storage_path,
+        ));
         builder = builder.sqlite(&storage_path)?;
     }
     #[cfg(not(feature = "sqlite"))]
     if storage_backend == "sqlite" {
         anyhow::bail!("sqlite storage requires the 'sqlite' feature (not compiled in)");
     }
+    // ⛔ L-10 (DOMAIN-LOCAL-FILES §11c): no `--files` root reaches a peer's
+    // key, store or configuration — this one's or any other's on this host.
+    // The operator's `[local_files]` keep-out list rides the same check.
+    builder = builder.own_state(config::keep_out(
+        config::own_state(own_files),
+        peer_toml.local_files.as_ref(),
+    )?);
 
     // EXTENSION-SUBSTITUTE §6/§7: mount the `system/substitute/http`
     // convention handler.
@@ -466,7 +490,27 @@ pub async fn start(
         });
     }
 
-    let peer = builder.build()?;
+    let built = builder.build()?;
+    // A host bridge installs on an SDK context, made over the kernel just built. A peer asked for
+    // none is never wrapped: its posture stays the one the conformance gate measures.
+    let context: Option<std::sync::Arc<entity_sdk::PeerContext>>;
+    let kernel;
+    let peer: &entity_core::peer::Peer = if bridges.any() {
+        let storage_kind = if storage_backend == "sqlite" {
+            "sqlite"
+        } else {
+            "memory"
+        };
+        context = Some(std::sync::Arc::new(
+            entity_sdk::PeerContext::from_peer(built, storage_kind)
+                .map_err(|e| anyhow::anyhow!("--host-process / --workload-runner: {e}"))?,
+        ));
+        context.as_ref().expect("just set").peer()
+    } else {
+        context = None;
+        kernel = built;
+        &kernel
+    };
 
     // --history flag: store a history config entity so the engine records transitions
     if let Some(history_spec) = history_flag {
@@ -502,7 +546,7 @@ pub async fn start(
             entity_core::entity::Entity::new(entity_core::types::TYPE_HISTORY_CONFIG, data)?;
         let config_hash = peer.content_store().put(config_entity)?;
         bind(
-            &peer,
+            peer,
             &format!("/{}/system/history/config/cli", pid),
             config_hash,
         )
@@ -575,7 +619,7 @@ pub async fn start(
         };
         let config_hash = peer.content_store().put(config.to_entity()?)?;
         bind(
-            &peer,
+            peer,
             &entity_registry::resolver_config_path(&pid),
             config_hash,
         )
@@ -610,6 +654,11 @@ pub async fn start(
         );
     }
 
+    let installed = match context.as_ref() {
+        Some(ctx) => Some(super::bridges::install(ctx, &bridges, &dir).await?),
+        None => None,
+    };
+
     let tcp_listener = peer.listen().await?;
     let tcp_addr = tcp_listener.socket_addr();
 
@@ -625,7 +674,7 @@ pub async fn start(
     // fields are populated. Bound at
     // `/{pid}/system/peer/transport/{own_identity_hex}/primary` — the same
     // path the dialer resolves a remote's profile from.
-    if let Err(e) = publish_self_tcp_profile(&peer, tcp_addr).await {
+    if let Err(e) = publish_self_tcp_profile(peer, tcp_addr).await {
         tracing::error!("self-publish TCP transport profile failed: {}", e);
     }
 
@@ -777,6 +826,9 @@ pub async fn start(
     }
     if let Some(handle) = http_poll_handle {
         handle.abort();
+    }
+    if let Some(installed) = installed {
+        installed.shutdown().await;
     }
 
     Ok(())
@@ -1040,7 +1092,14 @@ pub async fn issue_binding(
             .as_ref()
             .and_then(|s| s.path.as_deref())
             .unwrap_or("store.db");
-        builder = builder.sqlite(dir.join(db_file))?;
+        builder = builder
+            .sqlite(dir.join(db_file))?
+            .own_state(config::keep_out(
+                config::own_state(entity_core::peer::local_files::OwnState::sqlite_files(
+                    &dir.join(db_file),
+                )),
+                peer_toml.local_files.as_ref(),
+            )?);
     }
     #[cfg(not(feature = "sqlite"))]
     if storage_backend == "sqlite" {

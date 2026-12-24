@@ -1,0 +1,1203 @@
+//! The supervisor (WORKLOAD §4.4 for a job; RUNNER §2's only caller).
+//!
+//! **Admission, in this order, each before any run record is written** (§4.1, WL-1/2/3/7/20): the
+//! payload kind against the applying authority · the stack against the kind · the idempotency key ·
+//! the runner this host offers for the stack's environment · the driver's `admit` · the limit and the
+//! reserve against the runner's ceilings · every input bound, held, and readable by the caller. Then
+//! the instance, then the run record (**before** the attempt, WL-8), then the attempt in the
+//! background; `apply` answers `202`.
+//!
+//! **Ruled** (WORKLOAD Am. 5 13.1–13.4, RUNNER Am. 9 20.1–20.4; first decided here, R-13a-1…6):
+//! - a grant names the payload kinds it admits in **`allowances.payload_kinds`** (13.1); `*` is
+//!   not a kind word and admits none (WL-1, WL-24). The peer's own act needs no grant entry;
+//! - the runner's `offered` entry is at `host/workload/offered/{kind}` (13.2);
+//! - a run's `runner.container` is the hash of a `host/workload/oci-image` entity `{oci}` (20.1);
+//! - a job is a **build step** only when `apply` names its request and source ([`BuildStep`],
+//!   13.3); without one the ended run is kept and no `build-provenance` is minted (WL-25). No
+//!   request format here states `target`'s spelling yet, so the caller's is recorded;
+//! - `environment.engine` is `{name: command[0], digest: the image entity}` (20.2);
+//! - no runner offered is `503 no_runner_offered`, a limit or reserve over a ceiling `503
+//!   insufficient_capacity` (13.4, WL-27); a stack member the runner does not implement is `400
+//!   unsupported_mode`, by name (20.3); `processes` is a ceiling like the rest (20.4).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ciborium::Value;
+use entity_entity::Entity;
+use entity_hash::Hash;
+use entity_local_files::BundleEntry;
+use entity_sdk::PeerContext;
+use tokio::sync::Mutex;
+
+use crate::bundle::{self, Bundle};
+use crate::driver::{Cancel, Driver, EndedBy, RunEnd, RunSpec};
+use crate::records::{
+    self, is_io_name, map, oci_image_entity, text, Description, Environment, Instance, MountDir,
+    Offered, Resources, Run, Stack, StackRefusal, KIND_CONTAINER_STACK,
+};
+
+// Every code this supervisor emits, each defined in a specification (§3.3's force).
+pub(crate) const CODE_INVALID_PARAMS: &str = "invalid_params";
+pub(crate) const CODE_UNSUPPORTED_MODE: &str = "unsupported_mode";
+pub(crate) const CODE_CAPABILITY_DENIED: &str = "capability_denied";
+pub(crate) const CODE_ENTITY_NOT_FOUND: &str = "entity_not_found";
+pub(crate) const CODE_CONTENT_NOT_FOUND: &str = "content_not_found";
+/// WORKLOAD §4.1: *"refuses `insufficient_capacity` before writing a run record"*.
+pub(crate) const CODE_INSUFFICIENT_CAPACITY: &str = "insufficient_capacity";
+pub(crate) const CODE_SERVICE_UNAVAILABLE: &str = "service_unavailable";
+/// WORKLOAD 13.4 (Am. 5): no runner offered for the payload kind, so the sender applies
+/// elsewhere (never `service_unavailable`, which says retry here).
+pub(crate) const CODE_NO_RUNNER_OFFERED: &str = "no_runner_offered";
+pub(crate) const CODE_STORAGE_ERROR: &str = "storage_error";
+
+/// A refusal: the `status`/`code` pair and what is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: u32,
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// The refusal carrier `status_code_vocabulary.rs` reads (`refused(` + three digits + the code).
+pub(crate) fn refused(status: u32, code: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        status,
+        code,
+        message: message.into(),
+    }
+}
+
+/// Whose authority an `apply` runs under (§4.2).
+#[derive(Debug, Clone)]
+pub enum Authority {
+    /// The peer's own act: its person pressed something (12.3's last bullet).
+    PeerOwnAct,
+    Caller {
+        peer_id: String,
+        capability: Option<Hash>,
+        /// `allowances.payload_kinds` of the grant entry that authorized the request.
+        payload_kinds: Vec<String>,
+        /// Per input bundle name: whether the caller may read its held prefix (§4.2, WL-7),
+        /// decided by the handler at the call site (row 1).
+        readable: BTreeMap<Hash, bool>,
+    },
+}
+
+impl Authority {
+    fn admits_kind(&self, kind: &str) -> bool {
+        match self {
+            Authority::PeerOwnAct => true,
+            // A wildcard admits none (§4.2): only the literal kind word.
+            Authority::Caller { payload_kinds, .. } => payload_kinds.iter().any(|k| k == kind),
+        }
+    }
+
+    fn can_read(&self, input: &Hash) -> bool {
+        match self {
+            Authority::PeerOwnAct => true,
+            Authority::Caller { readable, .. } => readable.get(input).copied().unwrap_or(false),
+        }
+    }
+
+    fn owner(&self, local: &str) -> String {
+        match self {
+            Authority::PeerOwnAct => local.to_string(),
+            Authority::Caller { peer_id, .. } => peer_id.clone(),
+        }
+    }
+
+    fn capability(&self) -> Option<Hash> {
+        match self {
+            Authority::PeerOwnAct => None,
+            Authority::Caller { capability, .. } => *capability,
+        }
+    }
+}
+
+/// Which inputs a build step's request and source are (PACKAGE A3-3: the plan's to say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildStep {
+    /// The input holding the request: a one-file bundle, whose bytes `request.hash` is over (§2.2).
+    pub request: String,
+    /// The input that is `source_ref` (§3); every other input but the request is `build_inputs`.
+    pub source: String,
+    pub format: String,
+    /// WORKLOAD 13.3's `? target`: the request's (PACKAGE §2.5). Optional on the wire, for a
+    /// format whose document states the spelling; no format here does yet, so admission requires
+    /// the caller's.
+    pub target: Option<String>,
+}
+
+/// An `apply` (WORKLOAD §4.1), as decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    pub name: String,
+    pub description: Hash,
+    pub lifecycle: String,
+    /// `bind.inputs`: input → bundle name.
+    pub inputs: BTreeMap<String, Hash>,
+    pub timeout_ms: Option<u64>,
+    /// The runner identity asked for (§3.2); absent: the one offered for the kind.
+    pub runner: Option<Hash>,
+    pub idempotency_key: String,
+    pub build: Option<BuildStep>,
+}
+
+/// What `apply` answers (`202`), and what a repeated key answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub name: String,
+    pub run: String,
+    pub attempt: u64,
+    /// `true` when the key was seen before and nothing started.
+    pub repeated: bool,
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// What a probe established: the runner record's hash and the entry written for it.
+#[derive(Debug, Clone)]
+struct OfferedRunner {
+    offered: Offered,
+    system: String,
+}
+
+pub struct Supervisor {
+    peer: Weak<PeerContext>,
+    peer_id: String,
+    driver: Arc<dyn Driver>,
+    scratch: PathBuf,
+    /// The host's ceiling when the runner states none (12.1: a job with no limit runs under it).
+    default_limit_ms: u64,
+    offered: Mutex<Option<OfferedRunner>>,
+    /// Admission is one at a time, so a key seen twice at once starts one run (WL-3).
+    admission: Mutex<()>,
+    running: std::sync::Mutex<BTreeMap<String, Arc<Cancel>>>,
+}
+
+impl Supervisor {
+    /// `scratch` is where runs are laid out on the host: never `/tmp` (it is memory).
+    pub fn new(
+        peer: &Arc<PeerContext>,
+        driver: Arc<dyn Driver>,
+        scratch: impl Into<PathBuf>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            peer: Arc::downgrade(peer),
+            peer_id: peer.peer_id().to_string(),
+            driver,
+            scratch: scratch.into(),
+            default_limit_ms: 60 * 60 * 1000,
+            offered: Mutex::new(None),
+            admission: Mutex::new(()),
+            running: std::sync::Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    /// An entity by its hash from this peer's content store (an identity the envelope did not carry).
+    pub(crate) fn lookup(&self, hash: &entity_hash::Hash) -> Option<entity_entity::Entity> {
+        self.peer.upgrade()?.store().get_by_hash(hash)
+    }
+
+    fn peer(&self) -> Result<Arc<PeerContext>, Refusal> {
+        self.peer.upgrade().ok_or_else(|| {
+            refused(
+                503,
+                CODE_SERVICE_UNAVAILABLE,
+                "host/workload: the peer is gone",
+            )
+        })
+    }
+
+    pub fn instance_path(&self, name: &str) -> String {
+        format!("/{}/host/workload/{name}", self.peer_id)
+    }
+
+    pub fn run_path(&self, name: &str, id: &str) -> String {
+        format!("/{}/host/workload/{name}/runs/{id}", self.peer_id)
+    }
+
+    pub fn offered_path(&self, kind: &str) -> String {
+        format!("/{}/host/workload/offered/{kind}", self.peer_id)
+    }
+
+    // ── the probe (R-11e-2; RUNNER 15.2: an entry claims only what a run on it has shown) ──────
+
+    /// Run the driver's no-op stack and, only if it passed, write this runner's `offered` entry,
+    /// naming that run. Call at start-up and whenever what the runner rests on changes. A failed
+    /// probe removes any entry this host wrote before: *presence is not validity*.
+    pub async fn probe(
+        self: &Arc<Self>,
+        ceilings: Resources,
+        time_ms: Option<u64>,
+    ) -> Result<Offered, String> {
+        let peer = self.peer().map_err(|r| r.message)?;
+        let kind = self.driver.environment_kind();
+        let withdraw = || async {
+            let _ = peer.store().remove_async(&self.offered_path(kind)).await;
+            *self.offered.lock().await = None;
+        };
+        let described = match self.driver.describe().await {
+            Ok(d) => d,
+            Err(e) => {
+                withdraw().await;
+                return Err(format!("probe: describe failed: {e}"));
+            }
+        };
+        let Some(stack) = self.driver.probe_stack() else {
+            withdraw().await;
+            return Err("probe: the driver has no probe stack, so it is not offered".into());
+        };
+        let runner_entity = described.record.to_entity()?;
+        let runner_hash = put_content(&peer, runner_entity).await?;
+        let provisional = OfferedRunner {
+            offered: Offered {
+                kind: kind.to_string(),
+                runner: runner_hash,
+                arch: described.arch.clone(),
+                capacity: ceilings.clone(),
+                time_ms,
+                shown_by: None,
+            },
+            system: described.system.clone(),
+        };
+        let stack_entity = stack.to_entity()?;
+        let stack_hash = put_content(&peer, stack_entity).await?;
+        let description = Description {
+            payload_kind: KIND_CONTAINER_STACK.to_string(),
+            payload: stack_hash,
+            reserve: Resources::default(),
+            has_requests: false,
+        };
+        let description_hash = put_content(&peer, description.to_entity()?).await?;
+        let key = format!("probe-{}", hex(&entity_crypto::random_bytes::<16>()));
+        let request = ApplyRequest {
+            name: format!("probe-{kind}"),
+            description: description_hash,
+            lifecycle: "job".into(),
+            inputs: BTreeMap::new(),
+            timeout_ms: Some(time_ms.unwrap_or(120_000).min(120_000)),
+            runner: None,
+            idempotency_key: key,
+            build: None,
+        };
+        let (run, handle) = self
+            .admit_and_start(&peer, request, Authority::PeerOwnAct, Some(&provisional))
+            .await
+            .map_err(|r| format!("probe: {}: {}", r.code, r.message))?;
+        let ended = handle
+            .await
+            .map_err(|e| format!("probe: the run task failed: {e}"))?;
+        let passed = ended.as_ref().is_some_and(|(r, _)| {
+            r.state == "ended"
+                && r.ended_by.as_deref() == Some("payload")
+                && r.exit_code == Some(0)
+                && r.outputs.len() == stack.outputs().count()
+        });
+        if !passed {
+            withdraw().await;
+            let why = ended
+                .map(|(r, _)| format!("{:?}", (r.state, r.ended_by, r.exit_code, r.reason)))
+                .unwrap_or_else(|| "no ended run record".into());
+            return Err(format!(
+                "probe: the no-op run {} did not pass: {why}",
+                run.run
+            ));
+        }
+        let mut offered = provisional;
+        offered.offered.shown_by = ended.map(|(_, h)| h);
+        peer.store()
+            .put_async(&self.offered_path(kind), offered.offered.to_entity()?)
+            .await
+            .map_err(|e| format!("probe: the offered entry was not kept: {e}"))?;
+        let entry = offered.offered.clone();
+        *self.offered.lock().await = Some(offered);
+        Ok(entry)
+    }
+
+    // ── apply ───────────────────────────────────────────────────────────────────────────────────
+
+    pub async fn apply(
+        self: &Arc<Self>,
+        request: ApplyRequest,
+        authority: Authority,
+    ) -> Result<Applied, Refusal> {
+        let peer = self.peer()?;
+        let offered = self.offered.lock().await.clone();
+        let (applied, _handle) = self
+            .admit_and_start(&peer, request, authority, offered.as_ref())
+            .await?;
+        Ok(applied)
+    }
+
+    /// `stop` (§4.1): ends the instance's current run with `ended_by: "caller"`.
+    pub fn stop(&self, name: &str) -> bool {
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        match running.get(name) {
+            Some(c) => {
+                c.fire(EndedBy::Caller);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn admit_and_start(
+        self: &Arc<Self>,
+        peer: &Arc<PeerContext>,
+        request: ApplyRequest,
+        authority: Authority,
+        offered: Option<&OfferedRunner>,
+    ) -> Result<(Applied, tokio::task::JoinHandle<Option<(Run, Hash)>>), Refusal> {
+        if !is_io_name(&request.name) {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                "`name` is not an io-name",
+            ));
+        }
+        if request.idempotency_key.is_empty() {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                "`idempotency_key` is required",
+            ));
+        }
+        if request.lifecycle != "job" {
+            return Err(refused(
+                400,
+                CODE_UNSUPPORTED_MODE,
+                format!(
+                    "lifecycle `{}`: this supervisor runs jobs; a service is not built yet",
+                    request.lifecycle
+                ),
+            ));
+        }
+        let description_entity = load(peer, &request.description)
+            .await
+            .map_err(storage)?
+            .ok_or_else(|| {
+                refused(
+                    404,
+                    CODE_ENTITY_NOT_FOUND,
+                    "the description is not held here",
+                )
+            })?;
+        let description = Description::from_entity(&description_entity)
+            .map_err(|e| refused(400, CODE_INVALID_PARAMS, e))?;
+        // WL-1: the authority names the kind, literally.
+        if !authority.admits_kind(&description.payload_kind) {
+            return Err(refused(
+                403,
+                CODE_CAPABILITY_DENIED,
+                format!(
+                    "the grant does not name payload kind `{}` in allowances.payload_kinds",
+                    description.payload_kind
+                ),
+            ));
+        }
+        if description.payload_kind != KIND_CONTAINER_STACK {
+            return Err(refused(
+                400,
+                CODE_UNSUPPORTED_MODE,
+                format!(
+                    "payload kind `{}`: this host runs `{KIND_CONTAINER_STACK}` only",
+                    description.payload_kind
+                ),
+            ));
+        }
+        if description.has_requests {
+            return Err(refused(
+                400,
+                CODE_UNSUPPORTED_MODE,
+                "`requests` (slots, reach): this supervisor provides none",
+            ));
+        }
+        let stack_entity = load(peer, &description.payload)
+            .await
+            .map_err(storage)?
+            .ok_or_else(|| {
+                refused(
+                    404,
+                    CODE_ENTITY_NOT_FOUND,
+                    "the payload stack is not held here",
+                )
+            })?;
+        let stack = Stack::from_entity(&stack_entity).map_err(|e| match e {
+            // RUNNER 20.3: a closed stack, refused by the member before any run.
+            StackRefusal::Unsupported(_) => refused(400, CODE_UNSUPPORTED_MODE, e.to_string()),
+            StackRefusal::Malformed(m) => refused(400, CODE_INVALID_PARAMS, m),
+        })?;
+        // RUNNER §3: the kind word and the stack's environment agree.
+        if format!("{}-stack", stack.environment.kind()) != description.payload_kind {
+            return Err(refused(
+                400,
+                CODE_INVALID_PARAMS,
+                format!(
+                    "payload kind `{}` disagrees with its stack's `{}` environment",
+                    description.payload_kind,
+                    stack.environment.kind()
+                ),
+            ));
+        }
+
+        let _admission = self.admission.lock().await;
+
+        // WL-3: a repeated key starts nothing and answers what it caused.
+        if let Some(prior) = self
+            .run_by_key(peer, &request.name, &request.idempotency_key)
+            .await?
+        {
+            let same = prior.description == request.description
+                && prior.lifecycle == request.lifecycle
+                && prior.inputs == request.inputs;
+            if !same {
+                return Err(refused(
+                    400,
+                    CODE_INVALID_PARAMS,
+                    "this idempotency_key was applied with different parameters",
+                ));
+            }
+            let finished = tokio::spawn(async { None });
+            return Ok((
+                Applied {
+                    name: request.name,
+                    run: prior.id,
+                    attempt: prior.attempt,
+                    repeated: true,
+                },
+                finished,
+            ));
+        }
+
+        // WL-2: a runner this host offers for the environment, by identity.
+        let Some(offered) = offered else {
+            return Err(refused(
+                503,
+                CODE_NO_RUNNER_OFFERED,
+                format!(
+                    "no `{}` runner is offered here: none has passed its no-op run",
+                    stack.environment.kind()
+                ),
+            ));
+        };
+        if offered.offered.kind != stack.environment.kind() {
+            return Err(refused(
+                503,
+                CODE_NO_RUNNER_OFFERED,
+                format!("no `{}` runner is offered here", stack.environment.kind()),
+            ));
+        }
+        if let Some(asked) = request.runner {
+            if asked != offered.offered.runner {
+                return Err(refused(
+                    400,
+                    CODE_INVALID_PARAMS,
+                    "the runner asked for is not the one this host offers for the kind",
+                ));
+            }
+        }
+        self.driver
+            .admit(&stack)
+            .map_err(|e| refused(400, CODE_INVALID_PARAMS, format!("runner admit: {e}")))?;
+
+        // 15.1 / 15.2: the limit within the ceiling, the reserve within each stated one.
+        let ceiling_ms = offered.offered.time_ms;
+        let limit_ms = match (request.timeout_ms, ceiling_ms) {
+            (Some(l), Some(c)) if l > c => {
+                return Err(refused(
+                    503,
+                    CODE_INSUFFICIENT_CAPACITY,
+                    format!("the limit {l} ms is above the runner's ceiling time_ms = {c}"),
+                ))
+            }
+            (Some(l), _) => l,
+            (None, Some(c)) => c,
+            (None, None) => self.default_limit_ms,
+        };
+        let cap = &offered.offered.capacity;
+        for (what, reserve, ceiling) in [
+            (
+                "memory_bytes",
+                description.reserve.memory_bytes,
+                cap.memory_bytes,
+            ),
+            (
+                "scratch_bytes",
+                description.reserve.scratch_bytes,
+                cap.scratch_bytes,
+            ),
+            ("cpus", description.reserve.cpus, cap.cpus),
+            ("processes", description.reserve.processes, cap.processes),
+        ] {
+            if let (Some(r), Some(c)) = (reserve, ceiling) {
+                if r > c {
+                    return Err(refused(
+                        503,
+                        CODE_INSUFFICIENT_CAPACITY,
+                        format!("reserve {what} = {r} is above the runner's ceiling {what} = {c}"),
+                    ));
+                }
+            }
+        }
+
+        // §3.3 / §4.2 (WL-7): every input bound, held here, and readable by the caller.
+        let declared: Vec<&str> = stack.inputs().collect();
+        for name in request.inputs.keys() {
+            if !declared.contains(&name.as_str()) {
+                return Err(refused(
+                    400,
+                    CODE_INVALID_PARAMS,
+                    format!("input `{name}` is not an `in` mount of the stack"),
+                ));
+            }
+        }
+        let mut inputs: BTreeMap<String, Bundle> = BTreeMap::new();
+        for name in declared {
+            let Some(bound) = request.inputs.get(name) else {
+                return Err(refused(
+                    400,
+                    CODE_INVALID_PARAMS,
+                    format!("input `{name}` is not bound: an unbound input refuses the run"),
+                ));
+            };
+            if !authority.can_read(bound) {
+                return Err(refused(
+                    403,
+                    CODE_CAPABILITY_DENIED,
+                    format!("input `{name}`: the caller cannot read that bundle here"),
+                ));
+            }
+            let held = bundle::read_held(peer, bound)
+                .await
+                .map_err(|e| refused(400, CODE_INVALID_PARAMS, format!("input `{name}`: {e}")))?
+                .ok_or_else(|| {
+                    refused(
+                        404,
+                        CODE_CONTENT_NOT_FOUND,
+                        format!("input `{name}`: that bundle is not held here"),
+                    )
+                })?;
+            inputs.insert(name.to_string(), held);
+        }
+        if let Some(step) = &request.build {
+            check_build_step(step, &inputs)?;
+        }
+
+        // The run's identity and its records, written before the attempt (§3.6, WL-8).
+        let id = hex(&entity_crypto::random_bytes::<16>());
+        let oci = match &stack.environment {
+            Environment::ContainerOci(d) => d.clone(),
+            Environment::Other(k) => {
+                return Err(refused(
+                    400,
+                    CODE_UNSUPPORTED_MODE,
+                    format!("environment `{k}`"),
+                ))
+            }
+        };
+        let image_hash = put_content(peer, oci_image_entity(&oci).map_err(storage)?)
+            .await
+            .map_err(storage)?;
+        let kind = stack.environment.kind().to_string();
+        let runner = BTreeMap::from([
+            (kind.clone(), image_hash),
+            (format!("{kind}_runner"), offered.offered.runner),
+            (format!("{kind}_stack"), description.payload),
+        ]);
+        let run = Run {
+            id: id.clone(),
+            description: request.description,
+            idempotency_key: request.idempotency_key.clone(),
+            attempt: 1,
+            lifecycle: request.lifecycle.clone(),
+            runner,
+            system: offered.system.clone(),
+            sandbox: false,
+            // 12.6 / 18.4: the image is named by its layers, not the files the command reads.
+            hermetic: false,
+            isolation: self.driver.isolation(&stack),
+            instance: "fresh".into(),
+            presented: 1,
+            inputs: request.inputs.clone(),
+            limit_ms: Some(limit_ms),
+            given: description.reserve.clone(),
+            started_at: now_ms(),
+            state: "starting".into(),
+            ended_at: None,
+            exit_code: None,
+            ended_by: None,
+            limit: None,
+            outputs: BTreeMap::new(),
+            log: None,
+            reason: None,
+        };
+        let instance = Instance {
+            description: request.description,
+            lifecycle: request.lifecycle.clone(),
+            owner: authority.owner(&self.peer_id),
+            capability: authority.capability(),
+            status: "starting".into(),
+            reason: None,
+            updated_at: now_ms(),
+        };
+        self.put(
+            peer,
+            &self.instance_path(&request.name),
+            instance.to_entity().map_err(storage)?,
+        )
+        .await?;
+        // A supervisor that cannot write the run record does not start the attempt.
+        self.put(
+            peer,
+            &self.run_path(&request.name, &id),
+            run.to_entity().map_err(storage)?,
+        )
+        .await?;
+
+        let cancel = Arc::new(Cancel::default());
+        self.running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request.name.clone(), cancel.clone());
+        let this = self.clone();
+        let peer = peer.clone();
+        let name = request.name.clone();
+        let build = request.build.clone();
+        let handle = tokio::spawn(async move {
+            let ended = this
+                .attempt(&peer, &name, stack, run, instance, inputs, build, cancel)
+                .await;
+            this.running
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&name);
+            ended
+        });
+        Ok((
+            Applied {
+                name: request.name,
+                run: id,
+                attempt: 1,
+                repeated: false,
+            },
+            handle,
+        ))
+    }
+
+    /// The run with `key` under instance `name`, if any (every run is kept, so this is the record).
+    ///
+    /// ⛔ **Loaded, never listed from the snapshot**: a synchronous listing answers a cold body as
+    /// absent, so after a restart a repeated key would find no run and start a second one (WL-3).
+    /// A store that cannot answer refuses the apply; it is never read as "no prior run".
+    async fn run_by_key(
+        &self,
+        peer: &PeerContext,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<Run>, Refusal> {
+        let prefix = format!("{}/runs/", self.instance_path(name));
+        let listed = peer
+            .store()
+            .list_entities_async(&prefix)
+            .await
+            .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{prefix}: {e}")))?;
+        Ok(listed
+            .into_iter()
+            .filter(|(p, _)| !p[prefix.len()..].contains('/'))
+            .filter_map(|(_, e)| Run::from_entity(&e).ok())
+            .find(|r| r.idempotency_key == key))
+    }
+
+    async fn put(&self, peer: &PeerContext, path: &str, entity: Entity) -> Result<Hash, Refusal> {
+        peer.store()
+            .put_async(path, entity)
+            .await
+            .map(|(h, _)| h)
+            .map_err(|e| refused(500, CODE_STORAGE_ERROR, format!("{path}: {e}")))
+    }
+
+    /// The attempt: lay out the mounts, run, lift the outputs, end the records, keep them.
+    /// Returns the ended run and the hash it is kept under at `app/builds/runs/`.
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt(
+        &self,
+        peer: &Arc<PeerContext>,
+        name: &str,
+        stack: Stack,
+        mut run: Run,
+        mut instance: Instance,
+        inputs: BTreeMap<String, Bundle>,
+        build: Option<BuildStep>,
+        cancel: Arc<Cancel>,
+    ) -> Option<(Run, Hash)> {
+        let dir = self.scratch.join(&run.id);
+        let laid = self.lay_out(peer, &dir, &stack, &inputs).await;
+        let end = match laid {
+            Ok((mounts, not_presented)) => {
+                if !not_presented.is_empty() {
+                    run.presented = 0;
+                    run.reason = Some(format!("not presented: {}", not_presented.join("; ")));
+                }
+                run.state = "running".into();
+                if let Ok(e) = run.to_entity() {
+                    let _ = peer
+                        .store()
+                        .put_async(&self.run_path(name, &run.id), e)
+                        .await;
+                }
+                let spec = RunSpec {
+                    run_id: run.id.clone(),
+                    stack: stack.clone(),
+                    mounts: mounts.clone(),
+                    limit_ms: run.limit_ms.unwrap_or(self.default_limit_ms),
+                    given: run.given.clone(),
+                    log_path: dir.join("log"),
+                };
+                let end = self.driver.run(spec, cancel).await;
+                if let RunEnd::Ended { .. } = end {
+                    self.lift_outputs(peer, &stack, &mounts, &mut run).await;
+                }
+                end
+            }
+            Err(e) => RunEnd::FailedToStart(e),
+        };
+        if let Ok(bytes) = tokio::fs::read(dir.join("log")).await {
+            run.log = bundle::store_blob(peer, &bytes).await.ok();
+        }
+        run.ended_at = Some(now_ms());
+        let declared = stack.outputs().count();
+        let succeeded = match end {
+            RunEnd::FailedToStart(reason) => {
+                run.state = "failed-to-start".into();
+                run.reason = Some(join_reason(run.reason.take(), reason));
+                false
+            }
+            RunEnd::Ended {
+                exit_code,
+                ended_by,
+                reason,
+            } => {
+                run.state = "ended".into();
+                run.exit_code = exit_code;
+                if let EndedBy::Limit(which) = &ended_by {
+                    run.limit = Some(which.clone());
+                }
+                run.ended_by = Some(ended_by.word().into());
+                if let Some(r) = reason {
+                    run.reason = Some(join_reason(run.reason.take(), r));
+                }
+                // §4.4 step 4: ended by the payload, every output, exit-zero.
+                ended_by == EndedBy::Payload
+                    && exit_code == Some(0)
+                    && run.outputs.len() == declared
+            }
+        };
+        instance.status = if succeeded { "succeeded" } else { "failed" }.into();
+        instance.updated_at = now_ms();
+        remove_scratch(&dir);
+
+        let run_entity = run.to_entity().ok()?;
+        let _ = peer
+            .store()
+            .put_async(&self.run_path(name, &run.id), run_entity.clone())
+            .await;
+        if let Ok(e) = instance.to_entity() {
+            let _ = peer.store().put_async(&self.instance_path(name), e).await;
+        }
+        // PACKAGE A3-3: the ended run, named by the hash of its bytes. Every run, failed ones too.
+        let kept_at = format!(
+            "/{}/app/builds/runs/{}",
+            self.peer_id,
+            run_entity.content_hash.to_hex()
+        );
+        if let Err(e) = peer.store().put_async(&kept_at, run_entity.clone()).await {
+            tracing::warn!(run = %run.id, "host/workload: the ended run was not kept at {kept_at}: {e}");
+        }
+        if succeeded {
+            if let Some(step) = &build {
+                for (output, attested) in &run.outputs {
+                    if let Err(e) = self
+                        .mint_provenance(peer, &run, &stack, &inputs, step, output, attested)
+                        .await
+                    {
+                        tracing::warn!(run = %run.id, output, "host/workload: build-provenance not minted: {e}");
+                    }
+                }
+            }
+        }
+        Some((run, run_entity.content_hash))
+    }
+
+    /// Each mount's host side (driver.rs's [`RunSpec::mounts`]); returns what was not presented.
+    async fn lay_out(
+        &self,
+        peer: &PeerContext,
+        dir: &Path,
+        stack: &Stack,
+        inputs: &BTreeMap<String, Bundle>,
+    ) -> Result<(BTreeMap<String, PathBuf>, Vec<String>), String> {
+        remove_scratch(dir);
+        tokio::fs::create_dir_all(dir.join("in"))
+            .await
+            .map_err(|e| format!("scratch: {e}"))?;
+        tokio::fs::create_dir_all(dir.join("out"))
+            .await
+            .map_err(|e| format!("scratch: {e}"))?;
+        let mut mounts = BTreeMap::new();
+        let mut not_presented = Vec::new();
+        for (name, mount) in &stack.mounts {
+            match mount.dir {
+                MountDir::In => {
+                    let held = inputs
+                        .get(name)
+                        .ok_or_else(|| format!("input `{name}` is not bound"))?;
+                    let at = dir.join("in").join(name);
+                    let missed = bundle::materialize(peer, held, &at)
+                        .await
+                        .map_err(|e| format!("input `{name}`: {e}"))?;
+                    not_presented.extend(missed.into_iter().map(|m| format!("{name}: {m}")));
+                    mounts.insert(name.clone(), at);
+                }
+                MountDir::Out if mount.is_file => {
+                    let at = dir.join("out").join(name);
+                    let f = std::fs::File::create(&at).map_err(|e| format!("out `{name}`: {e}"))?;
+                    f.set_modified(UNIX_EPOCH)
+                        .map_err(|e| format!("out `{name}`: {e}"))?;
+                    mounts.insert(name.clone(), at);
+                }
+                MountDir::Out => {
+                    let at = dir.join("out").join(name);
+                    tokio::fs::create_dir_all(&at)
+                        .await
+                        .map_err(|e| format!("out `{name}`: {e}"))?;
+                    mounts.insert(name.clone(), at);
+                }
+            }
+        }
+        Ok((mounts, not_presented))
+    }
+
+    /// §3.3: each declared output the run produced, lifted, named and held. One not produced is
+    /// absent from the record (and the job fails).
+    async fn lift_outputs(
+        &self,
+        peer: &PeerContext,
+        stack: &Stack,
+        mounts: &BTreeMap<String, PathBuf>,
+        run: &mut Run,
+    ) {
+        for (name, mount) in stack.outputs() {
+            let Some(at) = mounts.get(name) else { continue };
+            let lifted = if mount.is_file {
+                let written = std::fs::metadata(at)
+                    .and_then(|m| m.modified())
+                    .map(|t| t != UNIX_EPOCH)
+                    .unwrap_or(false);
+                if !written {
+                    continue;
+                }
+                bundle::lift_file(peer, at).await
+            } else {
+                bundle::lift_dir(peer, at).await
+            };
+            let lifted = match lifted {
+                Ok(b) => b,
+                Err(e) => {
+                    run.reason = Some(join_reason(run.reason.take(), format!("out `{name}`: {e}")));
+                    continue;
+                }
+            };
+            if let Err(e) = bundle::hold(peer, &lifted).await {
+                run.reason = Some(join_reason(
+                    run.reason.take(),
+                    format!("out `{name}` not held: {e}"),
+                ));
+                continue;
+            }
+            if !lifted.report.is_empty() {
+                run.reason = Some(join_reason(
+                    run.reason.take(),
+                    format!("out `{name}`: {}", lifted.report.join("; ")),
+                ));
+            }
+            run.outputs.insert(name.to_string(), lifted.name);
+        }
+    }
+
+    /// PACKAGE §2: one `build-provenance` per output, signed by this peer, kept at
+    /// `app/builds/provenance/{attested_hex}/{attestation_hex}`.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_provenance(
+        &self,
+        peer: &PeerContext,
+        run: &Run,
+        stack: &Stack,
+        inputs: &BTreeMap<String, Bundle>,
+        step: &BuildStep,
+        output: &str,
+        attested: &Hash,
+    ) -> Result<Hash, String> {
+        let entity_ref = |h: &Hash| {
+            map(vec![
+                ("subgraph_type", text("content")),
+                ("hash", records::hash_value(h)),
+            ])
+        };
+        let request_blob = match inputs.get(&step.request).and_then(|b| b.entries.get("")) {
+            Some(BundleEntry::File { content, .. }) => *content,
+            _ => return Err("the request input is not a one-file bundle".into()),
+        };
+        let source = inputs
+            .get(&step.source)
+            .ok_or("the source input is not bound")?
+            .name;
+        let build_inputs: Vec<Value> = inputs
+            .iter()
+            .filter(|(n, _)| **n != step.request && **n != step.source)
+            .map(|(_, b)| entity_ref(&b.name))
+            .collect();
+        let artifact_size = self.closure_size(peer, attested).await?;
+        let image = run
+            .runner
+            .get(stack.environment.kind())
+            .copied()
+            .ok_or("the run records no environment")?;
+        let mut environment = vec![
+            ("system", text(&run.system)),
+            (
+                "engine",
+                map(vec![
+                    ("name", text(&stack.command[0])),
+                    ("digest", records::hash_value(&image)),
+                ]),
+            ),
+            ("sandbox", Value::Bool(run.sandbox)),
+            ("hermetic", Value::Bool(run.hermetic)),
+        ];
+        environment.push((
+            "runner",
+            Value::Map(
+                run.runner
+                    .iter()
+                    .map(|(k, v)| (text(k), records::hash_value(v)))
+                    .collect(),
+            ),
+        ));
+        let properties = match map(vec![
+            ("kind", text("build-provenance")),
+            ("schema", text("3")),
+            ("output", text(output)),
+            ("source_ref", entity_ref(&source)),
+            ("build_inputs", Value::Array(build_inputs)),
+            (
+                "request",
+                map(vec![
+                    ("format", text(&step.format)),
+                    ("hash", records::hash_value(&request_blob)),
+                ]),
+            ),
+            ("target", text(step.target.as_deref().unwrap_or_default())),
+            ("environment", map(environment)),
+            ("artifact_size", Value::from(artifact_size)),
+        ]) {
+            Value::Map(m) => m,
+            _ => unreachable!("map() builds a map"),
+        };
+        let att = entity_attestation::AttestationData {
+            attesting: peer.identity_hash(),
+            attested: *attested,
+            properties,
+            supersedes: None,
+            not_before: None,
+            expires_at: None,
+        };
+        // (a) entity-derived: the statement is built and encoded HERE, and its own content hash is
+        // what is signed — never a hash handed in.
+        let att_entity = att.to_entity().map_err(|e| e.to_string())?;
+        let signature = entity_types::SignatureData {
+            target: att_entity.content_hash,
+            signer: peer.identity_hash(),
+            signature: peer.sign(&att_entity.content_hash.to_bytes()),
+        }
+        .to_entity()
+        .map_err(|e| e.to_string())?;
+        let path = format!(
+            "/{}/app/builds/provenance/{}/{}",
+            self.peer_id,
+            attested.to_hex(),
+            att_entity.content_hash.to_hex()
+        );
+        let params = create_request(&att);
+        let opts = entity_handler::ExecuteOptions {
+            resource: Some(entity_capability::ResourceTarget {
+                targets: vec![path.clone()],
+                exclude: vec![],
+            }),
+            included: vec![signature],
+            ..Default::default()
+        };
+        let result = peer
+            .execute("system/attestation", "create", params, opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&result.status) {
+            return Err(format!(
+                "system/attestation:create answered {}",
+                result.status
+            ));
+        }
+        Ok(att_entity.content_hash)
+    }
+
+    /// PACKAGE §2's `artifact_size`: every blob's bytes in the output's closure, once each.
+    async fn closure_size(&self, peer: &PeerContext, attested: &Hash) -> Result<u64, String> {
+        let held = bundle::read_held(peer, attested)
+            .await?
+            .ok_or("the output is not held")?;
+        let mut blobs = std::collections::BTreeSet::new();
+        for entry in held.entries.values() {
+            if let BundleEntry::File { content, .. } = entry {
+                blobs.insert(*content);
+            }
+        }
+        let mut total = 0u64;
+        for b in blobs {
+            let blob = load(peer, &b)
+                .await?
+                .ok_or("a blob of the output is not held")?;
+            let m = records::decode(&blob, "system/content/blob")?;
+            total += records::get_uint(&m, "total_size")?.ok_or("a blob names no total_size")?;
+        }
+        Ok(total)
+    }
+}
+
+fn check_build_step(step: &BuildStep, inputs: &BTreeMap<String, Bundle>) -> Result<(), Refusal> {
+    let request = inputs.get(&step.request).ok_or_else(|| {
+        refused(
+            400,
+            CODE_INVALID_PARAMS,
+            format!("build.request `{}` is not a bound input", step.request),
+        )
+    })?;
+    if !matches!(request.entries.get(""), Some(BundleEntry::File { .. }))
+        || request.entries.len() != 1
+    {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            "build.request must be a one-file bundle: request.hash is over its bytes (PACKAGE §2.2)",
+        ));
+    }
+    if !inputs.contains_key(&step.source) || step.source == step.request {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            format!(
+                "build.source `{}` is not a bound input other than the request",
+                step.source
+            ),
+        ));
+    }
+    if step.format.is_empty() {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            "build.format is required",
+        ));
+    }
+    // 13.3: `target` is the request's where its format states the spelling; no format here does,
+    // so the caller's is recorded, and the record (PACKAGE §2) cannot be written without one.
+    if step.target.as_deref().is_none_or(str::is_empty) {
+        return Err(refused(
+            400,
+            CODE_INVALID_PARAMS,
+            format!(
+                "build.target: format `{}` states no spelling this host reads, so the caller's \
+                 is required",
+                step.format
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `system/attestation:create`'s params for `att`, as the SDK's own wrapper writes them.
+fn create_request(att: &entity_attestation::AttestationData) -> Entity {
+    let value = Value::Map(vec![
+        (text("attested"), records::hash_value(&att.attested)),
+        (text("attesting"), records::hash_value(&att.attesting)),
+        (text("properties"), Value::Map(att.properties.clone())),
+    ]);
+    Entity::new(
+        entity_types::TYPE_ATTESTATION_CREATE_REQ,
+        entity_ecf::to_ecf(&value),
+    )
+    .expect("an attestation create-request is a valid entity")
+}
+
+/// A body by hash, loaded (a cold body is read, never answered absent); a store that cannot
+/// answer is an error, never "not held".
+async fn load(peer: &PeerContext, hash: &Hash) -> Result<Option<Entity>, String> {
+    peer.store()
+        .load_by_hash(hash)
+        .await
+        .map_err(|e| format!("{hash:?}: {e}"))
+}
+
+async fn put_content(peer: &PeerContext, entity: Entity) -> Result<Hash, String> {
+    peer.store()
+        .put_content_async(entity)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Remove a run's scratch: a presented `in` is sealed `0555` (RUNNER 12.1), so each directory is
+/// made writable again first, or the removal stops at the first sealed one and leaks the rest.
+fn remove_scratch(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn unseal(p: &Path) {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.file_type().is_dir() {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    unseal(&e.path());
+                }
+            }
+        }
+    }
+    unseal(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn storage(e: String) -> Refusal {
+    refused(500, CODE_STORAGE_ERROR, e)
+}
+
+fn join_reason(prior: Option<String>, more: String) -> String {
+    match prior {
+        Some(p) => format!("{p}; {more}"),
+        None => more,
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

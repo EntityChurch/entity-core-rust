@@ -12,6 +12,9 @@ publish = false
 entity-ecf = { path = "../../../core/ecf" }
 entity-entity = { path = "../../../core/entity" }
 entity-hash = { path = "../../../core/hash" }
+# `attribution`: a detached signature checked against the key the signer's peer id derives to.
+entity-crypto = { path = "../../../core/crypto" }
+entity-types = { path = "../../../core/types" }
 
 [dev-dependencies]
 ciborium = "0.2"

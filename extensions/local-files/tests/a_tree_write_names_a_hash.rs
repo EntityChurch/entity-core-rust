@@ -131,8 +131,13 @@ impl Rig {
             }),
         ));
         let tmp = tempfile::tempdir().unwrap();
-        let mut files = LocalFilesHandler::new(peer.clone(), cs.clone(), pipeline.clone())
-            .with_pipeline(pipeline.clone());
+        let mut files = LocalFilesHandler::new(
+            peer.clone(),
+            cs.clone(),
+            pipeline.clone(),
+            entity_local_files::OwnState::nothing_on_disk(),
+        )
+        .with_pipeline(pipeline.clone());
         if let Some(cover) = cover {
             files = files.with_root_cover(cover);
         }

@@ -55,7 +55,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image toolchain test test-stack clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser
+.PHONY: help build image toolchain test test-stack clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser test-workload-podman-native
 
 .DEFAULT_GOAL := help
 
@@ -77,6 +77,7 @@ help:
 	@echo "  test-browser  the store's browser-only tests in headless Firefox (part of check)"
 	@echo "  godot    clippy + test bindings/godot + the sdk features only it enables"
 	@echo "  probe-webkit  run a browser probe under WebKitGTK (PROBE=<file.html>)"
+	@echo "  test-workload-podman-native  host/workload on REAL rootless podman (host cargo; after build)"
 
 # Release build: compiles the `entity` CLI inside the container (Dockerfile
 # builder stage) and produces the runtime image. Green on a bare box.
@@ -329,6 +330,21 @@ BROWSER_TEST_CRATES := -p entity-store --features wasm-idb-persist,wasm-persist,
 BROWSER_TEST_SDK := -p entity-sdk --no-default-features --features wasm-idb-persist,subscription,history,query --test idb_barrier_browser --test query_reload_browser
 wasm-test-image:
 	podman build $(PODMAN_BUILD_CAPS) --target wasm-test -t $(IMAGE)-wasm-test .
+
+# ⛔ **The one `-native` lane, and why it cannot be in-container:** `host/workload`'s first driver
+# (G10, R-11e-2) IS rootless podman, which does not run inside the toolchain container. `make test`
+# covers the supervisor against a scripted driver and the driver's argv; this runs the `#[ignore]`d
+# rows that start real containers (`tests/podman.rs`, `tests/end_to_end.rs`, and the `entity` binary's
+# `the_entity_binary_serves_host_workload.rs`), so the host needs
+# `cargo` and rootless podman as well. The image is `make build`'s, run by its manifest digest
+# (RUNNER 12.6), and must hold `/bin/sh`. Every container it starts is named `wl-*` and removed.
+WORKLOAD_PODMAN_IMAGE ?= $(shell podman image inspect --format '{{index .RepoDigests 0}}' $(IMAGE):latest 2>/dev/null)
+test-workload-podman-native:
+	@test -n "$(WORKLOAD_PODMAN_IMAGE)" || { echo "no $(IMAGE):latest with a digest: run make build first"; exit 1; }
+	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(HOME)/.cache/scratch/wl-target-native \
+		cargo test -p entity-sdk-workload --test podman --test end_to_end -- --include-ignored
+	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(HOME)/.cache/scratch/wl-target-native \
+		cargo test -p entity-cli --test the_entity_binary_serves_host_workload -- --include-ignored
 
 test-browser: wasm-test-image
 	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)

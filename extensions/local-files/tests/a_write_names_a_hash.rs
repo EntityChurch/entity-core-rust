@@ -99,7 +99,12 @@ impl Rig {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let tmp = tempfile::tempdir().unwrap();
-        let files = LocalFilesHandler::new(peer.clone(), cs.clone(), li.clone());
+        let files = LocalFilesHandler::new(
+            peer.clone(),
+            cs.clone(),
+            li.clone(),
+            entity_local_files::OwnState::nothing_on_disk(),
+        );
         files
             .add_root_async(
                 "shared",

@@ -8655,3 +8655,98 @@ by both; `version` is the smallest boundary reached by exactly one. `dag::check_
 difference; row `rev_shallow_relation_3_a_boundary_both_walks_reach_hides_neither_head` (REV-SHALLOW-RELATION-3 and
 COMMON-1's second control at `merge`), its control a boundary only one walk reaches, built larger than the common one.
 The same amendment (§16.1) took `status` out of §14.1: it walks nothing (REV-SHALLOW-RELATION-1/-2 moved to `merge`).
+
+## `A-WL-1` — `host/workload` (G10): six places WORKLOAD, RUNNER and PACKAGE are silent, decided at the first build
+
+**Spec:** `PROPOSAL-SYSTEM-WORKLOAD-…` DRAFT 1 + Am. 1–4, `PROPOSAL-SYSTEM-RUNNER-…` Am. 1–7, `PROPOSAL-EXTENSION-PACKAGE`
+§2 / A3-3, under arch `-11-e` §2's *"Where a draft is silent, decide, record it, and tell us."* **Status: RULED
+2026-12-13** (arch `-13-a` §3.1): all six taken, as WORKLOAD Am. 5 13.1–13.4 and RUNNER Am. 9 20.1–20.2, with two
+changes built the same day: no runner offered is `503 no_runner_offered` (13.4), and a build step's `target` is the
+request's where its format states the spelling (13.3; no format here states it, so the caller's is recorded). Am. 9
+also ruled a stack closed (20.3) and `processes` a ceiling (20.4), both built. Text below is the interim as sent.
+
+1. **Where a grant names the payload kinds it admits** (§4.2, WL-1). Interim: **`allowances.payload_kinds`**, an array
+   of kind words. Core defines `allowances` as *expanding, absent = most restricted*, which is §4.2's *a grant that does
+   not name the kind admits none*; `*` is not a kind word, so a wildcard admits none. The peer's own act (a root
+   dispatch) applies under its own authority (Am. 4 12.3's last bullet). A `constraints` key was not taken: it narrows,
+   and absent means unconstrained, the opposite default.
+2. **Where a runner's `offered` entry lives** (RUNNER §4, 15.2). DEVICE §1 says `system/device/host/offered` holds the
+   runnable kinds only until an owed split, and that half is the workload's. Interim: **`host/workload/offered/{kind}`**,
+   written only after the no-op run passed, naming that run (`shown_by`), removed when a later probe fails.
+3. **The run record's `runner.container` for an image named by OCI digest** (RUNNER §4's `{ * tstr => hash }`, 12.6,
+   18.5 *recorded by digest under the `container` key*). Interim: the hash of a `host/workload/oci-image` entity
+   `{oci: "sha256:…"}` this peer holds, so the map keeps its type and the digest is one fetch away.
+4. **Which input is a build step's request and which its source** (PACKAGE §4.6 table: *the plan says which*, A3-3).
+   No plan exists here yet. Interim: `apply` carries `build: {request, source, format, target}` naming two bound inputs;
+   the request must be a one-file bundle, whose `file` entry's `content` is `request.hash` (the canonical blob of its
+   bytes, §2.2). Without `build`, the ended run is kept and no `build-provenance` is minted.
+5. **`environment.engine` for a container step** (PACKAGE §2, REQUIRED). Interim: `{name: command[0], digest: the
+   oci-image entity}` — the files the step ran from are the image's, named by digest.
+6. **Codes the drafts do not name.** No runner offered for the kind: `503 service_unavailable`. A runner identity
+   asked for that is not the offered one (WL-2), a repeated key with different parameters (§4.1), a stack the runner
+   does not admit: `400 invalid_params`. A limit above the ceiling (15.1) and a reserve above one (15.2):
+   `503 insufficient_capacity` (§4.1's word; the status is ours). A payload kind the grant does not name: `403
+   capability_denied` (the caller's authority failed). A lifecycle, payload kind or `requests` this supervisor does not
+   provide: `400 unsupported_mode`.
+
+**Not built in this slice, and refused rather than faked:** `service` (deploy, rollback, health), `restart` other than
+`never`, `deliver_to` (WL-10), devices (Am. 4), slots and reach, secrets, the live append log at
+`…/runs/{id}/log` (the log is named once at the end), a host-wide `reserved` sum (only per-run ceilings are compared).
+
+## `A-HP-1` — `host/process` and the append log: five places DRAFT 1 + Am. 2–3 and the append-log DRAFT 1 are silent, decided at the first build (`run`)
+
+**Passages:** `PROPOSAL-EXTENSION-BRIDGE-PROCESS-…` §3, §4.1, §4.2, §4.5, §5.1, 13.1, 13.3; `PROPOSAL-AN-APPEND-LOG-…`
+§2, §3.1 rules 3 and 6. §5.1's names and fields are Band C (§12 item 7), settled by the first build; these are ours, to
+be compared with go's when it has chosen its own (arch `-13-d` §4). Built in `bindings/sdk-conventions/process` and
+`bindings/sdk-conventions/append-log`.
+
+1. **The head of an append log with no page.** The head requires `current`, *"the highest page written"*, and a page
+   requires one item, so an empty log has no true `current`. Interim: no head is bound until a page is; an empty log
+   that ends binds `current: 0, oldest: 1`. The held range `oldest..=current` is then empty, so a reader is never sent
+   to a page 0 that was never written and never reads one as lost.
+2. **What `run` is addressed at, and where a grant is judged.** The bridge mints the process id, so a caller cannot
+   name the process it is starting. Interim: `run` names no resource (or exactly `/{peer}/host/process`), and §4.1's
+   literal check judges the caller at the path the record will be bound, `/{peer}/host/process/{id}`. A grant over
+   `/{peer}/host/process/*` admits; a grant naming one process's path admits only that process's later operations.
+   Because `run` names no resource, dispatch never reads the resource dimension, which is why §4.1's check runs in the
+   handler, over the capability cut down to its literal entries.
+3. **The status of `os_refused`** (§4.2 names the code, not the status). Interim: **`403 os_refused`**: the host
+   understood the request and refuses it. The code, not the status, says it is not the caller's authority (`PROC-6`).
+4. **The record of a program the OS refused to start.** §4.5 writes the record before the start, and §5.1's states
+   have none for *"never ran"*. Interim: the record keeps `state: "starting"`, gains `ended_at` and `ended_by:
+   "bridge"`, and has no `exit_code`. Nothing is invented about an exit.
+5. ~~**`capability` on the peer's own act.**~~ **Withdrawn 2026-12-13 (`-13-i` §1):** the peer's own act is now
+   refused (§4.1 *no grant, no process*, go's reading), so every record carries the capability its caller presented
+   and the question does not arise.
+
+**Also decided, not silent:** keys are scoped to their owner (another caller's `idempotency_key` never answers this
+one's), a repeat answers the record without inline output (the log holds it), and a process that ends normally does
+not have its group killed (only a timeout ends the group, §5.4). After the process ends, its pipes are read for a
+bounded time (`drain_ms`) and the output ends without whatever child still holds them.
+
+**Converged with go's second build, 2026-12-13 (`-13-i` §1).** We took go's reading on four points, each on the merits:
+the peer's own act is refused; `/*/host/process/*` names the bridge (a `*` peer); an absent `cwd` is the host account's
+`HOME`; the namespace may be named with its trailing `/`. And `owner` is now the request's **author** resolved to its peer
+id: it was the connection's peer, which over a relay (§5.5) is the relay.
+
+## `A-HP-2` — `host/process`, the terminal half: what two builds need settled before `spawn` lands
+
+**Passages:** `PROPOSAL-EXTENSION-BRIDGE-PROCESS-…` §4.6, §5.1, §5.3, §5.4; `PROPOSAL-AN-APPEND-LOG-…` §3.1 rule 8. Sent as
+`-13-i` §3 (R-13i-1..6), after reading go's built branch. Interim choices, as built at rust:
+
+1. **`seq` is per caller per process** (keyed by the request's author). §5.3 says *"one input sequence per process"*,
+   under which a second device's first input `0` is a repeat and is dropped. A caller that lost its counter learns it from
+   an `input-result` whose `next_seq` is past `seq + 1`.
+2. **`pause` has no release.** Rule 8 releases *"by a reader or the instance"*; §5.1 has no operation a reader releases
+   with, and a process never releases its own output. Interim: `spawn` refuses `retain.overflow: "pause"` (`400
+   invalid_params`); `drop-oldest` only.
+3. **A non-owner's input needs a literal entry naming that process's path**, not the namespace. go reads it so too.
+4. **`signal` reaches the process group the bridge started.** A terminal's interrupt key is the byte `0x03` as `input`.
+   **A live subscription** (idle hangup) is a subscription on this peer whose pattern covers the output and has not
+   expired; it grants nothing. **An orderly stop ends what the bridge holds** (`ended_by: "bridge"`); `lost` is only what
+   a crash leaves, with no `ended_at` or `ended_by`, its log head left `open`.
+5. **`input` to an ended process answers `200 {accepted: false, next_seq, state}`** (§5.1: *"or the process's state if
+   it has ended"*); `resize`/`signal` answer the record as it stands. go refuses `409 process_ended`, a code no
+   specification defines.
+6. **Names** (Band C): one answer type `host/process/result` for `run` and `spawn`; output tags `output-head`/`output-page`;
+   `input-result` taken from go.

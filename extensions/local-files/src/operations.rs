@@ -455,6 +455,7 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     let tree_path_for_blocking = tree_path.clone();
     let exclude = root.exclude.clone();
     let include = root.include.clone();
+    let own_state = root.own_state.clone();
     let listing = tokio::task::spawn_blocking(
         move || -> Result<Vec<DirectoryEntryData>, (u32, String, String)> {
             let read_dir = std::fs::read_dir(&fs_path_for_blocking).map_err(|e| {
@@ -474,7 +475,8 @@ pub(crate) async fn handle_list(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
                     Ok(n) => n,
                     Err(_) => continue,
                 };
-                if matches_exclude(&name, &exclude) {
+                // ⛔ L-10 (§11c): a listing omits the peer's own state.
+                if matches_exclude(&name, &exclude) || own_state.contains(&entry.path()) {
                     continue;
                 }
                 let file_type = match entry.file_type() {

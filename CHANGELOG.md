@@ -95,6 +95,13 @@ and that signature outlived the record. A finished apply's record, bound again w
 completed again and rebound its version over the tree. Every end of the record (completed, withdrawn, or ended after
 head moved) now disarms it.
 
+**Any committed write or removal at an armed record's path ends its proof, whoever makes it** (the binding-admission
+draft Amendment 12, §25.1). Each record above used to be disarmed only by its own operation's ends, so an owner who
+replaced or removed an armed continuation with `system/tree:put` could have the cancellation undone: binding the old
+bytes back armed them again. The peer now ends the proof of whatever a path bound before on every committed write
+there (`entity_handler::ArmedEndHook`, the first consumer on the peer's write pipeline), and never touches what the
+path binds now. A deployment with no write pipeline (`entity_store::Unhooked`) has only the operations' own ends.
+
 ⚠ **A record stored by an earlier release carries no proof and reads as absent**: a continuation, a `network`
 graph, a `compute` subgraph, a `peer-config`, a subscription or an unfinished apply's `applying` record. Run the
 operation that writes it again (`install`, `maintain-peer`, `configure`, `subscribe`). An unfinished apply is
@@ -112,6 +119,30 @@ such a root mounted and every write into it was refused, one direction at a time
 `system/config/local/files/*` and `put` on `system/config/local/files/watch/*`. The command line's `--files` with a
 prefix outside both trees now stops the peer at start with that message. `RootCover`, `root_cover_entries` and
 `LocalFilesHandler::with_root_cover` are new.
+
+**No `local/files` root reaches the peer's own state, and a peer that has not said where that state lives configures
+no root** (the local-files draft's L-10, a security fix). A root at `/`, a home directory or a data disk could contain
+the peer's key, its store and its configuration, so `read` on the root was the peer's identity and `write` reached its
+store beneath every capability check. Every operation now refuses a path that resolves, symlinks and all, to the
+peer's state or beneath it with the same `403 path_traversal_rejected` as a path outside the root, naming no reason; a
+`list` omits it, the watcher never indexes it, a reverse write never touches it. The kernel is handed a keypair and
+stores, never the files they came from, so the deployer declares them: `entity_local_files::OwnState` is a new
+required parameter of `LocalFilesHandler::new` and of `RootMapping::from_config`, `RootMapping` gained an `own_state`
+field, and `PeerBuilder::own_state` and `PeerContextBuilder::own_state` are new. **A peer built without the declaration
+configures no root**: `add_root_async` (and so `PeerContext::add_local_root`) answers `Err` saying so, and a stored
+root is not mounted at start. A peer that keeps nothing on disk declares `OwnState::nothing_on_disk()`. The command
+line declares every peer's and identity's directory under its home (`peers/`, `identities/`) and any store or seed
+policy outside them, so a root beside them (`~/.entity/share`) still serves.
+
+**An operator can keep more out of every `local/files` root than the peer's own state.** `OwnState::keep_out` takes
+paths and `OwnState::keep_out_named` takes glob names (`*.pem`, `.env`) matched against every component of a path, so
+a secret's copy or hard link is kept out by its name wherever it sits; both are refused, omitted from listings and
+never watched exactly as the state is. This is local configuration, not a wire setting. The command line reads
+`keep_out` and `keep_out_names` from a `[local_files]` section of the peer's `config.toml` and always keeps out
+`~/.ssh` and `~/.gnupg`; a keep-out name that is not a valid glob stops the peer at start. A root's `exclude` is
+unchanged: it filters listings and the watcher, and does not refuse a `read`.
+A SQLite store declared outside a declared directory now keeps out its `-journal`, `-wal` and `-shm` files too: they
+hold the store's pages. `OwnState::sqlite_files` names all four, and the command line declares a store by them.
 
 **A merge, cherry-pick or revert is one version** (the kept-version draft's H-11, items 1, 2 and 4). `merge` (fast-forward
 and three-way, and so `pull`), `cherry-pick` and `revert` now apply their bindings with auto-version suppressed for
@@ -643,6 +674,104 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **The `entity` peer can serve `host/process` and `host/workload`, each only when its operator says so.**
+  `entity peer start --host-process` installs the process bridge (off by default: it starts programs as the account the
+  peer runs as). `--workload-runner <repository>@sha256:<digest>` installs `host/workload` on rootless podman, probes
+  the runner with a no-op job before admitting any `apply`, and prints that job's description hash, which needs no
+  inputs and can be applied under another name. A peer started with neither flag is built and served exactly as
+  before.
+  - `--host-process-grant <PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]` grants one peer the five operations over its
+    own processes, for the programs named by absolute path, and optionally a terminal.
+  - `--workload-grant <PEER_ID>` grants one peer `apply` and `stop` of a `container-stack` job.
+
+  Both are §6.9a seed entries, so the grant reaches the caller in the connection grant the peer signs at the handshake.
+  The seed-policy file cannot express them, because `allowances` has no agreed JSON form. Like any seed entry, they
+  are written only where none is stored, so on a `sqlite` peer a changed grant does not replace a stored one. A grant
+  flag without its bridge's flag refuses to start the peer.
+- **`PeerContext::from_peer`** (`kernel-access`): an SDK context over a kernel `Peer` its host built itself, finished
+  exactly as `PeerContextBuilder::build` finishes one. Refused for an Ed448 peer.
+
+- **`entity-sdk-process`: `host/process`, a host's processes reached by grant — first build, `run`** (the
+  `host/process` draft DRAFT 1 + Amendments 1–3). Only a grant entry that names the handler `host/process`, a resource
+  under `host/process` and the operation literally starts a process; a wildcard handler, resource or operation never
+  does, even where dispatch admitted the request on it, and a literal entry behind a wildcard one still counts. A `*`
+  in the peer segment (`/*/host/process/*`) still names the bridge and counts. **The peer's own act starts nothing:**
+  every run presents a grant. The grant names the programs it admits in `allowances.programs`, matched literally; a
+  grant naming none starts none. `program` runs directly with `args` as its argument vector, never through a shell,
+  in its own process group, with a cleared environment holding only the request's variables plus `PATH`, `HOME`,
+  `USER` and `LANG`, in `cwd` or else the host account's home directory, never the peer's working directory. The
+  record's `owner` is the request's author, never the connection that carried it. The process record
+  at `host/process/{id}` (128 random bits) is written before the start and ended from what the OS reports; a program
+  the OS refuses to start is `403 os_refused`, never a capability denial. Both pipes are drained concurrently as bytes,
+  into an append log at `host/process/{id}/output`. `timeout_ms` is required and bounded by the peer; at the timeout the
+  process group is terminated, then killed, and the record says `ended_by: "timeout"`. A repeated `idempotency_key`
+  starts nothing and answers the record it caused; different parameters under it are `400 invalid_params`. Native
+  hosts only.
+- **`entity-sdk-process`: `spawn`, `input`, `resize` and `signal` — a long-lived process, with pipes or a terminal.**
+  `spawn` answers at once with the record `running` and its output log, and supervises the process to its end. With
+  `terminal: {cols, rows, term}` (all three required) the program runs on a pseudo-terminal in a session of its own,
+  given `TERM`; its output is one `terminal` channel. A terminal needs `allowances.terminal: true` in the same grant
+  entry that names the program. `input` carries bytes, or the end of standard input for pipes (never for a
+  terminal); each caller numbers its own input from 0, a repeated `seq` is accepted and not applied again, and one
+  ahead of the caller's next is held for a bounded time, then refused `409 input_gap`. `input`, `resize` and `signal`
+  are admitted for the process's owner, or for a caller whose grant names that process's own path; a grant over the
+  namespace alone does not. `signal` (`interrupt`, `terminate`, `hangup`, `kill`) reaches the process group; one
+  that ends the process is recorded `ended_by: "caller"`. A spawn with `idle_hangup_ms` that has neither input nor a
+  live subscription on its output for that long is hung up (`ended_by: "hangup"`). Output is retained with
+  `drop-oldest`; `pause` is refused on a spawn. A bridge that starts over records it does not hold marks them
+  `lost` and asserts nothing else; an orderly `shutdown` ends every process it holds (`ended_by: "bridge"`). `input`
+  to a process that has ended answers its state.
+- **`entity-sdk-append-log`: the append log, one writer for every instance** (the append-log draft DRAFT 1). Pages
+  written once and numbered densely from 0, closed at a byte or time cut declared on the head, a `retain` bound that
+  drops the oldest pages or pauses the writer, and an end that binds the last page and then one `ended` head carrying
+  the instance's end record. A reader recovers a missed page by its number and never reads silence as an end. It is
+  pure (the caller drives its clock), so `host/process`'s output and `host/workload`'s live log share it.
+- **The person's files stored before CONTENT v3.9 are placed again** (`entity-sdk-files`; browser-rust `B-373` half 2).
+  `person_files::rechunk_pre_v3_9` re-points each current file of this peer's own folders whose blob has no `sizes` at
+  the blob the same bytes make today, through `place_bytes`: delivered before the record, the flag and the declaration
+  carried over, and a synced folder sends it as any edit. Two members that convert the same file bind the same entry
+  and record no conflict. Idempotent; a file whose bytes are not held is reported, not an error. Past versions, posts,
+  sites and other peers' copies keep their old blob. `file_offer::own_blob_is_pre_v3_9` answers which shape one of our
+  own blobs is.
+- **`entity-sdk-workload`: `host/workload`, a job run under a supervisor, with its run and build records** (the
+  `host/workload` draft DRAFT 1 + Amendments 1–5, the runner draft's Amendments 1–9, `EXTENSION-PACKAGE` §2 and A3-3).
+  A job is applied by description hash and admitted before any run record is written, in this order: the payload kind
+  the grant names in `allowances.payload_kinds` (a wildcard admits none); the runner this host offers for the
+  stack's environment, by identity; the idempotency key; the runner's ceilings; and every input bound, held and
+  readable by the caller. The run record is written before the attempt. The ended run is kept at
+  `app/builds/runs/{run_hex}`, and a build step mints one signed `build-provenance` attestation per output at
+  `app/builds/provenance/{attested_hex}/{attestation_hex}`. Outputs are file-bundle names, derivation 1, in the floor
+  format, held by name, and inputs are presented by the runner draft's 12.1 table. The first runner is rootless
+  podman for a `container-stack` on an image named by OCI manifest digest. It is offered only after a no-op run on it
+  passed, and only where podman is rootless with its cgroup controllers delegated. Native hosts only.
+  A build step's `target` is optional in `apply`; where the request's format states no spelling, the caller's is
+  required, and its absence is refused before any run. No runner offered is `503 no_runner_offered`; a limit or reserve above a ceiling is `503 insufficient_capacity`. A
+  stack is closed: a member the runner does not implement is refused `400 unsupported_mode`, naming it, before any
+  run. `processes` is a ceiling the podman runner always states (`--pids-limit`); a payload that reached it and then
+  exited non-zero ended at the limit (`limit: "processes"`), counted from the container's `pids.events` while it runs.
+  `make test-workload-podman-native` runs the rows that start real containers. Not in it yet: the `service`
+  lifecycle, `deliver_to`, restart policies, devices, slots, reach and secrets, each refused rather than ignored.
+- **`entity-sdk-repos` follows REPOS Amendment 5**: `commits`, `listings` and `catalog` are never a `repo_id`. A writer
+  refuses one, and a reader reads one as no repository: no catalog row, and a record naming one is refused.
+- **`entity-sdk-file-bundle`: a file bundle's name and checks, in a crate the page links** (FILE-BUNDLE §2.1, §2.2;
+  browser-rust, answering core-rust's *the move is yours*). `name_of`, `check_well_formed`, `entry_entity`, `floor`,
+  `redundant` and `empty_name`, moved out of `entity-sdk-workload::bundle`, which re-exports them and keeps lifting,
+  holding and presenting. Pure and wasm32-clean, so the page, B and a CLI give one name for one directory (REPOS
+  P1's checkpoint). No change in behaviour: `workload`'s `tests/bundle.rs` rows pin the names.
+- **`entity-sdk-repos::create`: creating a repository and committing to it on the peer that holds it**
+  (`APP-CONVENTION-REPOS` §13.3, C19; browser-rust). `create` commits what is bound under the prefix as the first
+  version, creates the default branch from it and checks it out, then writes the commit record, the repository record,
+  its catalog row and the first log page; `commit` adds a version, its record when there is a message, and a log
+  entry. Through `DispatchHandle`, so B and the page's Direct arm run one verb. `entity_sdk::revision` gains
+  `build_branch_params` and `build_checkout_branch_params` (a branch, where `build_checkout_params` takes a version).
+- **`entity-sdk-repos`: a repository's records, the first writer of `APP-CONVENTION-REPOS`** (DRAFT 5 + Amendments
+  3 and 4; browser-rust, `PLAN-2026-12-12-e` P1). The repository, commit, catalog, log and listing records and their
+  keys; minting a commit or listing record with its detached signature, and reading one back as attributed,
+  unattributed or refused (§3.3.1, C5, C6); a catalog's duplicated id broken for that id only (§3.4); keyed log pages
+  (§5.1); and *different, not newer* for an offered head (§3.2.1, C4), answered by the DAG's own
+  `check_relationship`. A prefix that would hold the records is refused (§2.1, C2). Creating a repository on a peer,
+  bundle names and listings are not in it yet. `entity-sdk-records::attribution` is the detached-signature check the
+  feed, the app convention and now this one share, moved out of `entity-sdk-feed::read`, which re-exports it.
 - **`entity-sdk-content-handler`: CONTENT §4.2's `get-request`, served and read once** (browser-rust `B-364`). The
   serve half (`serve_admitted`: a blob the handler admitted at the request's resource, every hash asked checked
   against its chunk list, the answer within the frame budget; `not_served` for one it did not) and the reader's half
@@ -843,6 +972,33 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **`host/workload`: `allowances.payload_kinds` is read from every entry of the caller's capability that admits the
+  `apply`, not only the entry dispatch selected.** Dispatch hands a handler the first entry that covers a request. So
+  under a grant whose wildcard entry came first, such as any connection grant under `--debug-grants`, a later entry
+  naming the kind was never read, and an apply the grant allowed in words was refused `403 capability_denied`. A
+  wildcard entry still names no kind.
+
+- **`host/workload`: an instance's owner is the request's author, never the connection that carried it.** Over a
+  relay the connection is the relay, so a relayed `apply` would have recorded the relay as the owner its later
+  requests are matched against. New `HandlerContext::author_peer_id` resolves the author's identity to its peer id;
+  `host/process` and `host/workload` both use it, and an author that does not resolve is refused.
+
+- **A running subscription ends when its record does, whoever replaces or removes it** (binding-admission §24.1 and
+  §25.1, ARM-REPLAY-1 and -2). The record's proof already ended on another writer's write, but the running engine kept
+  delivering from its own registration. A subscription whose record another principal replaced or removed, or whose
+  first record a renewal replaced, delivered again once the old bytes were bound back. Now a write at a registered
+  subscription's record path that binds anything else, or removes it, ends the registration. This holds for one
+  `subscribe` registered and one the boot load registered. go's shared rows `subscription_arm_replay_1` and `_2`
+  failed against our peer and now pass. `Engine::register_bound` is new.
+- **A file stored before CONTENT v3.9 is read again** (`entity-sdk-content-handler`, `entity-sdk-files`; browser-rust
+  `B-373`). v3.9 made a blob's `sizes` required, and every walk here went through the kernel's decode, which refuses a
+  blob without them: a file kept, offered or published before the cutover failed with *"no sizes (not a v3.9 blob)"*,
+  and a peer serving one through `get-request` answered 500. `content_handler::layout` reads either shape: a v3.9 blob
+  through the kernel's decode, unchanged; a blob with no `sizes` member as the pre-v3.9 shape, its sizes derived
+  (fixed-size: from `chunk_size` and `total_size`) or, for a FastCDC blob, unknown until its chunks are read and bounded
+  by the total (`layout::Tally`: no chunk past `total_size`, a short walk refused). Nothing produces the old shape.
+  `file_offer`'s walks (`hold_into`, `walk_closure_into`, `read_range_in`), `blob::reassemble_blob`, `serve_admitted`
+  and `client::closure_through` stand on it. The kernel's `local/files` still refuses an old blob.
 - **A `merge` or `pull` that fast-forwards now settles a conflict at a path the new version rebinds** (KEPT-VERSION
   §3f.2 and §3g.3). When two members merged the same pair at once, both recorded the conflict; settling it on one
   member left the other's record open for good, and a shared folder stalled behind it. Any conflict at the path is

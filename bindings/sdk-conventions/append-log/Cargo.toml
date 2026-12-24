@@ -1,0 +1,20 @@
+# The append log (PROPOSAL-AN-APPEND-LOG-IS-THE-FEED-INDEX-WRITTEN-ONCE-WITH-A-CUT-AND-AN-END, DRAFT 1;
+# SYSTEM-DATA-EXCHANGE §2.6 at the fold): one writer, pages written once and dense from 0, a cut, a
+# retain bound and an end. ONE writer for every instance here — `host/process`'s output and
+# `host/workload`'s live log — so the nine rules are kept in one place, never twice.
+[package]
+name = "entity-sdk-append-log"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — the append log: one writer, pages written once and dense from 0, a cut, a retain bound and an end"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+ciborium = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

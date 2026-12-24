@@ -24,6 +24,12 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 base64.workspace = true
+# `--host-process` / `--workload-runner`: both bridges install on an SDK `PeerContext`, which this
+# binary makes over the kernel `Peer` it already builds (`PeerContext::from_peer`). `kernel-access`
+# because this binary IS a kernel host: everything else it does is on the `Peer`.
+entity-sdk = { path = "../../bindings/sdk", default-features = false, features = ["kernel-access"] }
+entity-sdk-process = { path = "../../bindings/sdk-conventions/process" }
+entity-sdk-workload = { path = "../../bindings/sdk-conventions/workload" }
 directories.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
@@ -31,3 +37,5 @@ thiserror.workspace = true
 [dev-dependencies]
 # `testing::UnreadableUnder`: an index whose waiting reads fail under a prefix.
 entity-store = { workspace = true, features = ["testing"] }
+# The binary-driven `host/process` row reads the answer's CBOR.
+ciborium.workspace = true

@@ -57,6 +57,8 @@
 //! exactly this loop.
 
 use entity_content::{blob_chunk_hashes_async, create_blob};
+
+use crate::blob::Tally;
 use entity_ecf::{bytes as ecf_bytes, integer, text, to_ecf, Value};
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -934,16 +936,34 @@ pub async fn read_range_in(
         ));
     }
     let blob_entity = load_blob(&head, blob).await?;
-    let (size, sized) = sized_chunks(&blob_entity)?;
+    let shape = crate::blob::layout(&blob_entity).map_err(|e| format!("blob decode: {e}"))?;
+    let (size, sized) = (shape.total_size, shape.sized());
     let end = end.min(size);
     let start = start.min(end);
     if start == end {
         return Ok((Vec::new(), size));
     }
-    let covering = entity_content::chunks_covering(&blob_entity, start, end - start)
-        .map_err(|e| format!("blob decode: {e}"))?;
+    // Which chunks cover the range, and where each starts: from the sizes the
+    // blob hash covers (§3.8), or, for a pre-v3.9 FastCDC blob with none
+    // (`B-373`), every chunk from the first, each one's start learned by
+    // reading the ones before it.
+    let covering: Vec<(usize, Option<u64>)> = match &shape.sizes {
+        Some(_) if !shape.legacy => {
+            entity_content::chunks_covering(&blob_entity, start, end - start)
+                .map_err(|e| format!("blob decode: {e}"))?
+                .into_iter()
+                .map(|(i, at)| (i, Some(at)))
+                .collect()
+        }
+        Some(sizes) => covering_of(sizes, start, end)
+            .into_iter()
+            .map(|(i, at)| (i, Some(at)))
+            .collect(),
+        None => (0..sized.len()).map(|i| (i, None)).collect(),
+    };
     let mut out = Vec::with_capacity((end - start) as usize);
-    for batch in covering.chunks(FETCH_BATCH) {
+    let mut next_at = 0u64;
+    'batches: for batch in covering.chunks(FETCH_BATCH) {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let mut missing: Vec<Hash> = batch.iter().map(|(i, _)| sized[*i].0).collect();
         missing.dedup();
@@ -966,36 +986,32 @@ pub async fn read_range_in(
                 .await
                 .map_err(|e| format!("chunk {} could not be read: {e}", h.to_hex()))?
                 .ok_or_else(|| format!("chunk {} left the scratch store", h.to_hex()))?;
-            let payload = chunk_payload(&chunk)?;
-            check_chunk_size(*i, h, *declared, payload.len() as u64)?;
-            let from = start.saturating_sub(*at) as usize;
-            let to = (end.min(at + declared) - at) as usize;
+            let payload = crate::blob::chunk_payload(&chunk)?;
+            let len = payload.len() as u64;
+            let at = at.unwrap_or(next_at);
+            // Its declared size where there is one; never empty, never past the total.
+            Tally::new(size - at.min(size)).admit(*i, h, *declared, len)?;
+            next_at = at + len;
+            if at >= end {
+                break 'batches;
+            }
+            if at + len <= start {
+                continue;
+            }
+            let from = start.saturating_sub(at) as usize;
+            let to = (end.min(at + len) - at) as usize;
             out.extend_from_slice(&payload[from..to]);
         }
     }
-    debug_assert_eq!(out.len() as u64, end - start);
-    Ok((out, size))
-}
-
-/// The payload of a `system/content/chunk`, or why it is not one.
-fn chunk_payload(chunk: &Entity) -> Result<Vec<u8>, String> {
-    use entity_ecf::ValueExt;
-    if chunk.entity_type != entity_types::TYPE_CONTENT_CHUNK {
+    if out.len() as u64 != end - start {
         return Err(format!(
-            "{} is a {}, not a chunk",
-            chunk.content_hash.to_hex(),
-            chunk.entity_type
+            "{} of {} bytes of {} could be read",
+            out.len(),
+            end - start,
+            blob.to_hex()
         ));
     }
-    let v: Value =
-        ciborium::from_reader(chunk.data.as_slice()).map_err(|e| format!("chunk body: {e}"))?;
-    match v.get("payload") {
-        Some(Value::Bytes(b)) => Ok(b.clone()),
-        _ => Err(format!(
-            "chunk {} has no payload",
-            chunk.content_hash.to_hex()
-        )),
-    }
+    Ok((out, size))
 }
 
 /// What [`hold_from`] had to move: `fetched` of the blob's `total` chunks came
@@ -1240,6 +1256,7 @@ pub async fn hold_into(
     }
     let blob_entity = load_blob(&head, blob).await?;
     let (size, sized) = sized_chunks(&blob_entity)?;
+    let mut tally = Tally::new(size);
     // ⛔ `B-153` H6: **before any chunk is read or fetched.** A kept file over the
     // limit lands in a folder whose whole-file readers die on it later.
     admit_received(size)?;
@@ -1281,7 +1298,7 @@ pub async fn hold_into(
         // A chunk of another length than the manifest's `sizes` names is refused
         // before its batch is ingested, never kept on the manifest's word.
         for (i, (chunk, (h, declared))) in chunks.iter().zip(batch).enumerate() {
-            check_chunk_size(n * FETCH_BATCH + i, h, *declared, chunk_payload_len(chunk)?)?;
+            tally.admit(n * FETCH_BATCH + i, h, *declared, chunk_payload_len(chunk)?)?;
         }
         // Held here already, and the manifest too: nothing to write. Otherwise the
         // whole batch, held chunks included, so each is bound in this namespace.
@@ -1292,8 +1309,9 @@ pub async fn hold_into(
         ingest_batch(dispatch, &local_ns, None, chunks).await?;
     }
     // What the whole-file reassembly checked, without the whole file: every
-    // chunk is a chunk of its declared size, so together they are the size the
-    // manifest says.
+    // chunk is a chunk of its declared size, and together they are the size the
+    // manifest says (for a pre-v3.9 FastCDC blob, only this sum says so).
+    tally.finish()?;
     if !blob_was_held || fetched > 0 {
         ingest_batch(dispatch, &local_ns, Some(&blob_entity), Vec::new()).await?;
     }
@@ -1415,32 +1433,36 @@ async fn load_blob(head: &Arc<dyn ContentStore>, blob: &Hash) -> Result<Entity, 
         .ok_or_else(|| "the blob left the scratch store".to_string())
 }
 
-/// A blob's chunks, each with the size its manifest declares (CONTENT v3.9 R1),
-/// and their sum, the blob's `total_size`. Through the kernel's one decode, which
-/// refuses a malformed blob (no `sizes`, not one per chunk, a zero, a wrong sum),
-/// so a walk never trusts a size the blob hash does not cover.
-fn sized_chunks(blob_entity: &Entity) -> Result<(u64, Vec<(Hash, u64)>), String> {
-    let sized = entity_content::blob_entity_chunk_sizes(blob_entity)
-        .map_err(|e| format!("blob decode: {e}"))?;
-    Ok((sized.iter().map(|(_, n)| n).sum(), sized))
+/// Each chunk of a blob, with its size where the blob declares or derives one.
+type SizedChunks = Vec<(Hash, Option<u64>)>;
+
+/// A blob's `total_size` and its chunks, each with the size its manifest
+/// declares (CONTENT v3.9 R1). A v3.9 blob goes through the kernel's one decode,
+/// which refuses a malformed blob (not one size per chunk, a zero, a wrong sum),
+/// so a walk never trusts a size the blob hash does not cover. A blob stored
+/// before v3.9 has no `sizes` (`B-373`): a fixed-size one's are derived, a
+/// FastCDC one's are `None` and its walk is bounded by the total ([`Tally`]).
+fn sized_chunks(blob_entity: &Entity) -> Result<(u64, SizedChunks), String> {
+    let shape = crate::blob::layout(blob_entity).map_err(|e| format!("blob decode: {e}"))?;
+    Ok((shape.total_size, shape.sized()))
 }
 
-/// ⛔ **CONTENT v3.9 R1: a chunk is used only when its payload is the length the
-/// blob's `sizes[index]` names**, in the kernel's words. Because the sizes add up
-/// to the total, this one rule is what keeps a sink from being fed a byte past
-/// the declared size and a kept file from being shorter or longer than its
-/// manifest says: a walk needs no running sum of its own.
-fn check_chunk_size(index: usize, chunk: &Hash, declared: u64, actual: u64) -> Result<(), String> {
-    if actual == declared {
-        return Ok(());
+/// §3.8 `chunks_covering` over a size list already in hand — a pre-v3.9
+/// fixed-size blob's derived one, which the kernel's form (over the entity)
+/// refuses: every chunk overlapping `[start, end)`, as `(index, its start)`.
+fn covering_of(sizes: &[u64], start: u64, end: u64) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for (i, size) in sizes.iter().enumerate() {
+        if at >= end {
+            break;
+        }
+        if at + size > start {
+            out.push((i, at));
+        }
+        at += size;
     }
-    Err(entity_content::VerifyError::ChunkSizeMismatch {
-        index,
-        chunk: *chunk,
-        declared,
-        actual,
-    }
-    .to_string())
+    out
 }
 
 /// ⭐ **A blob's bytes, in order, a batch at a time, into `sink`** (`B-153`
@@ -1518,6 +1540,7 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
     }
     let total = sized.len();
     progress(0, total);
+    let mut tally = Tally::new(size);
     let mut fed = 0u64;
     let mut held = 0usize;
     for batch in sized.chunks(FETCH_BATCH) {
@@ -1554,18 +1577,42 @@ async fn walk_closure_bounded<P: Fn(usize, usize), S: FnMut(&[u8])>(
                 return Err(format!("chunk {} has no payload", h.to_hex()).into());
             };
             // ⛔ Never past the declared size: a chunk is fed only when it is
-            // the length the manifest's `sizes` names, and those add up to it.
-            check_chunk_size(held + i, h, *declared, payload.len() as u64)?;
+            // the length the manifest's `sizes` names (those add up to it), or,
+            // with no sizes (a pre-v3.9 FastCDC blob), only within the total.
+            tally.admit(held + i, h, *declared, payload.len() as u64)?;
             sink(payload);
             fed += payload.len() as u64;
         }
         held += batch.len();
         progress(held, total);
     }
-    // Every chunk was its declared size, and the decode refused sizes that do
-    // not add up to the total: nothing is left to compare.
+    // Every chunk was its declared size and the decode refused sizes that do
+    // not add up to the total; with no sizes, this is the comparison.
+    tally.finish()?;
     debug_assert_eq!(fed, size);
     Ok(fed)
+}
+
+/// ⭐ **Whether one of our own blobs was stored before CONTENT v3.9** (`B-373`):
+/// `Some(true)` for a blob with no `sizes`, which the kernel's decode refuses and
+/// only [`crate::blob::layout`] reads; `None` when `namespace` does not hold it.
+/// A local read of the blob entity alone, never its chunks.
+pub async fn own_blob_is_pre_v3_9(
+    dispatch: &DispatchHandle,
+    namespace: &str,
+    blob: &Hash,
+) -> Result<Option<bool>, String> {
+    let scratch: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let namespace = namespace_resource_for(&dispatch.local_peer_id(), namespace);
+    fetch_into(dispatch, Holder::Local, &namespace, &scratch, &[*blob])
+        .await
+        .map_err(String::from)?;
+    if !scratch.has(blob) {
+        return Ok(None);
+    }
+    let shape = crate::blob::layout(&load_blob(&scratch, blob).await?)
+        .map_err(|e| format!("blob decode: {e}"))?;
+    Ok(Some(shape.legacy))
 }
 
 /// One `system/content:get` against `remote_pid`, folding every returned entity

@@ -16,6 +16,7 @@ use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 
 use crate::config::RootMapping;
 use crate::operations::{handle_delete, handle_list, handle_read, handle_watch, handle_write};
+use crate::own_state::OwnState;
 use crate::types::RootConfigData;
 
 pub use crate::types::HANDLER_PATTERN;
@@ -57,6 +58,9 @@ pub struct LocalFilesHandler {
     /// [`Self::with_root_cover`]). `None` (no peer, so no grants): every root
     /// mounts, as every write lands on the handler's pipeline.
     pub(crate) root_cover: Option<Arc<dyn RootCover>>,
+    /// ⛔ **L-10** (DOMAIN-LOCAL-FILES §11c): where this peer's own state lives,
+    /// outside every root. [`OwnState::Undetermined`]: no root is configured.
+    pub(crate) own_state: OwnState,
 }
 
 /// ⛔ **What this handler's grant MUST cover for a root at `prefix` to be
@@ -90,10 +94,15 @@ pub trait RootCover: Send + Sync {
 }
 
 impl LocalFilesHandler {
+    /// ⛔ `own_state` is **required**: only the deployer knows where the
+    /// peer's key, store and configuration are on disk, and a root that
+    /// contains them hands the peer's authority to whoever may read it (L-10).
+    /// [`OwnState::Undetermined`] configures no root.
     pub fn new(
         local_peer_id: impl Into<String>,
         content_store: Arc<dyn ContentStore>,
         location_index: Arc<dyn LocationIndex>,
+        own_state: OwnState,
     ) -> Self {
         let pid = local_peer_id.into();
         let qualified = format!("/{}/{}", pid, HANDLER_PATTERN);
@@ -109,6 +118,7 @@ impl LocalFilesHandler {
             stat_cache: Arc::new(crate::stat_cache::StatCache::new()),
             modes: Arc::new(crate::modes::ModeProbe::new()),
             root_cover: None,
+            own_state,
         }
     }
 
@@ -238,7 +248,7 @@ impl LocalFilesHandler {
     /// answers `Err` saying so. Extending the grant to the prefix and
     /// reloading ([`Self::load_async`]) mounts it.
     pub async fn add_root_async(&self, name: &str, cfg: RootConfigData) -> Result<(), String> {
-        let prefix = RootMapping::from_config(name.to_string(), &cfg)?.prefix;
+        let prefix = RootMapping::from_config(name.to_string(), &cfg, &self.own_state)?.prefix;
         if let Some(why) = self.mount_refusal(&prefix).await {
             self.unmount(name);
             self.persist_root_config(name, &cfg).await?;
@@ -285,7 +295,10 @@ impl LocalFilesHandler {
     /// Insert the mapping `cfg` describes, refused when its prefix overlaps
     /// another root's; the mapping it replaced, if any.
     fn insert_root(&self, name: &str, cfg: &RootConfigData) -> Result<Option<RootMapping>, String> {
-        self.insert_mapping(name, RootMapping::from_config(name.to_string(), cfg)?)
+        self.insert_mapping(
+            name,
+            RootMapping::from_config(name.to_string(), cfg, &self.own_state)?,
+        )
     }
 
     /// [`Self::insert_root`] for a mapping already built (the reload).
@@ -411,7 +424,7 @@ impl LocalFilesHandler {
                 return None;
             }
         };
-        match RootMapping::from_config(rel.to_string(), &cfg) {
+        match RootMapping::from_config(rel.to_string(), &cfg, &self.own_state) {
             Ok(m) => Some((rel.to_string(), m)),
             Err(e) => {
                 tracing::warn!(name = rel, error = %e, "skip root");

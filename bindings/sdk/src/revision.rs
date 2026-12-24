@@ -1888,6 +1888,46 @@ pub fn build_checkout_params(prefix: String, version: Hash) -> Entity {
         .expect("checkout-params entity construction is infallible")
 }
 
+/// Build `system/revision:branch` params (`EXTENSION-REVISION` §4.3.10): `action` is `create`,
+/// `delete` or `list`; `name` names the branch for the first two; `from` is the version a created
+/// branch starts at (absent: the prefix's head). The wire shape is the handler's
+/// `decode_branch_params`.
+pub fn build_branch_params(
+    prefix: String,
+    action: &str,
+    name: Option<&str>,
+    from: Option<Hash>,
+) -> Entity {
+    let mut fields: Vec<(ciborium::Value, ciborium::Value)> = vec![
+        (entity_ecf::text("prefix"), entity_ecf::text(&prefix)),
+        (entity_ecf::text("action"), entity_ecf::text(action)),
+    ];
+    if let Some(name) = name {
+        fields.push((entity_ecf::text("name"), entity_ecf::text(name)));
+    }
+    if let Some(from) = from {
+        fields.push((
+            entity_ecf::text("from"),
+            ciborium::Value::Bytes(from.to_bytes().to_vec()),
+        ));
+    }
+    let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
+    Entity::new("system/revision/branch-params", data)
+        .expect("branch-params entity construction is infallible")
+}
+
+/// Build `system/revision:checkout` params that check out a **branch** (§4.3.12), so later
+/// commits advance it; [`build_checkout_params`] checks out a version, detached.
+pub fn build_checkout_branch_params(prefix: String, branch: &str) -> Entity {
+    let fields: Vec<(ciborium::Value, ciborium::Value)> = vec![
+        (entity_ecf::text("prefix"), entity_ecf::text(&prefix)),
+        (entity_ecf::text("branch"), entity_ecf::text(branch)),
+    ];
+    let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
+    Entity::new("system/revision/checkout-params", data)
+        .expect("checkout-params entity construction is infallible")
+}
+
 /// Decode `system/revision:checkout` result. Wire shape per
 /// `extensions/revision/src/lib.rs:1372+`:
 ///   `{head, status: "checked_out", target_version, version (compat),

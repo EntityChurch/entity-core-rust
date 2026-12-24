@@ -34,11 +34,11 @@ version**; `tools/browser-probes/` is its own `0.0.0` workspace, not shipped.
 ⚠ **Artifact paths are surface, and that is the non-obvious half.** A consumer pinning
 `conformance/<file>` has no symbol to compile against and no deprecation to read — it gets a 404.
 **De-versioning or moving a published file is breaking**, recorded in `.release-removals` and
-named in the changelog's breaking verdict, however little `pub` moved.
+named in the changelog's breaking verdict.
 
 ⚠ **Our error enums are not `#[non_exhaustive]`.** `ProtocolError`/`WireError` are matched
 exhaustively downstream, so **adding OR renaming a variant is breaking**, and a bug fix does not
-make it additive (`RequestExpired`; `WireError::ClosedWrapper`, `UnsupportedContentHashFormat`,
+make it additive (`RequestExpired`; `WireError::ClosedWrapper`,
 `ResponseRejection::IdOnly`→`NoName`). **A refusal whose CODE differs earns a variant** — the code
 selects the sender's remedy, so folding two dispositions into one stringly error is a defect (it
 hid one: `hash_from_wire`).
@@ -377,13 +377,13 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 13 shapes, rows all on the
-wired road.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 15 shapes.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
 Ingestion: lazy, not `connect_to`. `-L`: `write`, not the reverse write. §6.8's absent grant: wire,
-not local. H1: chain verifier, not creator check. Revocation: dispatch, not compute's reactive road.
+not local. H1: chain verifier, not creator check. Revocation: dispatch, not compute's reactive one.
 §4.4's grant: held dialing, not accepting. a2-end: `ecs`, not `tls13`. §4.0 *Close*: accepted, not
-dialed. **Name every road in (invoked, local, merge, handshake, each dial, each binding,
-boot, a later consumer, a reactive re-run) and row each.** `TESTING-AND-EVIDENCE.md`.
+dialed. Proof end: handler, not a foreign `put`; a restart, not a live engine. **Name every road in (invoked, local,
+merge, handshake, each dial, binding, boot, a later consumer, a reactive re-run, another writer, a live engine) and row
+each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.

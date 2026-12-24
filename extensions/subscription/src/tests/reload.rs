@@ -1326,3 +1326,215 @@ async fn a_pattern_covering_a_family_subscribes_under_a_grant_that_covers_it() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// ⛔ ARM-REPLAY on the LIVE road (go `-13-c` §1: `subscription_arm_replay_1`
+// and `_2` were FAIL at our peer). Every row above re-arms through a RESTART;
+// a running engine delivered from its registration, which no foreign write,
+// removal or renewal ended — so the old bytes bound back delivered again.
+// ---------------------------------------------------------------------------
+
+/// A running engine hooked into the tree, its handler, and what it delivers.
+struct Live {
+    notifying: Arc<entity_store::NotifyingLocationIndex>,
+    handler: SubscriptionHandler,
+    delivered: tokio::sync::mpsc::UnboundedReceiver<DeliveryRequest>,
+    _workers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Fixture {
+    fn live(&self) -> Live {
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            self.index.clone(),
+            Arc::new(|_| {}),
+        ));
+        let engine = Arc::new(self.engine_over(notifying.clone()));
+        notifying.register_hook(engine.clone());
+        let (tx, delivered) = tokio::sync::mpsc::unbounded_channel();
+        let deliver: crate::engine::DeliverFn = Arc::new(move |req: DeliveryRequest| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(req);
+                Ok(())
+            })
+        });
+        *engine.deliver.write().unwrap() = Some(deliver);
+        let workers = engine.start();
+        let handler = SubscriptionHandler::new(
+            engine,
+            self.store.clone(),
+            self.index.clone(),
+            self.pid.clone(),
+        )
+        .with_local_identity(self.local_identity.content_hash);
+        Live {
+            notifying,
+            handler,
+            delivered,
+            _workers: workers,
+        }
+    }
+}
+
+impl Live {
+    /// One write under the pattern; the deliveries it produced.
+    async fn write(&mut self, f: &Fixture, tag: &str) -> usize {
+        let changed = Entity::new("app/data", tag.as_bytes().to_vec()).unwrap();
+        let h = f.store.put(changed).unwrap();
+        let cascade = self
+            .notifying
+            .set_async(&format!("/{}/app/x", f.pid), h, ExecutionContext::default())
+            .await;
+        assert!(cascade.binding_committed, "{cascade:?}");
+        let mut n = 0;
+        while let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(300), self.delivered.recv()).await
+        {
+            n += 1;
+        }
+        n
+    }
+
+    /// Another writer's bind at `path` (no subscribe), through the hooked tree.
+    async fn bind(&self, path: &str, h: Hash) {
+        let c = self
+            .notifying
+            .set_async(path, h, ExecutionContext::default())
+            .await;
+        assert!(c.binding_committed, "{c:?}");
+    }
+}
+
+/// The subscription `subscribe` bound on the live road: its path and record.
+async fn subscribed(f: &Fixture, live: &Live) -> (String, Hash) {
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let r = f
+        .subscribe_limited(&live.handler, &cap, &sig, false, "app/*", None)
+        .await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let e = f.index.list(&prefix).into_iter().next().expect("bound");
+    (e.path, e.hash)
+}
+
+/// ARM-REPLAY-2, replaced: another writer's put over the record, then its old
+/// bytes bound back — a running subscription delivers nothing. Control first:
+/// left in place, it delivers the same write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_subscription_another_writer_replaced_and_bound_back_delivers_nothing() {
+    let f = Fixture::new();
+    let mut live = f.live();
+    let (path, record) = subscribed(&f, &live).await;
+    assert_eq!(
+        live.write(&f, "one").await,
+        1,
+        "control: left in place, it delivers"
+    );
+
+    let other = f
+        .store
+        .put(Entity::new("app/data", b"another writer's".to_vec()).unwrap())
+        .unwrap();
+    live.bind(&path, other).await;
+    live.bind(&path, record).await;
+    assert_eq!(
+        live.write(&f, "two").await,
+        0,
+        "ARM-REPLAY-2: a foreign put ended it; its old bytes bound back delivered"
+    );
+}
+
+/// ARM-REPLAY-2, removed: another writer's removal, then the old bytes bound back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_subscription_another_writer_removed_and_bound_back_delivers_nothing() {
+    use entity_store::WritePipeline as _;
+    let f = Fixture::new();
+    let mut live = f.live();
+    let (path, record) = subscribed(&f, &live).await;
+    let (removed, c) = live
+        .notifying
+        .remove_async(&path, entity_store::EmitContext::default())
+        .await;
+    assert_eq!(
+        removed,
+        Some(record),
+        "control: the removal took the record"
+    );
+    assert!(c.binding_committed, "{c:?}");
+    live.bind(&path, record).await;
+    assert_eq!(
+        live.write(&f, "after").await,
+        0,
+        "ARM-REPLAY-2: a foreign removal ended it; its old bytes bound back delivered"
+    );
+}
+
+/// ARM-REPLAY-1, the renewal ender: the renewed subscription delivers; the
+/// first record's bytes bound back over it end it, and nothing is delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_renewals_old_bytes_bound_back_deliver_nothing() {
+    let f = Fixture::new();
+    let mut live = f.live();
+    let (path, first) = subscribed(&f, &live).await;
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let (renewed_path, renewed) = subscribed(&f, &live).await;
+    assert_eq!(renewed_path, path, "control: renewed in place");
+    assert_ne!(renewed, first, "control: the renewal bound a new record");
+    assert_eq!(
+        live.write(&f, "renewed").await,
+        1,
+        "control: the renewal delivers, once"
+    );
+    live.bind(&path, first).await;
+    assert_eq!(
+        live.write(&f, "replayed").await,
+        0,
+        "ARM-REPLAY-1: the renewal ended the first record; bound back, it delivered"
+    );
+}
+
+impl Fixture {
+    /// [`Self::live`] after a restart: the fresh engine runs the boot load
+    /// before any write, so what it delivers from is what the load registered.
+    async fn booted(&self) -> Live {
+        let live = self.live();
+        let armed = live
+            .handler
+            .engine
+            .load_async()
+            .await
+            .expect("the boot load reads");
+        assert_eq!(armed, 1, "control: the boot load armed the subscription");
+        live
+    }
+}
+
+/// ARM-REPLAY-2 on the BOOT road: a subscription the load registered ends on
+/// another writer's put at its record path, as one `subscribe` registered does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booted_subscription_another_writer_replaced_and_bound_back_delivers_nothing() {
+    let f = Fixture::new();
+    let (cap, sig) = f.subscriber_cap(true).await;
+    let r = f.subscribe(&f.handler(), &cap, &sig, false).await;
+    assert_eq!(r.status, STATUS_OK, "control: subscribe");
+    let prefix = format!("/{}/system/subscription/", f.pid);
+    let e = f.index.list(&prefix).into_iter().next().expect("bound");
+
+    let mut live = f.booted().await;
+    assert_eq!(
+        live.write(&f, "one").await,
+        1,
+        "control: loaded, it delivers"
+    );
+    let other = f
+        .store
+        .put(Entity::new("app/data", b"another writer's".to_vec()).unwrap())
+        .unwrap();
+    live.bind(&e.path, other).await;
+    live.bind(&e.path, e.hash).await;
+    assert_eq!(
+        live.write(&f, "two").await,
+        0,
+        "ARM-REPLAY-2 after a restart: the loaded registration outlived its record"
+    );
+}

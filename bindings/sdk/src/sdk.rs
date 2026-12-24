@@ -1138,6 +1138,9 @@ pub struct PeerContextBuilder {
     /// the path is typically `~/.entity/peers/{name}/store.db`.
     #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
     sqlite_path: Option<std::path::PathBuf>,
+    /// ⛔ L-10: where this peer's state lives on disk ([`Self::own_state`]).
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    own_state: entity_peer::local_files::OwnState,
     /// When `Some(root)`, the peer's content store + location index are
     /// backed by OPFS journals under that subdirectory (WASM worker only).
     /// `root` is a slash-separated path under the OPFS root; empty string
@@ -1233,6 +1236,8 @@ impl PeerContextBuilder {
             grants: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
             sqlite_path: None,
+            #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+            own_state: entity_peer::local_files::OwnState::Undetermined,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
             opfs_root: None,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
@@ -1465,6 +1470,19 @@ impl PeerContextBuilder {
     #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
     pub fn sqlite(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.sqlite_path = Some(path.into());
+        self
+    }
+
+    /// ⛔ **Where this peer's own state lives on disk** — its key, its store,
+    /// its configuration, and any other peer's this host runs
+    /// (DOMAIN-LOCAL-FILES §11c, L-10). No `local/files` root reaches it, and
+    /// **unsaid, the peer configures no root** ([`PeerContext::add_local_root`]
+    /// answers why), since one could contain the key. A pass-through to
+    /// `PeerBuilder::own_state`; [`Self::sqlite`]'s path is not inferred, so
+    /// name it here too.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    pub fn own_state(mut self, own_state: entity_peer::local_files::OwnState) -> Self {
+        self.own_state = own_state;
         self
     }
 
@@ -1702,6 +1720,10 @@ impl PeerContextBuilder {
         let config = self.config.unwrap_or_default();
 
         let mut builder = PeerBuilder::new().keypair(keypair).config(config);
+        #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+        {
+            builder = builder.own_state(self.own_state);
+        }
 
         if let Some(connector) = self.connector {
             builder = builder.connector(connector);
@@ -1799,67 +1821,87 @@ impl PeerContextBuilder {
             peer.set_live_establish(seam);
         }
 
-        // Create shared state ONCE — never call peer.shared() again.
-        let shared = peer.shared();
-
-        // SDK-level owner self-cap (SDK-OPERATIONS §11.2A — open-grants
-        // mode equivalent). Wildcard self-grant minted from the local
-        // peer's own keypair; persisted with its signature so chain
-        // validators can resolve them. Stamped onto every local L1
-        // dispatch as caller_capability so handlers that voluntarily
-        // gate on a caller-specified-path cap (e.g., role's RL2) treat
-        // the SDK caller as fully authorized. Matches Go's
-        // mintOwnerSelfCap (workbench-go entitysdk/app.go:782).
-        // Polled once, as the sweep below is: this build's stores answer at
-        // once, and one that would make the mint wait is refused.
-        let (owner_self_cap, owner_capability_hash) = ready_now(mint_owner_self_cap(
-            shared
-                .keypair
-                .as_ed25519()
-                .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
-            shared.identity_hash,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-            shared.pipeline.as_ref(),
-            &shared.retentions,
-        ))
-        .unwrap_or_else(|| {
-            Err(SdkError::PeerBuild(
-                "owner self-cap: a store made the mint wait — build this peer with build_async"
-                    .into(),
-            ))
-        })?;
-
-        // Before anything of this session subscribes: a durable store still
-        // holds the last session's (`subscription::sweep_previous_sessions`).
-        // The synchronous build makes in-memory and SQLite peers, whose reads
-        // answer at once; a store that makes the sweep wait belongs on
-        // `build_async`, and is refused here rather than skipped.
-        ready_now(crate::subscription::sweep_previous_sessions(
-            &peer,
-            &shared,
-            &peer_id_string,
-        ))
-        .unwrap_or_else(|| {
-            Err(SdkError::HandlerError(
-                "sdk: the previous session's subscriptions could not be read without waiting \
-                 — build this peer with build_async"
-                    .into(),
-            ))
-        })?;
-        Ok(PeerContext {
+        finish_context(
             peer,
-            shared,
             peer_id_string,
-            generation: Arc::new(AtomicU64::new(0)),
-            wake_fn: Arc::new(Mutex::new(None)),
-            grants: self.grants,
-            owner_self_cap,
-            owner_capability_hash,
+            self.grants,
             storage_kind,
-            inspect_registry: self.inspect_registry,
-        })
+            self.inspect_registry,
+        )
     }
+}
+
+/// The SDK's half of a build, over a kernel `Peer` already built: one `shared` snapshot, the owner
+/// self-cap and the previous session's subscriptions swept. [`PeerContextBuilder::build`] and
+/// [`PeerContext::from_peer`] both end here, so the two roads cannot finish a context differently.
+fn finish_context(
+    peer: Peer,
+    peer_id_string: String,
+    grants: Option<GrantScope>,
+    storage_kind: &'static str,
+    inspect_registry: Option<crate::inspect::InspectSinkRegistry>,
+) -> Result<PeerContext, SdkError> {
+    // Create shared state ONCE — never call peer.shared() again.
+    let shared = peer.shared();
+
+    // SDK-level owner self-cap (SDK-OPERATIONS §11.2A — open-grants
+    // mode equivalent). Wildcard self-grant minted from the local
+    // peer's own keypair; persisted with its signature so chain
+    // validators can resolve them. Stamped onto every local L1
+    // dispatch as caller_capability so handlers that voluntarily
+    // gate on a caller-specified-path cap (e.g., role's RL2) treat
+    // the SDK caller as fully authorized. Matches Go's
+    // mintOwnerSelfCap (workbench-go entitysdk/app.go:782).
+    // Polled once, as the sweep below is: this build's stores answer at
+    // once, and one that would make the mint wait is refused.
+    let ed25519 = shared.keypair.as_ed25519().ok_or_else(|| {
+        SdkError::PeerBuild(
+            "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)".into(),
+        )
+    })?;
+    let (owner_self_cap, owner_capability_hash) = ready_now(mint_owner_self_cap(
+        ed25519,
+        shared.identity_hash,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        shared.pipeline.as_ref(),
+        &shared.retentions,
+    ))
+    .unwrap_or_else(|| {
+        Err(SdkError::PeerBuild(
+            "owner self-cap: a store made the mint wait — build this peer with build_async".into(),
+        ))
+    })?;
+
+    // Before anything of this session subscribes: a durable store still
+    // holds the last session's (`subscription::sweep_previous_sessions`).
+    // The synchronous build makes in-memory and SQLite peers, whose reads
+    // answer at once; a store that makes the sweep wait belongs on
+    // `build_async`, and is refused here rather than skipped.
+    ready_now(crate::subscription::sweep_previous_sessions(
+        &peer,
+        &shared,
+        &peer_id_string,
+    ))
+    .unwrap_or_else(|| {
+        Err(SdkError::HandlerError(
+            "sdk: the previous session's subscriptions could not be read without waiting \
+             — build this peer with build_async"
+                .into(),
+        ))
+    })?;
+    Ok(PeerContext {
+        peer,
+        shared,
+        peer_id_string,
+        generation: Arc::new(AtomicU64::new(0)),
+        wake_fn: Arc::new(Mutex::new(None)),
+        grants,
+        owner_self_cap,
+        owner_capability_hash,
+        storage_kind,
+        inspect_registry,
+    })
 }
 
 /// Mint a wildcard owner self-cap for the local peer per the SDK
@@ -4919,6 +4961,23 @@ impl PeerContext {
     // below (`start_engines`, `listen`, `serve`, `public_key_bytes`, `sign`,
     // `disconnect`, and the owned futures of `connect_to` / `renew`); add one
     // there rather than enabling the feature in production code.
+
+    /// A context over a kernel `Peer` its host has already built (feature `kernel-access`).
+    ///
+    /// For a host that composes the kernel itself, the `entity` binary first, and must still carry
+    /// a convention that installs on a `PeerContext` (`host/process`, `host/workload`). It finishes
+    /// the context exactly as [`PeerContextBuilder::build`] does — the owner self-cap, the previous
+    /// session's subscriptions swept — so a convention cannot tell the two roads apart.
+    /// `storage_kind` is the backend the host chose (`"memory"`, `"sqlite"`); the kernel does not
+    /// record it. Refused for an Ed448 peer: the SDK's owner self-cap is Ed25519.
+    ///
+    /// ⚠ Set the grant resolver and the §10.3 seam on the `Peer` **before** this call: the context
+    /// takes its one `shared` snapshot here.
+    #[cfg(feature = "kernel-access")]
+    pub fn from_peer(peer: Peer, storage_kind: &'static str) -> Result<Self, SdkError> {
+        let peer_id_string = peer.peer_id().to_string();
+        finish_context(peer, peer_id_string, None, storage_kind, None)
+    }
 
     /// Access the underlying kernel Peer directly (feature `kernel-access`).
     #[cfg(feature = "kernel-access")]

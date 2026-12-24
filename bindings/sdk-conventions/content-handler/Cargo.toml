@@ -15,7 +15,12 @@ entity-ecf = { path = "../../../core/ecf" }
 entity-entity = { path = "../../../core/entity" }
 entity-handler = { path = "../../../core/handler" }
 entity-hash = { path = "../../../core/hash" }
+# `layout`: the blob and chunk type tags and the chunking codes.
+entity-types = { path = "../../../core/types" }
 entity-content = { path = "../../../extensions/content" }
 # The reader's half (`client`): one `get-request` through the arm-agnostic handle.
 entity-sdk-dispatch = { path = "../dispatch" }
 ciborium = "0.2"
+
+[dev-dependencies]
+entity-store = { path = "../../../core/store" }

@@ -45,7 +45,7 @@ pub use issuance_record::{
 pub mod armed;
 pub use armed::{
     arm_record_async, armed_record_path, armed_statement, disarm_record_async, is_armed_async,
-    is_armed_over, ArmSigner,
+    is_armed_over, ArmSigner, ArmedEndHook,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
@@ -1092,6 +1092,31 @@ impl HandlerContext {
     /// whether an act is the peer's own, or under what authority it is bounded,
     /// asks here (gate `core/handler/tests/own_act_is_never_read_from_the_author.rs`).
     ///
+    /// ⛔ **The request's author as a peer id — never the connection that
+    /// carried it.** The author's identity (or, on an in-process road with no
+    /// author, the principal capability's grantee), resolved to its canonical
+    /// peer id from the envelope's `included`, then from `lookup` (the peer's
+    /// content store). `None` when it does not resolve: a caller that cannot
+    /// be named is refused, never recorded as something else.
+    ///
+    /// [`Self::session_peer_id`] is the **connecting** peer, which over a relay
+    /// (`EXTENSION-RELAY` §2.2) is the relay. `host/process` and
+    /// `host/workload` recorded it as the owner their later authority checks
+    /// match (process §4.6, workload §3.5), so a relayed request would have
+    /// made the relay the owner and refused the person (`-13-i` R-13i-5).
+    pub fn author_peer_id(&self, lookup: impl Fn(&Hash) -> Option<Entity>) -> Option<String> {
+        let who = self
+            .author
+            .or_else(|| self.principal_capability.as_ref().map(|c| c.grantee))?;
+        let identity = self.included.get(&who).cloned().or_else(|| lookup(&who))?;
+        if identity.entity_type != entity_types::TYPE_PEER {
+            return None;
+        }
+        entity_types::PeerData::from_entity(&identity)
+            .ok()?
+            .canonical_peer_id()
+    }
+
     /// A presented principal is always a caller's request, whatever else the
     /// dispatch is; then the peer-root dispatch is the peer's own act; then a
     /// sub-dispatch's dispatching grant is the handler's own behalf; otherwise

@@ -53,6 +53,8 @@ Moving it is not doing it.)*
 
 | you are seeing | start at |
 |---|---|
+| **a record's `owner` (or any "who asked") is a peer id that is right on a direct connection** | `AUTHORIZATION-AND-CAPABILITY.md` → **an owner is the request's AUTHOR**: `session_peer_id` is the connection (a relay over a relay); read `HandlerContext::author_peer_id`. Gate `an_owner_is_the_author_never_the_connection` |
+| **a handler's resource check never fires in a wire row** | `TESTING-AND-EVIDENCE.md` → **a rig that sends the address in the wrong field**: the URI is not the resource target |
 | **you changed a refusal's message (or its code) and a sibling seat's status for that failure moved** | `WIRE-AND-ENCODING.md` → **while a code is undefined, its MESSAGE is another seat's interface**: grep `bindings/sdk-conventions` for the old text before changing it |
 | **`status_code_vocabulary` reports a NEW code that is a test's assertion message** | `WIRE-AND-ENCODING.md` → same entry: `STATUS_…, "snake_case"` is a code to the scanner; write the message as a sentence |
 | **a reverse write skipped a real change at a path it wrote moments before** | `CONCURRENCY-AND-STATE.md` → **an echo suppressor keyed on the path alone**: key it on path AND hash |
@@ -191,6 +193,7 @@ Moving it is not doing it.)*
 | **concurrent awaited writes refuse each other `409 cascade_depth_exceeded`, or a call-stack measure is wrong across an await** | `CONCURRENCY-AND-STATE.md` → **state that measures a call stack must travel with the call** |
 | **a consumer row stays green under the consumer's mutation** | `TESTING-AND-EVIDENCE.md` → **a double that fails the path being written** |
 | **a comment says a store "stops" or "fails closed" on failure, and a reviewer finds it fails open** | `TESTING-AND-EVIDENCE.md` → **a comment that states another component's failure behaviour** |
+| **a `local/files` root serves the peer's key or store, or a peer configures no root at all (`has not declared where its own state lives`)** | `PATHS-AND-VALIDATION.md` → **a root's inside is bounded too** (L-10): declare `OwnState` at the builder; a new directory walk or early-return branch owes `own_state.contains`. **A root's `exclude` does not refuse a `read`**: the operator's keep-out list is `OwnState::keep_out*` |
 | **a subscription, watch or Worker cache covers a SIBLING name** (`/P/secret/*` takes `/P/secretive/x`) | `PATHS-AND-VALIDATION.md` → **a subtree pattern matches on its segment boundary**: three copies of §5.4's arm, one documented as equal to the bug. Call `matches_pattern`; gate `subtree_matcher_sites.rs` |
 | **a grant exclude spelled `/*/…` (or a target spelled `/*/…`) does not exclude** — a subscription with `include_payload` admitted over it | `PATHS-AND-VALIDATION.md` → **a peer wildcard overlaps the peer it stands for** (-M): overlap reads `/*/` as `matches_pattern` does; a wrong `true` is allowed, a wrong `false` is the hole — and DRAFT 2's `after_peer("/*")` left one. Rows `m_rows.rs`; gate `subtree_matcher_sites.rs` |
 | **a SQLite peer lists, counts or type-queries differently from a memory peer**, or its index panics on every read after one | `PATHS-AND-VALIDATION.md` → **a SQLite query matches what the in-memory index matches**: a byte-incremented range end (a panic that poisons the lock) and `LIKE` (wildcards, case). Gate `no_production_sql_matches_with_like`; parity rows on both backends |
@@ -322,9 +325,14 @@ Moving it is not doing it.)*
 | **a `resume` ran its target with more authority than the resumer holds** | `AUTHORIZATION-AND-CAPABILITY.md` → **`resume` re-dispatched under the handler's grant**: `resumer_capability` |
 | **a clean checkout lints red where this one is green** | `BUILD-AND-RUST.md` → **`Cargo.lock` is not committed**: reproduce with `cargo update --precise` in a worktree |
 | **a refusal answers `403` or `400 verification_failed` where a later chain pass, or `unsupported_key_type`, is owed** | `AUTHORIZATION-AND-CAPABILITY.md` → **a decoder that feeds an ordered pass structure records defects**; four `Invalid` routes still owed |
+| **a handler-level rule that narrows dispatch (literal-only, an allowance) refuses a caller who holds the right grant, or admits a wildcard** | `AUTHORIZATION-AND-CAPABILITY.md` → **a rule a handler adds on top of dispatch reads the whole capability, never `ctx.matching_grant`** |
 | **code read through the tree resolves, by hash, what a frame with authority produced** | `AUTHORIZATION-AND-CAPABILITY.md` → **compute's created-set is per frame kind, and the error CODE can be the oracle** |
 | **a row is red after a mutation was restored, and the source reads right** | `TESTING-AND-EVIDENCE.md` → **a restored mutation can leave cargo running the MUTATED build**: touch the file |
 | **an A/B shows new reds that every bisected commit passes in isolation** | `CONFORMANCE-GATES.md` → **ONE full check-set run per peer**: `-only` runs every check; fresh home per run |
+| **a record a handler armed re-arms after another principal `put`s over it and back** | `TESTING-AND-EVIDENCE.md` → **the enders include writers no handler sees**: §25.1 is enforced once, by `ArmedEndHook` on the pipeline (first consumer); rows `arm_replay_2_*` |
+| **an ordering row ("X before Y") stays green with X deleted** | `TESTING-AND-EVIDENCE.md` → **a "before X" row that reads at X's call is satisfied by any write on the road**: read where only the guarded write can have reached (G10 WL-8) |
+| **a record from a newer draft is decoded and acted on in a way the draft forbids** | `WIRE-AND-ENCODING.md` → **MUST-ignore drops a member that changes WHERE something lands**: refuse it by name (RUNNER 14.2 `under`) |
+| **a change to `host/workload`'s driver or presentation is green in `make test` and never ran a container** | `BUILD-AND-RUST.md` → **the one host-native lane**: `make test-workload-podman-native` |
 
 ## Adding to this directory
 

@@ -211,6 +211,11 @@ pub struct SubscriptionLimits {
 
 struct ActiveSubscription {
     data: SubscriptionData,
+    /// The record `subscribe` (or the boot load) bound at
+    /// `system/subscription/{id}` for this registration. A write at that path
+    /// binding anything else ends the registration ([`Engine::end_if_replaced`]).
+    /// `None` only for a registration made without a record (in-crate rows).
+    record: Option<Hash>,
     delivered_count: u64,
     last_delivery: Option<Instant>,
     created_at: Instant,
@@ -595,7 +600,7 @@ impl Engine {
                 continue;
             };
             match self.rearm(&entry.path, &entity).await.map_err(named)? {
-                Ok(sub) => armed.push(sub),
+                Ok(sub) => armed.push((sub, entry.hash)),
                 Err(refused) => tracing::warn!(
                     local_peer_id = %self.local_peer_id,
                     path = %entry.path,
@@ -608,8 +613,8 @@ impl Engine {
         // Registered only once every read has succeeded: a refused load
         // registers nothing.
         let loaded = armed.len();
-        for sub in armed {
-            self.register(sub);
+        for (sub, record) in armed {
+            self.register_bound(sub, record);
         }
         tracing::debug!(
             local_peer_id = %self.local_peer_id,
@@ -784,8 +789,23 @@ impl Engine {
         Ok(Ok(sub))
     }
 
-    /// Register a subscription in the engine.
+    /// Register a subscription in the engine, with no record behind it: no
+    /// write at its path ends it. Production registers through
+    /// [`Self::register_bound`].
     pub fn register(&self, sub: SubscriptionData) {
+        self.insert(sub, None);
+    }
+
+    /// ⛔ **Register a subscription and the record bound for it** at
+    /// `system/subscription/{id}`: the registration lives exactly as long as
+    /// that path binds `record` (binding-admission §24.1, §25.1; go `-13-c`
+    /// §1, `subscription_arm_replay_1`/`_2`). Every road that arms a
+    /// subscription registers this way: `subscribe` and the boot load.
+    pub fn register_bound(&self, sub: SubscriptionData, record: Hash) {
+        self.insert(sub, Some(record));
+    }
+
+    fn insert(&self, sub: SubscriptionData, record: Option<Hash>) {
         let id = sub.subscription_id.clone();
         let pattern = sub.pattern.clone();
 
@@ -793,18 +813,51 @@ impl Engine {
             id.clone(),
             ActiveSubscription {
                 data: sub,
+                record,
                 delivered_count: 0,
                 last_delivery: None,
                 created_at: Instant::now(),
             },
         );
 
-        self.path_index
-            .write()
+        let mut index = self.path_index.write().unwrap();
+        let ids = index.entry(pattern).or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    /// ⛔ **A registration ends when its record does, whoever ends it**
+    /// (binding-admission §24.1 and §25.1, ARM-REPLAY-1 and -2 on the LIVE
+    /// road). The record's proof already ends on a foreign write
+    /// (`ArmedEndHook`); the running registration is a second consumer of
+    /// the same state, and kept delivering — a subscription another writer
+    /// replaced or removed, and one a renewal replaced, both delivered once
+    /// their old bytes were bound back. A write at the record's path binding
+    /// anything but the registered record, or removing it, ends the
+    /// registration here, before any suppression, so no road skips it.
+    fn end_if_replaced(&self, id: &str, event: &TreeChangeEvent) {
+        let ends = match self
+            .subscriptions
+            .read()
             .unwrap()
-            .entry(pattern)
-            .or_default()
-            .push(id);
+            .get(id)
+            .and_then(|s| s.record)
+        {
+            Some(record) => {
+                event.change_type == ChangeType::Deleted
+                    || event.new_hash.unwrap_or(event.hash) != record
+            }
+            None => false,
+        };
+        if ends {
+            self.remove(id);
+            tracing::info!(
+                subscription_id = id,
+                path = %event.path,
+                "subscription ended: its record was replaced or removed"
+            );
+        }
     }
 
     /// Remove a subscription from the engine.
@@ -1138,14 +1191,18 @@ impl Engine {
         event: &TreeChangeEvent,
         ctx: &ExecutionContext,
     ) -> Option<(&'static str, Vec<Matched>)> {
-        if ctx.cascade_depth >= CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS {
-            return None;
-        }
-
         // Self-guard: skip paths under the subscription handler's own prefix.
         // Prevents recursive notifications when subscription entities are written.
+        // ⛔ First, before the cascade suppression: a write at a registered
+        // subscription's own record path ends it when it binds anything else.
         let sub_prefix = format!("/{}/system/subscription/", self.local_peer_id);
-        if event.path.starts_with(&sub_prefix) {
+        if let Some(id) = event.path.strip_prefix(&sub_prefix) {
+            if !id.contains('/') {
+                self.end_if_replaced(id, event);
+            }
+            return None;
+        }
+        if ctx.cascade_depth >= CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS {
             return None;
         }
         // ⛔ **The engine's own §4.7 markers notify nobody** (py `-24-a` §3 item

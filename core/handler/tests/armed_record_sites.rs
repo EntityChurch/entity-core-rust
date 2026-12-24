@@ -23,7 +23,10 @@
 //! never called `disarm_record_async`** (§24.1): from the day `subscribe`
 //! armed its records (G-10g-3 step 5) the SDK's start-up sweep unbound them
 //! and left them armed, every row here green, found only by its ARM-REPLAY-1
-//! row. Each consumer's witness is an `arm_replay_1_*` row.
+//! row. Each consumer's witness is an `arm_replay_1_*` row. **On a peer every
+//! such remover is now ended by `ArmedEndHook`** (§25.1: any committed write
+//! or removal, whoever makes it; rows `arm_replay_2_*`), so this list pins the
+//! sites' own ends, which are all a pipeline-less deployment has.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,7 +68,13 @@ const ARMS: &[(&str, usize, &str)] = &[
 
 /// `file → disarm_record_async( calls`, and which end each one is.
 const DISARMS: &[(&str, usize, &str)] = &[
-    ("core/handler/src/armed.rs", 1, "the definition"),
+    (
+        "core/handler/src/armed.rs",
+        2,
+        "the definition, and `ArmedEndHook`: §25.1's ender, every committed write or removal \
+         at a path, whoever writes (ARM-REPLAY-2, `arm_replay_2_*`; registered first on the \
+         peer's pipeline)",
+    ),
     (
         "bindings/sdk/src/subscription.rs",
         1,

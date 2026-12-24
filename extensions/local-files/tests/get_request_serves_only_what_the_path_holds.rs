@@ -85,7 +85,12 @@ async fn get_request_is_scoped_to_the_record_at_the_requests_path() {
     let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let tmp = tempfile::tempdir().unwrap();
-    let h = LocalFilesHandler::new(PEER.to_string(), cs.clone(), li.clone());
+    let h = LocalFilesHandler::new(
+        PEER.to_string(),
+        cs.clone(),
+        li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    );
     h.add_root_async(
         "shared",
         RootConfigData {

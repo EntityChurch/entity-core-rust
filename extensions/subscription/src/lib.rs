@@ -1050,7 +1050,7 @@ impl SubscriptionHandler {
             .settle_loaded(self.location_index.as_ref(), self.content_store.as_ref())
             .await;
         // The binding committed: the engine's routing index follows the tree.
-        self.engine.register(sub_data);
+        self.engine.register_bound(sub_data, record);
         if let Err(e) = settled {
             return Ok(Some(entity_handler::store_refusal_result(
                 &e,

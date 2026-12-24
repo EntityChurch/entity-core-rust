@@ -78,7 +78,13 @@ impl Rig {
         tmp: TempDir,
     ) -> Self {
         let h = Arc::new(
-            LocalFilesHandler::new(PEER.to_string(), cs.clone(), li.clone()).with_mode_probe(modes),
+            LocalFilesHandler::new(
+                PEER.to_string(),
+                cs.clone(),
+                li.clone(),
+                entity_local_files::OwnState::nothing_on_disk(),
+            )
+            .with_mode_probe(modes),
         );
         h.add_root_async(
             "root",

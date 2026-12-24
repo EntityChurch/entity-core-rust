@@ -556,3 +556,11 @@ A `-p entity-sdk` run does not.
 
 **Do.** Run `cargo test -p entity-sdk --features identity`, and read the pass count against the rows you expect.
 **Enforcement:** `make test` covers it; this is about ad-hoc runs only.
+
+## The one host-native lane: `make test-workload-podman-native` (2026-12-13, G10)
+
+`host/workload`'s first driver is rootless podman, which does not run inside the toolchain container, so the rows that
+start real containers are `#[ignore]`d in `make test` and run by this verb on the host (needs `cargo` and rootless
+podman; image = `make build`'s, by manifest digest). **Run it for any change to `bindings/sdk-conventions/workload`'s
+driver, bundle presentation or supervisor end path** — `make test` covers the supervisor only against a scripted
+driver. It names every container `wl-*` and removes it; `podman ps -a --filter name=wl-` empty after is the check.

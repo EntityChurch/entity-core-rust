@@ -421,3 +421,44 @@ pattern refusal stands there); everything else goes through `require_single_reso
 operation owes the listing form. Rows `a_put_at_a_trailing_slash_is_malformed_resource` and local-files'
 `list_returns_directory_entries`.
 
+
+## A root's INSIDE is bounded too: the peer's own state, on every road — and the walk below the root cannot see an alias above it (2026-12-13, L-10)
+
+**What happened.** §8.3 bounded a `local/files` root from the outside only. A root at `/`, `~` or `~/.entity`
+contained the peer's key, store and config, so `read` on it was the peer's identity (arch `-13-d` §3, v1.6 draft
+§11c). The kernel cannot know where that state is — it is handed a keypair and stores — so `OwnState` is a
+**required** parameter of `LocalFilesHandler::new` and a `PeerBuilder`/`PeerContextBuilder` method, and
+`Undetermined` configures no root (§11c's *"cannot determine … refuses"*). `entity-peer` declares `peers/`,
+`identities/` and any store or seed policy outside them; not all of `~/.entity` (browser-rust's share is under it).
+
+**Two things that would have shipped wrong:**
+- **The resolver is not every road.** The three `resolve_fs_path*` functions carry the refusal, but the watcher's
+  `plan_one` **delete branch returns before the resolver**, and the walks (`walk_and_watch`, `scan_into`,
+  `handle_notify_event`, `list`, `entry::dir_is_empty`) read directories directly. Each carries its own
+  `own_state.contains`. **A new directory walk or an early-return branch in a root owes the same check.**
+- **Canonicalizing the declaration is not enough.** Mutation M4 (no canonicalization of the candidate) stayed green
+  until a row configured a root **by an alias, before its directory existed**: `from_config` cannot canonicalize a
+  missing path, and `reject_if_symlink_on_path` walks only components **below** `fs_root`, so the alias above it is
+  never inspected. `OwnState::contains` canonicalizes the candidate's deepest existing ancestor (never the leaf: a
+  link at the leaf is read as a link, A14-1).
+
+**Rows:** `extensions/local-files/tests/a_root_never_reaches_the_peers_own_state.rs` (10, one per road, each the
+`(403, path_traversal_rejected)` pair with a sibling control), `core/peer/tests/a_peer_mounts_a_root_only_once_its_state_is_declared.rs`
+(the builder road), `entity-cli` `config::tests`. Falsified: resolver off (6 red), listing filter off (1), candidate
+canonicalization off (1), the configuration refusal off (1), watcher filters and resolver off (8).
+**Not covered: a hard link** to the key inside a root — canonicalization does not see one; not built, named to arch.
+
+**The operator's keep-out list rides the same predicate** (operator, 2026-12-13: *"basic settings for exclusions;
+guidance, not a decree; the OS layer is beneath it"*). `OwnState::keep_out(paths)` / `keep_out_named(globs)` add to
+what `contains` refuses, so every road above keeps them out with no new call site; `entity-peer` reads them from
+`[local_files] keep_out` / `keep_out_names` in the peer's `config.toml` and always keeps out `~/.ssh` and `~/.gnupg`.
+A name glob matches **every component** of the candidate's canonical path, so it is the operator's answer to a
+copy or hard link by name. ⚠ **A root's `exclude` is NOT this**: it is v1.5 §2.5's admission filter for listings and
+the watcher, and a `read` of an excluded name still serves. Anyone reaching for `exclude: ["*.pem"]` to protect a
+key wants `keep_out_named`. ⚠ **A keep-out name that is no glob stops the peer** (fail closed: a typo must not leave
+the file served). Row `an_operator_keep_out_path_or_name_is_refused_on_every_road`; falsified names-off and
+paths-dropped, each red.
+
+⚠ **A store is more files than its path** (go's L-10 trap, its `-13-c` §3): SQLite keeps `-journal`, `-wal` and `-shm`
+beside the database, each with the store's pages. Declaring `store.db` alone left them served under a root that held
+a store outside `peers/`. Declare a store by `OwnState::sqlite_files(db)`; a new store backend owes the same list.

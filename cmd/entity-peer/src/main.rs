@@ -321,6 +321,46 @@ enum PeerAction {
         /// self-advertise. Matches Go peer's `-relay-max-storage-bytes`.
         #[arg(long, default_value_t = 0)]
         relay_max_storage_bytes: u64,
+        /// EXTENSION-HOST-PROCESS at `host/process`: this peer starts
+        /// programs, **as the account it runs as**, for a caller whose grant
+        /// names `host/process` and the program literally — `run`, and
+        /// `spawn` with pipes or a terminal, fed by `input`, `resize` and
+        /// `signal`.
+        ///
+        /// ⛔ **That is remote code execution for every such grant**, and a
+        /// shell is this peer's whole authority (its key is readable by the
+        /// account). Off by default; installing is the owner's act (Am. 1).
+        /// A wildcard grant never reaches it, and the peer's own act starts
+        /// nothing. Matches Go peer's `-host-process`.
+        #[arg(long)]
+        host_process: bool,
+        /// Grant one peer `host/process` on this peer, as
+        /// `<PEER_ID>=<PROGRAM>[,<PROGRAM>…][:terminal]`: the five operations
+        /// over that peer's own processes, the programs named by absolute
+        /// path (13.3 `allowances.programs`), and `:terminal` to let `spawn`
+        /// open one. Repeatable; requires `--host-process`.
+        ///
+        /// A §6.9a seed entry, so it reaches the caller in the connection
+        /// grant this peer signs at the handshake. The seed-policy FILE
+        /// cannot say it: `allowances` has no ratified JSON form. ⚠ Like any
+        /// seed entry it is written only where none is bound, so on a
+        /// `sqlite` peer a changed grant does not replace a stored one.
+        #[arg(long = "host-process-grant", value_name = "PEER_ID=PROGRAMS")]
+        host_process_grants: Vec<String>,
+        /// `host/workload` (WORKLOAD, RUNNER) on rootless podman: a job under
+        /// a supervisor, its run records and its build records. The value is
+        /// the probe image, `<repository>@sha256:<64 hex>`, as `podman images
+        /// --digests` shows it; the no-op run on it must pass before any
+        /// `apply` is admitted (R-11e-2). Runs are laid out under the peer's
+        /// own directory.
+        #[arg(long, value_name = "REPOSITORY@DIGEST")]
+        workload_runner: Option<String>,
+        /// Grant one peer `apply` and `stop` of a `container-stack` job at
+        /// `host/workload` (WORKLOAD §4.2, 13.1 `allowances.payload_kinds`).
+        /// Repeatable; requires `--workload-runner`. A §6.9a seed entry, as
+        /// `--host-process-grant` is, with the same caveat on a `sqlite` peer.
+        #[arg(long = "workload-grant", value_name = "PEER_ID")]
+        workload_grants: Vec<String>,
     },
     /// List all peers
     List,
@@ -453,6 +493,10 @@ async fn main() -> anyhow::Result<()> {
                     relay_max_storage_bytes,
                     accept_plain,
                     accept_tls13,
+                    host_process,
+                    host_process_grants,
+                    workload_runner,
+                    workload_grants,
                 } => {
                     commands::peer::start(
                         &name,
@@ -491,6 +535,15 @@ async fn main() -> anyhow::Result<()> {
                         commands::peer::AcceptBindings {
                             plain: accept_plain,
                             tls13: accept_tls13,
+                        },
+                        commands::bridges::HostBridges {
+                            host_process,
+                            process_grants: host_process_grants
+                                .iter()
+                                .map(|g| commands::bridges::ProcessGrant::parse(g))
+                                .collect::<anyhow::Result<_>>()?,
+                            workload_runner,
+                            workload_grants,
                         },
                     )
                     .await?

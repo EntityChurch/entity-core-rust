@@ -47,6 +47,8 @@ pub mod modes;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod operations;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod own_state;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod reverse;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stat_cache;
@@ -66,6 +68,8 @@ pub use config::{file_skipped, matches_exclude, matches_include, resolve_fs_path
 pub use handler::{root_cover_entries, LocalFilesHandler, RootCover};
 #[cfg(not(target_arch = "wasm32"))]
 pub use modes::ModeProbe;
+#[cfg(not(target_arch = "wasm32"))]
+pub use own_state::{Declared, KeepOutPatternError, OwnState};
 #[cfg(not(target_arch = "wasm32"))]
 pub use reverse::start_reverse_write;
 pub use types::{

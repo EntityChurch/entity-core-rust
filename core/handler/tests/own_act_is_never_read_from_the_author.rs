@@ -128,6 +128,26 @@ const ACT_AUTHORITY_READERS: &[(&str, usize, &str)] = &[
          `resume_dispatches_under_the_resumers_capability_not_the_handlers_grant`, \
          `resume_deliver_token_is_bounded_by_the_resumers_delegation_caveats`.",
     ),
+    (
+        "bindings/sdk-conventions/workload/src/handler.rs",
+        1,
+        "`host/workload:apply`'s authority (WORKLOAD §4.2): the peer's own act applies any \
+         payload kind under its own authority (Am. 4 12.3's last bullet); a caller's request is \
+         admitted only for the kinds its matching grant names in `allowances.payload_kinds`, \
+         and binds only inputs row 1 lets it `get`; no authority is refused `403`. Rows \
+         `a_grant_admits_only_the_payload_kinds_it_names_literally` and \
+         `the_handler_answers_202_on_the_peers_own_apply_*` (G10, 2026-12-13).",
+    ),
+    (
+        "bindings/sdk-conventions/process/src/authority.rs",
+        1,
+        "`host/process:run`'s authority (§4.1, 13.3): the peer's own act starts any program \
+         under its own authority; a caller's request is admitted only by a grant entry naming \
+         `host/process`, a path under it and the operation literally (a wildcard never), judged \
+         by row 1 at the record's path, and runs only a program that entry names in \
+         `allowances.programs`; no authority is refused `403`. Rows in \
+         `a_wildcard_never_reaches_the_bridge.rs` (2026-12-13).",
+    ),
 ];
 
 // ⚠ **Left this census: `core/tree`'s `admission_applies` and ATTESTATION's

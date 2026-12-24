@@ -25,8 +25,13 @@ fn piped(
     cs: Arc<dyn ContentStore>,
 ) -> (LocalFilesHandler, Arc<NotifyingLocationIndex>) {
     let pipeline = Arc::new(NotifyingLocationIndex::new(inner, Arc::new(|_| {})));
-    let h = LocalFilesHandler::new(TEST_PEER.to_string(), cs, pipeline.clone())
-        .with_pipeline(pipeline.clone());
+    let h = LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        cs,
+        pipeline.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    )
+    .with_pipeline(pipeline.clone());
     (h, pipeline)
 }
 
@@ -155,19 +160,34 @@ async fn an_unreadable_root_config_fails_load_async() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
     let index = Arc::new(MemoryLocationIndex::new());
-    let first = LocalFilesHandler::new(TEST_PEER.to_string(), store.clone(), index.clone());
+    let first = LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        store.clone(),
+        index.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    );
     first
         .add_root_async("shared", root_cfg(tmp.path()))
         .await
         .unwrap();
 
-    let readable = LocalFilesHandler::new(TEST_PEER.to_string(), store.clone(), index.clone());
+    let readable = LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        store.clone(),
+        index.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    );
     assert_eq!(readable.load_async().await.unwrap(), 1, "control: it loads");
 
     let config = index.list(&format!("/{TEST_PEER}/system/config/local/files/"));
     assert_eq!(config.len(), 1);
     store.make_unreadable(config[0].hash);
-    let unreadable = LocalFilesHandler::new(TEST_PEER.to_string(), store, index);
+    let unreadable = LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        store,
+        index,
+        entity_local_files::OwnState::nothing_on_disk(),
+    );
     assert!(
         unreadable.load_async().await.is_err(),
         "an unreadable root config was skipped as if absent"

@@ -2627,3 +2627,41 @@ completing row (the control) saw it.
 ⚠ Same build: **`GrantEntry.readable` is not a permission.** It marks a grant that DECODED cleanly; the encoder refuses
 to write `readable: false` (*"refusing to re-encode an unreadable grant"*). Every grant this tree constructs is
 `readable: true` (`core/capability/src/lib.rs`, the field's doc).
+
+## ⛔ A rule a handler adds ON TOP of dispatch reads the whole capability, never `ctx.matching_grant` — and an op naming no resource was never judged on one (`host/process` §4.1, 2026-12-13)
+
+**What would have shipped wrong.** `host/process` §4.1: *"a wildcard never reaches this bridge … the bridge checks
+which entry authorized the request."* The obvious build reads `ctx.matching_grant`. Two defects hide in that:
+- **`matching_grant` is the FIRST entry that matched** (`check_permission_with_grant` loops `capability.grants` in
+  order and returns the first). A capability holding `[{*, /*/*, *}, {host/process, …/host/process/*, run}]` hands the
+  handler the wildcard, and a literal-only rule refuses a caller who holds the literal grant. That is *"something
+  SELECTED before the verify"* again, in a handler.
+- **`run` names no resource, and with no resource target dispatch never reads the resource dimension**: a `*`
+  handler entry passes dispatch on handler and operation alone. So the resource half of the rule exists only in the
+  handler.
+
+**What we built.** `entity-sdk-process::authority` cuts the PRINCIPAL capability down to its literal patterns, entry
+by entry, and judges each surviving entry alone with the core's `entity_capability::check_caller_path` at the path the
+record will be bound. One predicate, no selection, and an entry's `allowances` are read only from the entries that
+admitted (one entry never lends another its program list). **Rows** (over the wire, real signed capabilities):
+`a_wildcard_never_reaches_the_bridge.rs`, including `a_literal_entry_behind_a_wildcard_admits_and_the_wildcard_lends_no_program`.
+Falsified: filter off, programs borrowed across entries, program list ignored, each red.
+
+**Grep before adding a handler-level authority rule:** `matching_grant` in the handler. Reading it for a rule that
+NARROWS dispatch is selection; read the principal capability.
+
+## ⛔ An owner is the request's AUTHOR — `session_peer_id` is the connection, which over a relay is the relay (2026-12-13)
+
+**What shipped wrong, twice by copying.** `host/workload` recorded an instance's owner as `ctx.session_peer_id`, and
+`host/process` copied it for a process's owner. Both match later requests against that owner (process §4.6's input,
+workload §3.5), and both were green: on a direct connection the author and the connection are the same peer. Over a
+relay (`EXTENSION-RELAY` §2.2) the connection is the relay, so the relay would have become the owner and the person
+would have been refused. Found reading go's second build, which records the author.
+
+**The one function:** `HandlerContext::author_peer_id(lookup)`, the author's identity (else the principal's grantee)
+resolved to its canonical peer id from `included`, then the store. `None` refuses. **Gate:**
+`core/handler/tests/an_owner_is_the_author_never_the_connection.rs` pins every production read of `.session_peer_id`
+with why the CONNECTION is what it means (relay's `put_by`, network's per-requester rate limit, logs); a new read fails
+the build. Falsified by restoring workload's old read.
+
+**Not witnessed by a row:** no row here drives a relayed request into either bridge. The gate holds the shape.

@@ -200,7 +200,10 @@ fn dir_is_empty(root: &RootMapping, dir: &Path) -> bool {
     for entry in entries {
         let Ok(entry) = entry else { return false };
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_probe_name(&name) || matches_exclude(&name, &root.exclude) {
+        if is_probe_name(&name)
+            || matches_exclude(&name, &root.exclude)
+            || root.own_state.contains(&entry.path())
+        {
             continue;
         }
         let is_file = entry.file_type().is_ok_and(|t| t.is_file());

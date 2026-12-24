@@ -90,7 +90,7 @@ impl Watcher {
         // skipping excluded directories entirely so we never produce
         // events under a pruned subtree.
         if root.fs_root.exists() {
-            walk_and_watch(&notify_watcher, &root.fs_root, &root.exclude)?;
+            walk_and_watch(&notify_watcher, &root.fs_root, &root)?;
         }
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -194,12 +194,17 @@ impl Watcher {
     }
 }
 
-/// Watch `dir` and every directory below it that is not excluded.
+/// Watch `dir` and every directory below it that is not excluded — and never
+/// one that is the peer's own state (L-10, §11c: a watch never reports it).
 fn walk_and_watch(
     watcher: &Mutex<RecommendedWatcher>,
     dir: &Path,
-    exclude: &[String],
+    root: &RootMapping,
 ) -> Result<(), notify::Error> {
+    let exclude = &root.exclude;
+    if root.own_state.contains(dir) {
+        return Ok(());
+    }
     let mut w = watcher.lock().unwrap();
     w.watch(dir, RecursiveMode::NonRecursive)?;
     let mut stack = vec![dir.to_path_buf()];
@@ -211,7 +216,7 @@ fn walk_and_watch(
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if matches_exclude(&name, exclude) {
+            if matches_exclude(&name, exclude) || root.own_state.contains(&path) {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -251,7 +256,10 @@ fn scan_into(root: &RootMapping, from: &Path, pending: &Pending, event: FsEvent)
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if is_probe_name(&name) || matches_exclude(&name, &root.exclude) {
+            if is_probe_name(&name)
+                || matches_exclude(&name, &root.exclude)
+                || root.own_state.contains(&path)
+            {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -290,7 +298,10 @@ fn handle_notify_event(
             Some(n) => n.to_string(),
             None => continue,
         };
-        if is_probe_name(&name) || matches_exclude(&name, &root.exclude) {
+        if is_probe_name(&name)
+            || matches_exclude(&name, &root.exclude)
+            || root.own_state.contains(&path)
+        {
             continue;
         }
         let here = std::fs::symlink_metadata(&path).ok();
@@ -304,7 +315,7 @@ fn handle_notify_event(
         // A directory that appeared — made here or moved in — is watched from
         // now, and what it already holds is seeded.
         if is_dir && may_be_new_dir {
-            if let Err(e) = walk_and_watch(watcher, &path, &root.exclude) {
+            if let Err(e) = walk_and_watch(watcher, &path, root) {
                 tracing::warn!(path = %path.display(), error = %e, "local-files: a new directory could not be watched");
             }
             scan_into(root, &path, pending, FsEvent::Created);
@@ -430,6 +441,11 @@ fn plan_one(
         Ok(p) => p.to_string_lossy().to_string(),
         Err(_) => return,
     };
+    // ⛔ L-10 (§11c): the peer's own state is never indexed nor unbound — and
+    // checked HERE, above the delete branch, which returns before the resolver.
+    if root.own_state.contains(fs_path) {
+        return;
+    }
     // Tree paths use `/`; normalize Windows-style backslashes if any.
     let relative = relative.replace('\\', "/");
     let bare = format!("{}{}", root.prefix, relative);
@@ -701,6 +717,7 @@ mod tests {
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
+            own_state: crate::OwnState::nothing_on_disk(),
         };
         let watcher = super::Watcher::start_writes(
             mapping,
@@ -759,6 +776,7 @@ mod tests {
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
+            own_state: crate::OwnState::nothing_on_disk(),
         };
         let file = root.join("notes.md");
         let qualified = format!("/{pid}/local/files/l2/notes.md");
@@ -844,6 +862,7 @@ mod tests {
                 exclude: vec![],
                 include: vec![],
                 publish_descriptors: false,
+                own_state: crate::OwnState::nothing_on_disk(),
             };
             let pending = Arc::new(Mutex::new(HashMap::from([(
                 root.join("f"),
@@ -929,6 +948,7 @@ mod tests {
             exclude: vec![],
             include: vec![],
             publish_descriptors: false,
+            own_state: crate::OwnState::nothing_on_disk(),
         };
         let watcher = super::Watcher::start_writes(
             mapping,

@@ -58,6 +58,7 @@ impl World {
         let sink = seen.clone();
         let peer = PeerBuilder::new()
             .keypair(Keypair::from_seed([seed; 32]))
+            .own_state(entity_peer::local_files::OwnState::nothing_on_disk())
             .with_binding_hook("row64d/observer", move |event| {
                 sink.lock().unwrap().push((
                     event.path.clone(),

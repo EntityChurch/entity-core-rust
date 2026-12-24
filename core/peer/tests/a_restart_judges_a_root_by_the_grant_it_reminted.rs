@@ -33,6 +33,7 @@ fn build(db: &Path) -> Peer {
         .keypair(Keypair::from_seed(SEED))
         .sqlite(db)
         .expect("sqlite open")
+        .own_state(entity_peer::local_files::OwnState::at([db]))
         .build()
         .expect("peer build")
 }

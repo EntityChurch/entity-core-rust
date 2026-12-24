@@ -43,6 +43,7 @@ async fn build_handler() -> (
         TEST_PEER.to_string(),
         cs.clone(),
         li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
         prefix: "local/files/shared/".into(),
@@ -440,7 +441,12 @@ async fn read_only_root_rejects_write() {
     let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let tmp = tempfile::tempdir().unwrap();
-    let h = LocalFilesHandler::new(TEST_PEER.to_string(), cs.clone(), li.clone());
+    let h = LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        cs.clone(),
+        li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    );
     let cfg = RootConfigData {
         prefix: "local/files/ro/".into(),
         filesystem_root: tmp.path().to_string_lossy().to_string(),
@@ -639,6 +645,7 @@ async fn build_handler_with_descriptors(
         TEST_PEER.to_string(),
         cs.clone(),
         li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
         prefix: "local/files/shared/".into(),
@@ -988,6 +995,7 @@ async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
         TEST_PEER.to_string(),
         cs.clone(),
         li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
     ));
     let cfg = RootConfigData {
         prefix: "local/files/shared/".into(),
@@ -1029,6 +1037,7 @@ async fn a_content_mode_write_over_an_unreadable_chunk_is_a_storage_error() {
         TEST_PEER.to_string(),
         cs.clone(),
         li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
     ));
     h.add_root_async(
         "shared",

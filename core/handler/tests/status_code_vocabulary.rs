@@ -288,6 +288,15 @@ const FROZEN: &[&str] = &[
     // extract (G-20d-8), through `error_entity_with`.
     "incomplete_walk",
     "inner_store_failed",
+    // EXTENSION-HOST-PROCESS DRAFT 1 §5.3 `[MUST]`: *"an `input` ahead of the next expected `seq` is
+    // held for a bounded time and then refused `input_gap`, naming the `seq` expected"*.
+    // `host/process`'s bridge, `409` (2026-12-13).
+    "input_gap",
+    // WORKLOAD §4.1 `[MUST]`: *"Admission reserves `resources.reserve` … and refuses
+    // `insufficient_capacity` before writing a run record when it does not fit"*;
+    // RUNNER 15.1/15.2 refuse a limit or a reserve above a runner's ceiling with
+    // it, naming the ceiling. `host/workload`'s supervisor (G10, 2026-12-13).
+    "insufficient_capacity",
     "internal_error",
     "invalid_action",
     "invalid_assign_request",
@@ -341,6 +350,10 @@ const FROZEN: &[&str] = &[
     "no_open_connection",
     "no_parent",
     "no_parent_cap",
+    // WORKLOAD 13.4 (Am. 5) `[MUST]`: no runner offered for the payload kind (no probe has
+    // passed) is `503 no_runner_offered`, so the sender applies elsewhere; `host/workload`'s
+    // supervisor (2026-12-13).
+    "no_runner_offered",
     "no_route",
     "no_transport_source",
     "non_canonical_ecf",
@@ -351,6 +364,10 @@ const FROZEN: &[&str] = &[
     "not_registered",
     "not_subscription_owner",
     "not_suspended",
+    // EXTENSION-HOST-PROCESS DRAFT 1 §4.2 `[MUST]`: an OS refusal to start a program is the
+    // bridge's own domain error, carrying the OS's reason, never a capability denial (PROC-6);
+    // `host/process`'s bridge (2026-12-13).
+    "os_refused",
     "parent_decode_failed",
     "parent_not_found",
     "path_exists",

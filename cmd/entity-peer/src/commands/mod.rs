@@ -1,3 +1,4 @@
+pub mod bridges;
 pub mod identity;
 pub mod peer;
 

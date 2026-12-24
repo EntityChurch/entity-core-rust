@@ -1,0 +1,45 @@
+# G10 (arch `-11-e` R-11e-1..3): the backend peer's supervisor at `host/workload/`. It runs a job on a
+# runner, writes the run record before the attempt starts, and keeps the ended run at `app/builds/runs/`
+# and one signed `build-provenance` per output at `app/builds/provenance/`. A convention, not a kernel
+# extension: `host/workload/` is "an extension outside the entity system's own set" (WORKLOAD's Target).
+# Native only — a driver starts host processes (rootless podman first, R-11e-2).
+[package]
+name = "entity-sdk-workload"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — host/workload: a job under a supervisor, its run records and its build records"
+publish = false
+
+[dependencies]
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["attestation", "content", "revision"] }
+entity-capability = { path = "../../../core/capability" }
+entity-ecf = { path = "../../../core/ecf" }
+entity-entity = { path = "../../../core/entity" }
+entity-handler = { path = "../../../core/handler" }
+entity-hash = { path = "../../../core/hash" }
+entity-store = { path = "../../../core/store" }
+entity-types = { path = "../../../core/types" }
+entity-crypto = { path = "../../../core/crypto" }
+# The `build-provenance` statement is built here so its own hash is what this peer signs.
+entity-attestation = { path = "../../../extensions/attestation" }
+# The canonical blob (FILE-BUNDLE W6) and reassembly.
+entity-content = { path = "../../../extensions/content" }
+# The bundle name and checks (FILE-BUNDLE §2.1, §2.2): pure, so the page links them too; re-exported here.
+entity-sdk-file-bundle = { path = "../file-bundle" }
+# `BundleEntry`: the `app/file-bundle/*` vocabulary, one definition.
+entity-local-files = { path = "../../../extensions/local-files" }
+ciborium = "0.2"
+tracing = "0.1"
+async-trait = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["sync", "time", "process", "fs", "io-util", "rt", "macros"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+# A second peer applying over the wire, under a root this peer signs and records (-K).
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["attestation", "content", "revision", "kernel-access"] }
+entity-peer = { path = "../../../core/peer" }
+entity-wire = { path = "../../../core/wire" }

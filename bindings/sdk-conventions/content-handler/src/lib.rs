@@ -24,6 +24,7 @@
 //! peer holds elsewhere (core `-L` L2; `APP-CONVENTION-FILES` A5-1).
 
 pub mod client;
+pub mod layout;
 
 use std::collections::HashMap;
 
@@ -163,8 +164,10 @@ pub async fn serve_admitted(
         Ok(None) => return not_served(hashes),
         Err(e) => return unreadable("the blob", &e),
     };
-    let chunks = match entity_content::blob_entity_chunk_hashes(&blob) {
-        Ok((_, chunks)) => chunks,
+    // Either shape (`layout`, `B-373`): a blob stored before CONTENT v3.9 is
+    // served as it is held, its chunks named the same way.
+    let chunks = match layout::layout(&blob) {
+        Ok(l) => l.chunks,
         Err(e) => return unreadable("the blob", &e),
     };
 

@@ -33,8 +33,13 @@ async fn the_declaration_key_is_the_floor_hash_on_a_non_floor_home() {
     let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
     let tmp = tempfile::tempdir().unwrap();
-    let h = LocalFilesHandler::new(PEER, cs.clone(), li.clone())
-        .with_mode_probe(ModeProbe::fixed(false));
+    let h = LocalFilesHandler::new(
+        PEER,
+        cs.clone(),
+        li.clone(),
+        entity_local_files::OwnState::nothing_on_disk(),
+    )
+    .with_mode_probe(ModeProbe::fixed(false));
     h.add_root_async(
         "folder",
         RootConfigData {

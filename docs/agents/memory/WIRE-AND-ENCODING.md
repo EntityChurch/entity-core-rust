@@ -1285,3 +1285,12 @@ false NEW — write it as a sentence.
 `grep -rn '<old code>\|status=' bindings/sdk-conventions` and name what reads it in the packet. Delete this entry when
 `of_reason` reads the code.
 
+
+## ⚠ MUST-ignore drops a member that changes WHERE something lands (2026-12-13, RUNNER 14.2 `under`)
+
+`records::Stack::from_entity` ignores members it does not know, as a decoder should. RUNNER 14.2 added `under` to a
+mount: present, the mount goes **beneath** a directory the environment fills; read as absent, it is mounted **at**
+that directory and covers it, which 14.2 forbids. So an older reader does not degrade, it does the forbidden thing.
+Found by the podman driver's author, not by a row. **A member that moves a placement, a boundary or an authority is
+refused when unimplemented, never ignored**: `under` is refused by name (`records.rs`). Ask it of every member a draft
+amends into a record we decode.

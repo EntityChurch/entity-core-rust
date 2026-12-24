@@ -46,6 +46,14 @@ enum Writes {
 /// class, why)`.
 const REGISTRATIONS: &[(&str, usize, Writes, &str)] = &[
     (
+        "Arc::new(entity_handler::ArmedEndHook::n",
+        1,
+        Writes::PeerOwn,
+        "§25.1's armed ender (`entity_handler::armed`): removes the armed binding of what a \
+         path bound before, on any committed write there — this peer's own record-keeping \
+         about its own proofs, under `system/runtime/armed/` (§6.8 *Peer-level writes*)",
+    ),
+    (
         "Arc::new(entity_query::QueryIndexHook::n",
         1,
         Writes::Nothing,

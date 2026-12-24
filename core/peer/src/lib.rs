@@ -1470,6 +1470,9 @@ pub struct PeerBuilder {
     idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
     #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
     opfs_store: Option<Arc<entity_store::opfs::OpfsContentStore>>,
+    /// ⛔ L-10: where this peer's state lives on disk ([`Self::own_state`]).
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    own_state: entity_local_files::OwnState,
 }
 
 impl PeerBuilder {
@@ -1494,7 +1497,23 @@ impl PeerBuilder {
             idb_checkpoint: None,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
             opfs_store: None,
+            #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+            own_state: entity_local_files::OwnState::Undetermined,
         }
+    }
+
+    /// ⛔ **Where this peer's own state lives on disk** — its key material,
+    /// store and configuration, and any other peer's on this host
+    /// (DOMAIN-LOCAL-FILES §11c, L-10). Every `local/files` root refuses a path
+    /// there exactly as it refuses one outside the root, and a listing omits
+    /// it. The builder is handed a keypair and stores, never the files they
+    /// came from, so only the deployer can say. **Unsaid, no root is
+    /// configured** — one could contain the key. A peer that keeps nothing on
+    /// disk says [`entity_local_files::OwnState::nothing_on_disk`].
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    pub fn own_state(mut self, own_state: entity_local_files::OwnState) -> Self {
+        self.own_state = own_state;
+        self
     }
 
     /// GUIDE-CONFORMANCE §7a opt-in (typically driven from a host `--validate`
@@ -1957,15 +1976,27 @@ impl PeerBuilder {
         let notifying_li: Arc<dyn LocationIndex> = emit_dispatcher.clone();
         // The same object, typed as the pipeline (K-54 (b)).
         let pipeline: Arc<dyn entity_store::WritePipeline> = emit_dispatcher.clone();
-        // ⛔ **The query indexer is a write-time consumer, registered FIRST**
+        // ⛔ **§25.1's ender, ahead of every consumer** (binding-admission
+        // Amendment 12; G-13a-1): a committed write or removal at an armed
+        // record's path ends its proof, whoever wrote it. Ahead of the query
+        // indexer too: a consumer that halts skips every later one, and a
+        // skipped ender leaves a cancelled record armed, which is the replay.
+        // It reads only the index, never a body, so it halts on less than the
+        // indexer does.
+        emit_dispatcher.register_hook(Arc::new(entity_handler::ArmedEndHook::new(
+            &pipeline,
+            peer_id.as_str(),
+        )));
+        // ⛔ **The query indexer is a write-time consumer, registered next**
         // (K-54 (b) / K-55; step 4). It was `IndexingLocationIndex`, below the
         // dispatcher, reading each bound body inside a synchronous `set` and
         // leaving a path unindexed when the read failed, the write answering
-        // `200`. As the first consumer it sees every committed write, cascade
-        // writes included, before any consumer that queries; its awaited form
-        // reads the body with `load` and halts `500 storage_error` when it
-        // cannot. First, because a consumer before it that halted would skip
-        // it, and the index would disagree with a committed binding. Never the
+        // `200`. Ahead of every consumer but the armed ender, it sees every
+        // committed write, cascade writes included, before any consumer that
+        // queries; its awaited form reads the body with `load` and halts `500
+        // storage_error` when it cannot. Early, because a consumer before it
+        // that halted would skip it, and the index would disagree with a
+        // committed binding (the ender halts only on an index read). Never the
         // decorator as well: that indexes every write twice.
         //
         // ⛔ **An index that does not persist is rebuilt from the bindings
@@ -3399,6 +3430,7 @@ impl PeerBuilder {
                     pid.clone(),
                     content_store.clone(),
                     notifying_li.clone(),
+                    self.own_state.clone(),
                 )
                 .with_pipeline(pipeline.clone())
                 .with_own_code_pipeline(own.clone())
