@@ -15,6 +15,7 @@ entity-sdk = { path = "../../../bindings/sdk", default-features = false, feature
 # CONTENT §4.2–§4.4's serve and the reader's fetch, shared with every convention handler that serves the bytes its records name.
 entity-sdk-content-handler = { path = "../content-handler" }
 entity-sdk-dispatch = { path = "../dispatch" }
+entity-sdk-file-bundle = { path = "../file-bundle" }
 # `Run` and the kept run's path: the record whose word admits a blob.
 entity-sdk-workload = { path = "../workload" }
 entity-capability = { path = "../../../core/capability" }
@@ -28,6 +29,11 @@ entity-content = { path = "../../../extensions/content" }
 entity-local-files = { path = "../../../extensions/local-files" }
 # `build`: the walk (`prepare`, `step`, `settle`) and the repository it reads.
 entity-sdk-repos = { path = "../repos" }
+# `published`: a builder's builds read from its static origin, through its signed root and content route.
+entity-sdk-published = { path = "../published" }
+entity-attestation = { path = "../../../extensions/attestation" }
+# `hash_from_hex`: a kept run's key names it in hex, read by the one hex reader.
+entity-sdk-records = { path = "../records" }
 entity-ecf = { path = "../../../core/ecf" }
 # `stored_capability_verifies`: a kept capability verified again before each step of a build (core §5.1).
 entity-protocol = { path = "../../../core/protocol" }

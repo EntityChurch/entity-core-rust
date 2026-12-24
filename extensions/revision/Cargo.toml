@@ -5,9 +5,8 @@ edition.workspace = true
 description = "system/revision handler + revision engine for versioning, merge, and sync"
 
 [features]
-# ⛔ Per-file DRAFT 7 (arch PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-…), off by
-# default: 3.21's pairwise merge stays the merge until the proposal folds. Its rows run
-# under `make test` through the Makefile's own `--features perfile` lane.
+# A no-op since `EXTENSION-REVISION` 4.0, whose per-file merge is the only one: kept so a
+# build that names it (a sibling's scoring script, `make build FEATURES=perfile`) still builds.
 perfile = ["entity-types/perfile"]
 
 [dependencies]

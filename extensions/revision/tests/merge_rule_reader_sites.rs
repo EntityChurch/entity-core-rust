@@ -29,11 +29,6 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
         "sync_merge",
         "decides `.merge-rule` itself, under the default rule, before the paths it rules (§3.6 step 2); reads every other state's rule through `rule_in`",
     ),
-    (
-        "base.rs",
-        "base_rule_of",
-        "3.21's merge base, which reads the base version's rule; retires with the 3.21 path (A-19h-1)",
-    ),
 ];
 
 #[test]

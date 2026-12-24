@@ -55,8 +55,8 @@ RUN rustup target add x86_64-pc-windows-gnu \
 
 FROM toolchain AS builder
 COPY . .
-# `CARGO_FEATURES`, empty by default: features for the `entity` binary, e.g. `perfile`
-# (`make build FEATURES=perfile`). Empty builds exactly what it always built.
+# `CARGO_FEATURES`, empty by default: features for the `entity` binary (`perfile` is a no-op
+# since REVISION 4.0). Empty builds exactly what it always built.
 ARG CARGO_FEATURES=
 RUN cargo build --release -p entity-cli ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
  && install -Dm755 target/release/entity /out/entity

@@ -393,6 +393,21 @@ under an outer timeout so that the defect FAILS rather than hangs. **Grep:** an 
 counterpart (`connect(`, `read_frame(`, `initiate_on(`) reached with no `until_deadline` /
 `timeout` above it.
 
+## ⛔ A worker that awaits one member's delivery is a shared wait point too (2026-12-21, browser-rust CR-21d-2) — K-49's third shape
+
+**Symptom:** subscription notifications to live subscribers arrive late, in bursts, on a peer that also
+serves dead pages. **Mechanism:** the engine shards deliveries by `subscription_id` (§5.2's
+recommended shape) and each shard's worker **awaited** each delivery, so one subscriber that never
+answered held every subscription on its shard for 30 s (`DEFAULT_REQUEST_TIMEOUT`) per notification
+queued to it. A shard is a single-flight point by another name. **The rule:** the shared worker
+routes and never awaits a member: one lane per subscription (`Engine::enter_lane`), which keeps
+within-subscription order because one lane delivers one at a time. **Its companion:** a member whose
+deliveries only fail must END, or the lane is a queue nobody drains (`fails_past_grace`: 60 s after
+`handler_not_found`, 1 h otherwise). **Enforcement:** `engine.rs`
+`a_silent_subscriber_holds_no_other_subscriptions_delivery` (two ids found on one shard, the silent one
+first; red with the worker awaiting the delivery again). **Grep:** a `while let Some(..) = rx.recv().await`
+loop whose body `.await`s on a counterpart.
+
 ## "A write is visible, then refused by a hook": no such state exists
 
 - ⚠ **CANDIDATE (2026-11-18, K-55).** A Phase-1 consumer **never reverses a binding**
@@ -742,3 +757,17 @@ operation once more, bounded to one re-run so a write refused for another reason
 binds the awaited leaf as the refusing check reads it, announcing nothing
 (`a_write_whose_bytes_arrive_while_it_is_judged_runs.rs`). That forces the window deterministically, where a timing row
 would pass forty-nine times in fifty.
+
+## A peer-local note keyed by a PATH outlives the thing it annotates
+
+**Symptom:** a label computed once and kept (which side of a conflict is *mine*) is right for the first conflict at a
+path and wrong at a later one: *keep mine* keeps the other peer's edit from the second conflict at the same name on.
+
+**What happened** (2026-12-21, `folder_sync::note_my_sides`). REVISION 4.0 names no caller's side, so a sync notes which
+frontier writes it already held, at `conflict-sides/{folder}/{path}`, *"computed once"*. The conflict closed, the note
+stayed, and the next conflict at the same path found a note and skipped computing. Its versions named the old frontier,
+so `from_record` fell back to the shown edit. Rounds 0 to 2 passed by luck of the hash order; round 3 failed.
+
+**Rule.** A note keyed by a name is valid only while it agrees with the thing it describes: check it against the record
+(every noted version is in the current frontier) before trusting it, and prune it when the thing ends. **Row:**
+`keep_mine_keeps_mine.rs`, 8 rounds at **one** path, both orders required (red with no note at all, at round 3).

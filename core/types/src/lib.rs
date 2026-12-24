@@ -7,25 +7,18 @@ pub mod core_types;
 pub use core_types::register_core_types;
 
 /// ⛔ **The top of a revisioned prefix where the merge keeps its conflict
-/// records** (per-file DRAFT 2 §9.5 item 1: reserved as `.merge-rule` is), in
-/// a build whose merge writes them (`perfile`); `None` in a build that runs
-/// `EXTENSION-REVISION` 3.21's merge, where the name is a person's. Here, below
-/// every reader, so a convention projecting a prefix as files reserves the name
-/// exactly when the build's merge writes there. Not surface until the proposal
-/// folds.
+/// records** (`EXTENSION-REVISION` 4.0 §2.2: reserved as `.merge-rule` is).
+/// Here, below every reader, so a convention projecting a prefix as files
+/// reserves the name the merge writes.
 #[doc(hidden)]
-pub const CONFLICTS_RESERVED: Option<&str> = if cfg!(feature = "perfile") {
-    Some(".conflicts")
-} else {
-    None
-};
+pub const CONFLICTS_RESERVED: &str = ".conflicts";
 
 /// Whether `rel`, relative to a revisioned prefix, is [`CONFLICTS_RESERVED`]
 /// or below it. `notes/.conflicts` never is: only the top is reserved.
 #[doc(hidden)]
 pub fn is_conflicts_reserved(rel: &str) -> bool {
-    CONFLICTS_RESERVED
-        .is_some_and(|d| rel == d || rel.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+    let d = CONFLICTS_RESERVED;
+    rel == d || rel.strip_prefix(d).is_some_and(|r| r.starts_with('/'))
 }
 
 use std::collections::BTreeMap;

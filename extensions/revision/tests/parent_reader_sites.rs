@@ -119,12 +119,7 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
         "unheld_parents",
         "`pull`'s deepen: the boundary's parents that are not held — holding, not placement",
     ),
-    (
-        "lib.rs",
-        "plan_fast_forward_conflicts",
-        "KEPT §3f.2: a fast-forward to a TWO-parent merge records that merge's conflicts from its two sides. A cross-link has one root, so no path differs; ≥3 parents is skipped. Retired by per-file (the record travels in the version)",
-    ),
-    // --- per-file DRAFT 7 (feature `perfile`), §14.3's check over the second kernel ---
+    // --- REVISION 4 (folded from per-file DRAFT 7), §14.3's check over the merge ---
     (
         "perfile/mod.rs",
         "decode_entry",

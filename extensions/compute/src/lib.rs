@@ -1602,6 +1602,18 @@ fn dispatch_entity_native_over(
     let dispatch_execute =
         build_dispatch_execute(ctx, local_peer_id, Arc::clone(content_store), memo);
 
+    // §6.1 (`-C` Am. 10 row 70): an act on the caller's behalf is ceilinged by
+    // the serve bound the dispatcher derived (`max_scope`, else the grant). The
+    // dispatcher sets it wherever it proves the grant; absent, it is the grant.
+    let own_bound;
+    let caller_behalf_ceiling = match ctx.serve_bound.as_ref() {
+        Some(bound) => bound,
+        None => {
+            own_bound = entity_capability::ServeBound::for_handler(None, handler_grant);
+            &own_bound
+        }
+    };
+
     // E2: ctx.capability = handler_grant; ctx.caller_capability = caller's cap.
     let mut eval_ctx = EvalContext::new(
         content_store.as_ref(),
@@ -1611,6 +1623,7 @@ fn dispatch_entity_native_over(
     )
     .with_capability(Some(handler_grant))
     .with_caller_capability(ctx.caller_capability.as_ref())
+    .with_caller_behalf_ceiling(Some(caller_behalf_ceiling))
     .with_subgraph_root(Some(expression_path.to_string()))
     .with_dispatch_execute(dispatch_execute)
     .with_bodies(Some(read_ahead.0))

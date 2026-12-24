@@ -7,7 +7,8 @@ description = "Entity Core Protocol peer CLI"
 [features]
 default = ["sqlite"]
 sqlite = ["entity-core/sqlite"]
-# Per-file DRAFT 8 in the binary: `make build FEATURES=perfile` (go A-17g-1).
+# A no-op since `EXTENSION-REVISION` 4.0, whose per-file merge is the only one: kept so a
+# build that names it (a sibling's scoring script, `make build FEATURES=perfile`) still builds.
 perfile = ["entity-core/perfile"]
 
 [[bin]]

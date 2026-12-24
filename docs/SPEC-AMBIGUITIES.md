@@ -9213,3 +9213,19 @@ file again and sends it on: the rollback A14-2 exists to prevent, in the other d
 this peer saw there, and otherwise it is a conflict and the watcher binds it again, as a live delete with a changed disk
 does. A reverse delete writes no bytes and admits nothing, so the owner's authority is not applied to anything.
 (`reverse::reconcile_root`.) A missed create, with nothing on the disk, is recorded pending as a missed write is.
+
+## `REV-STATUS-PENDING` — REVISION 4.0 §4.4.3 with §2.2: does `pending` count a live-tree record the head does not bind
+
+**OPEN, interim = what we did before 4.0, recorded 2026-12-21 (the switch to 4.0 as the only merge).** §4.4.3 defines
+`pending` as *"number of path changes since last version"*. §2.2 says a record the live tree holds where the base state
+binds none, or binds other bytes, *"is not a write, is in no version, and is no conflict"*, and that the live tree's
+`.conflicts/` *"can lag"* (auto-version binds nothing there). So after an accept, or after an auto-versioned write that
+closed a unit, the live tree can hold a record its head no longer binds until the next `commit` keeps it in step.
+
+**Interim:** `pending` counts every live-tree binding under the prefix that differs from the head, `.conflicts/`
+included, as it did before 4.0. A lagging record therefore reads as one pending change until the next `commit`. Row:
+`status_answers_per_path_under_an_exclude` (its two planted records are counted, and the per-path filter is what it
+asserts).
+
+*Recommendation:* §4.4.3 says `pending` counts no binding under `.conflicts/`, since §2.2 makes none of them a write, and
+counts an absent record the head binds as the change to `p` it is (*accept what is shown*). Nothing on the wire moves.

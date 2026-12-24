@@ -103,22 +103,24 @@ impl Rig {
 
     /// The paths §5.6's record surfaces as conflicts, read off the tree.
     async fn conflicts(&self) -> Vec<String> {
-        let Some(h) = self.li.get(&format!(
-            "/{PEER}/system/config/host/filesystem/watch/r/disk-state"
-        )) else {
-            return Vec::new();
-        };
-        let ent = self.cs.load(&h).await.unwrap().unwrap();
-        let v: Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
-        v.as_map()
-            .unwrap()
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("conflicts"))
-            .and_then(|(_, v)| v.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| c.as_text().map(str::to_string))
-            .collect()
+        // One record per conflict, beneath the head (§5.6's split).
+        let mut out = Vec::new();
+        for e in self.li.list(&format!(
+            "/{PEER}/system/config/host/filesystem/watch/r/disk-state/conflict/"
+        )) {
+            let ent = self.cs.load(&e.hash).await.unwrap().unwrap();
+            let v: Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
+            if let Some(p) = v
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("path"))
+                .and_then(|(_, p)| p.as_text().map(str::to_string))
+            {
+                out.push(p);
+            }
+        }
+        out
     }
 }
 

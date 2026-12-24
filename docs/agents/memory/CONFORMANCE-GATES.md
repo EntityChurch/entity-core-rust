@@ -862,6 +862,12 @@ a held WARN clears at the fold, a plain hash mismatch against go's descriptor is
 the `podman run` it had started keeps running (and the next verb in an `a; b; c` chain may start). Check
 `podman ps` for `entity-core-rust-toolchain` and `podman stop <id>` the ones you started. **Never edit the tree
 while a gate runs on it** — restart the gate instead, so the numbers you report are for the tree you commit.
+⭐ **To keep working while a gate runs, work in a scratch worktree** (2026-12-21 (e), after an edit to the gated tree
+forced a restart): `git worktree add --detach ~/.cache/scratch/entity-core-rust-<name>/wt HEAD`, build and measure
+there (its `make` gets its own target key), then `git -C <wt> diff | git apply` onto the tree once the gate has
+exited, and `git worktree remove` it: the next build verb's `reclaim.sh --auto` removes a key whose checkout is gone.
+⛔ **Never `make clean` in the worktree**: it also `podman rmi`s the repo's images, which every checkout shares (it took
+`-windows`, `-wasm-test` and the peer image mid-gate on 2026-12-21; they rebuilt from cached layers). A doc under `docs/` is safe to write mid-gate: no row reads it.
 
 ### ⛔ Why A/B and not a single reading
 

@@ -161,6 +161,44 @@ pub async fn version_files_in(
     })
 }
 
+/// ⭐ **The files of the bundle named `name`**, read from `src` by hash (FILE-BUNDLE §2.2): path →
+/// entry, `""` alone for a bundle that is one file or link. A build's output read from a published
+/// origin, where nothing is bound under a held prefix to list. **The name is recomputed from what was
+/// read**, and a set that does not compute `name` is refused, never shown as the bundle's.
+/// `Ok(None)`: `src` does not hold `name`.
+pub async fn bundle_files_in(
+    src: &impl Content,
+    name: &Hash,
+) -> Result<Option<BTreeMap<String, BundleEntry>>, RepoActError> {
+    let Some(top) = src
+        .load(*name)
+        .await
+        .map_err(|e| RepoActError::Dispatch(format!("the bundle: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let mut entries = BTreeMap::new();
+    if let Ok(entry) = BundleEntry::from_entity(&top) {
+        entries.insert(String::new(), entry);
+    } else {
+        for (rel, hash) in trie_bindings(src, *name).await? {
+            let e = held(src, &hash, &rel).await?;
+            let entry = BundleEntry::from_entity(&e)
+                .map_err(|why| RepoActError::Bundle(format!("{rel}: {why}")))?;
+            entries.insert(rel, entry);
+        }
+    }
+    let (computed, _) = name_of(&entries).map_err(RepoActError::Bundle)?;
+    if computed != *name {
+        return Err(RepoActError::Bundle(format!(
+            "what was read names {}, not {}",
+            computed.to_hex(),
+            name.to_hex()
+        )));
+    }
+    Ok(Some(entries))
+}
+
 /// `version`'s entry (`EXTENSION-REVISION` §2.1): its trie's root and its parents.
 pub async fn version_entry(
     src: &impl Content,

@@ -5,8 +5,8 @@ edition.workspace = true
 description = "Type definitions and TypeRegistry for Entity Core Protocol"
 
 [features]
-# Per-file DRAFT 7 (entity-revision's `perfile`): the version entry's `derived` member and the
-# conflict record's per-file shape, described only in the build that writes them.
+# A no-op since `EXTENSION-REVISION` 4.0, whose per-file merge is the only one: kept so a
+# build that names it (a sibling's scoring script, `make build FEATURES=perfile`) still builds.
 perfile = []
 
 [dependencies]

@@ -2749,3 +2749,20 @@ enforcement point, because the sweep is already correct and the defect would be 
 **Enforcement point (owed with the followed `--repo` build):** a row that follows a repository on a fresh peer and
 asserts a merged entry naming a blob held elsewhere is not served. Grep for the class:
 `grep -rn "once per peer\|admit_history\|ledger" bindings/sdk-conventions/`.
+
+
+## ⛔ Rule 3's chain runs through EVERY `minted_under` it reaches, and the handshake had its own copy (2026-12-21, A-21h-1)
+
+**Symptom:** revoke a caller's token C. The grant C's request created (H1) stops, but a handler H1 registered on its
+own behalf (G2 `minted_under` G1) and one H2 registered (G3 `minted_under` G2) keep being dispatched. **Mechanism:**
+`persisted_chain_async` walked `parent` from the named link and decoded each link's `minted_under` without following
+it, so C, one `minted_under` above G1, was never read from G2. Six implementations read rule 3 this way. Arch rules it
+one walk that goes through `minted_under` at every grant (K-21c-1; keystone F371). **Fix:** each link's `minted_under`
+is another chain head, walked to its end; revocation is read at every head and validity at every link; past
+`MAX_CHAIN_DEPTH` heads, or a head that does not resolve, is NotHeld. **The sweep found a third reader:** the
+handshake's policy-entry read did `has` + `is_revoked` over the first hop alone, with no validity (§4.4 names *"a
+link that is not valid"*). It now calls `stored_authority_live_async` (*one rule, every statement*). **Grep:**
+`is_revoked_async(` outside `verify.rs` is a reader stating rule 3 itself. **Enforcement:** `connection.rs`
+`revoking_the_caller_ends_every_grant_minted_on_its_behalf_at_every_hop` (keystone's scenario; parent-only → H2 red)
+and `a_handshake_entry_dies_with_the_caller_its_authority_was_minted_under` (the handshake's own read restored → red).
+

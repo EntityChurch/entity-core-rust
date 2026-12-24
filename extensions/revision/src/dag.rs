@@ -832,7 +832,6 @@ pub async fn content_reached(
         // ⛔ Per-file DRAFT 7 §14.3: a derived version's parents are its cover,
         // so it is placed by the content versions under it, as a cross-link is.
         // Read from the mark (§9.2: classifying reads the mark).
-        #[cfg(feature = "perfile")]
         if crate::perfile::decode_entry(&entity).is_some_and(|e| e.is_derived()) {
             stack.extend(entry.parents.iter().copied());
             continue;
@@ -895,49 +894,6 @@ async fn placed_by(store: &dyn ContentStore, v: Hash) -> Result<BTreeSet<Hash>, 
 // ---------------------------------------------------------------------------
 // Two heads with one root (FOLLOWING Am. 10 §21.3; EXTENSION-REVISION 3.20)
 // ---------------------------------------------------------------------------
-
-/// Where `merge` moves head when the two heads are diverged with one root (§21.3 steps 1–2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SameRootTarget {
-    /// `N` has one member, a version this peer holds.
-    Held(Hash),
-    /// `{root, parents: sorted(N)}`: a cross-link, stored before head moves to it.
-    CrossLink(Hash, Entity),
-    /// A version, a parent, or an ancestry walk this peer cannot read through: `409
-    /// shallow_history` naming it, as any merge answers (§3.3).
-    Shallow(Hash),
-}
-
-/// ⛔ **Two heads with one root go to `X`, named by the content versions under them** (FOLLOWING
-/// Am. 10 §21.3 `[MUST]`). A *cross-link* is a version with two or more parents each sharing its
-/// root; every other version is a *content version*. `N` is the members of `under(local) ∪
-/// under(remote)` that no other member descends from, and `X` is `N`'s one member or `{root,
-/// parents: sorted(N)}`. Never `max(local, remote)`, which drops the lower head's content
-/// versions from head's ancestry (§21.1, K-70 as first built here), and never a cross-link of the
-/// two heads themselves, which a stale view re-mints every round (the storm).
-///
-/// `X` depends only on the content versions covered, so two peers covering the same ones hold
-/// one hash (§21.4). `under` is gathered as the content versions reached by descending through
-/// cross-links only: the members `under`'s own filtering drops are each descended from by
-/// another member reached, so the maximal set is the same `N`. "Descends from" is
-/// [`check_relationship`]'s `behind`, so a boundary answers here exactly as it does there.
-pub async fn same_root_target(
-    store: &dyn ContentStore,
-    root: Hash,
-    local: Hash,
-    remote: Hash,
-) -> Result<SameRootTarget, StoreError> {
-    let n = match content_under(store, &[local, remote]).await? {
-        Ok(n) => n,
-        Err(v) => return Ok(SameRootTarget::Shallow(v)),
-    };
-    if let [only] = n[..] {
-        return Ok(SameRootTarget::Held(only));
-    }
-    let entity = build_revision_entry(&RevisionEntryData { root, parents: n })
-        .map_err(StoreError::Internal)?;
-    Ok(SameRootTarget::CrossLink(entity.content_hash, entity))
-}
 
 #[cfg(test)]
 mod tests {

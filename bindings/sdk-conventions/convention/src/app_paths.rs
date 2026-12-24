@@ -253,6 +253,13 @@ pub fn folder_origin_prefix(app_id: &str, peer_id: &str) -> String {
 /// losing it costs one sync. Per member because each member's run is its own
 /// observation: keyed by folder alone, the last run to end overwrote the others',
 /// and a panel with two members could not say which one was away (`B-216` item 2).
+/// Where this peer notes, per open conflict in one of its folders, which of the
+/// conflict's writes are its own (`/{peer}/app/{app}/conflict-sides/{folder_id}/`).
+/// Peer-local: REVISION 4.0 records no caller's side, so the reader computes it.
+pub fn conflict_sides_prefix(app_id: &str, peer_id: &str, folder_id: &str) -> String {
+    format!("/{}/app/{}/conflict-sides/{}/", peer_id, app_id, folder_id)
+}
+
 pub fn folder_sync_status_prefix(app_id: &str, peer_id: &str) -> String {
     format!("/{}/app/{}/folder-sync/", peer_id, app_id)
 }

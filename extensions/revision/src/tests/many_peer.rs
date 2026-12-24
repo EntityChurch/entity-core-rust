@@ -809,11 +809,7 @@ async fn many_peer_harness() {
     let only: Vec<String> = env("MANY_PEER_ONLY")
         .map(|v| v.split(',').map(str::to_string).collect())
         .unwrap_or_default();
-    let kernel = if cfg!(feature = "perfile") {
-        "per-file DRAFT 8"
-    } else {
-        "3.21 (control)"
-    };
+    let kernel = "EXTENSION-REVISION 4";
     println!(
         "many-peer · kernel {kernel} · commit {} · dirty {} · seeds {base}..{} · reps {reps}",
         env("HARNESS_COMMIT").unwrap_or_else(|| "unknown".into()),
@@ -873,13 +869,7 @@ async fn many_peer_harness() {
     for r in &red {
         println!("\n{r}");
     }
-    if cfg!(feature = "perfile") {
-        assert!(
-            red.is_empty(),
-            "{} red runs under per-file (above)",
-            red.len()
-        );
-    }
+    assert!(red.is_empty(), "{} red runs (above)", red.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1057,6 @@ async fn many_peer_checker_sees_a_lost_write_and_each_way_it_is_held() {
 /// K5 or silent operation. **Mutation:** an asked merge's base (a tree no version names) kept by
 /// hash across operations → RED (silent: `502 incomplete_walk`, seed 1001). The harness found that
 /// defect on its first S14/asked run; this row keeps it found.
-#[cfg(feature = "perfile")]
 #[tokio::test]
 async fn perfile_s14_asked_holds() {
     let sc = catalog()
@@ -1093,7 +1082,6 @@ async fn perfile_s14_asked_holds() {
 /// other descends from is bound at the path or named in the record that peer's head holds (the
 /// checker's K5, after every operation, not only at the end). Red under 3.21 (K5 10/10 here and at
 /// go). **Mutation:** an open conflict's record naming no edit (`decide::open`) → RED, 3/3 both.
-#[cfg(feature = "perfile")]
 #[tokio::test]
 async fn perfile_rev_newest_save_in_view_s14_manual_and_s16() {
     for sc in catalog()

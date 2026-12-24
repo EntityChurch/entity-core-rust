@@ -1328,8 +1328,10 @@ pub enum PersistedChain {
 /// tokens' first, and each such drop ended what was registered or configured
 /// under it here until 2026-12-07.
 ///
-/// Two consumers: [`stored_authority_live_async`] (a policy entry, IDENTITY's
-/// `peer_config`) and the dispatcher's handler-grant check. Before this, the
+/// Two consumers: [`stored_authority_live_async`] (a policy entry at `request`
+/// and at the handshake, IDENTITY's `peer_config`) and the dispatcher's
+/// handler-grant check. ⛔ **"Its chain" runs through every `minted_under` it
+/// reaches** (rule 3, A-21h-1): see the walk. Before this, the
 /// first read held-and-unrevoked and the second added only the first link's
 /// interval; neither re-read an ancestor's interval.
 ///
@@ -1338,34 +1340,61 @@ pub async fn persisted_chain_async(
     link: &Hash,
     view: &DurableRevocationView<'_>,
 ) -> Result<PersistedChain, entity_store::StoreError> {
+    // ⛔ **Rule 3 reads every `minted_under` hop** (A-21h-1; arch `-21-h` §1,
+    // K-21c-1; keystone F371): a link that carries `minted_under` names the
+    // chain its own authority was minted under, and that chain is read the
+    // same way, to its end. Parent-only, C's revocation ended H1's grant and
+    // left H2 and H3 — minted on H1's and H2's own behalf, one and two
+    // `minted_under` hops down — dispatched. Each chain head is one hop; past
+    // [`MAX_CHAIN_DEPTH`] of them, or a hop that does not resolve, is NotHeld.
+    // A hop already read is not read again: content addressing makes a cycle
+    // impossible, so a repeat is a shared ancestor.
+    let mut heads = vec![*link];
+    let mut read: std::collections::HashSet<Hash> = std::collections::HashSet::from([*link]);
     let mut links = Vec::new();
-    let mut next = Some(*link);
-    while let Some(h) = next {
-        if links.len() > MAX_CHAIN_DEPTH as usize {
+    let mut i = 0;
+    while i < heads.len() {
+        if i > MAX_CHAIN_DEPTH as usize {
             return Ok(PersistedChain::NotHeld);
         }
-        let Some(entity) = view.content_store.load(&h).await? else {
-            return Ok(PersistedChain::NotHeld);
-        };
-        // ⛔ **core `-H` H1 at stored authority (§6.5): a persisted link of
-        // another type is not a capability**, so the chain does not hold one —
-        // the handler grant is `403 permission_denied` at dispatch-time grant
-        // validation, a policy entry or `peer_config` resting on it is dead.
-        // The fields below decode from any entity's data.
-        if entity.entity_type != TYPE_CAP_TOKEN {
-            return Ok(PersistedChain::NotHeld);
+        let mut chain = 0usize;
+        let mut next = Some(heads[i]);
+        i += 1;
+        while let Some(h) = next {
+            if chain > MAX_CHAIN_DEPTH as usize {
+                return Ok(PersistedChain::NotHeld);
+            }
+            chain += 1;
+            let Some(entity) = view.content_store.load(&h).await? else {
+                return Ok(PersistedChain::NotHeld);
+            };
+            // ⛔ **core `-H` H1 at stored authority (§6.5): a persisted link of
+            // another type is not a capability**, so the chain does not hold one —
+            // the handler grant is `403 permission_denied` at dispatch-time grant
+            // validation, a policy entry or `peer_config` resting on it is dead.
+            // The fields below decode from any entity's data.
+            if entity.entity_type != TYPE_CAP_TOKEN {
+                return Ok(PersistedChain::NotHeld);
+            }
+            let Ok(fields) = decode_capability_chain_fields(&entity.data) else {
+                return Ok(PersistedChain::NotHeld);
+            };
+            if fields.unrun_address.is_some() {
+                return Ok(PersistedChain::NotHeld);
+            }
+            next = fields.parent;
+            if let Some(m) = fields.minted_under {
+                if read.insert(m) {
+                    heads.push(m);
+                }
+            }
+            links.push(fields);
         }
-        let Ok(fields) = decode_capability_chain_fields(&entity.data) else {
-            return Ok(PersistedChain::NotHeld);
-        };
-        if fields.unrun_address.is_some() {
-            return Ok(PersistedChain::NotHeld);
-        }
-        next = fields.parent;
-        links.push(fields);
     }
-    if view.is_revoked_async(link).await? {
-        return Ok(PersistedChain::Revoked);
+    for head in &heads {
+        if view.is_revoked_async(head).await? {
+            return Ok(PersistedChain::Revoked);
+        }
     }
     let clocks = entity_capability::Clocks::now();
     // ⛔ **§5.5's FOUR validity tests, the `created_at` test first** (R-08g-3):

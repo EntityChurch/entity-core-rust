@@ -1193,3 +1193,102 @@ async fn f14_d_an_entity_at_a_home_that_is_not_a_map_leaves_the_naming_incomplet
         server.task.abort();
     }
 }
+
+/// ⛔ **Rule 3 at the handshake reads every `minted_under` hop, and every
+/// link's validity** (core §6.2 *Mints at a caller's request* rule 3, §4.4:
+/// *"an entry … whose `minted_under` chain has a link that is not valid or is
+/// revoked … grants nothing"*; A-21h-1, arch `-21-h` §1). R's entry is minted
+/// under G2, which was minted on a handler's own behalf under G1, itself minted
+/// under C. The handshake read `has` + `is_revoked` over G2 alone, so neither
+/// C's revocation nor C past its `expires_at` reached it. Through the real
+/// handshake: **control** — every link live, R receives the entry's `narrow`;
+/// C revoked → the floor; C expired → the floor.
+///
+/// **Mutation:** the handshake's own `has` + `is_revoked` read restored → both
+/// dead cases receive `narrow`.
+#[tokio::test]
+async fn a_handshake_entry_dies_with_the_caller_its_authority_was_minted_under() {
+    async fn grants(seed: u8, c_expires_at: Option<u64>, revoke_c: bool) -> Vec<GrantEntry> {
+        let server = start(seed).await;
+        let kp = client(seed.wrapping_add(1));
+        let now = entity_capability::wall_clock_ms();
+        let identity = server.shared.identity_hash;
+        let token = |grantee: Hash, minted_under: Option<Hash>, expires_at: Option<u64>| {
+            entity_capability::CapabilityToken {
+                minted_under,
+                grants: vec![],
+                granter: entity_capability::Granter::Single(identity),
+                grantee,
+                parent: None,
+                created_at: now - 7_200_000,
+                expires_at,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: Some(entity_capability::Nonce::fresh()),
+            }
+            .to_entity()
+            .unwrap()
+        };
+        let cs = server.shared.content_store.clone();
+        let c = cs
+            .put(token(
+                Hash::compute("system/peer", b"C"),
+                None,
+                c_expires_at,
+            ))
+            .unwrap();
+        let g1 = cs.put(token(identity, Some(c), None)).unwrap();
+        let g2 = cs.put(token(identity, Some(g1), None)).unwrap();
+        if revoke_c {
+            entity_handler::write_revocation_marker_async(
+                &server.pid,
+                &c,
+                now,
+                server.shared.content_store.as_ref(),
+                server.shared.pipeline.as_ref(),
+            )
+            .await
+            .unwrap();
+        }
+        let entry = r_entry(
+            &narrow(),
+            vec![(
+                entity_ecf::text("minted_under"),
+                entity_ecf::Value::Bytes(g2.to_bytes().to_vec()),
+            )],
+        );
+        let h = cs.put(entry).unwrap();
+        server.shared.location_index.set(
+            &format!(
+                "/{}/system/capability/policy/{}",
+                server.pid,
+                identity_of(&kp).to_hex()
+            ),
+            h,
+        );
+        let (token, _) = token_of(&connect(&server, &kp).await);
+        server.task.abort();
+        entity_capability::CapabilityToken::from_entity(&token)
+            .unwrap()
+            .grants
+    }
+
+    let live = grants(0x70, None, false).await;
+    assert!(
+        live.contains(&narrow()[0]) && !live.contains(&wide()[0]),
+        "CONTROL: every link live, R receives its entry's grants"
+    );
+    let floor = handshake_grants_under(0x72, Some(r_entry(&[], vec![]))).await;
+    let past = entity_capability::wall_clock_ms() - 3_600_000;
+    for (seed, what, expires, revoke) in [
+        (0x74, "C revoked", None, true),
+        (0x76, "C past its `expires_at`", Some(past), false),
+    ] {
+        assert_eq!(
+            grants(seed, expires, revoke).await,
+            floor,
+            "⛔ rule 3: {what}, two `minted_under` hops above R's entry, and the handshake \
+             still minted the entry's grants"
+        );
+    }
+}

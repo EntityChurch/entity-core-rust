@@ -197,10 +197,9 @@ pub use reconcile::ReconcileResult;
 
 #[cfg(feature = "revision")]
 pub use revision::{
-    CommitResult, ConfigResult, ConflictSides, MergeConfigInput, MergeConfigResult, MergeResult,
-    PerCallMergeRule, RevisionConfigInput, RevisionConflict, RevisionConflictRecord, RevisionFetch,
-    RevisionFetchDiff, RevisionFetchEntities, RevisionLog, RevisionOps, RevisionResolveResult,
-    RevisionStatus,
+    CommitResult, ConfigResult, MergeConfigInput, MergeConfigResult, MergeResult, PerCallMergeRule,
+    RevisionConfigInput, RevisionConflictRecord, RevisionFetch, RevisionFetchDiff,
+    RevisionFetchEntities, RevisionLog, RevisionOps, RevisionResolveResult, RevisionStatus,
 };
 
 #[cfg(feature = "role")]

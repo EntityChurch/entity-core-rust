@@ -260,12 +260,13 @@ where
     }
 }
 
-/// `/{host}/host/workload/{name}` → `name`.
+/// `/{host}/host/workload/{name}` → `name`; a grouped instance's (`{group}/{name}`, WORKLOAD 23.1,
+/// a build step's `{H}/{step}`) whole.
 fn instance(sub: &str, host: &str, at: &str) -> Result<String, ShellError> {
     let prefix = format!("/{host}/{}/", entity_sdk_workload::PATTERN);
     at.trim_end_matches('/')
         .strip_prefix(&prefix)
-        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .filter(|n| entity_sdk_workload::records::instance_name_parts(n).is_ok())
         .map(str::to_string)
         .ok_or_else(|| {
             ShellError::usage(format!(
@@ -612,7 +613,7 @@ async fn log(
     let Some(log) = run.log else {
         return Ok(format!("{at} kept no log"));
     };
-    let bytes = entity_sdk_builds_handler::run_bytes(&handle, &host, &run, &log)
+    let bytes = entity_sdk_builds_handler::run_bytes(&handle, &host, &at, &run, &log)
         .await
         .map_err(|e| format!("{at}: its log: {e}"))?;
     Ok(as_text(bytes))
@@ -647,7 +648,7 @@ async fn cat(
         Some(_) => return Err(format!("{output}/{rel}: not a file")),
         None => return Err(format!("{output} holds no file '{rel}'")),
     };
-    let bytes = entity_sdk_builds_handler::run_bytes(&handle, &host, &run, &content)
+    let bytes = entity_sdk_builds_handler::run_bytes(&handle, &host, &at, &run, &content)
         .await
         .map_err(|e| format!("{output}/{rel}: {e}"))?;
     Ok(as_text(bytes))
@@ -761,6 +762,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⭐ A build step's instance is grouped, `{H}/{step}` (BUILD-FILE §15.1, WORKLOAD 23.1): the
+    /// verbs take it whole, as they take an ungrouped one; anything not an instance name is refused.
+    /// **Mutation:** the one-segment filter (before §15.1) refuses every build step's instance.
+    #[test]
+    fn an_instance_is_one_segment_or_a_group_and_a_name() {
+        let h = "ab12".repeat(16);
+        assert_eq!(
+            instance("runs", "P", "/P/host/workload/tool").unwrap(),
+            "tool"
+        );
+        assert_eq!(
+            instance("runs", "P", &format!("/P/host/workload/{h}/build/")).unwrap(),
+            format!("{h}/build")
+        );
+        for not in [
+            "/P/host/workload/",
+            "/P/host/workload/a/b/c",
+            "/P/host/workload/a/runs",
+            "/Q/host/workload/tool",
+            "/P/host/workload/offered/x",
+        ] {
+            assert!(instance("runs", "P", not).is_err(), "{not}");
+        }
+    }
     use crate::binding::{EntityRead, TreeListingEntry};
     use std::sync::{Arc, Mutex};
 

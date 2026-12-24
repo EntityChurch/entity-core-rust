@@ -1126,14 +1126,14 @@ fn rev_cost_differential_kept_and_painted_equal_the_definitions() {
 
 /// ⛔ **One name for the records' directory** (§9.5 item 1): the directory this
 /// merge writes its records under is the one every files projection reserves
-/// ([`entity_types::CONFLICTS_RESERVED`], on in this build). Two literals in
+/// ([`entity_types::CONFLICTS_RESERVED`]). Two literals in
 /// two crates: renaming either alone would let the files convention list the
 /// records as a person's files and accept a file over them.
 #[test]
 fn the_records_directory_is_the_one_the_files_projection_reserves() {
     assert_eq!(
-        entity_types::CONFLICTS_RESERVED.map(|d| format!("{d}/")),
-        Some(CONFLICTS_DIR.to_string())
+        format!("{}/", entity_types::CONFLICTS_RESERVED),
+        CONFLICTS_DIR
     );
 }
 

@@ -70,6 +70,25 @@ pub fn kept_run_path(host: &str, group: Option<&str>, run: &Hash) -> String {
     format!("{}runs/{}", builds_in(host, group), run.to_hex())
 }
 
+/// The instance whose run is at `at`, `/{host}/host/workload/{name}/runs/{id}` ([`runs_prefix`]);
+/// `None` for a path that is not one.
+pub fn instance_of_run<'a>(host: &str, at: &'a str) -> Option<&'a str> {
+    let rest = at.strip_prefix(&format!("/{host}/{PATTERN}/"))?;
+    let (name, id) = rest.rsplit_once("/runs/")?;
+    (!name.is_empty() && !id.is_empty() && !id.contains('/')).then_some(name)
+}
+
+/// ⭐ **Where `host` keeps the run at `at` once it ended**, `run` the hash of its entity: in the group
+/// of its instance (23.4), as the supervisor files it. `None` when `at` is not a run's path.
+pub fn kept_run_path_of(host: &str, at: &str, run: &Hash) -> Option<String> {
+    let name = instance_of_run(host, at)?;
+    Some(kept_run_path(
+        host,
+        name.split_once('/').map(|(g, _)| g),
+        run,
+    ))
+}
+
 /// `/{host}/app/builds/[{group}/]inputs/{input_hex}/`: every run handed `input` (PACKAGE A6-2) in
 /// one group (WORKLOAD 23.4): one group's runs are never in another's index.
 pub fn inputs_prefix(host: &str, group: Option<&str>, input: &Hash) -> String {

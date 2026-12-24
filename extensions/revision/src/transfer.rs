@@ -265,7 +265,6 @@ fn error_code_of(error: &Entity) -> Option<String> {
 pub(crate) const SHALLOW_REREADS: usize = 3;
 
 /// Whether `answer` is [`remote_leg_failure`]'s `remote_refused` carrying the remote's `code`.
-#[cfg(feature = "perfile")]
 fn remote_code_is(answer: &HandlerResult, code: &str) -> bool {
     let Ok(ciborium::Value::Map(m)) =
         ciborium::from_reader::<ciborium::Value, _>(answer.result.data.as_slice())
@@ -299,7 +298,7 @@ impl RevisionHandler {
     /// in again since its head was read: `404 snapshot_not_found`. The transfer then re-reads the
     /// head and runs again, **at most [`SHALLOW_REREADS`] times**, and otherwise answers as
     /// before. Only where the remote names the head: a deepen's head is fixed, and a re-read
-    /// would name it again. Nothing sets the flag in a build without `perfile`.
+    /// would name it again.
     pub(crate) async fn transfer(
         &self,
         ctx: &HandlerContext,
@@ -322,7 +321,7 @@ impl RevisionHandler {
         &self,
         ctx: &HandlerContext,
         p: &TransferParams<'_>,
-        #[cfg_attr(not(feature = "perfile"), allow(unused_variables))] derived_refused: &mut bool,
+        derived_refused: &mut bool,
     ) -> Result<Result<Transfer, HandlerResult>, RevError> {
         let Some(execute_fn) = ctx.execute_fn.clone() else {
             return Ok(Err(error_result(
@@ -438,7 +437,6 @@ impl RevisionHandler {
             .await?;
         // ⛔ Per-file §12.4 site 1: a derived version's tree is computed from its
         // parents, never fetched; the writing versions' trees are admitted first.
-        #[cfg(feature = "perfile")]
         let (to_admit, derived) = {
             let mut writing = Vec::new();
             let mut derived = Vec::new();
@@ -476,7 +474,6 @@ impl RevisionHandler {
         // ⛔ Per-file §13.1: computed in order, oldest first, in one walk over
         // what was received; a tree computed from admitted parents is admitted
         // (§14.4). One that meets a shallow boundary is fetched (§12.4's one case).
-        #[cfg(feature = "perfile")]
         let to_admit = {
             let mut to_admit = to_admit;
             if !derived.is_empty() {

@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.18, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.20, replacing `entity-core-rs`. It
 **implements** the spec. Three roles from one codebase: data toolkit,
 embedded peer, standalone server. Crate DAG: `docs/ARCHITECTURE.md`; WASM and the worker stack:
 `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -109,9 +109,9 @@ skips the ratchet.
 - **Cargo workspace**, built by `make` over podman (host needs `make` + podman). **Edition 2021;
   toolchain 1.94.1** (`rust-toolchain.toml`: `clippy`, `rustfmt`, `wasm32-unknown-unknown`).
 - ⛔ **What we create on the host is bounded by `make`, not memory** (meta BND). Every build
-  verb runs `scripts/reclaim.sh`: one target key `~/.cache/cargo-target-entity-core-rust-<key>[-native]` per checkout, **≤ 80 GB, removed with its checkout**; the shared registry (~1 GB); in-tree `target/` only the A/B
-  `entity` binary. **Scratch is `~/.cache/scratch/entity-core-rust-<purpose>`**, deleted at close, swept after 2
-  days. `make reclaim` shows it all; `make clean` removes this checkout's.
+  verb runs `scripts/reclaim.sh`: one target key `~/.cache/cargo-target-entity-core-rust-<key>[-native]` per checkout, **≤ 80 GB, removed with its checkout**; the registry (~1 GB); in-tree `target/` only the A/B
+  `entity` binary. **Scratch is `~/.cache/scratch/entity-core-rust-<purpose>`**, deleted at close, swept at 2
+  days. `make reclaim` shows it all; ⚠ `make clean` also drops our shared images.
 
 ## Build & test
 

@@ -150,6 +150,16 @@ enum PeerAction {
         /// subtree. Matches Go peer's `--serve-closure-root`.
         #[arg(long, conflicts_with = "serve_namespace")]
         serve_closure_root: bool,
+        /// Capability serving scope (EXTENSION-NETWORK §6.5.6 Amendment 5
+        /// §5A): `INCLUDE[,INCLUDE...][:EXCLUDE[,EXCLUDE...]]` resource
+        /// patterns. The poll routes serve what a capability granting `get`
+        /// on those resources covers, judged by the same `check_permission`
+        /// the live EXECUTE surface uses, so an exclude filters the read face.
+        /// A bare pattern is read against this peer. Mutually exclusive with
+        /// --serve-namespace and --serve-closure-root. Matches Go peer's
+        /// `--serve-cap-scope`.
+        #[arg(long, conflicts_with_all = ["serve_namespace", "serve_closure_root"])]
+        serve_cap_scope: Option<String>,
         /// Storage backend: "memory" or "sqlite" (overrides config.toml)
         #[arg(long)]
         storage: Option<String>,
@@ -186,6 +196,12 @@ enum PeerAction {
         /// one naming the root. Matches go peer's `-files`.
         #[arg(long)]
         files: Option<String>,
+        /// TEST FAULT INJECTION (`HFS-26`/`HFS-28` on the wire): the reverse write loses the
+        /// first N tree changes that modify a file under a root, each reported as a loss as a
+        /// full queue reports one (A14-2). `0` loses none. Matches go peer's
+        /// `-files-event-drop-modified`.
+        #[arg(long, default_value_t = 0)]
+        files_event_drop_modified: usize,
         /// Home `content_hash_format` this peer authors under and prefers
         /// in hello negotiation (V7 §4.5/§8.2): "sha256" (default, the
         /// conformance floor) or "sha384". The per-connection active format
@@ -543,11 +559,13 @@ async fn main() -> anyhow::Result<()> {
                     http_poll_prefix,
                     serve_namespace,
                     serve_closure_root,
+                    serve_cap_scope,
                     storage,
                     debug_grants,
                     seed_policy,
                     history,
                     files,
+                    files_event_drop_modified,
                     hash_type,
                     validate,
                     publish_root,
@@ -583,6 +601,7 @@ async fn main() -> anyhow::Result<()> {
                         &http_poll_prefix,
                         serve_namespace.as_deref(),
                         serve_closure_root,
+                        serve_cap_scope.as_deref(),
                         storage.as_deref(),
                         debug_grants,
                         seed_policy.as_deref(),
@@ -625,6 +644,7 @@ async fn main() -> anyhow::Result<()> {
                                 .iter()
                                 .map(|r| commands::bridges::WorkloadReach::parse(r))
                                 .collect::<anyhow::Result<_>>()?,
+                            files_event_drop_modified,
                             filesystem_grants: host_filesystem_grants
                                 .iter()
                                 .map(|g| commands::bridges::FilesystemGrant::parse(g))

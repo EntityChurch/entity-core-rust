@@ -127,6 +127,13 @@ pub struct EvalContext<'a> {
     /// (compute/apply `capability` field) and history attribution (emit pathway).
     /// Absent for explicit eval (caller cap == ctx.capability) and reactive (autonomous).
     pub caller_capability: Option<&'a entity_capability::CapabilityToken>,
+    /// ⛔ **The ceiling on an act on the caller's behalf — on the ENTITY-NATIVE
+    /// road, the handler's serve bound** (core 0.8.4.20 §6.1; `-C` Am. 10 row
+    /// 70): its `max_scope` when declared, its grant when not. A `compute/apply`
+    /// that supplies a capability is that act, and this bounds it; `capability`,
+    /// the handler grant, bounds what the handler does for itself. `None` off
+    /// that road, where the ceiling stays the evaluation's capability.
+    pub(crate) caller_behalf_ceiling: Option<&'a entity_capability::ServeBound>,
     pub encountered: HashMap<Hash, Entity>,
     // ⛔ `constructed_in_flight` (a construct's typed fields keyed by the
     // record's CONTENT hash) is withdrawn: a byte-identical record read from
@@ -262,6 +269,7 @@ impl<'a> EvalContext<'a> {
             local_peer_id,
             capability: None,
             caller_capability: None,
+            caller_behalf_ceiling: None,
             encountered: HashMap::new(),
             dependency_paths: None,
             authorized_data_hashes: HashSet::new(),
@@ -290,6 +298,15 @@ impl<'a> EvalContext<'a> {
         cap: Option<&'a entity_capability::CapabilityToken>,
     ) -> Self {
         self.caller_capability = cap;
+        self
+    }
+
+    /// The entity-native road's caller-behalf ceiling ([`Self::caller_behalf_ceiling`]).
+    pub(crate) fn with_caller_behalf_ceiling(
+        mut self,
+        bound: Option<&'a entity_capability::ServeBound>,
+    ) -> Self {
+        self.caller_behalf_ceiling = bound;
         self
     }
 

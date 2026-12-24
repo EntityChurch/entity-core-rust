@@ -1546,7 +1546,7 @@ pub fn check_permission(
         handler_pattern,
         target_peer,
         resource_target,
-        capability,
+        &capability.grants,
         local_peer_id,
         false,
         ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
@@ -1578,7 +1578,7 @@ pub fn check_permission_with_declared_constraint_keys(
         handler_pattern,
         target_peer,
         resource_target,
-        capability,
+        &capability.grants,
         local_peer_id,
         false,
         ConstraintDeclaration::keys_only(declared_constraint_keys),
@@ -1619,7 +1619,7 @@ pub fn check_permission_relax_peers(
         // argument honest rather than inventing a sentinel.
         local_peer_id,
         resource_target,
-        capability,
+        &capability.grants,
         local_peer_id,
         true,
         ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
@@ -1632,12 +1632,12 @@ fn check_permission_inner(
     handler_pattern: &str,
     target_peer: &str,
     resource_target: Option<&ResourceTarget>,
-    capability: &CapabilityToken,
+    grants: &[GrantEntry],
     local_peer_id: &str,
     relax_peers: bool,
     declared: ConstraintDeclaration<'_>,
 ) -> bool {
-    for grant in &capability.grants {
+    for grant in grants {
         // §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension.
         if !grant_readable(grant) {
             continue;
@@ -2662,6 +2662,32 @@ impl ServeBound {
     /// reason for anything else to look.
     pub fn grants(&self) -> &[GrantEntry] {
         &self.grants
+    }
+
+    /// ⛔ **The bound as the CEILING on a dispatch made for a principal**
+    /// (`-C` rows 65 and 70, core 0.8.4.20 §6.1 and §6.3): [`check_permission`]'s
+    /// four dimensions over the bound's grants, **in the local frame and never
+    /// type-tested** — *"a bound is not an authority … it confers nothing"*, so
+    /// it has no granter to canonicalize against and no token type to pass.
+    /// The principal's own capability is checked beside it, never instead.
+    pub fn admits(
+        &self,
+        operation: &str,
+        handler_pattern: &str,
+        target_peer: &str,
+        resource_target: Option<&ResourceTarget>,
+        local_peer_id: &str,
+    ) -> bool {
+        check_permission_inner(
+            operation,
+            handler_pattern,
+            target_peer,
+            resource_target,
+            &self.grants,
+            local_peer_id,
+            false,
+            ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS),
+        )
     }
 }
 

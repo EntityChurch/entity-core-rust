@@ -177,27 +177,24 @@ impl Rig {
 
     /// §5.6's record, read off the tree: each pending path.
     async fn pending(&self) -> Vec<String> {
-        let Some(h) = self.li.get(&format!(
-            "/{PEER}/system/config/host/filesystem/watch/r/disk-state"
-        )) else {
-            return Vec::new();
-        };
-        let ent = self.cs.load(&h).await.unwrap().unwrap();
-        let v: Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
-        v.as_map()
-            .unwrap()
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("pending"))
-            .and_then(|(_, v)| v.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|row| {
-                row.as_map()?
-                    .iter()
-                    .find(|(k, _)| k.as_text() == Some("path"))
-                    .and_then(|(_, p)| p.as_text().map(str::to_string))
-            })
-            .collect()
+        // One record per pending write, beneath the head (§5.6's split).
+        let mut out = Vec::new();
+        for e in self.li.list(&format!(
+            "/{PEER}/system/config/host/filesystem/watch/r/disk-state/pending/"
+        )) {
+            let ent = self.cs.load(&e.hash).await.unwrap().unwrap();
+            let v: Value = ciborium::from_reader(ent.data.as_slice()).unwrap();
+            if let Some(p) = v
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("path"))
+                .and_then(|(_, p)| p.as_text().map(str::to_string))
+            {
+                out.push(p);
+            }
+        }
+        out
     }
 
     fn on_disk(&self, rel: &str) -> String {

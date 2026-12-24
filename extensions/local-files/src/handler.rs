@@ -81,6 +81,10 @@ pub struct LocalFilesHandler {
     pub(crate) own_state: OwnState,
     /// §5.6's record and §6.4's evidence, one per root name, for this handler's life.
     pub(crate) disks: Arc<crate::diskstate::DiskStates>,
+    /// One change to which roots are configured at a time: a root written ([`Self::add_root_async`])
+    /// and a removal judged ([`Self::drop_if_unconfigured`]) never interleave, so a removal's late
+    /// event never unmounts the root written after it.
+    pub(crate) configuring: Arc<tokio::sync::Mutex<()>>,
     /// §5.4: how long a file a deletion moved to a root's trash is kept.
     pub(crate) trash_retention: std::time::Duration,
 }
@@ -142,6 +146,7 @@ impl LocalFilesHandler {
             root_cover: None,
             own_state,
             disks: Default::default(),
+            configuring: Default::default(),
             trash_retention: crate::reverse::DEFAULT_TRASH_RETENTION,
         }
     }
@@ -287,6 +292,7 @@ impl LocalFilesHandler {
     /// answers `Err` saying so. Extending the grant to the prefix and
     /// reloading ([`Self::load_async`]) mounts it.
     pub async fn add_root_async(&self, name: &str, cfg: RootConfigData) -> Result<(), String> {
+        let _one = self.configuring.clone().lock_owned().await;
         let prefix = RootMapping::from_config(name.to_string(), &cfg, &self.own_state)?.prefix;
         if let Some(why) = self.mount_refusal(&prefix).await {
             self.unmount(name);
@@ -332,6 +338,34 @@ impl LocalFilesHandler {
             .map_err(|cascade| format!("bind config entity at {path}: {}", refusal_of(&cascade)))
     }
 
+    /// ⛔ **A13-2: a root whose configuration has left the tree is not served from that moment**,
+    /// never only after a restart. §8.1's `find_root_mapping` reads the configuration from the
+    /// tree; this handler keeps it in [`Self::roots`], so the root is dropped from there when its
+    /// configuration is unbound, by whoever unbinds it, and its watcher stops. ⛔ **Nothing under
+    /// the root is unbound** (A12-1): the projection stays, and reaches no disk. Judged on the tree
+    /// as it stands, so an event older than the root's current configuration drops nothing. A
+    /// failed read is not absence: the root stays.
+    pub(crate) async fn drop_if_unconfigured(&self, name: &str) {
+        let _one = self.configuring.clone().lock_owned().await;
+        if !self.roots.read().unwrap().contains_key(name) {
+            return;
+        }
+        match self
+            .location_index
+            .lookup(&root_config_path(&self.local_peer_id, name))
+            .await
+        {
+            Ok(None) => {
+                self.unmount(name);
+                tracing::info!(root = name, "host-filesystem: the root's configuration was removed; it is no longer served (A13-2)");
+            }
+            Ok(Some(_)) => {}
+            Err(e) => {
+                tracing::warn!(root = name, error = %e, "host-filesystem: whether the root is still configured could not be read; it stays served");
+            }
+        }
+    }
+
     /// LF-2: `name` is not mounted — out of the roots, its watcher stopped —
     /// so a root refused after it was mounted is never left half-mounted.
     fn unmount(&self, name: &str) {
@@ -370,6 +404,18 @@ impl LocalFilesHandler {
         disk
     }
 
+    /// ⛔ **Every road that starts a watcher starts it here** — `watch` and [`Self::start_watcher`]
+    /// (boot, the SDK): A15-1's start reconcile ([`crate::reverse::reconcile_at_start`]) runs
+    /// before the watcher's walk can bind the disk over a tree that moved while this peer was down.
+    pub(crate) async fn start_watcher_writes(
+        &self,
+        root: crate::config::RootMapping,
+        debounce_ms: u64,
+    ) -> Result<crate::watcher::Watcher, crate::watcher::WatcherError> {
+        crate::reverse::reconcile_at_start(self, &root).await;
+        crate::watcher::Watcher::start_writes(root, debounce_ms, self.watcher_bridge()).await
+    }
+
     /// Start the filesystem watcher for `root_name`. Idempotent — replaces
     /// any existing watcher for that name. Returns Err if the root is not
     /// registered. Public so peer startup (after `load`) can wire watchers
@@ -386,23 +432,20 @@ impl LocalFilesHandler {
             .get(root_name)
             .cloned()
             .ok_or_else(|| format!("root {root_name:?} not registered"))?;
-        let watcher =
-            match crate::watcher::Watcher::start_writes(root, debounce_ms, self.watcher_bridge())
-                .await
-            {
-                Ok(w) => w,
-                // ⛔ §4.5: what it observed, never a running empty folder.
-                Err(e) => {
-                    let why = e.to_string();
-                    let _ = self
-                        .update_watcher_state(root_name, |c| {
-                            c.status = "error".into();
-                            c.error_message = Some(why.clone());
-                        })
-                        .await;
-                    return Err(format!("start watcher: {why}"));
-                }
-            };
+        let watcher = match self.start_watcher_writes(root, debounce_ms).await {
+            Ok(w) => w,
+            // ⛔ §4.5: what it observed, never a running empty folder.
+            Err(e) => {
+                let why = e.to_string();
+                let _ = self
+                    .update_watcher_state(root_name, |c| {
+                        c.status = "error".into();
+                        c.error_message = Some(why.clone());
+                    })
+                    .await;
+                return Err(format!("start watcher: {why}"));
+            }
+        };
         {
             let mut ws = self.watchers.write().unwrap();
             if let Some(old) = ws.remove(root_name) {

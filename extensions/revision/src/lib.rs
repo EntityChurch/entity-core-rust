@@ -9,9 +9,8 @@ mod base;
 pub mod dag;
 pub mod engine;
 pub mod merge;
-/// Per-file DRAFT 7, built as the second kernel behind `perfile`; not the
-/// merge any default build runs, and not surface until the proposal folds.
-#[cfg(feature = "perfile")]
+/// `EXTENSION-REVISION` 4's merge (folded from per-file DRAFT 7 and its
+/// amendments): the only merge since 3.21's retired. Not surface.
 #[doc(hidden)]
 pub mod perfile;
 pub mod transcribe;
@@ -35,11 +34,7 @@ use entity_store::{CascadeResult, ContentStore, ExecutionContext, LocationIndex}
 use entity_tree::trie;
 
 use admit::{refuse_no_principal, version_not_found, Supplied};
-use dag::{
-    build_revision_entry, check_relationship, decode_revision_entry, same_root_target,
-    walk_history, Relationship, RelationshipAnswer, RevisionEntryData, SameRootTarget,
-};
-use merge::{merge_snapshots, store_conflict_async};
+use dag::{build_revision_entry, decode_revision_entry, walk_history, RevisionEntryData};
 
 /// What an operation's body fails with: a handler error, or ⛔ **a read of
 /// something this peer holds that failed** (PLAN-2026-11-18-a step 3, K-41),
@@ -148,12 +143,6 @@ fn rev_tag_path(pid: &str, ph: &str, name: &str) -> String {
 }
 fn rev_tags_prefix(pid: &str, ph: &str) -> String {
     format!("/{}/system/revision/{}/tags/", pid, ph)
-}
-fn rev_conflict_path(pid: &str, ph: &str, path: &str) -> String {
-    format!("/{}/system/revision/{}/conflicts/{}", pid, ph, path)
-}
-fn rev_conflicts_prefix(pid: &str, ph: &str) -> String {
-    format!("/{}/system/revision/{}/conflicts/", pid, ph)
 }
 /// ⛔ **The remote pointer** `/{pid}/system/revision/{ph}/remotes/{peer_id}` (REVISION DRAFT 2
 /// Am. 1 §11.3): **the responder's peer id, verbatim, as it appears as a namespace root** — the
@@ -300,7 +289,6 @@ pub struct RevisionHandler {
     generations: dag::Generations,
     /// Per-file §12.1: write sets, base roots and checked versions, kept by
     /// hash only from a complete read (§13.1).
-    #[cfg(feature = "perfile")]
     pf_kept: perfile::PfKept,
 }
 
@@ -322,7 +310,6 @@ impl RevisionHandler {
             qualified_pattern,
             fetch_frame_budget: entity_handler::DEFAULT_RESPONSE_FRAME_BUDGET,
             generations: dag::Generations::default(),
-            #[cfg(feature = "perfile")]
             pf_kept: perfile::PfKept::default(),
         }
     }
@@ -416,16 +403,10 @@ impl RevisionHandler {
     /// retires the store, §11.2). The one statement of where a conflict is,
     /// for `status` and per-file `resolve`.
     async fn open_conflicts(&self, prefix: &str) -> Result<Vec<String>, RevError> {
-        #[cfg(feature = "perfile")]
         let dir = format!(
             "{}{}",
             self.qualify_tree_prefix(prefix),
             perfile::CONFLICTS_DIR
-        );
-        #[cfg(not(feature = "perfile"))]
-        let dir = rev_conflicts_prefix(
-            &self.local_peer_id,
-            &prefix_hash(&resolve_prefix(prefix, &self.local_peer_id)),
         );
         Ok(entity_store::scan_all(self.location_index.as_ref(), &dir)
             .await?
@@ -666,7 +647,6 @@ impl RevisionHandler {
                 // these writes mint no version for the prefix. The version
                 // stands whatever this binds: a record left behind is no write
                 // (§11.2's first bullet), and the next head move transcribes it.
-                #[cfg(feature = "perfile")]
                 {
                     let tree_prefix = self.qualify_tree_prefix(&prefix);
                     let _held = self.transcribing.hold(&tree_prefix);
@@ -2281,9 +2261,6 @@ impl RevisionHandler {
     /// `merge` with what this operation SUPPLIED (A-67 §1: *"or it was supplied
     /// in this operation (received by `pull` / `push`)"*): `pull` passes what it
     /// received from the remote, so the version it just fetched is admitted.
-    // Under `perfile` every going-in returns from per-file's own road (§3, §5)
-    // before 3.21's merge, which is then unreachable by design.
-    #[cfg_attr(feature = "perfile", allow(unreachable_code))]
     async fn merge_supplied(
         &self,
         ctx: &HandlerContext,
@@ -2344,605 +2321,33 @@ impl RevisionHandler {
         }
 
         // ⛔ Per-file §3: going in with no per-call value is the sync merge;
-        // with one (§5), the sync merge and then the caller's decisions. 3.21's
-        // merge below runs only in a build without `perfile`.
-        #[cfg(feature = "perfile")]
+        // with one (§5), the sync merge and then the caller's decisions.
         if rule == merge::PerCallRule::default() {
-            return self
-                .perfile_merge(
-                    ctx,
-                    &prefix,
-                    &ph,
-                    local_head,
-                    remote_version,
-                    supplied,
-                    dry_run,
-                )
-                .await;
-        } else {
-            return self
-                .perfile_asked_merge(
-                    ctx,
-                    &prefix,
-                    &ph,
-                    local_head,
-                    remote_version,
-                    supplied,
-                    dry_run,
-                    &rule,
-                )
-                .await;
-        }
-
-        // W7: load config for the merge_order fallback
-        let prefix_config = self.load_prefix_config(&ph).await?;
-        let merge_order = mp
-            .merge_order
-            .as_deref()
-            .or_else(|| prefix_config.as_ref().map(|c| c.merge_order.as_str()))
-            .unwrap_or(engine::DEFAULT_MERGE_ORDER);
-
-        // Check relationship. §3.4: a null head is `behind`. ⛔ FOLLOWING Am. 4
-        // §14.1: a walk that stopped at a shallow boundary has no answer, and
-        // `merge` (and the `pull` that wraps it, which deepens) answers `409
-        // shallow_history` rather than three-way merging on a `diverged` it
-        // never established.
-        let rel = match local_head {
-            None => Relationship::Behind,
-            Some(head) => {
-                match check_relationship(self.content_store.as_ref(), head, remote_version).await? {
-                    RelationshipAnswer::Found(rel) => rel,
-                    RelationshipAnswer::Shallow(v) => return Ok(shallow_history_result(v)?),
-                }
-            }
-        };
-
-        match rel {
-            Relationship::InSync => {
-                return Ok(merge_status_result("already_in_sync", None, &[], 0, 0, &[]));
-            }
-            Relationship::Ahead => {
-                return Ok(merge_status_result("already_ahead", None, &[], 0, 0, &[]));
-            }
-            Relationship::Behind => {
-                // §4.4.4: a fast-forward answers `fast_forward` whether or
-                // not it is a dry run; only the apply is skipped.
-                if dry_run {
-                    return Ok(merge_status_result(
-                        "fast_forward",
-                        Some(remote_version),
-                        &[],
-                        0,
-                        0,
-                        &[],
-                    ));
-                }
-                // EXTENSION-REVISION v3.2 §4.4.4 (A.3) version-transcription
-                // invariant: fast-forward MUST NOT diff against the live
-                // tree. The baseline is the committed local-head trie, so
-                // live-tree paths not in either version (in-flight writes
-                // pending AV capture, untracked paths, prior app state) are
-                // preserved. Captured BEFORE the head advance below. With no
-                // head the baseline is the empty trie: only sets apply.
-                let local_head_bindings = match local_head {
-                    Some(head) => self.get_version_bindings(head).await?,
-                    None => BTreeMap::new(),
-                };
-                let remote_bindings = self.get_version_bindings(remote_version).await?;
-                // §9.5 before the head moves: a denial below the head write
-                // would leave head at a version whose bindings never landed.
-                if let Err(refusal) = self
-                    .authorize_snapshot_diff(ctx, &prefix, &local_head_bindings, &remote_bindings)
-                    .await
-                {
-                    return refusal.into_answer("fast-forward");
-                }
-                // KEPT §3f.2: what the fast-forward records and settles,
-                // planned before anything moves and written once it applied.
-                let ff_conflicts = self
-                    .plan_fast_forward_conflicts(
-                        &prefix,
-                        &ph,
-                        local_head,
-                        &local_head_bindings,
-                        remote_version,
-                        &remote_bindings,
-                        merge_order,
-                        &rule,
-                    )
-                    .await?;
-                // H-11: the bindings, conditional on the local head's, then
-                // head (and the branch) once, onto the remote version.
-                let ff_warnings = match self
-                    .transcribe(
-                        ctx,
-                        &prefix,
-                        &ph,
-                        local_head,
-                        &local_head_bindings,
-                        &remote_bindings,
-                        remote_version,
-                    )
-                    .await?
-                {
-                    Ok(Transcribed::Applied(w)) => w,
-                    Ok(Transcribed::Stale) => {
-                        return Ok(merge_status_result(
-                            STALE_LOCAL_HEAD_RETRY,
-                            None,
-                            &[],
-                            0,
-                            0,
-                            &[],
-                        ))
-                    }
-                    Err(refusal) => return refusal.into_answer("fast-forward"),
-                };
-                self.apply_fast_forward_conflicts(&ph, ff_conflicts).await?;
-
-                return Ok(merge_status_result(
-                    "fast_forward",
-                    Some(remote_version),
-                    &[],
-                    0,
-                    0,
-                    &ff_warnings,
-                ));
-            }
-            Relationship::Diverged => {
-                // Full three-way merge below
-            }
-        }
-        // Only `Behind` is reached with no head (§3.4), and it returned.
-        let Some(local_head) = local_head else {
-            return Err(HandlerError::Internal(
-                "a merge with no head was not a fast-forward".into(),
-            )
-            .into());
-        };
-
-        // Content-identity check: if local and remote have the same root trie, they're converged
-        let local_entry = self
-            .content_store
-            .load(&local_head)
-            .await?
-            .and_then(|e| decode_revision_entry(&e));
-        let remote_entry = self
-            .content_store
-            .load(&remote_version)
-            .await?
-            .and_then(|e| decode_revision_entry(&e));
-
-        if let (Some(ref le), Some(ref re)) = (&local_entry, &remote_entry) {
-            if le.root == re.root {
-                // ⛔ **FOLLOWING Am. 10 §21.3: head moves to `X`, named by the
-                // content versions under the two heads** — never `max(local,
-                // remote)` (K-70's first build here, which dropped the lower
-                // head's versions from head's ancestry, §21.1), never a
-                // cross-link of the two heads (the storm). Answered without a
-                // move, three members kept three heads for good (browser-rust
-                // `-27-d`). One root means one set of bindings, so only the
-                // head (and the active branch, as a fast-forward moves it) is
-                // written; under `dry_run` nothing is, and the answer is the same.
-                let winner = match same_root_target(
-                    self.content_store.as_ref(),
-                    le.root,
-                    local_head,
-                    remote_version,
-                )
-                .await?
-                {
-                    SameRootTarget::Held(x) => x,
-                    SameRootTarget::CrossLink(x, entity) => {
-                        if !dry_run && x != local_head {
-                            self.content_store
-                                .put(entity)
-                                .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                        }
-                        x
-                    }
-                    SameRootTarget::Shallow(v) => return Ok(shallow_history_result(v)?),
-                };
-                if !dry_run && winner != local_head {
-                    // Invariant (2): every head writer CASes from the head it read.
-                    match self
-                        .location_index
-                        .compare_and_swap_async(
-                            &head_path,
-                            local_head,
-                            winner,
-                            ExecutionContext::default(),
-                        )
-                        .await
-                    {
-                        Ok(cascade) => {
-                            committed(&cascade, &format!("system/revision: {head_path}"))?
-                        }
-                        Err(
-                            entity_store::CasError::Mismatch(_) | entity_store::CasError::NotFound,
-                        ) => {
-                            return Ok(merge_status_result(
-                                STALE_LOCAL_HEAD_RETRY,
-                                None,
-                                &[],
-                                0,
-                                0,
-                                &[],
-                            ))
-                        }
-                        Err(entity_store::CasError::Refused(cascade)) => {
-                            committed(&cascade, &format!("system/revision: {head_path}"))?
-                        }
-                    }
-                    if let Some(branch_name) = self.read_active_branch(&ph).await? {
-                        let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
-                        self.bind(&branch_path, winner).await?;
-                    }
-                }
-                // §21.6: `converged_identical` names `version`, the head after.
-                return Ok(merge_status_result(
-                    "converged_identical",
-                    Some(winner),
-                    &[],
-                    0,
-                    0,
-                    &[],
-                ));
-            }
-        }
-
-        // Get bindings via trie
-        let local_bindings = self.get_version_bindings(local_head).await?;
-        let remote_bindings = self.get_version_bindings(remote_version).await?;
-
-        // Perform merge — under the per-call rule (H-7), which outranks every
-        // step of §5.1 for this merge and is never written. A dry run's field
-        // merge names its entity and stores nothing (R-7, §11.1 item 4).
-        let unkept;
-        let merge_store: &dyn ContentStore = if dry_run {
-            unkept = Unkept::new(self.content_store.as_ref());
-            &unkept
-        } else {
-            self.content_store.as_ref()
-        };
-        let mut merge_result = match self
-            .classify_merge(
-                &prefix,
-                (local_head, &local_bindings),
-                (remote_version, &remote_bindings),
-                merge_order,
-                &rule,
-                merge_store,
-            )
-            .await?
-        {
-            Ok(result) => result,
-            Err(shallow) => return Ok(shallow_history_result(shallow)?),
-        };
-        // §5.3: delegate the paths whose strategy names a merge handler.
-        self.delegate_to_merge_handlers(ctx, &mut merge_result)
-            .await;
-
-        // R4: fold additional_bindings (e.g. KeepBoth) into merged bindings
-        for (path, hash) in merge_result.additional_bindings.drain(..) {
-            merge_result.merged_bindings.insert(path, hash);
-        }
-
-        if dry_run {
-            let dry_status = if merge_result.conflicts.is_empty() {
-                "would_merge"
-            } else {
-                "would_conflict"
-            };
-            let conflict_paths: Vec<String> = merge_result
-                .conflicts
-                .iter()
-                .map(|c| c.path.clone())
-                .collect();
-            return Ok(merge_status_result(
-                dry_status,
-                None,
-                &conflict_paths,
-                merge_result.merged_bindings.len(),
-                merge_result.deletions.len(),
-                &[],
-            ));
-        }
-
-        // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
-        // every path the apply will write is checked BEFORE the version and
-        // the head land — against the LOCAL HEAD's bindings, the apply's
-        // baseline (invariant (1): the live tree is never one).
-        if let Err(refusal) = self
-            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
-            .await
-        {
-            return refusal.into_answer("merge");
-        }
-
-        let merged_root =
-            trie::build_trie(self.content_store.as_ref(), &merge_result.merged_bindings)
-                .map_err(HandlerError::Internal)?;
-
-        // The merge version's identity — root plus sorted parents. ⛔ A result
-        // with an existing version's root and other parents is a cross-link,
-        // committed (§4.4.4 invariant (3) as a merge rule). The oscillation
-        // branch is retired (FOLLOWING Am. 8 R18-6): a candidate names
-        // `local_head` as a parent, so no ancestor of it can share the
-        // candidate's identity without a hash cycle, and it never fired.
-        let mut parents = vec![local_head, remote_version];
-        trie::sorted_parents(&mut parents);
-
-        // Create merge version using RevisionEntryData
-        let entry_data = RevisionEntryData {
-            root: merged_root,
-            parents,
-        };
-        let version_entity = build_revision_entry(&entry_data).map_err(HandlerError::Internal)?;
-        let version_hash = self
-            .content_store
-            .put(version_entity)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-
-        // H-11: the merged bindings, conditional on the local head's — a
-        // deletion is the marker the merged trie binds, so the deletion set
-        // has no second write road — then head (and the branch) once.
-        let cascade_warnings = match self
-            .transcribe(
+            self.perfile_merge(
                 ctx,
                 &prefix,
                 &ph,
-                Some(local_head),
-                &local_bindings,
-                &merge_result.merged_bindings,
-                version_hash,
-            )
-            .await?
-        {
-            Ok(Transcribed::Applied(w)) => w,
-            Ok(Transcribed::Stale) => {
-                return Ok(merge_status_result(
-                    STALE_LOCAL_HEAD_RETRY,
-                    None,
-                    &[],
-                    0,
-                    0,
-                    &[],
-                ))
-            }
-            Err(refusal) => return refusal.into_answer("merge"),
-        };
-
-        // Store conflicts (excluded path — ordering irrelevant for auto-version)
-        for conflict in &merge_result.conflicts {
-            store_conflict_async(
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &ph,
-                conflict,
                 local_head,
-                &self.local_peer_id,
+                remote_version,
+                supplied,
+                dry_run,
+                true,
             )
-            .await?;
-        }
-
-        let conflict_paths: Vec<String> = merge_result
-            .conflicts
-            .iter()
-            .map(|c| c.path.clone())
-            .collect();
-        let status = if !conflict_paths.is_empty() {
-            "merged_with_conflicts"
+            .await
         } else {
-            "merged"
-        };
-
-        Ok(merge_status_result(
-            status,
-            Some(version_hash),
-            &conflict_paths,
-            merge_result.merged_bindings.len(),
-            merge_result.deletions.len(),
-            &cascade_warnings,
-        ))
-    }
-
-    /// §4.4.4's three-way classification of one pair under this peer's
-    /// configuration and the call's `rule` — **the one statement of it**, read
-    /// by `merge` and by the fast-forward's §3f.2 step, so the follower
-    /// classifies a merge exactly as it would have merged it. `Err` names the
-    /// version a shallow history stopped at: there is no classification.
-    #[allow(clippy::too_many_arguments)]
-    async fn classify_merge(
-        &self,
-        prefix: &str,
-        (local, local_bindings): (Hash, &BTreeMap<String, Hash>),
-        (remote, remote_bindings): (Hash, &BTreeMap<String, Hash>),
-        merge_order: &str,
-        rule: &merge::PerCallRule,
-        store: &dyn ContentStore,
-    ) -> Result<Result<merge::MergeResult, Hash>, RevError> {
-        // ⛔ R-3 (REVISION DRAFT 2 §3.3) as FOLLOWING Am. 11 §22.4 / Am. 12 rule it: ONE merge
-        // base, the same at every peer — *M*'s one member, or the virtual base folded from all of
-        // them, never the member a hash order picks; and no merge on a guess across a shallow
-        // boundary — it merged on an empty base, and every path both sides held conflicted.
-        let base = match self.resolve_merge_base((local, remote), store).await? {
-            Ok(base) => base,
-            Err(v) => return Ok(Err(v)),
-        };
-        // ⛔ R-4 step 0 (REVISION DRAFT 2 §4.3 item 2, Am. 1 §11.2): the rule
-        // record is read from the MERGE BASE, never from either head, and only
-        // here (merge, the pull that wraps it, and a fast-forward classifying
-        // the merge it lands on).
-        let base_rule = match self.base_rule_of(&base, store).await? {
-            Ok(rule) => rule,
-            Err(at) => return Ok(Err(at)),
-        };
-
-        // Order the heads (deterministic mode normalizes them by version hash). Since FOLLOWING
-        // Am. 11 §22.3 that order decides nothing at a path: the merge orders each path by its
-        // entities, and each conflict names its own versions.
-        let (norm_local, norm_remote, norm_local_ver, norm_remote_ver) =
-            merge::normalize_merge_sides(
-                local_bindings,
-                remote_bindings,
-                local,
-                remote,
-                merge_order,
-            );
-        Ok(Ok(merge::merge_snapshots_with_rule(
-            base.name.map(|_| &base.bindings),
-            norm_local,
-            norm_remote,
-            prefix,
-            rule,
-            base_rule.as_ref(),
-            store,
-            self.location_index.as_ref(),
-            norm_local_ver,
-            norm_remote_ver,
-            &self.local_peer_id,
-            merge_order,
-        )
-        .await?))
-    }
-
-    /// ⛔ **KEPT §3f.2, read with §3g.3, planned at the fast-forward's TIP**
-    /// (B-370). Read-only: planned before the apply, written by
-    /// [`Self::apply_fast_forward_conflicts`] only once it applied.
-    ///
-    /// - **Record:** when the tip is a merge naming this peer's previous head
-    ///   as a parent, its paths are classified three-way under this peer's own
-    ///   configuration ([`Self::classify_merge`]), and each conflicted path
-    ///   gets a conflict with `version_local` = that previous head — the
-    ///   follower is told its edit lost. No binding changes, no version.
-    /// - **Settle:** a conflict at a path the fast-forward REBINDS (the tip
-    ///   binds it differently from the previous head) is removed, unless the
-    ///   tip is a merge leaving that path conflicted. §3g.3: *any* conflict
-    ///   there, whoever recorded it — B-370's is the peer's own merge of the
-    ///   pair the other member merged too.
-    ///
-    /// ⚠ **A path the tip binds as the previous head did is not rebound, and
-    /// its conflict stays** — the text's trigger, and the only one a version
-    /// can carry (§3f.1: a version claims nothing about settledness). A
-    /// settlement keeping the side the merge already bound is invisible here.
-    ///
-    /// Left to the builds and taken here: the trigger is the tip only (a merge
-    /// deeper in the span records nothing); a tip whose classification cannot
-    /// be made (a parent not held, a shallow base) records and settles nothing;
-    /// a §5.3 handler path counts as conflicted only where the tip still binds
-    /// the unsettled side, since the follower dispatches no handler.
-    #[allow(clippy::too_many_arguments)]
-    async fn plan_fast_forward_conflicts(
-        &self,
-        prefix: &str,
-        ph: &str,
-        from: Option<Hash>,
-        from_bindings: &BTreeMap<String, Hash>,
-        tip: Hash,
-        tip_bindings: &BTreeMap<String, Hash>,
-        merge_order: &str,
-        rule: &merge::PerCallRule,
-    ) -> Result<FastForwardConflicts, RevError> {
-        let mut plan = FastForwardConflicts::default();
-        let parents = self
-            .content_store
-            .load(&tip)
-            .await?
-            .and_then(|e| decode_revision_entry(&e))
-            .map(|e| e.parents)
-            .unwrap_or_default();
-        // The tip's own classification, when it is a merge: from the
-        // follower's side when it names the follower's head (§3f.2's
-        // `caller_side`), else in the merge's parent order.
-        let mut conflicted_at_tip = std::collections::BTreeSet::new();
-        if let [a, b] = parents[..] {
-            let (l, r) = if Some(b) == from { (b, a) } else { (a, b) };
-            for parent in [l, r] {
-                if self.content_store.load(&parent).await?.is_none() {
-                    tracing::info!(%tip, %parent, "§3f.2: a merge parent is not held — no conflict recorded or settled");
-                    return Ok(plan);
-                }
-            }
-            let (lb, rb) = (
-                self.get_version_bindings(l).await?,
-                self.get_version_bindings(r).await?,
-            );
-            let unkept = Unkept::new(self.content_store.as_ref());
-            let classified = match self
-                .classify_merge(prefix, (l, &lb), (r, &rb), merge_order, rule, &unkept)
-                .await?
-            {
-                Ok(result) => result,
-                Err(at) => {
-                    tracing::info!(%tip, %at, "§3f.2: the merge's base is beyond a shallow boundary — no conflict recorded or settled");
-                    return Ok(plan);
-                }
-            };
-            let open: Vec<merge::ConflictInfo> = classified
-                .conflicts
-                .into_iter()
-                .filter(|c| c.handler.is_none() || tip_bindings.get(&c.path) == c.local.as_ref())
-                .collect();
-            conflicted_at_tip.extend(open.iter().map(|c| c.path.clone()));
-            if Some(l) == from {
-                plan.record = open;
-                plan.own_head = Some(l);
-            }
+            self.perfile_asked_merge(
+                ctx,
+                &prefix,
+                &ph,
+                local_head,
+                remote_version,
+                supplied,
+                dry_run,
+                &rule,
+            )
+            .await
         }
-        let conflicts = rev_conflicts_prefix(&self.local_peer_id, ph);
-        for entry in entity_store::scan_all(self.location_index.as_ref(), &conflicts).await? {
-            let Some(path) = entry.path.strip_prefix(&conflicts) else {
-                continue;
-            };
-            if from_bindings.get(path) != tip_bindings.get(path)
-                && !conflicted_at_tip.contains(path)
-            {
-                plan.settle.push(entry.path.clone());
-            }
-        }
-        Ok(plan)
     }
-
-    /// Writes a [`FastForwardConflicts`] plan, after the fast-forward applied:
-    /// settles first, then records, so a path the tip leaves conflicted keeps
-    /// one conflict, superseded by the follower's own.
-    async fn apply_fast_forward_conflicts(
-        &self,
-        ph: &str,
-        plan: FastForwardConflicts,
-    ) -> Result<(), RevError> {
-        for conflict_path in &plan.settle {
-            self.unbind(conflict_path).await?;
-        }
-        if let Some(own_head) = plan.own_head {
-            for conflict in &plan.record {
-                store_conflict_async(
-                    self.content_store.as_ref(),
-                    self.location_index.as_ref(),
-                    ph,
-                    conflict,
-                    own_head,
-                    &self.local_peer_id,
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// What a fast-forward does to the prefix's conflicts (KEPT §3f.2):
-/// [`RevisionHandler::plan_fast_forward_conflicts`].
-#[derive(Default)]
-struct FastForwardConflicts {
-    /// Conflict entries (full paths) the fast-forward settles.
-    settle: Vec<String>,
-    /// The follower's own conflicts, each naming its two versions as the merge classified the
-    /// path.
-    record: Vec<merge::ConflictInfo>,
-    /// The follower's previous head: the side `caller_side` names.
-    own_head: Option<Hash>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2957,77 +2362,10 @@ impl RevisionHandler {
         }
         // ⛔ Per-file §6.1 retires the peer-local store: the conflict is the
         // record the live tree carries (`perfile::resolve`).
-        #[cfg(feature = "perfile")]
         let answer = self
             .perfile_resolve(ctx, &prefix, &path, resolved_hash)
             .await;
-        #[cfg(not(feature = "perfile"))]
-        let answer = self.store_resolve(ctx, &prefix, &path, resolved_hash).await;
         answer
-    }
-
-    /// `resolve` over 3.21's peer-local conflict store.
-    #[cfg_attr(feature = "perfile", allow(dead_code))]
-    async fn store_resolve(
-        &self,
-        ctx: &HandlerContext,
-        prefix: &str,
-        path: &str,
-        resolved_hash: Option<Hash>,
-    ) -> Result<HandlerResult, RevError> {
-        let abs_prefix = resolve_prefix(prefix, &self.local_peer_id);
-        let ph = prefix_hash(&abs_prefix);
-
-        let conflict_path = rev_conflict_path(&self.local_peer_id, &ph, path);
-        if self.location_index.lookup(&conflict_path).await?.is_none() {
-            return Ok(error_result(
-                STATUS_NOT_FOUND,
-                "no_conflict",
-                &format!("no conflict at path '{}'", path),
-            ));
-        }
-
-        let full_path = format!("{}{}", self.qualify_tree_prefix(prefix), path);
-        if let Some(refused) = resolve_reserved_refusal(&full_path) {
-            return Ok(refused);
-        }
-
-        if let Some(hash) = resolved_hash {
-            // ⛔ A-67 §1 (resolve): `resolved` is admitted only if it is bound
-            // at the conflict's original path or its conflict path and the
-            // caller may `get` that path; held anywhere else is answered as
-            // not held (`404 resolved_not_found`, one message). New content is
-            // written first with `system/tree:put`, then resolved by its hash.
-            // It was `has`, then bound — a hash the caller named, bound for it.
-            if !self
-                .admit_resolved(ctx, &[&full_path, &conflict_path], hash)
-                .await?
-            {
-                return Ok(error_result(
-                    STATUS_NOT_FOUND,
-                    "resolved_not_found",
-                    "resolved entity hash not found in content store",
-                ));
-            }
-            self.bind_as(&full_path, hash, working_tree_ctx(ctx, &self.local_peer_id))
-                .await?;
-        } else {
-            // R2: resolve-by-deletion — unbind the path
-            self.unbind_as(&full_path, working_tree_ctx(ctx, &self.local_peer_id))
-                .await?;
-        }
-
-        // Remove conflict entry
-        self.unbind(&conflict_path).await?;
-
-        // R5: count remaining conflicts for this prefix
-        let remaining_prefix = rev_conflicts_prefix(&self.local_peer_id, &ph);
-        let remaining_conflicts =
-            entity_store::scan_all(self.location_index.as_ref(), &remaining_prefix)
-                .await?
-                .len();
-
-        resolve_result(path, remaining_conflicts, resolved_hash)
     }
 }
 
@@ -3217,7 +2555,6 @@ pub(crate) enum PickOp {
 }
 
 impl PickOp {
-    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::CherryPick => "cherry-pick",
@@ -3226,7 +2563,6 @@ impl PickOp {
     }
 
     /// The status of a pick that applied with nothing left over.
-    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
     pub(crate) fn applied(self) -> &'static str {
         match self {
             Self::CherryPick => "cherry_picked",
@@ -3286,7 +2622,6 @@ pub(crate) fn pick_result(
 }
 
 impl RevisionHandler {
-    #[cfg_attr(feature = "perfile", allow(unreachable_code))]
     async fn handle_cherry_pick(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         if let Some(refused) = refuse_no_principal(ctx, "cherry-pick") {
@@ -3294,7 +2629,6 @@ impl RevisionHandler {
         }
         // ⛔ Per-file §18.3: `strategy` is validated as `merge`'s is, before
         // anything is read.
-        #[cfg(feature = "perfile")]
         let strategy = match perfile::pick::PickStrategy::from_call(vop.strategy.as_deref()) {
             Ok(s) => s,
             Err(reason) => {
@@ -3366,127 +2700,20 @@ impl RevisionHandler {
         let local_bindings = self.get_version_bindings(local_head).await?;
         let version_bindings = self.get_version_bindings(version_hash).await?;
 
-        // ⛔ Per-file §18.3: one writing version or none, no record. 3.21's
-        // pick below runs only in a build without `perfile`.
-        #[cfg(feature = "perfile")]
-        return self
-            .perfile_pick(
-                ctx,
-                &prefix,
-                &ph,
-                PickOp::CherryPick,
-                version_hash,
-                local_head,
-                &local_bindings,
-                &ancestor_bindings,
-                &version_bindings,
-                strategy,
-            )
-            .await;
-
-        let mut merge_result = merge_snapshots(
-            Some(&ancestor_bindings),
-            &local_bindings,
-            &version_bindings,
+        // ⛔ Per-file §18.3: one writing version or none, no record.
+        self.perfile_pick(
+            ctx,
             &prefix,
-            None,
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            local_head,
-            version_hash,
-            &self.local_peer_id,
-        )
-        .await?;
-        // §5.3: delegate the paths whose strategy names a merge handler.
-        self.delegate_to_merge_handlers(ctx, &mut merge_result)
-            .await;
-
-        // R4: fold additional_bindings into merged bindings
-        for (path, hash) in merge_result.additional_bindings.drain(..) {
-            merge_result.merged_bindings.insert(path, hash);
-        }
-
-        // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
-        // every path the apply will write is checked BEFORE the version and
-        // the head land — against the LOCAL HEAD's bindings, the apply's
-        // baseline (invariant (1): the live tree is never one).
-        if let Err(refusal) = self
-            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
-            .await
-        {
-            return refusal.into_answer("cherry-pick");
-        }
-
-        // Build trie from merged bindings and create new revision entry
-        // BEFORE applying bindings (PROPOSAL-REVISION-AUTO-VERSION-FIX §6A.2).
-        let merged_root =
-            trie::build_trie(self.content_store.as_ref(), &merge_result.merged_bindings)
-                .map_err(HandlerError::Internal)?;
-
-        let mut parents = vec![local_head];
-        trie::sorted_parents(&mut parents);
-
-        let entry_data = RevisionEntryData {
-            root: merged_root,
-            parents,
-        };
-        let ve = build_revision_entry(&entry_data).map_err(HandlerError::Internal)?;
-        let new_vh = self
-            .content_store
-            .put(ve)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-
-        // H-11: the bindings, conditional on the local head's — a deletion is
-        // the marker the merged trie binds, so the deletion set has no second
-        // write road — then head (and the branch) once.
-        let (cascade_warnings, stale) = match self
-            .transcribe(
-                ctx,
-                &prefix,
-                &ph,
-                Some(local_head),
-                &local_bindings,
-                &merge_result.merged_bindings,
-                new_vh,
-            )
-            .await?
-        {
-            Ok(Transcribed::Applied(w)) => (w, false),
-            Ok(Transcribed::Stale) => (Vec::new(), true),
-            Err(refusal) => return refusal.into_answer("cherry-pick"),
-        };
-        // A stale head adopted nothing: no conflict is recorded against it.
-        let conflicts: &[merge::ConflictInfo] = if stale { &[] } else { &merge_result.conflicts };
-        for conflict in conflicts {
-            store_conflict_async(
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &ph,
-                conflict,
-                local_head,
-                &self.local_peer_id,
-            )
-            .await?;
-        }
-
-        // ⛔ Stale: no `version` (kept-version §3q.3, our R-11e-1 taken): the
-        // version built was not adopted, and the answer names none.
-        let status = if stale {
-            STALE_LOCAL_HEAD_RETRY
-        } else if conflicts.is_empty() {
-            "cherry_picked"
-        } else {
-            "cherry_picked_with_conflicts"
-        };
-        let paths: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
-        pick_result(
+            &ph,
             PickOp::CherryPick,
             version_hash,
-            status,
-            (!stale).then_some(new_vh),
-            &cascade_warnings,
-            &paths,
+            local_head,
+            &local_bindings,
+            &ancestor_bindings,
+            &version_bindings,
+            strategy,
         )
+        .await
     }
 }
 
@@ -3495,7 +2722,6 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    #[cfg_attr(feature = "perfile", allow(unreachable_code))]
     async fn handle_revert(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         if let Some(refused) = refuse_no_principal(ctx, "revert") {
@@ -3503,7 +2729,6 @@ impl RevisionHandler {
         }
         // ⛔ Per-file §18.3: `strategy` is validated as `merge`'s is, before
         // anything is read.
-        #[cfg(feature = "perfile")]
         let strategy = match perfile::pick::PickStrategy::from_call(vop.strategy.as_deref()) {
             Ok(s) => s,
             Err(reason) => {
@@ -3566,144 +2791,20 @@ impl RevisionHandler {
         let parent_bindings_raw = self.get_version_bindings(parent_hash).await?;
 
         // ⛔ Per-file §18.3, as cherry-pick: the change from the reverted
-        // version to its parent. 3.21's pick below runs only without `perfile`.
-        #[cfg(feature = "perfile")]
-        return self
-            .perfile_pick(
-                ctx,
-                &prefix,
-                &ph,
-                PickOp::Revert,
-                version_hash,
-                local_head,
-                &local_bindings,
-                &ancestor_bindings,
-                &parent_bindings_raw,
-                strategy,
-            )
-            .await;
-
-        // EXTENSION-REVISION v3.1 §4.4.4 Amendment 3 + cross-impl
-        // absorption (Rust SPEC-AMBIGUITIES Q2 → validator
-        // `revert_file_removed` FAIL). Revert swaps merge roles —
-        // ancestor = V_revert (the version being undone), remote = V_target
-        // (the parent we're restoring to). Under v3.1 absence-is-preserve
-        // semantics, paths V_revert added (present in ancestor, absent
-        // from remote) would be preserved instead of unbound — the bug.
-        // Fix: augment the remote view (V_target's bindings) with the
-        // canonical deletion marker at every path V_revert added. The
-        // merge classifier then sees "remote = marker" (intentional
-        // delete signal) and routes the path through deletion_resolution.
-        // Parallels Go's `revert.go::augmentTrieWithDeletionMarkers`.
-        let parent_bindings = augment_bindings_with_markers(
-            parent_bindings_raw,
-            &ancestor_bindings,
-            self.content_store.as_ref(),
-        );
-
-        let mut merge_result = merge_snapshots(
-            Some(&ancestor_bindings),
-            &local_bindings,
-            &parent_bindings,
+        // version to its parent.
+        self.perfile_pick(
+            ctx,
             &prefix,
-            None,
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            local_head,
-            version_hash,
-            &self.local_peer_id,
-        )
-        .await?;
-        // §5.3: delegate the paths whose strategy names a merge handler.
-        self.delegate_to_merge_handlers(ctx, &mut merge_result)
-            .await;
-
-        // R4: fold additional_bindings into merged bindings
-        for (path, hash) in merge_result.additional_bindings.drain(..) {
-            merge_result.merged_bindings.insert(path, hash);
-        }
-
-        // ⛔ §9.5 *"no partial writes"* / H-13 *"before its first write"*:
-        // every path the apply will write is checked BEFORE the version and
-        // the head land — against the LOCAL HEAD's bindings, the apply's
-        // baseline (invariant (1): the live tree is never one).
-        if let Err(refusal) = self
-            .authorize_snapshot_diff(ctx, &prefix, &local_bindings, &merge_result.merged_bindings)
-            .await
-        {
-            return refusal.into_answer("revert");
-        }
-
-        // Build trie from merged bindings and create new revision entry
-        // BEFORE applying bindings (PROPOSAL-REVISION-AUTO-VERSION-FIX §6A.3).
-        let merged_root =
-            trie::build_trie(self.content_store.as_ref(), &merge_result.merged_bindings)
-                .map_err(HandlerError::Internal)?;
-
-        let mut parents = vec![local_head];
-        trie::sorted_parents(&mut parents);
-
-        let entry_data = RevisionEntryData {
-            root: merged_root,
-            parents,
-        };
-        let ve = build_revision_entry(&entry_data).map_err(HandlerError::Internal)?;
-        let new_vh = self
-            .content_store
-            .put(ve)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-
-        // H-11: the bindings, conditional on the local head's — a deletion is
-        // the marker the merged trie binds, so the deletion set has no second
-        // write road — then head (and the branch) once.
-        let (cascade_warnings, stale) = match self
-            .transcribe(
-                ctx,
-                &prefix,
-                &ph,
-                Some(local_head),
-                &local_bindings,
-                &merge_result.merged_bindings,
-                new_vh,
-            )
-            .await?
-        {
-            Ok(Transcribed::Applied(w)) => (w, false),
-            Ok(Transcribed::Stale) => (Vec::new(), true),
-            Err(refusal) => return refusal.into_answer("revert"),
-        };
-        // A stale head adopted nothing: no conflict is recorded against it.
-        let conflicts: &[merge::ConflictInfo] = if stale { &[] } else { &merge_result.conflicts };
-        for conflict in conflicts {
-            store_conflict_async(
-                self.content_store.as_ref(),
-                self.location_index.as_ref(),
-                &ph,
-                conflict,
-                local_head,
-                &self.local_peer_id,
-            )
-            .await?;
-        }
-
-        // ⛔ Stale: no `version` (kept-version §3q.3, our R-11e-1 taken): the
-        // version built was not adopted, and the answer names none.
-        let status = if stale {
-            STALE_LOCAL_HEAD_RETRY
-        } else if conflicts.is_empty() {
-            "reverted"
-        } else {
-            "reverted_with_conflicts"
-        };
-        let paths: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
-        pick_result(
+            &ph,
             PickOp::Revert,
             version_hash,
-            status,
-            (!stale).then_some(new_vh),
-            &cascade_warnings,
-            &paths,
+            local_head,
+            &local_bindings,
+            &ancestor_bindings,
+            &parent_bindings_raw,
+            strategy,
         )
+        .await
     }
 }
 
@@ -4840,45 +3941,6 @@ pub(crate) async fn collect_missing_pull_hashes(
 }
 
 impl RevisionHandler {
-    /// ⛔ K-34, EXTENSION-REVISION §5.3: **a path whose strategy names a merge
-    /// handler is delegated to it before its conflict is recorded.** The merge
-    /// (`merge::merge_snapshots*`) is pure and cannot dispatch, so it records the
-    /// path as a conflict carrying its handler; this replaces each such conflict
-    /// with the handler's entity when — and only when — it resolves. Every other
-    /// outcome leaves the conflict entity, never a failed merge (go's A-6 E4
-    /// dispositions 2 and 3, matched).
-    async fn delegate_to_merge_handlers(
-        &self,
-        ctx: &HandlerContext,
-        result: &mut merge::MergeResult,
-    ) {
-        if !result.conflicts.iter().any(|c| c.handler.is_some()) {
-            return;
-        }
-        let mut kept = Vec::with_capacity(result.conflicts.len());
-        for conflict in std::mem::take(&mut result.conflicts) {
-            let resolved = match (&conflict.handler, conflict.local, conflict.remote) {
-                (Some(handler), Some(local), Some(remote)) => self
-                    .dispatch_merge_handler(
-                        ctx,
-                        handler,
-                        &conflict.path,
-                        (conflict.base, local, remote),
-                    )
-                    .await
-                    .resolved(),
-                _ => None,
-            };
-            match resolved {
-                Some(hash) => {
-                    result.merged_bindings.insert(conflict.path.clone(), hash);
-                }
-                None => kept.push(conflict),
-            }
-        }
-        result.conflicts = kept;
-    }
-
     /// One §5.3 delegation: `EXECUTE <handler> merge` with a
     /// `system/revision/merge-request`, read back a `merge-response`
     /// ([`MergeAnswer`]: a resolution, the handler's own none, or no answer).
@@ -5009,15 +4071,6 @@ pub(crate) enum MergeAnswer {
     /// Not served, not reached, refused, not a `merge-response`, or a
     /// resolution this peer cannot bind.
     Unanswered,
-}
-
-impl MergeAnswer {
-    pub(crate) fn resolved(self) -> Option<Hash> {
-        match self {
-            MergeAnswer::Resolved(h) => Some(h),
-            MergeAnswer::None | MergeAnswer::Unanswered => None,
-        }
-    }
 }
 
 /// `system/revision/merge-response`'s `{resolved, entity}`; `None` when it
@@ -5329,10 +4382,7 @@ impl RevisionHandler {
         target: &BTreeMap<String, Hash>,
         check: bool,
     ) -> Result<Result<Vec<CascadeWarning>, applying::StepStop>, RevError> {
-        #[cfg(not(feature = "perfile"))]
-        let steps = transcribe::steps(from_bindings, target);
         // ⛔ Per-file §11.2, §11.3: records and ended displays.
-        #[cfg(feature = "perfile")]
         let steps = {
             let dir = format!("{tree_prefix}{}", perfile::CONFLICTS_DIR);
             let live: BTreeMap<String, Hash> =
@@ -5510,7 +4560,6 @@ fn augment_bindings_with_markers(
 /// `augment_bindings_with_markers` stores it only for a path the live tree
 /// dropped, so a writer that bound only §13.2's accept served a version whose
 /// marker it did not hold, and every pull of it was `502 incomplete_walk`.
-#[cfg(feature = "perfile")]
 pub(crate) async fn perfile_writer_records(
     content_store: &dyn ContentStore,
     parent: &BTreeMap<String, Hash>,
@@ -5543,7 +4592,6 @@ pub(crate) mod commit_logic {
         /// live tree's `.conflicts/` to the records this version binds,
         /// checked against the caller before any write; the caller binds them
         /// once the head has moved.
-        #[cfg(feature = "perfile")]
         pub records: Vec<transcribe::Step>,
     }
 
@@ -5575,8 +4623,6 @@ pub(crate) mod commit_logic {
         local_peer_id: &str,
         may_put: &F,
     ) -> Result<Result<Committed, ApplyRefusal>, RevError> {
-        #[cfg(not(feature = "perfile"))]
-        let _ = may_put;
         let abs_prefix = crate::resolve_prefix(prefix, local_peer_id);
         let ph = crate::prefix_hash(&abs_prefix);
 
@@ -5658,7 +4704,6 @@ pub(crate) mod commit_logic {
                     crate::augment_bindings_with_markers(bindings, &parent_bindings, content_store);
                 // ⛔ Per-file §12.3: the version binds its base state's records,
                 // less the units it writes.
-                #[cfg(feature = "perfile")]
                 let bindings =
                     crate::perfile_writer_records(content_store, &parent_bindings, bindings)
                         .await?;
@@ -5673,7 +4718,6 @@ pub(crate) mod commit_logic {
         // ⛔ Per-file §11.2, §9.5 `commit (records)`: the live tree's records
         // move with the head, under the caller's capability, and a path it may
         // not `put` refuses the commit before its first write.
-        #[cfg(feature = "perfile")]
         let records = {
             let tree_prefix = crate::qualify_tree_prefix(prefix, local_peer_id);
             let dir = format!("{tree_prefix}{}", perfile::CONFLICTS_DIR);
@@ -5712,7 +4756,6 @@ pub(crate) mod commit_logic {
                     return Ok(Ok(Committed {
                         version: head_hash,
                         root: root_hash,
-                        #[cfg(feature = "perfile")]
                         records,
                     }));
                 }
@@ -5764,7 +4807,6 @@ pub(crate) mod commit_logic {
         Ok(Ok(Committed {
             version: version_hash,
             root: root_hash,
-            #[cfg(feature = "perfile")]
             records,
         }))
     }
@@ -6110,7 +5152,6 @@ struct MergeParams {
     /// H-7's and H-8's per-call rule members.
     per_call: PerCallMembers,
     dry_run: bool,
-    merge_order: Option<String>,
 }
 
 fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
@@ -6124,7 +5165,6 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
     let mut remote_version = None;
     let mut per_call = PerCallMembers::default();
     let mut dry_run = false;
-    let mut merge_order = None;
 
     for (k, v) in map {
         match k.as_text() {
@@ -6135,7 +5175,8 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
                 }
             }
             Some("dry_run") => dry_run = v.as_bool().unwrap_or(false),
-            Some("merge_order") => merge_order = v.as_text().map(|s| s.to_string()),
+            // 4.0 retires the order at a path (§4.4.17, config V4): neither refused nor read.
+            Some("merge_order") => {}
             Some(key) => {
                 per_call.read(key, v)?;
             }
@@ -6151,7 +5192,6 @@ fn decode_merge_params(data: &[u8]) -> Result<MergeParams, HandlerError> {
         remote_version,
         per_call,
         dry_run,
-        merge_order,
     })
 }
 
@@ -6321,7 +5361,6 @@ struct VersionOpParams {
     parent: Option<Hash>,
     /// Per-file DRAFT 10 §18.3's per-call decision; read only by a per-file
     /// build (a default build's pick decides by 3.21's cascade).
-    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
     strategy: Option<String>,
 }
 
@@ -6698,6 +5737,7 @@ mod tests {
     // (storage primitives the lock names; they stay).
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::dag::{check_relationship, Relationship, RelationshipAnswer};
     use entity_handler::HandlerContext;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -8389,57 +7429,6 @@ mod tests {
         assert_eq!(status_val.as_text().unwrap(), "fast_forward");
     }
 
-    #[tokio::test]
-    async fn test_resolve_conflict() {
-        let (store, li) = make_stores();
-
-        // Manually create a conflict entry
-        let conflict_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
-            "path" => entity_ecf::text("foo"),
-            "strategy" => entity_ecf::text("three-way")
-        });
-        let conflict_entity = Entity::new("system/revision/conflict", conflict_data).unwrap();
-        let conflict_hash = store.put(conflict_entity).unwrap();
-        li.set(
-            &rev_conflict_path(&test_peer_id(), &test_ph("data/"), "foo"),
-            conflict_hash,
-        );
-
-        // Put a resolved entity
-        let resolved_data = entity_ecf::to_ecf(&entity_ecf::text("resolved"));
-        let resolved_entity = Entity::new("test/type", resolved_data).unwrap();
-        let resolved_hash = store.put(resolved_entity).unwrap();
-
-        let handler = make_handler(store.clone(), li.clone());
-
-        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("path"), entity_ecf::text("foo")),
-            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
-            (
-                entity_ecf::text("resolved"),
-                entity_ecf::Value::Bytes(resolved_hash.to_bytes().to_vec()),
-            ),
-        ]));
-        let params = Entity::new("system/revision/resolve-params", params_data).unwrap();
-        let ctx = owner_ctx("resolve", params);
-        let result = handler.handle(&ctx).await.unwrap();
-
-        assert_eq!(result.status, STATUS_OK);
-        // Conflict should be removed
-        assert!(li
-            .get(&rev_conflict_path(
-                &test_peer_id(),
-                &test_ph("data/"),
-                "foo"
-            ))
-            .is_none());
-        // Resolved entity should be at the qualified tree path
-        assert_eq!(
-            li.get(&format!("/{}/data/foo", test_peer_id())),
-            Some(resolved_hash)
-        );
-    }
-
     fn extract_version_hash(result: &Entity) -> Hash {
         // All revision results carry the version under `version` per
         // EXTENSION-REVISION §4.3.x (commit, merge, cherry-pick, revert).
@@ -8800,107 +7789,6 @@ mod tests {
     async fn entry_of(store: &MemoryContentStore, v: Hash) -> RevisionEntryData {
         let entity = store.load(&v).await.unwrap().expect("held");
         decode_revision_entry(&entity).expect("a version")
-    }
-
-    /// ⛔ **REV-SAME-ROOT-ONE-CROSS-LINK and REV-SAME-ROOT-KEEPS-LINEAGE**
-    /// (FOLLOWING Am. 10 §21.3, §21.7). Two content heads `a`, `b` of one root,
-    /// neither descending: a merge each way leaves both heads at `{root,
-    /// sorted[a, b]}`, one hash, `converged_identical` naming it; `a` and `b`
-    /// are both under it; the next merge answers `already_in_sync`. A dry run
-    /// answers the same and stores and moves nothing. Red under `max(local,
-    /// remote)` (K-70's first build: head lands on `a` or `b`, the other's
-    /// lineage dropped) and under a missing `version`.
-    #[tokio::test]
-    async fn two_heads_of_one_root_go_to_one_cross_link_and_keep_both_lineages() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        let (h, s, l) = (&handler, store.as_ref(), li.as_ref());
-        let base = commit_f_on(h, s, l, None, "0").await;
-        let a = commit_f_on(h, s, l, Some(base), "1").await;
-        let b00 = commit_f_on(h, s, l, Some(base), "7").await;
-        let b = commit_f_on(h, s, l, Some(b00), "1").await;
-        let root = entry_of(s, a).await.root;
-        assert_eq!(entry_of(s, b).await.root, root, "control: one root");
-        assert_ne!(a, b, "control: two content versions");
-
-        let mut parents = vec![a, b];
-        trie::sorted_parents(&mut parents);
-        let x = build_revision_entry(&RevisionEntryData {
-            root,
-            parents: parents.clone(),
-        })
-        .unwrap()
-        .content_hash;
-
-        let (status, version, head) = merge_from(h, l, a, b, true).await;
-        assert_eq!(
-            (status.as_str(), version, head),
-            ("converged_identical", Some(x), a)
-        );
-        assert!(!s.has(&x), "a dry run stores nothing");
-
-        for (from, remote, who) in [(a, b, "a pulling b"), (b, a, "b pulling a")] {
-            let (status, version, head) = merge_from(h, l, from, remote, false).await;
-            assert_eq!(status, "converged_identical", "{who}");
-            assert_eq!(
-                version,
-                Some(x),
-                "{who}: the answer names the head after (§21.6)"
-            );
-            assert_eq!(head, x, "{who}: head is the cross-link, never max(a, b)");
-            assert_eq!(entry_of(s, x).await.parents, parents, "{who}");
-            for kept in [a, b] {
-                assert!(
-                    dag::is_ancestor(s, kept, head).await.unwrap(),
-                    "{who}: lineage kept"
-                );
-            }
-        }
-        let (status, version, head) = merge_from(h, l, x, x, false).await;
-        assert_eq!(
-            (status.as_str(), version, head),
-            ("already_in_sync", None, x)
-        );
-    }
-
-    /// ⛔ **REV-SAME-ROOT-STALE** (§21.7): head is a cross-link of `a` and
-    /// `b0`, and `b0` is an ancestor of `b`. Merged with `b`, head is `{root,
-    /// sorted[a, b]}`, and no version names `b0` beside `b`. Red under a
-    /// cross-link of the two heads (the storm's mint: `{X0, b}`) and under
-    /// `max`. The history is go's wire row's (`revision_same_root.go`).
-    #[tokio::test]
-    async fn a_stale_cross_link_is_replaced_by_the_content_versions_under_it() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        let (h, s, l) = (&handler, store.as_ref(), li.as_ref());
-        let base = commit_f_on(h, s, l, None, "0").await;
-        let a = commit_f_on(h, s, l, Some(base), "1").await;
-        let b00 = commit_f_on(h, s, l, Some(base), "7").await;
-        let b0 = commit_f_on(h, s, l, Some(b00), "1").await;
-        let b1 = commit_f_on(h, s, l, Some(b0), "9").await;
-        let b = commit_f_on(h, s, l, Some(b1), "1").await;
-
-        let (_, x0, _) = merge_from(h, l, a, b0, false).await;
-        let x0 = x0.expect("control: the first cross-link is named");
-        assert_eq!(
-            entry_of(s, x0).await.parents.len(),
-            2,
-            "control: x0 is {{a, b0}}"
-        );
-
-        let (status, version, head) = merge_from(h, l, x0, b, false).await;
-        assert_eq!(status, "converged_identical");
-        assert_eq!(version, Some(head));
-        let mut want = vec![a, b];
-        trie::sorted_parents(&mut want);
-        assert_eq!(
-            entry_of(s, head).await.parents,
-            want,
-            "{{a, b}}: never {{x0, b}}, never b0 beside b"
-        );
-        for kept in [a, b0, b] {
-            assert!(dag::is_ancestor(s, kept, head).await.unwrap());
-        }
     }
 
     /// ⛔ **REV-SAME-ROOT-RING** (§21.7; K-70, browser-rust `-27-d`): three
@@ -9893,103 +8781,6 @@ mod tests {
         assert_eq!(result.status, STATUS_BAD_REQUEST);
     }
 
-    /// R4: handler-level keep-both merge — mirrors Go validator checks
-    /// keep_both_strategy_applied, keep_both_additional_binding, keep_both_original_entity
-    #[tokio::test]
-    async fn test_merge_keep_both_handler() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        let pid = test_peer_id();
-        let qp = |p: &str| format!("/{}/{}", pid, p);
-
-        // v1: base state
-        put_entity(store.as_ref(), li.as_ref(), &qp("data/shared"), "base");
-        let ctx = owner_ctx("commit", make_params("data/", vec![]));
-        let r = handler.handle(&ctx).await.unwrap();
-        let v1 = extract_version_hash(&r.result);
-
-        // v2: local edits shared
-        put_entity(
-            store.as_ref(),
-            li.as_ref(),
-            &qp("data/shared"),
-            "local_edit",
-        );
-        let ctx = owner_ctx("commit", make_params("data/", vec![]));
-        let r = handler.handle(&ctx).await.unwrap();
-        let v2_local = extract_version_hash(&r.result);
-
-        // Roll head back to v1, create divergent remote version
-        li.set(&rev_head_path(&pid, &test_ph("data/")), v1);
-        put_entity(
-            store.as_ref(),
-            li.as_ref(),
-            &qp("data/shared"),
-            "remote_edit",
-        );
-        let ctx = owner_ctx("commit", make_params("data/", vec![]));
-        let r = handler.handle(&ctx).await.unwrap();
-        let v2_remote = extract_version_hash(&r.result);
-
-        // Restore head to local
-        li.set(&rev_head_path(&pid, &test_ph("data/")), v2_local);
-
-        // Merge with strategy=keep-both
-        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("prefix"), entity_ecf::text("data/")),
-            (
-                entity_ecf::text("remote_version"),
-                entity_ecf::Value::Bytes(v2_remote.to_bytes().to_vec()),
-            ),
-            (entity_ecf::text("strategy"), entity_ecf::text("keep-both")),
-        ]));
-        let params = Entity::new("system/revision/merge-params", params_data).unwrap();
-        let ctx = owner_ctx("merge", params);
-        let result = handler.handle(&ctx).await.unwrap();
-
-        assert_eq!(result.status, STATUS_OK);
-
-        // keep_both_strategy_applied: status must be "merged" (no conflicts)
-        let status = decode_result_field(&result.result, "status").unwrap();
-        assert_eq!(
-            status.as_text().unwrap(),
-            "merged",
-            "keep-both should resolve edit-vs-edit without conflicts"
-        );
-
-        // keep_both_original_entity: one side's entity at original path
-        let original_binding = li.get(&qp("data/shared"));
-        assert!(
-            original_binding.is_some(),
-            "original path should have a binding"
-        );
-
-        // keep_both_additional_binding: other side at .keep-both-{hex} path
-        let tree_entries = li.list(&qp("data/"));
-        let keep_both_entries: Vec<_> = tree_entries
-            .iter()
-            .filter(|e| e.path.contains(".keep-both-"))
-            .collect();
-        assert_eq!(
-            keep_both_entries.len(),
-            1,
-            "should have exactly 1 keep-both binding, got: {:?}",
-            keep_both_entries
-                .iter()
-                .map(|e| &e.path)
-                .collect::<Vec<_>>()
-        );
-        let kb_path = &keep_both_entries[0].path;
-        assert!(
-            kb_path.contains("data/shared.keep-both-"),
-            "keep-both path should be based on original: {}",
-            kb_path
-        );
-        // Hash suffix should be 8 hex chars
-        let suffix = kb_path.split(".keep-both-").nth(1).unwrap();
-        assert_eq!(suffix.len(), 8, "hash prefix suffix should be 8 hex chars");
-    }
-
     // -----------------------------------------------------------------------
     // EXTENSION-REVISION v3.4 §4.4.19 — fetch-diff
     // -----------------------------------------------------------------------
@@ -10442,65 +9233,6 @@ mod tests {
         }
     }
 
-    /// `REV-PULL-PER-CALL-RULE`'s merge half (§3c.4; §3c.3 items 2–3): under a
-    /// match-all `deletion_resolution: preserve-on-conflict` config a
-    /// delete-against-edit keeps the edit; the same merge carrying
-    /// `deletion_resolution: deletion-wins` binds the marker in the merge
-    /// version and unbinds the live path. A per-call `strategy` alone is the
-    /// OTHER half and must not decide the delete. The config is never written.
-    ///
-    /// Falsified: the delete-vs-edit arm reading `find_deletion_resolution`
-    /// regardless of `rule.deletion_resolution` → RED on the deletion-wins arm.
-    #[tokio::test]
-    async fn h7_a_per_call_deletion_resolution_outranks_a_match_all_config() {
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        for (rule, want_deleted) in [
-            (&[][..], false),
-            (&[("deletion_resolution", "deletion-wins")][..], true),
-            (&[("strategy", "source-wins")][..], false),
-        ] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            h7_merge_config(&handler, "*", None, Some("preserve-on-conflict")).await;
-            let cfg_path = format!("/{}/system/revision/config/merge/path/h7", test_peer_id());
-            let cfg_before = li.get(&cfg_path);
-            let vr = h7_delete_against_edit(&handler, &store, &li).await;
-            let r = handler.handle(&h7_merge_ctx(vr, rule)).await.unwrap();
-            assert_eq!(r.status, STATUS_OK, "rule {rule:?}");
-            let merged = extract_version_hash(&r.result);
-            let f = handler
-                .get_version_bindings(merged)
-                .await
-                .unwrap()
-                .get("f")
-                .copied();
-            let live = li.get(&format!("/{}/data/f", test_peer_id()));
-            if want_deleted {
-                assert_eq!(
-                    f,
-                    Some(marker),
-                    "rule {rule:?}: the merge version binds the marker"
-                );
-                assert_eq!(
-                    live, None,
-                    "rule {rule:?}: the delete reaches the live tree"
-                );
-            } else {
-                assert!(
-                    f.is_some() && f != Some(marker),
-                    "rule {rule:?}: preserve-on-conflict keeps the edit — a per-call \
-                     strategy is the edit-against-edit half and does not decide a delete"
-                );
-                assert!(live.is_some(), "rule {rule:?}: the edit stays live");
-            }
-            assert_eq!(
-                li.get(&cfg_path),
-                cfg_before,
-                "a per-call rule is never written"
-            );
-        }
-    }
-
     /// `REV-DELETE-VS-EDIT-DEFAULT` through `merge` itself (FOLLOWING Am. 8 R18-3), both
     /// sides deleting: with no per-call value, no record and no config, a delete against an
     /// edit is `preserve-on-conflict`: `200 merged`, no conflict, the edit bound in the merge
@@ -10902,55 +9634,6 @@ mod tests {
                     "fast-forward wrote data/foo"
                 );
             }
-        }
-    }
-
-    /// G-20c-1 item 3, the other two binding roads (§9.5's table): cherry-pick
-    /// and revert. Same caller, same answer, `data/foo` unmoved.
-    #[tokio::test]
-    async fn a_cherry_pick_or_revert_into_a_path_the_caller_may_not_put_writes_nothing() {
-        let pid = test_peer_id();
-        for op in ["cherry-pick", "revert"] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            put_entity(store.as_ref(), li.as_ref(), "data/foo", "original");
-            handler
-                .handle(&owner_ctx("commit", make_params("data/", vec![])))
-                .await
-                .unwrap();
-            put_entity(store.as_ref(), li.as_ref(), "data/foo", "changed");
-            let r2 = handler
-                .handle(&owner_ctx("commit", make_params("data/", vec![])))
-                .await
-                .unwrap();
-            let v2 = extract_version_hash(&r2.result);
-            put_entity(store.as_ref(), li.as_ref(), "data/foo", "later");
-            handler
-                .handle(&owner_ctx("commit", make_params("data/", vec![])))
-                .await
-                .unwrap();
-            let before = bound_at(&li, "data/foo");
-            let params = Entity::new(
-                &format!("system/revision/{op}-params"),
-                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
-                    (
-                        entity_ecf::text("version"),
-                        entity_ecf::Value::Bytes(v2.to_bytes().to_vec()),
-                    ),
-                ])),
-            )
-            .unwrap();
-            let mut ctx = owner_ctx(op, params);
-            arm_row1(&mut ctx, put_denied_cap());
-            let head_path = rev_head_path(&pid, &test_ph("data/"));
-            let head_before = li.get(&head_path);
-            let r = handler.handle(&ctx).await.unwrap();
-            assert_capability_denied(&r, &format!("{op} by a caller who may not put data/foo"));
-            assert_eq!(bound_at(&li, "data/foo"), before, "{op} wrote data/foo");
-            // ⛔ H-13 / §9.5: refused BEFORE the first write — the head too.
-            // The apply's own check ran after the head moved.
-            assert_eq!(li.get(&head_path), head_before, "{op} moved the head");
         }
     }
 
@@ -11522,68 +10205,6 @@ mod tests {
             1,
             "the too-large leaf was asked for again: {asks:?}"
         );
-    }
-
-    /// `REV-PULL-PER-CALL-RULE` (§3c.4) and §3c.3 item 1 — **`pull` forwards
-    /// both halves to its merge, unchanged.** Two real handlers, the follower's
-    /// outbound fetch routed to the remote's. Under a match-all
-    /// `preserve-on-conflict` config, a `pull` carrying `deletion-wins` resolves
-    /// the delete-against-edit as a delete; the same pull without it keeps the
-    /// edit. Under a `*.md` `manual` config, a `pull` carrying `source-wins`
-    /// merges a divergent `.md` edit; without it, a conflict.
-    ///
-    /// This is the row go's `4e3df87` said it had and did not (`7df2c2c`): the
-    /// merge's own override and pull's refusal are each covered above, and
-    /// neither can see a `pull` that validates the rule and then drops it.
-    ///
-    /// Falsified: the two `merge_fields.push` lines in `handle_pull` removed →
-    /// RED on both forwarding arms.
-    #[tokio::test]
-    async fn h7_pull_forwards_the_per_call_rule_to_its_merge() {
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        for (rule, want_deleted) in [
-            (&[][..], false),
-            (&[("deletion_resolution", "deletion-wins")][..], true),
-        ] {
-            let (local, ll, remote) = h7_two_peers(true).await;
-            h7_merge_config(&local, "*", None, Some("preserve-on-conflict")).await;
-            let mut ctx = h7_pull_ctx(rule);
-            ctx.execute_fn = Some(h7_route_to(remote));
-            let r = local.handle(&ctx).await.unwrap();
-            // Status and merge-result status asserted apart: `merged` is a
-            // result value, not a refusal code, and the vocabulary gate reads
-            // a `STATUS_*` constant followed by a literal as an emit site.
-            assert_eq!(r.status, STATUS_OK, "pull {rule:?}");
-            assert_eq!(h7_status(&r), "merged", "pull {rule:?}");
-            let f = local
-                .get_version_bindings(h7_head(&ll).unwrap())
-                .await
-                .unwrap()
-                .get("f")
-                .copied();
-            assert_eq!(
-                f == Some(marker),
-                want_deleted,
-                "pull carrying {rule:?} under a match-all preserve-on-conflict config: \
-                 f = {f:?} — pull forwards deletion_resolution to its merge (§3c.3 item 1)"
-            );
-        }
-        for (rule, want) in [
-            (&[][..], "merged_with_conflicts"),
-            (&[("strategy", "source-wins")][..], "merged"),
-        ] {
-            let (local, _ll, remote) = h7_two_peers(false).await;
-            h7_merge_config(&local, "*.md", Some("manual"), None).await;
-            let mut ctx = h7_pull_ctx(rule);
-            ctx.execute_fn = Some(h7_route_to(remote));
-            let r = local.handle(&ctx).await.unwrap();
-            assert_eq!(
-                (r.status, h7_status(&r).as_str()),
-                (STATUS_OK, want),
-                "pull carrying {rule:?} under a *.md manual config — pull forwards \
-                 strategy to its merge (§3c.3 item 1)"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -12371,24 +10992,18 @@ mod tests {
         merge::keep_both_name(path, &hex8)
     }
 
-    /// Every conflict entity this peer holds for `data/`: `(path, entity)`.
+    /// Every conflict record the live tree binds for `data/` (4.0 §2.2): `(path, entity)`.
     async fn am11_conflicts(
         li: &MemoryLocationIndex,
         store: &MemoryContentStore,
     ) -> Vec<(String, Entity)> {
-        let prefix = rev_conflicts_prefix(&test_peer_id(), &test_ph("data/"));
+        let prefix = format!("/{}/data/{}", test_peer_id(), perfile::CONFLICTS_DIR);
         let mut out = Vec::new();
         for entry in entity_store::scan_all(li, &prefix).await.unwrap() {
             let entity = store.load(&entry.hash).await.unwrap().unwrap();
             out.push((entry.path[prefix.len()..].to_string(), entity));
         }
         out
-    }
-
-    /// A hash member of a conflict entity.
-    fn am11_field(entity: &Entity, key: &str) -> Option<Hash> {
-        decode_result_field(entity, key)
-            .and_then(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
     }
 
     /// The world of §22.7's two-orders rows. `O` binds `doc` = `z` and `.merge-rule` = `rule`;
@@ -12518,224 +11133,6 @@ mod tests {
             let bound = handler.get_version_bindings(merged).await.unwrap();
             assert_eq!(bound.get("doc"), Some(&x_h), "at_x={at_x}: X is `low`");
             assert_eq!(bound.get(&am11_copy("doc", y_h)), Some(&y_h), "at_x={at_x}");
-        }
-    }
-
-    /// ⛔ `REV-CONFLICT-SIDE-BY-CONTENT` (§22.3 `[MUST]`): one unresolved conflict (`manual`)
-    /// reached through two pairs of heads whose version order is opposite: `low` at the path in
-    /// both results, and the conflict entity's `local` is `low`, `version_local` the version
-    /// holding it, and `caller_side` which of the two the caller's head is — per path.
-    ///
-    /// Falsified: the per-path order removed (sides as `normalize_merge_sides` gave them) → RED;
-    /// `caller_side` from the version order (3.18's merge-wide swap) → RED.
-    #[tokio::test]
-    async fn am11_rev_conflict_side_by_content_one_entity_at_the_path_in_every_order() {
-        let rule = r3_rule(&[&[("pattern", "*"), ("strategy", "manual")]], None);
-        for pick in [false, true] {
-            for at_x in [true, false] {
-                let (store, li) = make_stores();
-                let handler = make_handler(store.clone(), li.clone());
-                let (xe, ye) = (r3_text(&store, "x"), r3_text(&store, "y"));
-                let (x, y, h) = am11_two_orders(&store, &rule, xe, ye);
-                let other = if pick { h } else { y };
-                let (head, theirs) = if at_x { (x, other) } else { (other, x) };
-                let (r, merged) = r3_merge(&handler, &li, head, theirs, None).await;
-                assert_eq!(
-                    h7_status(&r),
-                    "merged_with_conflicts",
-                    "pick={pick} at_x={at_x}"
-                );
-                let (low, high) = am11_low_high(xe, ye);
-                let bound = handler.get_version_bindings(merged).await.unwrap();
-                assert_eq!(bound.get("doc"), Some(&low), "pick={pick} at_x={at_x}");
-                let conflicts = am11_conflicts(&li, &store).await;
-                assert_eq!(conflicts.len(), 1);
-                let c = &conflicts[0].1;
-                assert_eq!(am11_field(c, "local"), Some(low));
-                assert_eq!(am11_field(c, "remote"), Some(high));
-                let holds_low = if low == xe { x } else { other };
-                assert_eq!(
-                    am11_field(c, "version_local"),
-                    Some(holds_low),
-                    "each side keeps its own version"
-                );
-                let caller = decode_result_field(c, "caller_side")
-                    .and_then(|v| v.as_text().map(str::to_string));
-                let want = if holds_low == head { "local" } else { "remote" };
-                assert_eq!(caller.as_deref(), Some(want), "pick={pick} at_x={at_x}");
-            }
-        }
-    }
-
-    /// ⛔ `REV-FALLTHROUGH-EDIT-HOLDS` (FOLLOWING Am. 12 §23.3 `[MUST]`): `X` deletes `doc`, `Y`
-    /// edits it, under `three-way-fallthrough`, met through two pairs of heads whose version
-    /// order is opposite: the EDIT is bound in every result, and the conflict entity's `local`
-    /// is the edit, `remote` absent, `version_local` the version holding the edit. Our R-16a-1.
-    ///
-    /// The edit is salted until it sorts ABOVE the marker (go `-16-c` §2: the marker has a content
-    /// hash, so a build ranking it with the edit binds the marker whenever the edit sorts after).
-    ///
-    /// Falsified: binding the version-ordered side (the placeholder it was) → RED in one order;
-    /// binding `low` by content (ranking the marker) → RED; recording the marker as `remote` → RED.
-    #[tokio::test]
-    async fn am12_rev_fallthrough_edit_holds_in_every_order() {
-        let rule = r3_rule(
-            &[&[
-                ("pattern", "*"),
-                ("strategy", "manual"),
-                ("deletion_resolution", "three-way-fallthrough"),
-            ]],
-            None,
-        );
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        for pick in [false, true] {
-            for at_x in [true, false] {
-                let (store, li) = make_stores();
-                let handler = make_handler(store.clone(), li.clone());
-                let edit = (0..)
-                    .map(|salt| r3_text(&store, &format!("y{salt}")))
-                    .find(|e| e.to_bytes() > marker.to_bytes())
-                    .unwrap();
-                let (x, y, h) = am11_two_orders(&store, &rule, marker, edit);
-                let other = if pick { h } else { y };
-                let (head, theirs) = if at_x { (x, other) } else { (other, x) };
-                let (r, merged) = r3_merge(&handler, &li, head, theirs, None).await;
-                assert_eq!(
-                    h7_status(&r),
-                    "merged_with_conflicts",
-                    "pick={pick} at_x={at_x}: {:?}",
-                    status_and_code(&r)
-                );
-                let bound = handler.get_version_bindings(merged).await.unwrap();
-                assert_eq!(
-                    bound.get("doc"),
-                    Some(&edit),
-                    "pick={pick} at_x={at_x}: the edit holds"
-                );
-                let conflicts = am11_conflicts(&li, &store).await;
-                assert_eq!(conflicts.len(), 1);
-                let c = &conflicts[0].1;
-                assert_eq!(am11_field(c, "local"), Some(edit));
-                assert_eq!(am11_field(c, "remote"), None, "the deletion is absent");
-                assert_eq!(am11_field(c, "version_local"), Some(other));
-                assert_eq!(am11_field(c, "version_remote"), Some(x));
-            }
-        }
-    }
-
-    /// The criss-cross of §23.1 (G-16a-1) at ONE path. `R` binds `doc` = `z` and `.merge-rule`;
-    /// `P` writes `x`, `Q` writes `y`; `S1` and `S2` each merged `P` and `Q` (each with an
-    /// unrelated change of its own, so they are two versions) and bind what that merge binds:
-    /// `low` at `doc`, and under `keep-both` `high` beside it. `P` and `Q` are salted until the
-    /// member with the smaller version hash holds `high`, so a base picked by hash binds the
-    /// side that lost. Returns `(store, P, Q, S1, S2, low, high, copy path, rule hash)`.
-    #[allow(clippy::type_complexity)]
-    fn am12_criss_cross(
-        store: &MemoryContentStore,
-        strategy: &str,
-    ) -> (Hash, Hash, Hash, Hash, Hash, Hash, String, Hash) {
-        let rule = store
-            .put(r3_rule(
-                &[&[("pattern", "*"), ("strategy", strategy)]],
-                None,
-            ))
-            .unwrap();
-        let z = r3_text(store, "z");
-        for salt in 0.. {
-            let r = r3_version(store, &[("doc", z), (".merge-rule", rule)], &[]);
-            let (xe, ye) = (r3_text(store, &format!("x{salt}")), r3_text(store, "y"));
-            let p = r3_version(store, &[("doc", xe), (".merge-rule", rule)], &[r]);
-            let q = r3_version(store, &[("doc", ye), (".merge-rule", rule)], &[r]);
-            let (low, high) = am11_low_high(xe, ye);
-            let smaller_holds = if p.to_bytes() < q.to_bytes() { xe } else { ye };
-            if smaller_holds != high {
-                continue;
-            }
-            let copy = am11_copy("doc", high);
-            let merged = |tag: &str| {
-                let mut b = vec![
-                    ("doc", low),
-                    (".merge-rule", rule),
-                    (tag, r3_text(store, tag)),
-                ];
-                if strategy == "keep-both" {
-                    b.push((copy.as_str(), high));
-                }
-                r3_version(store, &b, &[p, q])
-            };
-            let (s1, s2) = (merged("s1"), merged("s2"));
-            return (p, q, s1, s2, low, high, copy, rule);
-        }
-        unreachable!()
-    }
-
-    /// `S1` with `doc` bound to `doc` and `copy` to `copy_to` (`None`: as `S1` had it).
-    fn am12_edit(
-        store: &MemoryContentStore,
-        s1: Hash,
-        rule: Hash,
-        doc: Hash,
-        copy: (&str, Option<Hash>),
-    ) -> Hash {
-        let mut b = vec![
-            ("doc", doc),
-            (".merge-rule", rule),
-            ("s1", r3_text(store, "s1")),
-        ];
-        if let (path, Some(h)) = copy {
-            b.push((path, h));
-        }
-        r3_version(store, &b, &[s1])
-    }
-
-    /// ⛔ **The cost §24.3 accepts, pinned as ONE RESULT** (FOLLOWING Am. 13 §24.3; G-16a-1).
-    /// `S1` and `S2` each merged `P` and `Q` alike, and the virtual base binds the inner base's
-    /// `z` at `doc`, so both read as changed against it. Three shapes: `S1` edits `doc` after its
-    /// merge (`keep-both`, `manual`), and `S1` deletes the kept copy (`keep-both`: the copy can come
-    /// back). Whatever each binds, the merge from either end makes ONE version (22.3), and under
-    /// `keep-both` `doc` holds the lower of the two entities.
-    ///
-    /// Re-takes the withdrawn §23.2 rows (`REV-CRISS-CROSS-SAME-PATH`,
-    /// `REV-VIRTUAL-BASE-KEEPS-A-RESOLUTION`), which asserted the cost away.
-    #[tokio::test]
-    async fn am13_deciding_nothing_costs_a_copy_or_a_conflict_and_makes_one_version() {
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        for (strategy, delete_copy) in
-            [("keep-both", false), ("manual", false), ("keep-both", true)]
-        {
-            let mut heads = Vec::new();
-            for at_s1 in [true, false] {
-                let (store, li) = make_stores();
-                let handler = make_handler(store.clone(), li.clone());
-                let (_, _, s1, s2, low, high, copy, rule) = am12_criss_cross(&store, strategy);
-                let kept_copy = (strategy == "keep-both").then_some(high);
-                let (doc, copy_to) = if delete_copy {
-                    (low, Some(marker))
-                } else {
-                    (r3_text(&store, "x-prime"), kept_copy)
-                };
-                let s1e = am12_edit(&store, s1, rule, doc, (&copy, copy_to));
-                let (head, other) = if at_s1 { (s1e, s2) } else { (s2, s1e) };
-                let (r, merged) = r3_merge(&handler, &li, head, other, None).await;
-                let tag = format!("{strategy} delete_copy={delete_copy} at_s1={at_s1}");
-                assert_eq!(r.status, STATUS_OK, "{tag}: {:?}", status_and_code(&r));
-                let want = if strategy == "manual" {
-                    "merged_with_conflicts"
-                } else {
-                    "merged"
-                };
-                assert_eq!(h7_status(&r), want, "{tag}");
-                let bound = handler.get_version_bindings(merged).await.unwrap();
-                if strategy == "keep-both" && !delete_copy {
-                    let (lo, _) = am11_low_high(doc, low);
-                    assert_eq!(bound.get("doc"), Some(&lo), "{tag}: the lower at the path");
-                }
-                heads.push(merged);
-            }
-            assert_eq!(
-                heads[0], heads[1],
-                "{strategy} delete_copy={delete_copy}: one version from both ends"
-            );
         }
     }
 
@@ -12943,52 +11340,6 @@ mod tests {
         }
     }
 
-    /// ⛔ `REV-KEEP-BOTH-FALLTHROUGH-EDIT-HOLDS` (FOLLOWING Am. 13 §24.4, §24.7 `[MUST]`): `X`
-    /// deletes `doc`, `Y` edits it, under `three-way-fallthrough` and `keep-both`, the edit salted
-    /// to sort ABOVE the marker, met through two pairs of heads whose version order is opposite and
-    /// merged from both ends: the edit at the path, no `.keep-both-` path, no conflict entity.
-    ///
-    /// Falsified: the marker ranked with the edit by content hash → RED (the marker binds);
-    /// fallthrough not reading the path's strategy (23.3's open conflict) → RED (a conflict entity).
-    #[tokio::test]
-    async fn am13_rev_keep_both_fallthrough_edit_holds_in_every_order() {
-        let rule = r3_rule(
-            &[&[
-                ("pattern", "*"),
-                ("strategy", "keep-both"),
-                ("deletion_resolution", "three-way-fallthrough"),
-            ]],
-            None,
-        );
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        for pick in [false, true] {
-            for at_x in [true, false] {
-                let (store, li) = make_stores();
-                let handler = make_handler(store.clone(), li.clone());
-                let edit = (0..)
-                    .map(|salt| r3_text(&store, &format!("y{salt}")))
-                    .find(|e| e.to_bytes() > marker.to_bytes())
-                    .unwrap();
-                let (x, y, h) = am11_two_orders(&store, &rule, marker, edit);
-                let other = if pick { h } else { y };
-                let (head, theirs) = if at_x { (x, other) } else { (other, x) };
-                let (r, merged) = r3_merge(&handler, &li, head, theirs, None).await;
-                let tag = format!("pick={pick} at_x={at_x}");
-                assert_eq!(h7_status(&r), "merged", "{tag}: {:?}", status_and_code(&r));
-                let bound = handler.get_version_bindings(merged).await.unwrap();
-                assert_eq!(bound.get("doc"), Some(&edit), "{tag}: the edit holds");
-                assert!(
-                    !bound.keys().any(|k| k.contains(".keep-both-")),
-                    "{tag}: nothing beside it"
-                );
-                assert!(
-                    am11_conflicts(&li, &store).await.is_empty(),
-                    "{tag}: no conflict"
-                );
-            }
-        }
-    }
-
     /// ⛔ `REV-CRISS-CROSS-VIRTUAL-BASE` (§22.7, two paths): `P` writes `A` at `a`, `Q` writes `B`
     /// at `b`, both resolved on both sides (`S1`, `S2`), and a later `A'` at `a` on `S1`: the
     /// merge binds `A'`, `B`, no conflict and no copy. `P`/`Q` salted so the smaller version is
@@ -13107,84 +11458,6 @@ mod tests {
                 assert_eq!(got.status, STATUS_OK, "{:?}", status_and_code(&got));
                 assert_eq!(r2_ancestor(&got), Some(want), "shared_root={shared_root}");
             }
-        }
-    }
-
-    /// ⛔ **A dry run answers as the merge would over a virtual base** (R-7 §11.1 item 4). `P` and
-    /// `Q` change two fields of `doc`; both sides changed `doc` again, two other fields. Under
-    /// §24.3 the inner merge decides nothing, so the virtual base binds `R`'s `doc` and mints no
-    /// entity (the `{A, B}` record §23.2 minted is never held); the outer field merge runs against
-    /// `R`'s, and `dry_run` answers `would_merge`, as the merge answers `merged`.
-    ///
-    /// Re-taken under §24.3: it was §23.6's row for an entity an inner field merge minted, which
-    /// no longer arises; the falsifier it named (`Unkept` keeping nothing) no longer reaches it.
-    #[tokio::test]
-    async fn am13_a_dry_run_answers_as_the_merge_over_a_virtual_base() {
-        let doc = |a: &str, b: &str, c: &str, d: &str| {
-            r3_map(
-                "test/record",
-                vec![
-                    ("a", entity_ecf::text(a)),
-                    ("b", entity_ecf::text(b)),
-                    ("c", entity_ecf::text(c)),
-                    ("d", entity_ecf::text(d)),
-                ],
-            )
-        };
-        for dry_run in [true, false] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            let put = |e: Entity| store.put(e).unwrap();
-            let r = r3_version(&store, &[("doc", put(doc("a0", "b0", "c0", "d0")))], &[]);
-            let p = r3_version(&store, &[("doc", put(doc("A", "b0", "c0", "d0")))], &[r]);
-            let q = r3_version(&store, &[("doc", put(doc("a0", "B", "c0", "d0")))], &[r]);
-            let own = |tag: &str| r3_text(&store, tag);
-            let s1 = r3_version(
-                &store,
-                &[("doc", put(doc("A", "B", "C", "d0"))), ("s1", own("s1"))],
-                &[p, q],
-            );
-            let s2 = r3_version(
-                &store,
-                &[("doc", put(doc("A", "B", "c0", "D"))), ("s2", own("s2"))],
-                &[p, q],
-            );
-            let m = doc("A", "B", "c0", "d0").content_hash;
-            assert!(!store.has(&m), "control: §23.2's inner entity is not held");
-            r2_anchor(&li, s1, &[s2]);
-            let mut ctx = h7_merge_ctx(s2, &[]);
-            if dry_run {
-                let mut fields: Vec<(ciborium::Value, ciborium::Value)> =
-                    ciborium::from_reader::<ciborium::Value, _>(ctx.params.data.as_slice())
-                        .unwrap()
-                        .into_map()
-                        .unwrap();
-                fields.push((entity_ecf::text("dry_run"), entity_ecf::Value::Bool(true)));
-                fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-                ctx.params = Entity::new(
-                    "system/revision/merge-params",
-                    entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
-                )
-                .unwrap();
-            }
-            let r = handler.handle(&ctx).await.unwrap();
-            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
-            let want = if dry_run { "would_merge" } else { "merged" };
-            assert_eq!(h7_status(&r), want, "dry_run={dry_run}");
-            if !dry_run {
-                let bound = handler
-                    .get_version_bindings(h7_head(&li).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    bound.get("doc"),
-                    Some(&doc("A", "B", "C", "D").content_hash)
-                );
-            }
-            assert!(
-                !store.has(&m),
-                "dry_run={dry_run}: an inner merge mints nothing"
-            );
         }
     }
 
@@ -13573,430 +11846,6 @@ mod tests {
         (r, h7_head(li).unwrap())
     }
 
-    /// REV-RULE-FROM-BASE's world at one peer. The base `O` binds `a.md`,
-    /// `b.md`, `c.md` and whatever `base_extra` adds (a rule record, or not);
-    /// `X` edits `a.md` and `b.md` and deletes `c.md`, `Y` edits all three.
-    /// This peer's own path config (`*`) decides every path its own way. The
-    /// head is `X` or `Y` (`at_y`), and the other is merged into it. Returns
-    /// the merge's status and the bindings of the version it made.
-    async fn r3_rule_world(
-        local: (&str, &str),
-        base_extra: &[(&str, Entity)],
-        at_y: bool,
-    ) -> (String, Hash, std::collections::BTreeMap<String, Hash>) {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        h7_merge_config(&handler, "*", Some(local.0), Some(local.1)).await;
-        let t = |s: &str| r3_text(&store, s);
-        let extra: Vec<(&str, Hash)> = base_extra
-            .iter()
-            .map(|(p, e)| (*p, store.put(e.clone()).unwrap()))
-            .collect();
-        let with_extra = |own: Vec<(&'static str, Hash)>| [own, extra.clone()].concat();
-        let o = r3_version(
-            &store,
-            &with_extra(vec![
-                ("a.md", t("a0")),
-                ("b.md", t("b0")),
-                ("c.md", t("c0")),
-            ]),
-            &[],
-        );
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        let x = r3_version(
-            &store,
-            &with_extra(vec![
-                ("a.md", t("a-x")),
-                ("b.md", t("b-x")),
-                ("c.md", marker),
-            ]),
-            &[o],
-        );
-        let y = r3_version(
-            &store,
-            &with_extra(vec![
-                ("a.md", t("a-y")),
-                ("b.md", t("b-y")),
-                ("c.md", t("c-y")),
-            ]),
-            &[o],
-        );
-        let (head, other) = if at_y { (y, x) } else { (x, y) };
-        let (r, merged) = r3_merge(&handler, &li, head, other, None).await;
-        assert_eq!(r.status, STATUS_OK, "{local:?}");
-        let bound = handler.get_version_bindings(merged).await.unwrap();
-        (h7_status(&r), merged, bound)
-    }
-
-    /// The two peers' local configs: every path decided two different ways.
-    const R3_PEER_A: (&str, &str) = ("target-wins", "preserve-on-conflict");
-    const R3_PEER_B: (&str, &str) = ("source-wins", "deletion-wins");
-
-    /// ⛔ `REV-RULE-FROM-BASE` (R-4 §4.3 items 1–3, §6): two peers configured
-    /// differently merge one pair of heads whose base binds `.merge-rule`, and
-    /// make **one** version. `a.md` and `c.md` (a delete against an edit) are
-    /// decided by the record's entries; `b.md` matches no entry and is decided
-    /// by the default three-way at both, **never by either peer's own config**
-    /// (arm 2). Control: with no record, the two peers make two versions.
-    ///
-    /// Falsified: `merge_supplied` passing `None` for the base rule → RED (two
-    /// versions); `strategy_for` falling to `find_merge_strategy` for an
-    /// unmatched path → RED (arm 2).
-    #[tokio::test]
-    async fn r3_rule_from_base_two_peers_configured_differently_make_one_version() {
-        let rule = r3_rule(
-            &[
-                &[("pattern", "a.md"), ("strategy", "source-wins")],
-                &[
-                    ("pattern", "c.md"),
-                    ("strategy", "three-way"),
-                    ("deletion_resolution", "deletion-wins"),
-                ],
-            ],
-            None,
-        );
-        let base = [(".merge-rule", rule)];
-        let (sa, va, bound) = r3_rule_world(R3_PEER_A, &base, false).await;
-        let (sb, vb, _) = r3_rule_world(R3_PEER_B, &base, true).await;
-        assert_eq!(va, vb, "two peers, one base rule: one version");
-        assert_eq!(
-            (sa.as_str(), sb.as_str()),
-            ("merged_with_conflicts", "merged_with_conflicts"),
-            "arm 2: b.md, which no entry matches, is the default three-way's conflict at both"
-        );
-        assert_eq!(
-            bound.get("c.md"),
-            Some(&entity_entity::canonical_deletion_marker_hash()),
-            "the record's deletion-wins decided c.md, at both"
-        );
-
-        let (_, va, _) = r3_rule_world(R3_PEER_A, &[], false).await;
-        let (_, vb, _) = r3_rule_world(R3_PEER_B, &[], true).await;
-        assert_ne!(va, vb, "control: with no record each peer's config decides");
-    }
-
-    /// ⛔ `REV-CONFLICT-CALLER-SIDE` (`EXTENSION-REVISION` 3.18 §11.2a, §2.2; KEPT H-9): both
-    /// orders of one two-sided edit. The conflict records the merge's ORDERED sides — under
-    /// `deterministic`, `version_local` the lower version — and `caller_side` names the side that
-    /// is the merging peer's own entity and head, in each order.
-    ///
-    /// Mutation: `conflict_entity`'s swapped arm naming `"local"` → RED.
-    #[tokio::test]
-    async fn rev_conflict_caller_side_names_the_merging_peers_own_entity_in_either_order() {
-        let mut named = Vec::new();
-        for at_x in [true, false] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            let t = |s: &str| r3_text(&store, s);
-            let o = r3_version(&store, &[("a.md", t("a0"))], &[]);
-            let x = r3_version(&store, &[("a.md", t("a-x"))], &[o]);
-            let y = r3_version(&store, &[("a.md", t("a-y"))], &[o]);
-            let (head, other, mine) = if at_x {
-                (x, y, t("a-x"))
-            } else {
-                (y, x, t("a-y"))
-            };
-            let (r, _) = r3_merge(&handler, &li, head, other, None).await;
-            assert_eq!(h7_status(&r), "merged_with_conflicts");
-
-            let at = li
-                .get(&rev_conflict_path(
-                    &test_peer_id(),
-                    &test_ph("data/"),
-                    "a.md",
-                ))
-                .expect("the conflict is recorded");
-            let conflict = store.load(&at).await.unwrap().unwrap();
-            let hash = |k: &str| {
-                decode_result_field(&conflict, k)
-                    .and_then(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
-            };
-            let side = decode_result_field(&conflict, "caller_side")
-                .and_then(|v| v.as_text().map(str::to_string))
-                .expect("caller_side is required");
-            let version_of = |s: &str| hash(&format!("version_{s}")).unwrap();
-            assert!(
-                version_of("local") < version_of("remote"),
-                "deterministic: the versions are recorded in the merge's order"
-            );
-            assert_eq!(
-                hash(&side),
-                Some(mine),
-                "caller_side names this peer's entity"
-            );
-            assert_eq!(version_of(&side), head, "and this peer's head");
-            named.push(side);
-        }
-        named.sort();
-        assert_eq!(
-            named,
-            ["local", "remote"],
-            "control: the two orders exercise both arms"
-        );
-    }
-
-    /// ⛔ `REV-RULE-MARKER-1` (`EXTENSION-REVISION` 3.18 §11.2a, §2.3a): a merge base binding the
-    /// deletion marker at `.merge-rule` binds no rule record. Step 0 is skipped, and the merge is
-    /// not refused `409 shallow_history` for a record body no store holds; this peer's own config
-    /// decides.
-    ///
-    /// Mutation: `classify_merge`'s marker guard removed → RED (`409`, naming the base).
-    #[tokio::test]
-    async fn rev_rule_marker_1_a_marker_at_the_bases_merge_rule_is_no_record() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        h7_merge_config(&handler, "*", Some("source-wins"), None).await;
-        let t = |s: &str| r3_text(&store, s);
-        let marker = entity_entity::canonical_deletion_marker_hash();
-        let o = r3_version(&store, &[("a.md", t("a0")), (".merge-rule", marker)], &[]);
-        let x = r3_version(&store, &[("a.md", t("a-x")), (".merge-rule", marker)], &[o]);
-        let y = r3_version(&store, &[("a.md", t("a-y")), (".merge-rule", marker)], &[o]);
-        assert!(
-            !store.has(&marker),
-            "control: the marker's body is not held"
-        );
-
-        let (r, merged) = r3_merge(&handler, &li, x, y, None).await;
-        assert_eq!(
-            r.status,
-            STATUS_OK,
-            "{:?}",
-            entity_handler::decode_error_entity(&r.result)
-        );
-        assert_eq!(h7_status(&r), "merged");
-        let bound = handler.get_version_bindings(merged).await.unwrap();
-        let high = std::cmp::max_by_key(t("a-x"), t("a-y"), |h| h.to_bytes());
-        assert_eq!(
-            bound.get("a.md"),
-            Some(&high),
-            "step 0 skipped: this peer's `*` source-wins decided a.md (`high`, §22.3)"
-        );
-    }
-
-    /// `REV-RULE-FROM-BASE` arm 3 (§4.3 item 1): an entity of another type at
-    /// `.merge-rule`, and a real record at `notes/.merge-rule`, are neither read
-    /// as a rule. The two peers' configs decide, so two versions.
-    #[tokio::test]
-    async fn r3_a_wrong_type_or_a_nested_merge_rule_is_no_rule_record() {
-        let entries: &[&[(&str, &str)]] = &[&[("pattern", "*"), ("strategy", "manual")]];
-        let base = [
-            (
-                ".merge-rule",
-                r3_rule_typed("test/not-a-rule", entries, None),
-            ),
-            ("notes/.merge-rule", r3_rule(entries, None)),
-        ];
-        let (_, va, _) = r3_rule_world(R3_PEER_A, &base, false).await;
-        let (_, vb, _) = r3_rule_world(R3_PEER_B, &base, true).await;
-        assert_ne!(va, vb, "neither binding was read as the prefix's rule");
-    }
-
-    /// ⛔ `REV-RULE-NAMES-NO-HANDLER` (R-4 §4.3 item 5, a security ruling): the
-    /// base's record names a handler three ways — the sentinel, a `handler`
-    /// member beside a built-in strategy, and a `deletion_resolution` that is a
-    /// path — and this peer has that handler configured locally for the same
-    /// paths, behind a counting `execute_fn`. No `merge-request` is sent, and
-    /// every path is bound as it is with those entries removed.
-    ///
-    /// Falsified: `RuleEntry::read`'s handler skips removed → RED (the count
-    /// moves, and `b.md` is bound by `source-wins`).
-    #[tokio::test]
-    async fn r3_a_rule_record_never_names_a_handler() {
-        /// The count, and every binding the merge made but the record itself
-        /// (the two runs bind two records).
-        async fn run(
-            entries: &[&[(&str, &str)]],
-        ) -> (usize, std::collections::BTreeMap<String, Hash>) {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            for path in ["a.md", "b.md"] {
-                let p = make_handler_config_params(path, Some("app/merge/h"));
-                let r = handler.handle(&owner_ctx("merge-config", p)).await.unwrap();
-                assert_eq!(r.status, STATUS_OK, "setup: the local handler config");
-            }
-            let t = |s: &str| r3_text(&store, s);
-            let rule = store.put(r3_rule(entries, None)).unwrap();
-            let marker = entity_entity::canonical_deletion_marker_hash();
-            let o = r3_version(
-                &store,
-                &[
-                    ("a.md", t("a0")),
-                    ("b.md", t("b0")),
-                    ("c.md", t("c0")),
-                    (".merge-rule", rule),
-                ],
-                &[],
-            );
-            let x = r3_version(
-                &store,
-                &[
-                    ("a.md", t("a-x")),
-                    ("b.md", t("b-x")),
-                    ("c.md", marker),
-                    (".merge-rule", rule),
-                ],
-                &[o],
-            );
-            let y = r3_version(
-                &store,
-                &[
-                    ("a.md", t("a-y")),
-                    ("b.md", t("b-y")),
-                    ("c.md", t("c-y")),
-                    (".merge-rule", rule),
-                ],
-                &[o],
-            );
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (r, merged) = r3_merge(
-                &handler,
-                &li,
-                x,
-                y,
-                Some(h7_counting_execute_fn(calls.clone())),
-            )
-            .await;
-            assert_eq!(r.status, STATUS_OK);
-            let mut bound = handler.get_version_bindings(merged).await.unwrap();
-            bound.remove(merge::MERGE_RULE_PATH);
-            (calls.load(std::sync::atomic::Ordering::SeqCst), bound)
-        }
-        let kept: &[(&str, &str)] = &[("pattern", "c.md"), ("strategy", "three-way")];
-        let (calls, with_handlers) = run(&[
-            &[
-                ("pattern", "a.md"),
-                ("strategy", "handler"),
-                ("handler", "app/merge/h"),
-            ],
-            &[
-                ("pattern", "b.md"),
-                ("strategy", "source-wins"),
-                ("handler", "app/merge/h"),
-            ],
-            &[
-                ("pattern", "c.md"),
-                ("strategy", "three-way"),
-                ("deletion_resolution", "app/merge/h"),
-            ],
-            kept,
-        ])
-        .await;
-        assert_eq!(calls, 0, "a handler the base's record names was dispatched");
-        let (_, without) = run(&[kept]).await;
-        assert_eq!(
-            with_handlers, without,
-            "an entry naming a handler decides nothing: every path is bound as without it"
-        );
-    }
-
-    /// `REV-RULE-CHANGES-AT-BASE` (R-4 §4.2): the record is read from the merge
-    /// base, never a head. The base says `a.md` is `manual`; `X` changes the
-    /// record to `keep-both`. The first merge reads `manual` (a conflict, no
-    /// kept copy) though the head carries `keep-both`; the next merge, whose
-    /// base carries the change, keeps both.
-    ///
-    /// Falsified: reading `.merge-rule` from the local head's bindings → RED on
-    /// the first merge.
-    #[tokio::test]
-    async fn r3_a_change_to_the_rule_record_decides_from_the_first_base_that_holds_it() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        let t = |s: &str| r3_text(&store, s);
-        let manual = store
-            .put(r3_rule(
-                &[&[("pattern", "a.md"), ("strategy", "manual")]],
-                None,
-            ))
-            .unwrap();
-        let keep = store
-            .put(r3_rule(
-                &[&[("pattern", "a.md"), ("strategy", "keep-both")]],
-                None,
-            ))
-            .unwrap();
-        let kept_copy = |b: &std::collections::BTreeMap<String, Hash>| {
-            b.keys()
-                .any(|k| k.starts_with("a.keep-both-") && k.ends_with(".md"))
-        };
-        let o = r3_version(&store, &[("a.md", t("a0")), (".merge-rule", manual)], &[]);
-        let x = r3_version(&store, &[("a.md", t("a-x")), (".merge-rule", keep)], &[o]);
-        let y = r3_version(&store, &[("a.md", t("a-y")), (".merge-rule", manual)], &[o]);
-        let (r, m1) = r3_merge(&handler, &li, x, y, None).await;
-        assert_eq!(
-            h7_status(&r),
-            "merged_with_conflicts",
-            "the base's manual decided"
-        );
-        let b1 = handler.get_version_bindings(m1).await.unwrap();
-        assert!(!kept_copy(&b1), "the head's keep-both was not read");
-        assert_eq!(
-            b1.get(".merge-rule"),
-            Some(&keep),
-            "the record merged like any path"
-        );
-
-        let x2 = r3_version(&store, &[("a.md", t("a-x2")), (".merge-rule", keep)], &[m1]);
-        let y2 = r3_version(&store, &[("a.md", t("a-y2")), (".merge-rule", keep)], &[m1]);
-        let (r, m2) = r3_merge(&handler, &li, x2, y2, None).await;
-        assert_eq!(h7_status(&r), "merged", "the base now carries keep-both");
-        let b2 = handler.get_version_bindings(m2).await.unwrap();
-        assert!(kept_copy(&b2), "keep-both, read from the new base");
-    }
-
-    /// ⛔ Am. 1 §11.2: a base that binds `.merge-rule` to a body this peer does
-    /// not hold is never skipped — `409 shallow_history` naming the base, on a
-    /// dry run too, and nothing moves. Control: the body held, it merges.
-    ///
-    /// Falsified: skipping an unheld record (`None` for the rule) → RED: the
-    /// merge answers `200` on the peer-local cascade.
-    #[tokio::test]
-    async fn r3_a_rule_record_not_held_is_409_shallow_history_naming_the_base() {
-        for held in [false, true] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            let t = |s: &str| r3_text(&store, s);
-            let record = r3_rule(&[&[("pattern", "*"), ("strategy", "source-wins")]], None);
-            let rule = if held {
-                store.put(record).unwrap()
-            } else {
-                record.content_hash
-            };
-            let o = r3_version(&store, &[("a.md", t("a0")), (".merge-rule", rule)], &[]);
-            let x = r3_version(&store, &[("a.md", t("a-x")), (".merge-rule", rule)], &[o]);
-            let y = r3_version(&store, &[("a.md", t("a-y")), (".merge-rule", rule)], &[o]);
-            for dry_run in [true, false] {
-                r2_anchor(&li, x, &[y]);
-                let mut fields = vec![
-                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
-                    (
-                        entity_ecf::text("remote_version"),
-                        entity_ecf::Value::Bytes(y.to_bytes().to_vec()),
-                    ),
-                ];
-                if dry_run {
-                    fields.push((entity_ecf::text("dry_run"), entity_ecf::Value::Bool(true)));
-                }
-                let params = Entity::new(
-                    "system/revision/merge-params",
-                    entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
-                )
-                .unwrap();
-                let r = handler.handle(&owner_ctx("merge", params)).await.unwrap();
-                if held {
-                    assert_eq!(r.status, STATUS_OK, "control, dry_run={dry_run}");
-                    continue;
-                }
-                assert_eq!(
-                    (r.status, h7_code(&r).as_deref()),
-                    (STATUS_CONFLICT, Some("shallow_history")),
-                    "dry_run={dry_run}"
-                );
-                assert_eq!(r2_shallow_version(&r), Some(o), "version names the base");
-                assert_eq!(h7_head(&li), Some(x), "nothing moved");
-            }
-        }
-    }
-
     /// R-4 step 0 on `pull`'s road (Am. 1 §11.2: *"merge and the `pull` that
     /// wraps it"*), through a real remote: the shared base binds a record that
     /// keeps both sides of `a.md`, and this peer's own config says `manual`. The
@@ -14247,47 +12096,6 @@ mod tests {
         (r, merged, bound)
     }
 
-    /// ⛔ **A merge whose result has an existing version's root and other parents is a
-    /// cross-link, and is COMMITTED** (§4.4.4 invariant (3), kept by FOLLOWING Am. 8 R18-6 as a
-    /// merge rule when it retired the oscillation branch). `X` merges `Y` with `target-wins`,
-    /// so the merged root is the `low` side's own; parents `{X, Y}` are a lineage no version has.
-    /// Re-taken from `dag::test_cross_link_same_root_different_parents_is_not_oscillation`,
-    /// which rowed the rule through the retired `detect_oscillation`.
-    ///
-    /// Mutation: a root-only check refusing a result whose root is the local head's → RED.
-    #[tokio::test]
-    async fn r18_6_a_merge_keeping_the_local_root_is_a_cross_link_and_is_committed() {
-        let (store, li) = make_stores();
-        let handler = make_handler(store.clone(), li.clone());
-        let (cx, cy) = (h8_rec("cx", None), h8_rec("cy", None));
-        let (x, y) = h8_world(&store, &cx, &cy, &[]);
-        r2_anchor(&li, x, &[y]);
-        // `target-wins` takes `low` (FOLLOWING Am. 11 §22.3): `X`'s own root where `cx` is low.
-        let kept = if cx.content_hash.to_bytes() < cy.content_hash.to_bytes() {
-            x
-        } else {
-            y
-        };
-        let x_root = decode_revision_entry(&store.load(&kept).await.unwrap().unwrap())
-            .unwrap()
-            .root;
-        let r = handler
-            .handle(&h8_merge_ctx(
-                y,
-                &[("strategy", entity_ecf::text("target-wins"))],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
-        let head = h7_head(&li).unwrap();
-        assert_ne!(head, x, "the cross-link was committed: {:?}", r.result);
-        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
-        assert_eq!(entry.root, x_root, "the merged root is the kept side's");
-        let mut parents = vec![x, y];
-        trie::sorted_parents(&mut parents);
-        assert_eq!(entry.parents, parents);
-    }
-
     fn h8_keep_both(order: Option<&str>) -> Vec<(&'static str, entity_ecf::Value)> {
         let mut m = vec![
             ("strategy", entity_ecf::text("keep-both")),
@@ -14300,60 +12108,6 @@ mod tests {
             m.push(("keep_both_order", entity_ecf::text(o)));
         }
         m
-    }
-
-    /// ⛔ `REV-KEEP-BOTH-ORDER` (H-8 item 3 `[MUST]`): two records colliding on
-    /// `content`, the later `modified_at` on the side `low` ranks SECOND
-    /// (FOLLOWING Am. 11 §22.3), whose version ranks first. With
-    /// `keep_both_order: "modified_at"` the later one keeps the path and the
-    /// other is kept beside it; every other arm is `low`'s, `Y`: no
-    /// `keep_both_order`; `Y` lacks the field (so absent is not zero); `X` holds
-    /// text, not a `primitive/uint`; the two are equal.
-    ///
-    /// Falsified: `keep_both_ranked` ignoring `order` → RED (the order arm);
-    /// reading a text value as a number, or absent as zero → RED on those arms;
-    /// the fallback ranking VERSION hashes → RED on the four fallback arms.
-    #[tokio::test]
-    async fn h8_keep_both_order_keeps_the_later_change_at_the_path() {
-        let n = |v: i64| Some(entity_ecf::integer(v));
-        /// `(arm, X's modified_at, Y's, keep_both_order, X keeps the path)`.
-        type Arm = (
-            &'static str,
-            Option<entity_ecf::Value>,
-            Option<entity_ecf::Value>,
-            Option<&'static str>,
-            bool,
-        );
-        let arms: [Arm; 5] = [
-            ("order", n(20), n(10), Some("modified_at"), true),
-            ("no order", n(20), n(10), None, false),
-            ("y lacks it", n(20), None, Some("modified_at"), false),
-            (
-                "x holds text",
-                Some(entity_ecf::text("99")),
-                n(10),
-                Some("modified_at"),
-                false,
-            ),
-            ("equal", n(10), n(10), Some("modified_at"), false),
-        ];
-        for (arm, mx, my, order, x_keeps) in arms {
-            let (xr, yr) = h8_x_second(mx, my);
-            let (r, _, bound) = h8_merge(&xr, &yr, &[], false, &h8_keep_both(order)).await;
-            assert_eq!(r.status, STATUS_OK, "{arm}: {:?}", status_and_code(&r));
-            let (kept, beside) = if x_keeps { (&xr, &yr) } else { (&yr, &xr) };
-            assert_eq!(
-                bound.get("r"),
-                Some(&kept.content_hash),
-                "{arm}: at the path"
-            );
-            let copies: Vec<_> = bound
-                .iter()
-                .filter(|(k, _)| k.starts_with("r.keep-both-"))
-                .map(|(_, h)| *h)
-                .collect();
-            assert_eq!(copies, vec![beside.content_hash], "{arm}: beside it");
-        }
     }
 
     /// ⛔ `REV-KEEP-BOTH-CONVERGES` (H-8 `[MUST]`): two peers each merging the
@@ -14522,101 +12276,6 @@ mod tests {
         r3_map("system/revision/merge-rule", members)
     }
 
-    /// ⛔ `REV-KEEP-BOTH-ORDER-BESIDE` (KEPT §3r.1 `[MUST]`): two entries with
-    /// no time of their own collide on `content`; each side's head declares its
-    /// own entry's `modified_at` under `.d/{entry_hex}/`, the later one on the
-    /// side `low` ranks SECOND (`X`, FOLLOWING Am. 11 §22.3), whose version
-    /// ranks first. Arms:
-    /// - per call, order and beside → `X` at the path;
-    /// - from the merge base's record alone (FOLLOWING Am. 5) → `X`;
-    /// - the order with no beside → `low` (`Y`): the entries carry no
-    ///   field, which is the defect A-11d-1 measured;
-    /// - `beside: "../x/"` (and `"/d/"`, `".d"`) → read as absent → `Y`;
-    /// - two declarations under `X`'s entry: the SMALLEST key decides (`a`
-    ///   holds 5 < 10 → `Y`, where `z`'s 30 would give `X`);
-    /// - `X` homed at SHA-384: its declaration is keyed by its FLOOR hex
-    ///   (derive-to-meet) → `X`.
-    ///
-    /// Falsified: `side_rank` reading the entry's own `data` under a beside →
-    /// RED (arms 1, 2, 6); dropping the record's two fields in
-    /// `BaseRule::from_entity` → RED (arm 2); `beside_path_of` admitting `..`
-    /// → still `Y` here, so its own row is `beside_path_of`'s unit test;
-    /// taking the last key → RED (arm 5); keying by the home hex → RED (arm 6);
-    /// the fallback ranking VERSION hashes → RED (arms 3–7, go's redraw of the
-    /// row, which passed by luck while the two orders agreed).
-    #[tokio::test]
-    async fn k3r1_keep_both_order_is_read_beside_the_entry_from_each_sides_head() {
-        let order_beside = |b: &str| {
-            let mut m = h8_keep_both(Some("modified_at"));
-            m.push(("keep_both_order_beside", entity_ecf::text(b)));
-            m
-        };
-        let sha256 = entity_hash::HASH_ALGORITHM_SHA256;
-        let sha384 = entity_hash::HASH_ALGORITHM_SHA384;
-        let later: &[(&str, i64)] = &[("k", 20)];
-        let earlier: &[(&str, i64)] = &[("k", 10)];
-        let two: &[(&str, i64)] = &[("a", 5), ("z", 30)];
-        let record = [(".merge-rule", k3r1_record(Some("modified_at"), Some(".d/")))];
-        /// `(arm, X's declarations, record, members, X's format, X keeps)`.
-        type Arm<'a> = (
-            &'a str,
-            &'a [(&'a str, i64)],
-            &'a [(&'a str, Entity)],
-            Vec<(&'static str, entity_ecf::Value)>,
-            u8,
-            bool,
-        );
-        let arms: Vec<Arm<'_>> = vec![
-            ("per call", later, &[], order_beside(".d/"), sha256, true),
-            ("from the record", later, &record, vec![], sha256, true),
-            (
-                "no beside",
-                later,
-                &[],
-                h8_keep_both(Some("modified_at")),
-                sha256,
-                false,
-            ),
-            ("dot-dot", later, &[], order_beside("../x/"), sha256, false),
-            (
-                "leading slash",
-                later,
-                &[],
-                order_beside("/d/"),
-                sha256,
-                false,
-            ),
-            (
-                "no trailing slash",
-                later,
-                &[],
-                order_beside(".d"),
-                sha256,
-                false,
-            ),
-            ("smallest key", two, &[], order_beside(".d/"), sha256, false),
-            ("floor key", later, &[], order_beside(".d/"), sha384, true),
-        ];
-        for (arm, x_decls, extra, members, x_format, x_keeps) in arms {
-            let (xr, yr) = k3r1_x_second(x_decls, earlier, extra, x_format);
-            let (r, _, bound) =
-                k3r1_merge((&xr, x_decls), (&yr, earlier), extra, false, &members).await;
-            assert_eq!(r.status, STATUS_OK, "{arm}: {:?}", status_and_code(&r));
-            let (kept, beside) = if x_keeps { (&xr, &yr) } else { (&yr, &xr) };
-            assert_eq!(
-                bound.get("r"),
-                Some(&kept.content_hash),
-                "{arm}: at the path"
-            );
-            let copies: Vec<_> = bound
-                .iter()
-                .filter(|(k, _)| k.starts_with("r.keep-both-"))
-                .map(|(_, h)| *h)
-                .collect();
-            assert_eq!(copies, vec![beside.content_hash], "{arm}: beside it");
-        }
-    }
-
     /// ⛔ `REV-RULE-ORDER-FROM-BASE` (FOLLOWING Am. 5 `[MUST]`) and
     /// `REV-KEEP-BOTH-CONVERGES`' beside arm: two peers whose merge base binds
     /// a `.merge-rule` carrying `keep-both`, the order and its beside path,
@@ -14645,63 +12304,6 @@ mod tests {
             assert_eq!(at_x, at_y, "{arm}: one version");
             let kept = if x_keeps { &xr } else { &yr };
             assert_eq!(bx.get("r"), Some(&kept.content_hash), "{arm}: at the path");
-        }
-    }
-
-    /// ⛔ **`pull` forwards `keep_both_order_beside` to its `merge`** (KEPT
-    /// §3r.1 item 1, H-7's rule for every per-call member), through a real
-    /// remote: the entries carry no time; each side declares its own beside
-    /// it, the remote's later and its entry `high` (FOLLOWING Am. 11 §22.3). Control:
-    /// the order without the beside path → the local change keeps the path.
-    ///
-    /// Falsified: `PerCallMembers::push_fields` dropping the beside member → RED.
-    #[tokio::test]
-    async fn k3r1_pull_forwards_the_beside_path_to_its_merge() {
-        let me = test_peer_id();
-        let at = |rel: &str| format!("/{me}/data/{rel}");
-        let declare = |entry: &Entity| format!(".d/{}/k", entry.content_hash.to_hex());
-        for with_beside in [true, false] {
-            for salt in 0.. {
-                let (rs, rl) = make_stores();
-                let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
-                let (ls, ll) = make_stores();
-                let local = make_handler(ls.clone(), ll.clone());
-                for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
-                    l.set(&at("r"), s.put(h8_rec("c0", None)).unwrap());
-                    h7_commit(h).await;
-                }
-                let later = h8_rec(&format!("remote{salt}"), None);
-                let earlier = h8_rec("local", None);
-                rl.set(&at(&declare(&later)), rs.put(k3r1_decl(20)).unwrap());
-                rl.set(&at("r"), rs.put(later.clone()).unwrap());
-                h7_commit(&remote).await;
-                ll.set(&at(&declare(&earlier)), ls.put(k3r1_decl(10)).unwrap());
-                ll.set(&at("r"), ls.put(earlier.clone()).unwrap());
-                h7_commit(&local).await;
-                if later.content_hash.to_bytes() < earlier.content_hash.to_bytes() {
-                    continue;
-                }
-                let mut members = vec![("remote", entity_ecf::text(remote_peer_id()))];
-                members.extend(h8_keep_both(Some("modified_at")));
-                if with_beside {
-                    members.push(("keep_both_order_beside", entity_ecf::text(".d/")));
-                }
-                let mut ctx = owner_ctx("pull", make_params("data/", members));
-                ctx.execute_fn = Some(h7_route_to(remote));
-                let r = local.handle(&ctx).await.unwrap();
-                assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
-                let bound = local
-                    .get_version_bindings(h7_head(&ll).unwrap())
-                    .await
-                    .unwrap();
-                let want = if with_beside { &later } else { &earlier };
-                assert_eq!(
-                    bound.get("r"),
-                    Some(&want.content_hash),
-                    "with_beside={with_beside}"
-                );
-                break;
-            }
         }
     }
 
@@ -14818,119 +12420,6 @@ mod tests {
         }
     }
 
-    /// ⛔ **`pull` forwards H-8's members to its `merge` unchanged** (H-7 §3c.3
-    /// item 1's rule for every per-call member), through a real remote: the
-    /// remote's change is the later one and `high` (FOLLOWING Am. 11 §22.3), so
-    /// only the forwarded `keep_both_order` keeps it at the path. Control:
-    /// without it, `low` — the local change — keeps the path.
-    ///
-    /// Falsified: `PerCallMembers::push_fields` dropping `keep_both_order` → RED.
-    #[tokio::test]
-    async fn h8_pull_forwards_keep_both_fields_and_order_to_its_merge() {
-        let n = |v: i64| Some(entity_ecf::integer(v));
-        let at = format!("/{}/data/r", test_peer_id());
-        for with_order in [true, false] {
-            for salt in 0.. {
-                let (rs, rl) = make_stores();
-                let remote = Arc::new(make_handler(rs.clone(), rl.clone()));
-                let (ls, ll) = make_stores();
-                let local = make_handler(ls.clone(), ll.clone());
-                for (s, l, h) in [(&rs, &rl, remote.as_ref()), (&ls, &ll, &local)] {
-                    l.set(&at, s.put(h8_rec("c0", n(0))).unwrap());
-                    h7_commit(h).await;
-                }
-                let later = h8_rec(&format!("remote{salt}"), n(20));
-                let earlier = h8_rec("local", n(10));
-                rl.set(&at, rs.put(later.clone()).unwrap());
-                h7_commit(&remote).await;
-                ll.set(&at, ls.put(earlier.clone()).unwrap());
-                h7_commit(&local).await;
-                if later.content_hash.to_bytes() < earlier.content_hash.to_bytes() {
-                    continue;
-                }
-                let mut members = vec![
-                    ("remote", entity_ecf::text(remote_peer_id())),
-                    ("strategy", entity_ecf::text("keep-both")),
-                    (
-                        "keep_both_fields",
-                        entity_ecf::Value::Array(vec![entity_ecf::text("content")]),
-                    ),
-                ];
-                if with_order {
-                    members.push(("keep_both_order", entity_ecf::text("modified_at")));
-                }
-                let mut ctx = owner_ctx("pull", make_params("data/", members));
-                ctx.execute_fn = Some(h7_route_to(remote));
-                let r = local.handle(&ctx).await.unwrap();
-                assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
-                let bound = local
-                    .get_version_bindings(h7_head(&ll).unwrap())
-                    .await
-                    .unwrap();
-                let want = if with_order { &later } else { &earlier };
-                assert_eq!(
-                    bound.get("r"),
-                    Some(&want.content_hash),
-                    "with_order={with_order}"
-                );
-                break;
-            }
-        }
-    }
-
-    /// ⛔ `REV-KEEP-BOTH-NAME` (H-8 item 4 `[MUST]`), through `merge`: the kept
-    /// copy keeps its extension — `notes.txt` → `notes.keep-both-{hex8}.txt`,
-    /// `.profile` → `.profile.keep-both-{hex8}`, `Makefile` →
-    /// `Makefile.keep-both-{hex8}`; only the LAST `.` of the LAST segment splits
-    /// (`a.tar.gz` → `a.tar.keep-both-{hex8}.gz`, `d.x/Makefile` →
-    /// `d.x/Makefile.keep-both-{hex8}`). `hex8` names the entity beside the path.
-    ///
-    /// Falsified: the arm writing `{path}.keep-both-{hex8}` → RED on every
-    /// extension.
-    #[tokio::test]
-    async fn h8_the_kept_copy_keeps_its_extension() {
-        for (path, stem, ext) in [
-            ("notes.txt", "notes", ".txt"),
-            (".profile", ".profile", ""),
-            ("Makefile", "Makefile", ""),
-            ("a.tar.gz", "a.tar", ".gz"),
-            ("d.x/Makefile", "d.x/Makefile", ""),
-        ] {
-            let (store, li) = make_stores();
-            let handler = make_handler(store.clone(), li.clone());
-            let t = |s: &str| r3_text(&store, s);
-            let o = r3_version(&store, &[(path, t("o"))], &[]);
-            let x = r3_version(&store, &[(path, t("x"))], &[o]);
-            let y = r3_version(&store, &[(path, t("y"))], &[o]);
-            r2_anchor(&li, x, &[y]);
-            let r = handler
-                .handle(&h8_merge_ctx(
-                    y,
-                    &[("strategy", entity_ecf::text("keep-both"))],
-                ))
-                .await
-                .unwrap();
-            assert_eq!(r.status, STATUS_OK, "{path}");
-            let bound = handler
-                .get_version_bindings(h7_head(&li).unwrap())
-                .await
-                .unwrap();
-            let at = bound[path];
-            let beside = if at == t("x") { t("y") } else { t("x") };
-            let hex8: String = beside.digest()[0..4]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let want = format!("{stem}.keep-both-{hex8}{ext}");
-            assert_eq!(
-                bound.get(&want),
-                Some(&beside),
-                "{path} → {want}: {bound:?}"
-            );
-            assert_eq!(bound.len(), 2, "{path}: the path and one copy");
-        }
-    }
-
     // -----------------------------------------------------------------------
     // PLAN-2026-11-18-a step 3 (K-41): a version, config or branch pointer this
     // peer holds and cannot READ is `(500, storage_error)`, never the answer
@@ -15037,21 +12526,51 @@ mod tests {
         assert_eq!(h7_head(&li), Some(v0), "the head does not move");
     }
 
-    /// A `*.md` path config says `source-wins`, so a merge where both sides
-    /// edited `a.md` resolves it cleanly (the control). With the config
-    /// unreadable, the cascade skipped it and the merge fell to three-way, a
-    /// conflict — by a rule nobody set. Now `(500, storage_error)`.
+    /// A `*.md` path config says `deletion-wins`, so where the remote deleted
+    /// `a.md` and the local edited it, this peer's own resolution (§5.1) decides
+    /// the delete (the control). With the config unreadable, the cascade
+    /// skipped it and the path was left to a rule nobody set. Now `(500,
+    /// storage_error)`. Restated for 4.0: a sync merge reads no peer config
+    /// (§3.6), so the row drives the one reader that does, the peer's own
+    /// resolution of what the merge left open.
+    ///
+    /// Mutation (2026-12-21): both readers, `peer_merge_entries` and
+    /// `find_peer_deletion_resolution`, skipping a config they cannot load →
+    /// RED. Either alone stays green: the own resolution of a delete reads both,
+    /// and the other still answers the storage error.
     #[tokio::test]
     async fn an_unreadable_merge_config_is_a_storage_error_not_a_different_strategy() {
         for unreadable in [false, true] {
             let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
             let li = Arc::new(MemoryLocationIndex::new());
             let handler = cold_handler(store.clone(), li.clone());
-            h7_merge_config(&handler, "*.md", Some("source-wins"), None).await;
+            h7_merge_config(&handler, "*.md", Some("manual"), Some("deletion-wins")).await;
+            // The folder's rule leaves edit-against-delete open, so the peer's own
+            // configuration is what decides it.
+            let rule = Entity::new(
+                entity_types::TYPE_REVISION_MERGE_RULE,
+                entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+                    entity_ecf::text("rules"),
+                    ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                        (entity_ecf::text("pattern"), entity_ecf::text("*")),
+                        (entity_ecf::text("strategy"), entity_ecf::text("manual")),
+                        (
+                            entity_ecf::text("deletion_resolution"),
+                            entity_ecf::text("three-way-fallthrough"),
+                        ),
+                    ])]),
+                )])),
+            )
+            .unwrap();
+            let rule = store.put(rule).unwrap();
+            li.set(
+                &format!("/{}/data/{}", test_peer_id(), crate::merge::MERGE_RULE_PATH),
+                rule,
+            );
             put_entity(store.as_ref(), li.as_ref(), "data/a.md", "base");
             put_entity(store.as_ref(), li.as_ref(), "data/b", "b0");
             let v0 = h7_commit(&handler).await;
-            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "remote-edit");
+            li.remove(&format!("/{}/data/a.md", test_peer_id()));
             let vr = h7_commit(&handler).await;
             li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
             put_entity(store.as_ref(), li.as_ref(), "data/a.md", "local-edit");
@@ -15079,6 +12598,11 @@ mod tests {
                 // tuple reads as an emitted code to `status_code_vocabulary.rs`.
                 assert_eq!(r.status, STATUS_OK);
                 assert_eq!(h7_status(&r), "merged", "control");
+                assert_eq!(
+                    bound_at(&li, "data/a.md"),
+                    None,
+                    "control: the delete decided"
+                );
             }
         }
     }
@@ -15643,7 +13167,6 @@ mod tests {
             let (a, _v1, v2) = per_path_peer().await;
             let (store, li) = (a.store.as_ref(), a.li.as_ref());
             let pid = test_peer_id();
-            let ph = test_ph("data/");
             // Pending since v2: a readable change and two private ones, plus
             // v2's two deletion markers (`gone`, `private/gone`), which the
             // tree does not bind: 2 readable, 5 in all.
@@ -15651,15 +13174,17 @@ mod tests {
             put_entity(store, li, "data/private/s", "s3");
             li.remove(&format!("/{pid}/data/private/same"));
             // A conflict at a readable path and one at a private path.
+            // 4.0 §2.2: the records sit in the prefix, at `.conflicts/{p}`.
             for p in ["keep", "private/new"] {
-                let h = put_entity(store, li, &format!("data/.c/{p}"), "conflict");
-                li.remove(&format!("/{pid}/data/.c/{p}"));
-                li.set(&rev_conflict_path(&pid, &ph, p), h);
+                put_entity(store, li, &format!("data/.conflicts/{p}"), "conflict");
             }
             let mut failed = Vec::new();
+            // ⚠ `pending` also counts the two records: the head binds neither, and §4.4.3's
+            // *path changes since last version* does not say whether a live-tree record the
+            // head does not bind is one (§2.2: it is no write). SPEC-AMBIGUITIES, REV-STATUS-PENDING.
             for (label, cap, pending, conflicts) in [
-                ("control, full", full(), 5u64, 2u64),
-                ("excluding data/private/", partial(), 2u64, 1u64),
+                ("control, full", full(), 7u64, 2u64),
+                ("excluding data/private/", partial(), 4u64, 1u64),
             ] {
                 let r = a
                     .handler
@@ -16261,7 +13786,7 @@ mod tests {
                 let a = peer(false).await;
                 // A conflict to resolve, and a change to commit.
                 a.li.set(
-                    &rev_conflict_path(&test_peer_id(), &test_ph("data/"), "foo"),
+                    &format!("/{}/data/{}foo", test_peer_id(), perfile::CONFLICTS_DIR),
                     a.v1,
                 );
                 put_entity(a.store.as_ref(), a.li.as_ref(), "data/foo", "v3");
@@ -16284,56 +13809,6 @@ mod tests {
                 0,
                 "a revision operation with no principal dispatched outbound"
             );
-        }
-
-        /// ⛔ A-67 §1 (`resolve`): `resolved` is admitted only if bound at the
-        /// conflict's original path (or its conflict path) and the caller may
-        /// `get` it. A hash held for `other/x` answers `404
-        /// resolved_not_found`, byte-identically to a peer that never held it,
-        /// and binds nothing; resolving to what `data/foo` already holds is the
-        /// `200` control.
-        ///
-        /// Mutation run: `admit_resolved` reduced to `has` → RED (A binds
-        /// `other/x`'s bytes at `data/foo`, `200`).
-        #[tokio::test]
-        async fn a_resolve_to_a_hash_held_elsewhere_answers_as_not_held() {
-            let a = peer(true).await;
-            let b = peer(false).await;
-            let conflict = |p: &Peer| {
-                p.li.set(
-                    &rev_conflict_path(&test_peer_id(), &test_ph("data/"), "foo"),
-                    p.v1,
-                )
-            };
-            conflict(&a);
-            conflict(&b);
-            let secret = a.li.get(&format!("/{}/other/x", test_peer_id())).unwrap();
-            let ask = |h: Hash| {
-                as_caller(
-                    "resolve",
-                    make_params(
-                        "data/",
-                        vec![
-                            ("path", entity_ecf::text("foo")),
-                            ("resolved", hash_bytes(h)),
-                        ],
-                    ),
-                    full(),
-                )
-            };
-            let before = index_of(&a.li).await;
-            let at_a = a.handler.handle(&ask(secret)).await.unwrap();
-            let at_b = b.handler.handle(&ask(secret)).await.unwrap();
-            assert_eq!(
-                status_and_code(&at_a),
-                (STATUS_NOT_FOUND, Some("resolved_not_found".to_string()))
-            );
-            assert_eq!(answer(&at_a), answer(&at_b), "L2");
-            assert_eq!(index_of(&a.li).await, before, "resolve wrote");
-            // Control: the value already at the original path.
-            let current = bound_at(&a.li, "data/foo").unwrap();
-            let r = a.handler.handle(&ask(current)).await.unwrap();
-            assert_eq!(r.status, STATUS_OK, "control: resolve to the bound value");
         }
 
         /// ⛔ **`pull` fetches a node or leaf held here for someone else**
@@ -16879,14 +14354,12 @@ mod tests {
         /// history is asked about the old head and the new one, and answers both without walking.
         /// The control is the same pull on the same store with the history walked whole first.
         ///
-        /// Under `perfile` the same pull also orders the version it checks by generation (§13.1),
-        /// which walked every ancestor again on each walk; a generation computed over a history
-        /// held to its roots is now kept ([`perfile::PfKept`]). The name carries `perfile` so the
-        /// per-file lane runs it too.
+        /// The same pull also orders the version it checks by generation (§13.1), which walked
+        /// every ancestor again on each walk; a generation computed over a history held to its
+        /// roots is now kept ([`perfile::PfKept`]).
         ///
         /// Mutations (2026-12-19): `History::contains` walking the whole queue before it answers
-        /// (the eager set) → RED in both lanes (211, 212 reads); the kept generation not read →
-        /// RED under `perfile` only (212).
+        /// (the eager set) → RED (211, 212 reads); the kept generation not read → RED (212).
         #[tokio::test]
         async fn a5_a_pull_one_version_behind_reads_its_history_lazily_perfile_too() {
             const N: usize = 200;
@@ -18106,268 +15579,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // KEPT §3f.2 with §3g.3 — what a fast-forward records and settles (B-370).
-    // Two real peers over their own stores; every merge is a `pull` through
-    // `handle`, so a row stays red if the fast-forward arm stops calling the
-    // step. The `*.md` path config is `manual` on both, so a two-sided edit
-    // is a conflict and not a field merge.
-    // -----------------------------------------------------------------------
-
-    type Ff3f2Peer = (
-        Arc<RevisionHandler>,
-        Arc<MemoryContentStore>,
-        Arc<MemoryLocationIndex>,
-    );
-
-    fn ff3f2_peer() -> Ff3f2Peer {
-        let (s, l) = make_stores();
-        (Arc::new(make_handler(s.clone(), l.clone())), s, l)
-    }
-
-    /// `who` pulls `from`; returns the merge's `status`.
-    async fn ff3f2_pull(who: &Ff3f2Peer, from: &Ff3f2Peer) -> String {
-        let mut ctx = h7_pull_ctx(&[]);
-        ctx.execute_fn = Some(h7_route_to(from.0.clone()));
-        let r = who.0.handle(&ctx).await.unwrap();
-        assert_eq!((r.status, h7_code(&r)), (STATUS_OK, None), "pull");
-        h7_status(&r)
-    }
-
-    fn ff3f2_conflict(peer: &Ff3f2Peer) -> Option<Entity> {
-        let at = rev_conflict_path(&test_peer_id(), &test_ph("data/"), "a.md");
-        peer.2
-            .get(&at)
-            .map(|h| peer.1.get_now(&h).expect("conflict entity held"))
-    }
-
-    fn ff3f2_field(conflict: &Entity, key: &str) -> Option<Hash> {
-        let val: ciborium::Value = ciborium::from_reader(conflict.data.as_slice()).unwrap();
-        val.as_map()?
-            .iter()
-            .find(|(k, _)| k.as_text() == Some(key))
-            .and_then(|(_, v)| v.as_bytes())
-            .and_then(|b| Hash::from_bytes(b).ok())
-    }
-
-    /// Both peers at one `v0 = {a.md: base, other}`, `*.md` manual, then each
-    /// edits `a.md`. Returns `(a, b, a's edit, b's edit)`.
-    async fn ff3f2_two_edits() -> (Ff3f2Peer, Ff3f2Peer, Hash, Hash) {
-        let (a, b) = (ff3f2_peer(), ff3f2_peer());
-        for p in [&a, &b] {
-            h7_merge_config(&p.0, "*.md", Some("manual"), None).await;
-            put_entity(p.1.as_ref(), p.2.as_ref(), "data/a.md", "base");
-            put_entity(p.1.as_ref(), p.2.as_ref(), "data/other", "other");
-            h7_commit(&p.0).await;
-        }
-        assert_eq!(h7_head(&a.2), h7_head(&b.2), "setup: one v0");
-        let ea = put_entity(a.1.as_ref(), a.2.as_ref(), "data/a.md", "edit-A");
-        h7_commit(&a.0).await;
-        let eb = put_entity(b.1.as_ref(), b.2.as_ref(), "data/a.md", "edit-B");
-        h7_commit(&b.0).await;
-        (a, b, ea, eb)
-    }
-
-    /// B-370's race: both peers pull the other's edit before either settles,
-    /// so both merge the same pair, reach one version and record a conflict.
-    async fn ff3f2_both_conflicted() -> (Ff3f2Peer, Ff3f2Peer) {
-        let (a, b, _, _) = ff3f2_two_edits().await;
-        let (ha, hb) = (h7_head(&a.2), h7_head(&b.2));
-        // Both merge from their own pre-merge head: B's pull reads A's edit
-        // head, not A's merge, so A's head is set back for B's fetch only.
-        assert_eq!(ff3f2_pull(&a, &b).await, "merged_with_conflicts");
-        let merged = h7_head(&a.2);
-        a.2.set(
-            &rev_head_path(&test_peer_id(), &test_ph("data/")),
-            ha.unwrap(),
-        );
-        assert_eq!(ff3f2_pull(&b, &a).await, "merged_with_conflicts");
-        a.2.set(
-            &rev_head_path(&test_peer_id(), &test_ph("data/")),
-            merged.unwrap(),
-        );
-        assert_ne!(ha, hb);
-        assert_eq!(
-            h7_head(&a.2),
-            h7_head(&b.2),
-            "setup: §7.2, one merge version"
-        );
-        assert!(
-            ff3f2_conflict(&a).is_some() && ff3f2_conflict(&b).is_some(),
-            "setup: both recorded"
-        );
-        (a, b)
-    }
-
-    /// `who` resolves `a.md` to `hash` (bound there first) and commits.
-    async fn ff3f2_settle(who: &Ff3f2Peer, hash: Hash) {
-        let at = format!("/{}/data/a.md", test_peer_id());
-        who.2.set(&at, hash);
-        let params = make_params(
-            "data/",
-            vec![
-                ("path", entity_ecf::text("a.md")),
-                (
-                    "resolved",
-                    entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
-                ),
-            ],
-        );
-        let r = who.0.handle(&owner_ctx("resolve", params)).await.unwrap();
-        assert_eq!(r.status, STATUS_OK, "setup: the settlement resolves");
-        assert!(
-            ff3f2_conflict(who).is_none(),
-            "resolve removed the settler's own"
-        );
-    }
-
-    /// ⛔ **B-370, KEPT §3f.2 second sentence with §3g.3**: both peers record
-    /// the conflict from their own merge of one pair; B settles it with a
-    /// value that rebinds `a.md`; A's pull fast-forwards onto B's settlement
-    /// and its own conflict is removed — *any* conflict at the path, whoever
-    /// recorded it.
-    ///
-    /// Falsified: `apply_fast_forward_conflicts` not called → RED (A keeps its
-    /// conflict, the measured stall).
-    #[tokio::test]
-    async fn b370_a_fast_forward_onto_a_settlement_removes_the_followers_own_merge_conflict() {
-        let (a, b) = ff3f2_both_conflicted().await;
-        let settled =
-            b.1.put(
-                Entity::new(
-                    "test/type",
-                    entity_ecf::to_ecf(&entity_ecf::text("settled")),
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        ff3f2_settle(&b, settled).await;
-        let v2 = h7_commit(&b.0).await;
-        assert_eq!(ff3f2_pull(&a, &b).await, "fast_forward");
-        assert_eq!(h7_head(&a.2), Some(v2));
-        assert!(
-            ff3f2_conflict(&a).is_none(),
-            "A's conflict at a path B's settlement rebinds must be removed (§3f.2, §3g.3)"
-        );
-    }
-
-    /// ⚠ **The text's trigger is a REBINDING** (§3f.2: *"rebinds a path"*): B
-    /// settles by keeping the side the merge already bound at `a.md`, so its
-    /// version binds `a.md` exactly as the merge did and nothing at the path
-    /// tells A it was settled (§3f.1: a version claims nothing about
-    /// settledness). A's conflict stays. This is B-370's residual, routed with
-    /// a recommendation (`-11-j`); the row pins the built reading so a change
-    /// to it is a decision, not drift.
-    ///
-    /// Falsified: the rebinding test (`from_bindings.get(path) !=
-    /// tip_bindings.get(path)`) dropped → RED.
-    #[tokio::test]
-    async fn b370_a_settlement_that_keeps_the_bound_side_rebinds_nothing_and_settles_nothing() {
-        let (a, b) = ff3f2_both_conflicted().await;
-        let bound = b.2.get(&format!("/{}/data/a.md", test_peer_id())).unwrap();
-        ff3f2_settle(&b, bound).await;
-        put_entity(
-            b.1.as_ref(),
-            b.2.as_ref(),
-            "data/a (copy).md",
-            "the other side",
-        );
-        h7_commit(&b.0).await;
-        assert_eq!(ff3f2_pull(&a, &b).await, "fast_forward");
-        assert!(
-            ff3f2_conflict(&a).is_some(),
-            "a fast-forward that does not rebind the path does not settle its conflict"
-        );
-    }
-
-    /// `REV-FF-RECORDS-OWN-CONFLICT` (KEPT §3f.2 first sentence): B merges A's
-    /// edit and conflicts; A's pull fast-forwards onto B's merge, which names
-    /// A's head as a parent, and A records its own conflict — `caller_side`
-    /// naming its previous head's side (3.18 §4.4.4), whose entity is A's own
-    /// edit — and mints nothing: A's head is B's merge. Driven in both roles.
-    ///
-    /// Falsified: `plan.record` never filled → RED (no conflict at A); the
-    /// fast-forward's conflicts stored under the wrong order → RED.
-    #[tokio::test]
-    async fn rev_ff_records_own_conflict_the_follower_is_told_its_edit_lost() {
-        // Both roles, so one of the two follower heads is the higher version
-        // and its side is ordered second (`caller_side: "remote"`).
-        let mut named = Vec::new();
-        for a_follows in [true, false] {
-            let (a, b, ea, eb) = ff3f2_two_edits().await;
-            let (f, m, ef, em) = if a_follows {
-                (a, b, ea, eb)
-            } else {
-                (b, a, eb, ea)
-            };
-            let f_head = h7_head(&f.2).unwrap();
-            assert_eq!(ff3f2_pull(&m, &f).await, "merged_with_conflicts");
-            let merge = h7_head(&m.2);
-            assert_eq!(ff3f2_pull(&f, &m).await, "fast_forward");
-            assert_eq!(
-                h7_head(&f.2),
-                merge,
-                "no version minted: the follower's head is the merge"
-            );
-            let c = ff3f2_conflict(&f).expect("the follower records its own conflict");
-            let side = decode_result_field(&c, "caller_side")
-                .and_then(|v| v.as_text().map(str::to_string))
-                .expect("caller_side is required");
-            assert_eq!(
-                ff3f2_field(&c, &format!("version_{side}")),
-                Some(f_head),
-                "caller_side names the follower's previous head"
-            );
-            assert_eq!(ff3f2_field(&c, &side), Some(ef), "and its own edit");
-            let sides = [ff3f2_field(&c, "local"), ff3f2_field(&c, "remote")];
-            assert!(
-                sides.contains(&Some(ef)) && sides.contains(&Some(em)),
-                "both edits reachable"
-            );
-            named.push(side);
-        }
-        named.sort();
-        assert_eq!(named, ["local", "remote"], "control: both arms ran");
-    }
-
-    /// KEPT §3f.2's exception: *"by a version that is not a merge leaving that
-    /// path conflicted"*. Both peers hold the conflict; B, still unsettled,
-    /// merges two branches of its own that conflict at `a.md` again. A's pull
-    /// fast-forwards onto that merge, which rebinds `a.md` but leaves it
-    /// conflicted, and does not name A's head — so nothing re-records. A's
-    /// conflict must stay.
-    ///
-    /// Falsified: the `conflicted_at_tip` exclusion dropped → RED.
-    #[tokio::test]
-    async fn a_fast_forward_onto_a_merge_leaving_the_path_conflicted_settles_nothing() {
-        let (a, b) = ff3f2_both_conflicted().await;
-        let v = h7_head(&b.2).unwrap();
-        put_entity(b.1.as_ref(), b.2.as_ref(), "data/a.md", "y");
-        let y = h7_commit(&b.0).await;
-        b.2.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v);
-        put_entity(b.1.as_ref(), b.2.as_ref(), "data/a.md", "z");
-        h7_commit(&b.0).await;
-        let r = b.0.handle(&h7_merge_ctx(y, &[])).await.unwrap();
-        assert_eq!(
-            h7_status(&r),
-            "merged_with_conflicts",
-            "setup: B's own merge conflicts"
-        );
-        assert_eq!(ff3f2_pull(&a, &b).await, "fast_forward");
-        assert_ne!(
-            a.0.get_version_bindings(v).await.unwrap().get("a.md"),
-            b.0.get_version_bindings(h7_head(&b.2).unwrap())
-                .await
-                .unwrap()
-                .get("a.md"),
-            "setup: the fast-forward rebinds a.md"
-        );
-        assert!(
-            ff3f2_conflict(&a).is_some(),
-            "a merge leaving the path conflicted settles nothing"
-        );
-    }
-
     /// The many-peer harness (per-file §8, §14.6): `src/tests/many_peer.rs`,
     /// built in both kernels so 3.21 runs as its control.
     mod many_peer;
@@ -18377,7 +15588,6 @@ mod tests {
     /// the receiver, driven through the real entry points. Read from the draft's
     /// rows (§8, §11.8, §12.5, §13.5); each names the mutation it was shown red
     /// under.
-    #[cfg(feature = "perfile")]
     mod perfile_rows {
         use super::*;
         use crate::perfile::{decode_entry, CONFLICTS_DIR};
@@ -19575,9 +16785,13 @@ mod tests {
                     .any(|(k, h)| k.starts_with(CONFLICTS_DIR) && *h != marker),
                 "{why}: a record in the version"
             );
+            let retired = format!(
+                "/{}/system/revision/{}/conflicts/",
+                test_peer_id(),
+                test_ph("data/")
+            );
             assert!(
-                s.l.list(&rev_conflicts_prefix(&test_peer_id(), &test_ph("data/")))
-                    .is_empty(),
+                s.l.list(&retired).is_empty(),
                 "{why}: a conflict in the retired store"
             );
         }
@@ -21195,6 +18409,68 @@ mod tests {
                     assert_eq!(p.live("doc"), want, "{label}");
                 }
                 assert!(own.calls().is_empty(), "{label}: no handler handed");
+            }
+        }
+
+        /// ⛔ **`rev_pf_asked_merge_never_falls_to_own_resolution`** (4.2 §4.4.4: *"if asked is
+        /// not empty: … elif len(N) > 1: own_resolution"*; §5.1: *"Nothing decided, no version:
+        /// the answer is the sync merge's"*; go G-21d-1, whose wire row found it here too). Under a
+        /// `manual` rule P and Q change two fields of `doc`; P's own per-path entry is `three-way`,
+        /// which would resolve it by fields. P's pull carrying `strategy: manual` decides nothing:
+        /// `doc` stays open in the derived version. Control: the same pull with no per-call value
+        /// is resolved by P's own write on top.
+        ///
+        /// **Mutation:** `perfile_asked_merge` handing over with `own_resolution: true` → RED (the
+        /// asked arm comes back resolved).
+        #[tokio::test]
+        async fn perfile_an_asked_merge_that_decides_nothing_never_falls_to_own_resolution() {
+            for asked in [false, true] {
+                let (p, q) = (side(), side());
+                p.put_rule("manual", None);
+                p.put_fields("doc", &[("k1", 0), ("k2", 0)]);
+                p.commit().await;
+                q.pull_ok(&p).await;
+                p.configure("doc", "doc", "three-way", None, None);
+                p.put_fields("doc", &[("k1", 1), ("k2", 0)]);
+                p.commit().await;
+                q.put_fields("doc", &[("k1", 0), ("k2", 2)]);
+                q.commit().await;
+                let label = if asked {
+                    "strategy manual"
+                } else {
+                    "control, no per-call value"
+                };
+                let r = if asked {
+                    let call = vec![("strategy", entity_ecf::text("manual"))];
+                    p.pull_with(&q, &Log::default(), call).await
+                } else {
+                    p.pull_resolving(&q, &Own::new(|_, l, _| l)).await
+                };
+                assert_eq!(r.status, STATUS_OK, "{label}: {:?}", status_and_code(&r));
+                let head = p.entry(p.head().unwrap());
+                if asked {
+                    assert_eq!(h7_status(&r), "merged_with_conflicts", "{label}");
+                    assert!(
+                        p.open("doc"),
+                        "{label}: the peer's own three-way resolved it"
+                    );
+                    assert!(
+                        head.is_derived(),
+                        "{label}: a version on top of the sync merge"
+                    );
+                } else {
+                    assert_eq!(h7_status(&r), "merged", "{label}");
+                    assert!(
+                        !p.open("doc"),
+                        "{label}: the peer's own three-way did not resolve it"
+                    );
+                    assert!(!head.is_derived(), "{label}: no write of this peer's own");
+                    assert_eq!(
+                        p.live("doc"),
+                        Some(fields_of(&[("k1", 1), ("k2", 2)]).content_hash),
+                        "{label}"
+                    );
+                }
             }
         }
     }

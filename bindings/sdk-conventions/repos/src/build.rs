@@ -18,12 +18,11 @@
 //! a step given `network = true` asks for the network, which the host serves to a caller whose
 //! entry carries `allowances.reach: true`.
 //!
-//! The instance is the repository's `{H}` (`{H}-{step}` for a step of several; BUILD-FILE Am. 6 §15.1),
-//! the hash of its absolute versioned prefix, so every build of one repository is one instance's runs
-//! and two publishers' repositories with one id never share them; [`built_from`] reads a run's input
-//! back as the version it was, or as the output of the step and run that made it. ⚠ §15.1 files a step
-//! as `host/workload/{H}/{step}` (WORKLOAD 23.1's group), which the supervisor does not take yet: the
-//! one segment `{H}-{step}` stands for it.
+//! A step runs as `host/workload/{H}/{step}` (BUILD-FILE Am. 6 §15.1; WORKLOAD 23.1's group), `{H}` the
+//! hash of the repository's absolute versioned prefix, so every build of one repository is filed in
+//! one group, its runs kept at `app/builds/{H}/runs/` (23.4), and two publishers' repositories with one
+//! id never share them; [`built_from`] reads a run's input back as the version it was, or as the output
+//! of the step and run that made it.
 
 use std::collections::BTreeMap;
 
@@ -735,14 +734,13 @@ async fn find_version(
     }
 }
 
-/// ⭐ **The instance a build of `publisher`'s `repo` runs as** (Am. 6 §15.1): `{H}`, or `{H}-{step}` for
-/// a step of a build file of several.
+/// ⭐ **The instance a step of a build of `publisher`'s `repo` runs as** (BUILD-FILE Am. 6 §15.1):
+/// `{H}/{step}`, `{H}` as the group (WORKLOAD 23.1), so its ended runs are kept at
+/// `app/builds/{H}/runs/` and indexed at `app/builds/{H}/inputs/` (23.4). `None`: the one step of a
+/// file with no `[steps]` table, named [`manifest::ONE_STEP`].
 pub fn instance_of(publisher: &str, repo: &Repo, step: Option<&str>) -> String {
     let h = crate::kept::subject_of(publisher, repo);
-    match step {
-        Some(step) => format!("{h}-{step}"),
-        None => h,
-    }
+    format!("{h}/{}", step.unwrap_or(manifest::ONE_STEP))
 }
 
 /// What one input of a run was.
@@ -765,8 +763,8 @@ pub enum BuiltFrom {
 }
 
 /// ⭐ **What each input of the run of `instance` on `host` was**, read back from the run's own facts:
-/// a build of one of `host`'s own repositories runs as the instance named by its `{H}`, or
-/// `{H}-{step}` for a step of a build of several ([`instance_of`]), so the version built is found among that repository's
+/// a build of one of `host`'s own repositories runs each step as the instance `{H}/{step}`
+/// ([`instance_of`]), so the version built is found among that repository's
 /// newest `look_at` versions; that version's build file then says where each further input of the
 /// step came from: a version of another repository, found there the same way, or the output of
 /// another step, found among that step's runs. What a Builds window and a verb show as *built from*.
@@ -856,14 +854,17 @@ pub async fn built_from(
 }
 
 /// The repository an instance's runs build, and the step (`None` for a build of one step): the
-/// instance is `{H}` or `{H}-{step}` ([`instance_of`]), and `{H}` is found among `host`'s own
-/// repositories, by its catalog.
+/// instance is `{H}/{step}` ([`instance_of`]), and `{H}` is found among `host`'s own repositories, by
+/// its catalog. ⚠ A run made before the move (`{H}`, `{H}-{step}`) is read the old way.
 async fn repo_of_instance(
     src: &live::Live,
     host: &str,
     instance: &str,
 ) -> Result<Option<(Repo, Option<String>)>, RepoActError> {
-    let (h, step) = match instance.split_once('-') {
+    let (h, step) = match instance
+        .split_once('/')
+        .or_else(|| instance.split_once('-'))
+    {
         Some((h, step)) => (h, Some(step.to_string())),
         None => (instance, None),
     };

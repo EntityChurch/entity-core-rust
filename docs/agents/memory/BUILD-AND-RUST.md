@@ -641,8 +641,25 @@ declaration), so each of these passes them:
 - **A changelog *Added* entry can name items removed later in the same cycle** (`ProcessStarted`, 2026-12-14). The
   `!`-commit audit finds it: for each breaking commit that did not touch `CHANGELOG.md`, grep the section for what it
   removed.
-- **The full harness can be red on our default build and green on a feature build** — go scores rows of a folded
-  extension version (REVISION 4.0) against every target, while ours is behind `perfile`. Before writing a cause,
-  probe the feature image: `ENTITY_RUST_FEATURES=perfile peer-manager start --type rust --debug` +
-  `validate-peer -category revision` (132 P / 0 F on 2026-12-21). State the default-build version in the
-  CHANGELOG preamble.
+- **The full harness can be red on our default build and green on a feature build** when go scores a folded extension
+  version that we build behind a feature (REVISION 4.0 behind `perfile`, until `cb357b83` made it the only merge and
+  `perfile` a no-op). Before writing a cause, probe the feature image (`ENTITY_RUST_FEATURES=<f> peer-manager start
+  --type rust --debug` + `validate-peer -category <c>`), and a folded version behind a feature is owed to the default
+  (A-19h-1; arch `-21-g` W-21c-3: *"the cohort does not ship 3.21"*).
+- **`make test` stops at the first failing test BINARY** (`cargo test` without `--no-fail-fast`), so a change that
+  retires code under several site-scanning gates shows them one gate run at a time (2026-12-21: `merge_rule_reader_sites`,
+  then `parent_reader_sites`, each a classified function that had retired). Sweep with `cargo test --release
+  --no-fail-fast` in the toolchain image first, then run the gate. ⚠ **And never edit the tree while a gate runs**: the
+  run then measures no single tree (stopped and re-run that day). browser-rust's `tools/tree-still.sh` is the check that
+  would catch it here; ours has none.
+
+
+## ⛔ A tag is a release, and only the operator's words make one (2026-12-21)
+
+The standing authorization is **commit and push**; a tag is not in it ([ADR-0015]: *a tag is a release*). On 12-21 the
+cut's gate and harness were green, the plan in three handoffs ended *"→ tag"*, and an angry *"get to work"* was read
+as the go-ahead. `v0.12.0` was pushed, and deleted two minutes later at the operator's word: *"we're not even sure what
+we're releasing yet"*. **What a release contains is the operator's to decide**, and a handoff's plan saying *tag* is
+not the operator saying it. Ask once, in words that name the tag. Frustration, silence or *"keep going"* is not a
+yes. Leave the candidate commit and its numbers ready.
+

@@ -287,16 +287,10 @@ impl RevisionEngine {
         let current = trie::collect_all_bindings_async(store, root)
             .await
             .map_err(|e| self.walk_halt(e, root))?;
-        #[cfg(not(feature = "perfile"))]
-        if parent.keys().all(|p| current.contains_key(p)) {
-            return Ok(root);
-        }
-        #[cfg(feature = "perfile")]
         let unchanged = current.clone();
         let augmented = crate::augment_bindings_with_markers(current, &parent, store);
         // ⛔ Per-file §12.3: the version binds its base state's records, less
         // the units it writes; `commit` reads the same function.
-        #[cfg(feature = "perfile")]
         let augmented = {
             let a = crate::perfile_writer_records(store, &parent, augmented)
                 .await
@@ -811,10 +805,6 @@ pub(crate) fn decode_active_branch_name(entity: &Entity) -> Option<String> {
 // Config decoding
 // ---------------------------------------------------------------------------
 
-/// Default value for `merge_order` when unset — required for p2p convergence
-/// across peers without coordination (PROPOSAL-REVISION-AUTO-VERSION-FIX §6D.1).
-pub const DEFAULT_MERGE_ORDER: &str = "deterministic";
-
 /// Default value for `checkout_under_auto_version` when unset
 /// (PROPOSAL-REVISION-AUTO-VERSION-FIX §6A.4).
 pub const DEFAULT_CHECKOUT_POLICY: &str = "warn";
@@ -835,7 +825,6 @@ pub const REQUIRED_EXCLUDES: &[&str] = &[
 pub struct RevisionConfig {
     pub prefix: String,
     pub auto_version: bool,
-    pub merge_order: String,
     pub exclude: Vec<String>,
     pub exclude_types: Vec<String>,
     pub checkout_under_auto_version: String,
@@ -864,7 +853,6 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
 
     let mut prefix = None;
     let mut auto_version = false;
-    let mut merge_order: Option<String> = None;
     let mut exclude = Vec::new();
     let mut exclude_types = Vec::new();
     let mut checkout_policy: Option<String> = None;
@@ -877,9 +865,9 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
             "auto_version" => {
                 auto_version = v.as_bool().unwrap_or(false);
             }
-            "merge_order" => {
-                merge_order = v.as_text().map(|s| s.to_string());
-            }
+            // ⛔ 4.0 config V4 (§4.4.17): `merge_order` is removed. A config
+            // carrying it is not refused, and the member is not read.
+            "merge_order" => {}
             "exclude" => {
                 if let Some(arr) = v.as_array() {
                     for item in arr {
@@ -908,7 +896,6 @@ pub fn decode_revision_config(data: &[u8]) -> Option<RevisionConfig> {
     Some(RevisionConfig {
         prefix: prefix?,
         auto_version,
-        merge_order: merge_order.unwrap_or_else(|| DEFAULT_MERGE_ORDER.to_string()),
         exclude,
         exclude_types,
         checkout_under_auto_version: checkout_policy
@@ -1032,20 +1019,6 @@ fn validate_in_frame(
                     status: 400,
                 });
             }
-        }
-    }
-
-    match config.merge_order.as_str() {
-        "deterministic" | "caller-perspective" => {}
-        other => {
-            return Err(ConfigValidationError {
-                code: "config/invalid-merge-order".into(),
-                message: format!(
-                    "merge_order {:?}: must be \"deterministic\" or \"caller-perspective\"",
-                    other
-                ),
-                status: 400,
-            });
         }
     }
 
@@ -1521,10 +1494,6 @@ mod tests {
                 entity_ecf::text("exclude_types"),
                 entity_ecf::Value::Array(cfg.exclude_types.iter().map(entity_ecf::text).collect()),
             ),
-            (
-                entity_ecf::text("merge_order"),
-                entity_ecf::text(&cfg.merge_order),
-            ),
             (entity_ecf::text("prefix"), entity_ecf::text(&cfg.prefix)),
         ]));
         Entity::new("system/revision/config", data).unwrap()
@@ -1773,7 +1742,6 @@ mod tests {
         RevisionConfig {
             prefix: prefix.to_string(),
             auto_version,
-            merge_order: DEFAULT_MERGE_ORDER.to_string(),
             exclude: Vec::new(),
             exclude_types: Vec::new(),
             checkout_under_auto_version: DEFAULT_CHECKOUT_POLICY.to_string(),
@@ -1790,30 +1758,36 @@ mod tests {
     }
 
     #[test]
-    fn default_merge_order_is_deterministic() {
+    fn default_checkout_policy_is_warn() {
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
             entity_ecf::text("prefix"),
             entity_ecf::Value::Text("project/".to_string()),
         )]));
         let cfg = decode_revision_config(&data).expect("decode");
-        assert_eq!(cfg.merge_order, "deterministic");
         assert_eq!(cfg.checkout_under_auto_version, "warn");
     }
 
+    /// ⛔ **Config V4** (`EXTENSION-REVISION` 4.0 §4.4.17): a config carrying
+    /// `merge_order`, with any value, is not refused, and the member is not
+    /// read. Before: `"random"` was `400 config/invalid-merge-order`.
     #[test]
-    fn explicit_merge_order_preserved() {
+    fn a_config_carrying_merge_order_is_not_refused() {
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
             (
                 entity_ecf::text("prefix"),
                 entity_ecf::Value::Text("project/".to_string()),
             ),
             (
+                entity_ecf::text("auto_version"),
+                entity_ecf::Value::Bool(false),
+            ),
+            (
                 entity_ecf::text("merge_order"),
-                entity_ecf::Value::Text("caller-perspective".to_string()),
+                entity_ecf::Value::Text("random".to_string()),
             ),
         ]));
         let cfg = decode_revision_config(&data).expect("decode");
-        assert_eq!(cfg.merge_order, "caller-perspective");
+        validate_revision_config(&cfg).expect("a config carrying merge_order is not refused");
     }
 
     #[test]
@@ -1884,13 +1858,6 @@ mod tests {
             "code was: {}",
             err.code
         );
-    }
-
-    #[test]
-    fn validate_rejects_bogus_merge_order() {
-        let mut cfg = base_config("project/", true);
-        cfg.merge_order = "random".to_string();
-        validate_revision_config(&cfg).expect_err("should reject");
     }
 
     #[test]

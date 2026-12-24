@@ -102,6 +102,15 @@ const SITES: &[(&str, usize, At, &str)] = &[
          of any kind widens it.",
     ),
     (
+        "cmd/entity-peer/src/commands/peer.rs",
+        1,
+        At::PeerOwn,
+        "`serve_scope_capability`, `--serve-cap-scope`'s serving scope (NETWORK §6.5.6 \
+         Amendment 5 §5A): the operator's own configuration, read by `CapTokenScope` to decide \
+         what the poll routes serve. Never signed, recorded or sent, and its grants are the \
+         operator's command line, never a caller's.",
+    ),
+    (
         "core/capability/src/lib.rs",
         1,
         At::NotAMint,
@@ -327,6 +336,12 @@ const NONCE_EXEMPT: &[(&str, usize, &str)] = &[
         1,
         "the §6.9a owner self-cap: configured authority re-minted at its STORED `created_at` on \
          every build so an unchanged cap keeps its hash (B-153); -K §3.4 lets it omit the nonce",
+    ),
+    (
+        "cmd/entity-peer/src/commands/peer.rs",
+        1,
+        "`serve_scope_capability`: configuration the poll routes read, never signed or sent, \
+         made again at every start",
     ),
     (
         "core/capability/src/lib.rs",

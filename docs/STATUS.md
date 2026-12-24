@@ -13,7 +13,7 @@ _Updated: 2026-12-21 · last release: 0.11.0 (2026-12-03) · this release: 0.12.
 ## Where it is
 
 entity-core-rust is the Rust reference implementation of the Entity Core
-Protocol (`ENTITY-CORE-PROTOCOL` 0.8.4.18) — a clean, ground-up implementation, one of three independent
+Protocol (`ENTITY-CORE-PROTOCOL` 0.8.4.20) — a clean, ground-up implementation, one of three independent
 references alongside the Go (oracle) and Python peers. Downstream, the
 entity-browser and Godot apps consume its crates as an external dependency — a
 Cargo git dependency pinned to a release tag, or a path dependency on a sibling
@@ -47,17 +47,18 @@ just self-tested.
 
 ## Where we left off
 
-_2026-12-21: **0.12.0 is prepared: it implements `ENTITY-CORE-PROTOCOL` 0.8.4.18, and it
+_2026-12-21: **0.12.0 is prepared: it implements `ENTITY-CORE-PROTOCOL` 0.8.4.20, and it
 breaks existing callers.** The protocol text is the protocol repository's
 `specs/ENTITY-CORE-PROTOCOL.md`, sha256
-`968d25c567ac1678facc657031c5e717407d0a5534a27803a2c4d727b3c96cb2`. Against the Go implementation's cross-implementation oracle (its `validate-complete.sh`, every surface over each of the three connection bindings), pass 1 reads **2104 · 2076 P · 21 W · 7 F · 0 S** over check set `sha256:b98a89f3…`. **All seven failures are one thing:** they are rows of `EXTENSION-REVISION` 4.0, the per-file merge, and this release's default build still implements `EXTENSION-REVISION` 3.21. The per-file merge is built with the `perfile` feature of `entity-revision`; that build, at the same commit, passes all 132 `revision` rows and all 34 per-file rows with none failing. The same seven fail over `plain` and `tls13`, and one of them in the multi-peer pass; every other pass is 0 F. Making per-file the default is the next revision change. Warnings are not failures, and the result is cohort-consistent, not independent proof of correctness._
+`304338e21ae8ac10051eaf24795e2472bd8a990a153fff8063476438c4e582d0`. Against the Go implementation's cross-implementation oracle (its `validate-complete.sh`, all seventeen passes), the build before this release's last two fixes read pass 1 **2108 · 2084 P · 21 W · 1 F · 0 S** over check set `sha256:d1a94496…`, and every other pass clean except two that failed on that same check. **The one failure is fixed in this release:** a subscription's notification of a deletion carried `hash`, and the same oracle's `subscriptions` category now reads **46 · 45 P · 0 F · 1 S** (`sha256:a58068d6…`), where the build before read 44 P · 1 F; the skip is one unexercised surface, at both builds. Against the same oracle category by category (its `validate-peer`, same check set, one peer per build, the gate's posture), this release reads `revision` **132 · 132 P · 0 F** (check set `sha256:84f3889c…`) and `revision_perfile` **36 · 36 P · 0 F** (`sha256:8ca20ad7…`, two rows newer than the full run above), where the build before it read 125 P · 7 F and 5 P · 29 F on the 34-row set; no other category that runs against one peer differs between the two builds, beyond one capability row that varies from run to run on both. The full harness, which also runs the multi-peer passes, has not been re-run on the release build. Warnings are not failures, and the result is cohort-consistent, not independent proof of correctness._
 
 _What is new for someone using it: folders kept in step between machines through the host
 filesystem (`host/filesystem`, measured at 300 files, a git repository and five rounds of
 edits between this implementation and the Go one in both directions); programs and
 terminals run on a peer under a caller's grant (`host/process`, `host/workload`); every
 operation reachable as a line of text in `entity shell`, which runs without a window; version
-following and keep-both merges for kept folders; and every native crate compiling for
+following for kept folders, with an edit made on two machines apart kept as two files and shown as one open
+conflict on every machine until a person deletes one; and every native crate compiling for
 Windows. What changed for an existing caller, and what to do about it, is in `CHANGELOG.md`
 under 0.12.0, beginning with "Changed in ways that can break an existing caller". Whether a
 0.11.0 peer and a 0.12.0 peer interoperate has not been measured; upgrade them together._

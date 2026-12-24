@@ -19,10 +19,9 @@ CARGO_CACHE := $(HOME)/.cache/cargo-entity-core-rust
 GIT_COMMIT := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 GIT_DIRTY  := $(shell test -n "$$(git status --porcelain 2>/dev/null)" && echo true || echo false)
 GIT_STAMP  := $(GIT_COMMIT)$(if $(filter true,$(GIT_DIRTY)),-dirty,)
-# `FEATURES`, empty by default: cargo features for the image's `entity` binary. `make build
-# FEATURES=perfile` builds per-file DRAFT 8 for a sibling to score over the wire (go A-17g-1),
-# tagged apart (`entity-core-rust-perfile`, never the default tag) and labelled
-# `org.entity.cargo.features`, so neither image can be read as the other.
+# `FEATURES`, empty by default: cargo features for the image's `entity` binary, tagged apart
+# (`entity-core-rust-<features>`, never the default tag) and labelled `org.entity.cargo.features`,
+# so neither image can be read as the other. `perfile` is a no-op since REVISION 4.0.
 FEATURES ?=
 comma := ,
 PEER_IMAGE := $(IMAGE)$(if $(FEATURES),-$(subst $(comma),-,$(FEATURES)))
@@ -155,27 +154,20 @@ endef
 # on a named 2 MiB stack, and `test` runs it after the suite.
 STACK_ROW := cargo test -p entity-sdk-files --test a_two_peer_run_fits_a_test_threads_stack
 
-# ⛔ Per-file DRAFT 7 is behind `entity-revision`'s `perfile` feature, off by default: its rows
-# run only in this lane, so the lane is part of `test` (a gate is only as wide as its shapes). The files
-# convention's half of §9.5 item 1 (`.conflicts` reserved) reads the build's merge, so its row runs here too.
-PERFILE_ROWS := cargo test --release -p entity-revision --features perfile --lib perfile \
-	&& cargo test --release -p entity-sdk-files --features entity-revision/perfile \
-	   --test the_conflicts_directory_is_the_merges_at_a_folders_top
-
 test: toolchain
-	$(call RUN_TOOLCHAIN,cargo test --release && $(PERFILE_ROWS) && $(STACK_ROW))
+	$(call RUN_TOOLCHAIN,cargo test --release && $(STACK_ROW))
 
 # ⛔ The many-peer harness (per-file DRAFT 7 §8, §14.6) is `#[ignore]`d in `test`, so the gate
-# stays bounded and a run is a deliberate act. It runs under per-file, then under 3.21 as the
-# control at the same seeds; each run prints the commit it measured and whether the tree was dirty.
+# stays bounded and a run is a deliberate act. Each run prints the commit it measured and whether
+# the tree was dirty.
 HARNESS_ENV := HARNESS_COMMIT=$(GIT_STAMP) HARNESS_DIRTY=$(GIT_DIRTY) \
 	MANY_PEER_ONLY=$(MANY_PEER_ONLY) MANY_PEER_REPS=$(MANY_PEER_REPS) MANY_PEER_SEED=$(MANY_PEER_SEED) \
 	MANY_PEER_TRACE=$(MANY_PEER_TRACE)
-HARNESS_ROW = $(HARNESS_ENV) cargo test --release -p entity-revision $(1) --lib many_peer_harness \
+HARNESS_ROW = $(HARNESS_ENV) cargo test --release -p entity-revision --lib many_peer_harness \
 	-- --ignored --nocapture
 
 harness: toolchain
-	$(call RUN_TOOLCHAIN,$(call HARNESS_ROW,--features perfile) && $(call HARNESS_ROW,))
+	$(call RUN_TOOLCHAIN,$(HARNESS_ROW))
 
 test-stack: toolchain
 	$(call RUN_TOOLCHAIN,$(STACK_ROW))
@@ -187,7 +179,6 @@ clippy: toolchain
 # fmt-check that used to live under `fmt`, per ADR-0019).
 lint: toolchain
 	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings && cargo fmt --check \
-	  && cargo clippy -p entity-revision --features perfile --all-targets -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-idb-persist --lib -- -D warnings \
 	  && cargo clippy --target wasm32-unknown-unknown -p entity-store --features wasm-persist --lib -- -D warnings \
@@ -284,7 +275,7 @@ check: lint test godot test-browser
 PEER_FEATURES := inbox network continuation subscription clock revision query history \
                  compute handlers conformance capability-handler attestation quorum \
                  identity role registry discovery relay signaling type-system content \
-                 local-files websocket http-live tls13 perfile
+                 local-files websocket http-live tls13
 features: toolchain
 	$(call RUN_TOOLCHAIN,set -e; \
 	  echo "--- no-default-features ---"; \
@@ -294,9 +285,7 @@ features: toolchain
 	    cargo clippy -p entity-peer --no-default-features --features $$f -- -D warnings; \
 	  done; \
 	  echo "--- all-features ---"; \
-	  cargo clippy -p entity-peer --all-features -- -D warnings; \
-	  echo "--- entity-revision: perfile ---"; \
-	  cargo clippy -p entity-revision --features perfile -- -D warnings)
+	  cargo clippy -p entity-peer --all-features -- -D warnings)
 
 # Tier-1 clean = remove everything this checkout creates on the host (meta §3.3): the images, this checkout's two
 # target keys and the in-tree `target/`. The shared registry `$(CARGO_CACHE)` stays (cargo locks it; other checkouts
@@ -352,9 +341,6 @@ reclaim:
 # lib.rs. Without this row nothing builds that half for wasm32 — the feature
 # is not in WASM_FEATURES, since a wasm peer serves no `local/files` handler —
 # and a native import slipped into `types.rs` would fail at the consumer.
-#
-# `perfile` is not in it: a proposal's merge behind a switch, built only into an image a sibling
-# scores (`make build FEATURES=perfile`), never into a browser peer.
 WASM_FEATURES := inbox,continuation,subscription,clock,revision,query,history,compute,handlers,identity,role,registry,discovery,type-system,content,signaling,network
 WASM_WORKER_CRATES := -p entity-wasm-worker-host -p entity-wasm-worker-proxy -p entity-wasm-worker-protocol
 WASM_SESSION_CRATE := -p entity-session

@@ -1,11 +1,13 @@
 //! **A build's bytes are read through its run** — `app/builds` answering `get-request` (CONTENT
-//! §4.1–§4.4) on the path of a run its host KEPT (`app/builds/runs/{run_hex}`, PACKAGE A3-3), for the
+//! §4.1–§4.4) on the path of a run its host KEPT (`app/builds/[{H}/]runs/{run_hex}`, PACKAGE A3-3; a
+//! build's step in its repository's group, BUILD-FILE Am. 6 §15.1, WORKLOAD 23.4), for the
 //! run's log and for any file in an output the run names. Whoever may read the run may read what it
 //! printed and what it made, and nothing in `system/content` is granted (browser-rust B-381).
 //!
 //! ## What the body checks (CONTENT §4.4 step 1)
 //!
-//! 1. The resource is `/{host}/app/builds/runs/{run_hex}` — else `404 not_found`.
+//! 1. The resource is `/{host}/app/builds/runs/{run_hex}` or `/{host}/app/builds/{group}/runs/{run_hex}`
+//!    — else `404 not_found`.
 //! 2. The entity bound there is a run whose hash **is** `{run_hex}`, as the supervisor keeps every
 //!    ended run — else `404`. A kept run is never rewritten, so the record and its name agree.
 //! 3. The blob asked is the run's `log`, or the `content` of a file entry in one of the run's
@@ -43,13 +45,15 @@ use entity_sdk_content_handler::{not_served, refuse, serve_admitted};
 use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_dispatch::error::DispatchError;
 use entity_sdk_dispatch::op_error::OpError;
-use entity_sdk_workload::client::{kept_run_path, KEPT_RUNS};
+use entity_sdk_workload::client::kept_run_path_of;
 use entity_sdk_workload::records::Run;
 use entity_store::ContentStore;
 use entity_tree::trie::{Entry, SnapshotNodeData};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod build_op;
+pub mod publish;
+pub mod published;
 pub mod record;
 
 pub use record::{
@@ -71,13 +75,14 @@ pub const GET_REQUEST: &str = entity_sdk_content_handler::GET_REQUEST;
 pub const MAX_NODES: usize = 65_536;
 
 /// **What reading a build's bytes on `host` takes**: `get-request` on [`PATTERN`] over every kept
-/// run. Beside the `system/tree` `get` over `app/builds/*` that reads the runs, as a share gives a
-/// folder's (one entry per handler, K-24).
+/// run, in any group: `app/builds/*`, since a pattern cannot name `{group}/runs/` (core §5.4) and the
+/// body serves nothing but a kept run (step 1). Beside the `system/tree` `get` over `app/builds/*`
+/// that reads the runs, as a share gives a folder's (one entry per handler, K-24).
 pub fn read_grant(host: &str) -> GrantEntry {
     GrantEntry {
         readable: true,
         handlers: PathScope::new(vec![PATTERN.into()]),
-        resources: PathScope::new(vec![format!("/{host}/{KEPT_RUNS}*")]),
+        resources: PathScope::new(vec![format!("/{host}/{BUILDS}*")]),
         operations: IdScope::new(vec![GET_REQUEST.into()]),
         peers: None,
         constraints: None,
@@ -273,8 +278,15 @@ async fn serve(
 ) -> HandlerResult {
     let not_found = || refuse(STATUS_NOT_FOUND, "not_found", "no kept run at that path");
     let failed = |e: String| refuse(STATUS_INTERNAL_ERROR, "storage_error", &e);
-    // 1. A kept run's path.
-    let Some(named) = path.strip_prefix(&format!("/{local_pid}/{KEPT_RUNS}")) else {
+    // 1. A kept run's path: `runs/{run_hex}`, or `{group}/runs/{run_hex}` (WORKLOAD 23.4).
+    let Some(rest) = path.strip_prefix(&format!("/{local_pid}/{BUILDS}")) else {
+        return not_found();
+    };
+    let named = rest.strip_prefix("runs/").or_else(|| {
+        rest.split_once('/')
+            .and_then(|(_, r)| r.strip_prefix("runs/"))
+    });
+    let Some(named) = named.filter(|n| !n.is_empty() && !n.contains('/')) else {
         return not_found();
     };
     // 2. The run bound there, named by its own hash.
@@ -366,26 +378,29 @@ fn names(entry: &BundleEntry, blob: &Hash) -> bool {
 // The reader's half
 // ---------------------------------------------------------------------------
 
-/// Where `host` keeps `run` once it ended (PACKAGE A3-3): the path every read of its bytes names.
-pub fn kept_at(host: &str, run: &Run) -> Result<String, String> {
-    Ok(kept_run_path(host, None, &run.to_entity()?.content_hash))
+/// Where `host` keeps `run`, read at `at`, once it ended (PACKAGE A3-3): the path every read of its
+/// bytes names, in its instance's group (WORKLOAD 23.4; a build's step, `{H}`).
+pub fn kept_at(host: &str, at: &str, run: &Run) -> Result<String, String> {
+    kept_run_path_of(host, at, &run.to_entity()?.content_hash)
+        .ok_or_else(|| format!("{at} is not the path of a run on {host}"))
 }
 
-/// ⭐ **The bytes of `blob`, which `run` on `host` printed or made**: its log, or a file in one of
+/// ⭐ **The bytes of `blob`, which `run` (read at `at`) on `host` printed or made**: its log, or a file in one of
 /// its outputs. Read through the kept run, the blob and every chunk checked as they arrive. A run
 /// still going has not been kept and is not served yet; a blob the run does not name is
 /// [`ClosureMiss::NotServed`], exactly as one the host does not hold.
 pub async fn run_bytes(
     dispatch: &DispatchHandle,
     host: &str,
+    at: &str,
     run: &Run,
     blob: &Hash,
 ) -> Result<Vec<u8>, ClosureMiss> {
     let closure = if host == dispatch.local_peer_id() {
         local_closure(dispatch, blob).await?
     } else {
-        let at = kept_at(host, run).map_err(ClosureMiss::Failed)?;
-        entity_sdk_content_handler::client::closure_through(dispatch, host, PATTERN, &at, blob)
+        let kept = kept_at(host, at, run).map_err(ClosureMiss::Failed)?;
+        entity_sdk_content_handler::client::closure_through(dispatch, host, PATTERN, &kept, blob)
             .await?
     };
     let store = entity_store::MemoryContentStore::new();

@@ -2,6 +2,7 @@
 
 use std::fs;
 
+use entity_core::capability::CapabilityToken;
 use entity_core::crypto::IdentityKeypair;
 use entity_core::peer::transport::Listener;
 use entity_core::peer::{keepalive, PeerBuilder, PeerConfig};
@@ -156,6 +157,7 @@ pub async fn start(
     http_poll_prefix: &str,
     serve_namespace: Option<&str>,
     serve_closure_root: bool,
+    serve_cap_scope: Option<&str>,
     storage_override: Option<&str>,
     debug_grants: bool,
     seed_policy: Option<&str>,
@@ -186,8 +188,10 @@ pub async fn start(
              there is nothing to publish it)"
         );
     }
-    let scope_selected = serve_namespace.is_some() || serve_closure_root;
-    if publish_root && !scope_selected {
+    let cap_scope = serve_cap_scope.map(parse_serve_cap_scope).transpose()?;
+    let publish_scope = serve_namespace.is_some() || serve_closure_root;
+    let scope_selected = publish_scope || cap_scope.is_some();
+    if publish_root && !publish_scope {
         anyhow::bail!(
             "--publish-root requires --serve-namespace or --serve-closure-root \
              (the subtree to publish a signed root over: a content namespace, \
@@ -206,15 +210,15 @@ pub async fn start(
     if poll_enabled && !scope_selected {
         anyhow::bail!(
             "--http-poll-addr / --http-poll-mount-on-live requires a serving \
-             scope: --serve-namespace (content-namespace) or \
+             scope: --serve-namespace (content-namespace), \
              --serve-closure-root (closure-of-signed-root, NETWORK §6.5.6 \
-             Amendment 10)"
+             Amendment 10) or --serve-cap-scope (a capability, Amendment 5)"
         );
     }
     if !poll_enabled && scope_selected {
         anyhow::bail!(
-            "--serve-namespace / --serve-closure-root requires --http-poll-addr \
-             or --http-poll-mount-on-live"
+            "--serve-namespace / --serve-closure-root / --serve-cap-scope requires \
+             --http-poll-addr or --http-poll-mount-on-live"
         );
     }
     if publish_descriptors && files_flag.is_none() {
@@ -227,6 +231,7 @@ pub async fn start(
         );
     }
     bridges.check()?;
+    let files_event_drop_modified = bridges.files_event_drop_modified;
     let dir = config::peer_dir(name);
     if !dir.exists() {
         anyhow::bail!(
@@ -627,6 +632,14 @@ pub async fn start(
         .await?;
     }
 
+    // --files-event-drop-modified: test fault injection (HFS-26/HFS-28 on the wire), before any
+    // root's changes are emitted. Matches go peer's `-files-event-drop-modified`.
+    if files_event_drop_modified > 0 {
+        peer.reverse_write_sink()
+            .lose_modified(files_event_drop_modified);
+        println!("  files:   TEST FAULT: the reverse write loses the first {files_event_drop_modified} file modifications");
+    }
+
     // --files: configure a root of host/filesystem. Matches the go peer's
     // `-files name:/fs/path` so the cross-impl validate-peer suite can target
     // a configured root.
@@ -733,6 +746,13 @@ pub async fn start(
         if publish_root || serve_closure_root {
             Some(
                 std::sync::Arc::new(entity_core::peer::http_live::ClosureScope::new())
+                    as std::sync::Arc<dyn entity_core::peer::http_live::ScopePredicate>,
+            )
+        } else if let Some((include, exclude)) = cap_scope {
+            Some(
+                std::sync::Arc::new(entity_core::peer::http_live::CapTokenScope::new(
+                    serve_scope_capability(peer.shared().identity_hash, include, exclude),
+                ))
                     as std::sync::Arc<dyn entity_core::peer::http_live::ScopePredicate>,
             )
         } else {
@@ -899,6 +919,59 @@ pub fn show(name: &str) -> anyhow::Result<()> {
     println!("dir:        {}", dir.display());
 
     Ok(())
+}
+
+/// `--serve-cap-scope INCLUDE[,INCLUDE...][:EXCLUDE[,EXCLUDE...]]`: the resource patterns the
+/// serving capability includes and excludes. Empty items are dropped. ⛔ An empty include set is
+/// refused: a scope covering nothing serves nothing, which is never what was asked.
+fn parse_serve_cap_scope(spec: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let (include, exclude) = spec.split_once(':').unwrap_or((spec, ""));
+    let items = |s: &str| -> Vec<String> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let include = items(include);
+    if include.is_empty() {
+        anyhow::bail!("--serve-cap-scope requires at least one include pattern (got {spec:?})");
+    }
+    Ok((include, items(exclude)))
+}
+
+/// The serving capability (NETWORK §6.5.6 Amendment 5 §5A): `get` on the given resources, any
+/// handler, granted by this peer to itself. ⚠ **It is configuration, never a credential**: it is
+/// not signed, not recorded, never leaves this process and authorizes nothing but what the poll
+/// routes serve. `CapTokenScope` reads it with this peer as the granter, so a bare pattern is
+/// this peer's. `handlers` is `*` because one capability brackets both read faces (tree and
+/// content); what is served is set by `resources` and `get`.
+fn serve_scope_capability(
+    this_peer: entity_core::hash::Hash,
+    include: Vec<String>,
+    exclude: Vec<String>,
+) -> CapabilityToken {
+    use entity_core::capability::{GrantEntry, Granter, IdScope, PathScope};
+    CapabilityToken {
+        minted_under: None,
+        grants: vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["*".into()]),
+            resources: PathScope::with_exclude(include, exclude),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: Granter::Single(this_peer),
+        grantee: this_peer,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    }
 }
 
 /// Parse a history flag value: "pattern[:max_depth]"
@@ -1220,6 +1293,29 @@ pub async fn issue_binding(
         println!("  ttl_ms   : {ttl}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod serve_cap_scope_tests {
+    use super::parse_serve_cap_scope;
+
+    #[test]
+    fn the_spec_is_includes_then_excludes_and_an_empty_include_is_refused() {
+        assert_eq!(
+            parse_serve_cap_scope("system/validate/served/*:system/validate/served/secret")
+                .unwrap(),
+            (
+                vec!["system/validate/served/*".to_string()],
+                vec!["system/validate/served/secret".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_serve_cap_scope(" a/* , b/* ,").unwrap(),
+            (vec!["a/*".to_string(), "b/*".to_string()], vec![])
+        );
+        assert!(parse_serve_cap_scope(":a/secret").is_err());
+        assert!(parse_serve_cap_scope("").is_err());
+    }
 }
 
 #[cfg(test)]

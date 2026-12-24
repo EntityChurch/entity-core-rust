@@ -557,29 +557,48 @@ fn resolve_apply_capability(
         }
     };
 
-    // ⚠ **This arm is the DUAL-CHECK's handler-grant half (§6.8 row 2), not
-    // row 1** — it asks whether the executing handler's grant covers the
-    // target, which is the one authority row 2 names. The row-1 half of
-    // compute's eval path (the caller/installation grant + serve bound) is the
-    // tail noted at `eval/lookup.rs`; it is a no-op until compute declares a
-    // `max_scope`, and `handle_install` is ceiling-checked today.
     let qualified_target = qualify_path(target_path, ctx.local_peer_id);
-    if !entity_capability::check_permission(
-        target_op,
-        &qualified_target,
-        // §5.2: the peers dimension tests `extract_peer(uri, local)`. `target_path`
-        // is expression-supplied and MAY name a foreign peer, so this is the same
-        // escalation the dispatch path carried: `local` here let a `peers:{local}`
-        // (or absent) handler grant satisfy the F2 dual-check for a foreign target,
-        // which is precisely the ceiling the dual-check exists to enforce.
-        &EntityUri::extract_peer(&qualified_target, ctx.local_peer_id),
-        resource,
-        ctx_cap,
-        ctx.local_peer_id,
-    ) {
+    // §5.2: the peers dimension tests `extract_peer(uri, local)`. `target_path`
+    // is expression-supplied and MAY name a foreign peer, so this is the same
+    // escalation the dispatch path carried: `local` here let a `peers:{local}`
+    // (or absent) handler grant satisfy the F2 dual-check for a foreign target,
+    // which is precisely the ceiling the dual-check exists to enforce.
+    let target_peer = EntityUri::extract_peer(&qualified_target, ctx.local_peer_id);
+    // ⛔ **On the entity-native road the act is the CALLER's, and its ceiling
+    // is the handler's SERVE BOUND** (core 0.8.4.20 §6.1, `-C` Am. 10 row 70;
+    // row 65: matched on its grants in the local frame, never type-tested).
+    // This read the handler grant whatever `max_scope` said, so it refused an
+    // act inside `max_scope` and outside the grant, and admitted one inside
+    // the grant and outside a narrower `max_scope`. Off that road the ceiling
+    // is the evaluation's capability, as before. The frame's authority (above)
+    // is still required on both: a frame without it dispatches nothing.
+    let (covered, ceiling_name) = match ctx.caller_behalf_ceiling {
+        Some(bound) => (
+            bound.admits(
+                target_op,
+                &qualified_target,
+                &target_peer,
+                resource,
+                ctx.local_peer_id,
+            ),
+            "the handler's serve bound",
+        ),
+        None => (
+            entity_capability::check_permission(
+                target_op,
+                &qualified_target,
+                &target_peer,
+                resource,
+                ctx_cap,
+                ctx.local_peer_id,
+            ),
+            "Handler grant",
+        ),
+    };
+    if !covered {
         return Err(ComputeError::PermissionDenied(format!(
-            "Handler grant does not cover target: {}.{}",
-            target_path, target_op,
+            "{} does not cover target: {}.{}",
+            ceiling_name, target_path, target_op,
         ))
         .to_value());
     }

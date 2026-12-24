@@ -1,8 +1,8 @@
 //! ⛔ **Per-file DRAFT 7: each file is decided by its own writes, a sync merge
 //! decides nothing, and a conflict travels in the version** (arch
 //! `PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-…`, DRAFT 7, §2–§14).
-//! Behind the `perfile` feature, off by default: 3.21's pairwise merge stays
-//! the merge in every default build until the proposal folds.
+//! Folded as `EXTENSION-REVISION` 4.0 (through 4.2), and the only merge since:
+//! 3.21's pairwise merge and its peer-local conflict store are retired.
 //!
 //! **Built from the draft's text.** go's spike (`ext/revision/perfile*.go`)
 //! was read as interop context where the text is silent on bytes (the record's

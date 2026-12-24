@@ -841,6 +841,13 @@ impl Peer {
         self.sub_engine.as_ref()
     }
 
+    /// The reverse write's queue, filled where each tree change is emitted
+    /// (A14-2). Exposed for `ReverseWriteSink::lose_modified`, a test fault.
+    #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
+    pub fn reverse_write_sink(&self) -> &entity_local_files::ReverseWriteSink {
+        &self.reverse_write_sink
+    }
+
     /// `local/files` handler. Available when the `local-files` feature
     /// is enabled. Bindings call `.add_root(name, cfg)` to register a
     /// filesystem root mapping at runtime.

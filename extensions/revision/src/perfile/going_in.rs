@@ -138,6 +138,12 @@ impl RevisionHandler {
     /// ⛔ **The sync merge as an operation** (§3): `merge` with no per-call
     /// value, and the `pull` that wraps it. Called under the prefix lock,
     /// with `remote` admitted.
+    ///
+    /// ⛔ **`own_resolution` is false on a merge a person asks for** (4.2 §4.4.4:
+    /// *"if asked is not empty: … elif len(N) > 1: own_resolution"*). A call that
+    /// carries values and decides nothing answers the sync merge's state, never
+    /// this peer's configuration (§5.1, go G-21d-1; row
+    /// `rev_pf_asked_merge_never_falls_to_own_resolution`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn perfile_merge(
         &self,
@@ -148,6 +154,7 @@ impl RevisionHandler {
         remote: Hash,
         supplied: Option<&Supplied>,
         dry_run: bool,
+        own_resolution: bool,
     ) -> Result<HandlerResult, RevError> {
         let none = Supplied::new();
         let carried = supplied.unwrap_or(&none);
@@ -224,6 +231,11 @@ impl RevisionHandler {
                                 // §9.3: what this peer's own configuration
                                 // resolves is its write, on top, in this
                                 // same going-in.
+                                let candidates = if own_resolution {
+                                    candidates
+                                } else {
+                                    Vec::new()
+                                };
                                 match self.own_resolve(ctx, carried, v, candidates, &made).await? {
                                     Ok(None) => (v, "merged"),
                                     Ok(Some((own, own_made))) => {
@@ -467,7 +479,9 @@ impl RevisionHandler {
         };
         let Some(target) = asked.version else {
             return self
-                .perfile_merge(ctx, prefix, ph, local_head, remote, supplied, dry_run)
+                .perfile_merge(
+                    ctx, prefix, ph, local_head, remote, supplied, dry_run, false,
+                )
                 .await;
         };
         let said = asked.merged.said(&asked.open);

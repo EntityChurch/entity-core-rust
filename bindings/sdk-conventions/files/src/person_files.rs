@@ -1459,7 +1459,7 @@ impl PullVersioning {
             Some(entity_sdk::revision::RevisionConfigInput {
                 prefix: c.prefix.clone(),
                 auto_version: on,
-                merge_order: Some(c.merge_order.clone()),
+                merge_order: None,
                 // The kernel reads no `oscillation_depth` (REVISION R18-6).
                 oscillation_depth: None,
                 exclude: c.exclude.clone(),

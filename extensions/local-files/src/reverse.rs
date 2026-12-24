@@ -64,11 +64,35 @@ pub struct ReverseWriteSink(Arc<SinkInner>);
 struct SinkInner {
     queue: std::sync::OnceLock<mpsc::Sender<TreeChangeEvent>>,
     dropped: Arc<AtomicBool>,
+    /// Wakes the loop on a drop, so the reconcile runs even when no later change follows it.
+    woken: Arc<tokio::sync::Notify>,
+    /// [`ReverseWriteSink::lose_modified`]'s count still to lose.
+    lose_modified: std::sync::atomic::AtomicUsize,
 }
 
 impl ReverseWriteSink {
+    /// **TEST FAULT INJECTION** (`HFS-26`, `HFS-28` on the wire; go's `-files-event-drop-modified`):
+    /// the next `n` changes that MODIFY a binding under `host/filesystem/` are lost before the
+    /// queue, each reported as a drop, as a full queue reports one. Creates and everything else
+    /// pass, so a baseline of new files lands and an edit pull after it loses `n` files. `0`
+    /// loses none. Never set outside a test.
+    pub fn lose_modified(&self, n: usize) {
+        self.0.lose_modified.store(n, Ordering::SeqCst);
+    }
+
     /// One tree change, in emit order. Never blocks; a change that does not fit is a drop.
     pub fn deliver(&self, evt: &TreeChangeEvent) {
+        if evt.change_type == entity_store::ChangeType::Modified
+            && EntityUri::strip_peer_prefix(&evt.path).starts_with("host/filesystem/")
+            && self
+                .0
+                .lose_modified
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            self.note_dropped();
+            return;
+        }
         if let Some(queue) = self.0.queue.get() {
             if queue.try_send(evt.clone()).is_err() {
                 self.note_dropped();
@@ -78,6 +102,7 @@ impl ReverseWriteSink {
 
     fn note_dropped(&self) {
         self.0.dropped.store(true, Ordering::SeqCst);
+        self.0.woken.notify_one();
     }
 }
 
@@ -95,9 +120,10 @@ pub fn start_reverse_write_on(handler: Arc<LocalFilesHandler>, sink: &ReverseWri
         return;
     }
     let dropped = sink.0.dropped.clone();
+    let woken = sink.0.woken.clone();
     let tracker = Arc::new(ReverseTracker::default());
     tokio::spawn(async move {
-        reverse_write_loop(handler, queued, dropped, tracker).await;
+        reverse_write_loop(handler, queued, dropped, woken, tracker).await;
     });
 }
 
@@ -129,6 +155,7 @@ async fn reverse_write_loop(
     handler: Arc<LocalFilesHandler>,
     mut queued: mpsc::Receiver<TreeChangeEvent>,
     dropped: Arc<AtomicBool>,
+    woken: Arc<tokio::sync::Notify>,
     tracker: Arc<ReverseTracker>,
 ) {
     loop {
@@ -142,12 +169,13 @@ async fn reverse_write_loop(
                 None => break,
             },
             _ = handler.disks.arrival() => {}
+            _ = woken.notified() => {}
         }
         // Here, between events, so a write an arrival runs is ordered with the tree's changes.
         run_arrived(&handler).await;
         // A14-2: once what was delivered is written, what was not is found from state. A drop
-        // always leaves a later change queued (the one the broadcast skipped to, or the full
-        // queue's), so this is reached after it.
+        // wakes this loop (`woken`), so this is reached after it even when no later change is
+        // queued — a lost change that ends a burst is still reconciled.
         if queued.is_empty() && dropped.swap(false, Ordering::SeqCst) {
             tracing::warn!(
                 "reverse write: tree changes were lost on the way; reconciling every root from state (A14-2)"
@@ -171,11 +199,41 @@ async fn reverse_write_loop(
 /// A path seen and no longer bound is a missed deletion, and runs §5.4's reverse delete, which
 /// moves a file only when the disk holds what was seen.
 pub(crate) async fn reconcile_from_state(handler: &LocalFilesHandler) {
+    // A lost change may be a root's configuration leaving the tree (A13-2).
+    let names: Vec<String> = handler.roots.read().unwrap().keys().cloned().collect();
+    for name in names {
+        handler.drop_if_unconfigured(&name).await;
+    }
     let roots: Vec<RootMapping> = handler.roots.read().unwrap().values().cloned().collect();
     for root in roots.iter().filter(|r| !r.read_only) {
         if let Err(e) = reconcile_root(handler, root).await {
             tracing::warn!(root = %root.name, error = %e, "reverse write: the root was not reconciled after a lost tree change (A14-2)");
         }
+    }
+}
+
+/// ⛔ **A15-1: a start reconciles from what this peer last saw on its disk** (A14-2 *"at every
+/// start"*). A pull bound while its events died with the process meets a disk still holding the
+/// old file, and the start's seed flush would index it over the tree. So, before the watcher's
+/// walk binds anything, and only once the root is the directory recorded (§6.4): read the kept
+/// evidence and reconcile as a lost tree change is. A root with no record yet reconciles nothing
+/// (no evidence is no change), and a read-only root keeps none.
+pub(crate) async fn reconcile_at_start(handler: &LocalFilesHandler, root: &RootMapping) {
+    if root.read_only {
+        return;
+    }
+    if let Err(e) = root.disk.load().await {
+        tracing::warn!(root = %root.name, error = %e, "reverse write: the record was not read; the start reconciles nothing (A15-1)");
+        return;
+    }
+    if root.disk.check_identity(&root.fs_root).await != crate::diskstate::Identity::Same {
+        return;
+    }
+    if !root.disk.keep_seen(&root.fs_root, &root.prefix) {
+        return;
+    }
+    if let Err(e) = reconcile_root(handler, root).await {
+        tracing::warn!(root = %root.name, error = %e, "reverse write: the root was not reconciled at its start (A15-1)");
     }
 }
 
@@ -292,6 +350,13 @@ async fn process_event(
             if let Some(w) = handler.watchers.read().unwrap().get(root) {
                 w.confirm();
             }
+        }
+        return Ok(());
+    }
+    // ⛔ A13-2: a root whose configuration is unbound is served no longer.
+    if let Some(name) = bare.strip_prefix(crate::handler::ROOT_CONFIG_PREFIX) {
+        if evt.new_hash.is_none() && !name.is_empty() && !name.contains('/') {
+            handler.drop_if_unconfigured(name).await;
         }
         return Ok(());
     }

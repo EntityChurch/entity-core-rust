@@ -4,19 +4,20 @@
 //! matching, limit checking, token validation, and notification entity
 //! construction synchronously.  Pre-built `DeliveryWork` items are sharded
 //! by `subscription_id` across `DELIVERY_SHARD_COUNT` mpsc channels.  The
-//! async `start()` spawns one delivery worker per shard so cross-subscription
-//! deliveries run in parallel while within-subscription FIFO ordering is
-//! preserved (EXTENSION-SUBSCRIPTION v3.15 §5.2: within-sub deliveries MUST
+//! async `start()` spawns one worker per shard, which hands each item to its
+//! subscription's delivery lane, so cross-subscription deliveries run in
+//! parallel while within-subscription FIFO ordering is preserved (EXTENSION-SUBSCRIPTION v3.15 §5.2: within-sub deliveries MUST
 //! arrive in tree-change order; cross-sub parallelism is impl-defined and
 //! shard-by-`subscription_id` is the recommended shape per workbench-go's
 //! K=4 → 3.8× saturation measurement).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::hash::{Hash as _, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use web_time::Instant;
 
 use entity_capability::CapabilityToken;
@@ -219,7 +220,35 @@ struct ActiveSubscription {
     delivered_count: u64,
     last_delivery: Option<Instant>,
     created_at: Instant,
+    /// When this registration's deliveries began failing with no success
+    /// since ([`Engine::fails_past_grace`]). In-process: a re-armed
+    /// subscription starts again with `None`.
+    failing_since: Option<Instant>,
 }
+
+/// The refusal by which the subscriber says the inbox is gone (§5.7: *"the
+/// publisher's retention policy (§5.4) eventually evicts the subscription"*).
+const INBOX_GONE: &str = "handler_not_found";
+
+/// ⛔ **A subscription whose deliveries only fail ends** (§5.4 *Delivery
+/// failure* and *Server cleanup*, implementation-defined by §11.4). It retried
+/// forever, across restarts: browser-rust `-21-d` CR-21d-1 measured 3,294
+/// `lost` markers in 70 minutes on one peer, for pages long closed.
+#[derive(Debug, Clone, Copy)]
+struct FailureGrace {
+    /// After [`INBOX_GONE`]: long enough for a restarting subscriber to
+    /// re-register its inbox (§5.7), short enough that a closed page's
+    /// subscriptions do not outlive it by more than a minute.
+    inbox_gone: Duration,
+    /// After any other failure: a dropped connection alone ends nothing
+    /// (§5.6), so this is §5.4's *Server cleanup* period.
+    any: Duration,
+}
+
+const FAILURE_GRACE: FailureGrace = FailureGrace {
+    inbox_gone: Duration::from_secs(60),
+    any: Duration::from_secs(60 * 60),
+};
 
 /// Fact-tuple captured when the engine matches a subscription against a
 /// tree change and constructs a notification entity. Per GUIDE-INSPECTABILITY
@@ -272,11 +301,10 @@ enum LimitAction {
 // ---------------------------------------------------------------------------
 
 /// Number of delivery worker shards. Deliveries are routed to a shard by
-/// `hash(subscription_id) % DELIVERY_SHARD_COUNT`, so within-subscription
-/// FIFO ordering is preserved (single mpsc queue per shard, single worker
-/// consuming) while cross-subscription deliveries run concurrently across
-/// shards. Matches workbench-go's K=4 measurement (3.8× scaling on cross-
-/// peer saturation per EXTENSION-SUBSCRIPTION v3.15 §5.2 routing).
+/// `hash(subscription_id) % DELIVERY_SHARD_COUNT`; each shard's worker hands
+/// them, in order, to their subscription's delivery lane
+/// ([`Engine::enter_lane`]), so within-subscription FIFO ordering is
+/// preserved while cross-subscription deliveries run concurrently.
 pub const DELIVERY_SHARD_COUNT: usize = 4;
 
 /// The subscription engine that processes events and delivers notifications.
@@ -303,6 +331,14 @@ pub struct Engine {
     /// One receiver per shard, taken once by `start()`. Protected by
     /// Mutex<Option<>> so that only one `start()` call owns them.
     delivery_rxs: Mutex<Option<Vec<tokio::sync::mpsc::UnboundedReceiver<DeliveryWork>>>>,
+    /// ⛔ **One delivery lane per subscription: a silent subscriber holds only
+    /// its own queue** (browser-rust `-21-d` CR-21d-2; K-49). The shard worker
+    /// awaited each delivery, so one subscriber that never answered held every
+    /// subscription hashed to its shard for `DEFAULT_REQUEST_TIMEOUT` (30 s)
+    /// per notification. A key is present while its lane's task runs; the
+    /// queue holds what arrived behind the delivery in flight.
+    lanes: Mutex<HashMap<String, VecDeque<DeliveryWork>>>,
+    failure_grace: FailureGrace,
     /// Observe-only emit hooks per GUIDE-INSPECTABILITY v1.2 §2.1 #6.
     /// Fired synchronously inside `on_tree_change` after the notification
     /// entity is built and before the `DeliveryWork` is enqueued.
@@ -389,6 +425,8 @@ impl Engine {
             local_peer_id,
             delivery_txs,
             delivery_rxs: Mutex::new(Some(delivery_rxs)),
+            lanes: Mutex::new(HashMap::new()),
+            failure_grace: FAILURE_GRACE,
             emit_hooks: RwLock::new(Vec::new()),
             deliver_hooks: RwLock::new(Vec::new()),
             retentions: registered(Arc::new(entity_store::Retentions::new())),
@@ -817,6 +855,7 @@ impl Engine {
                 delivered_count: 0,
                 last_delivery: None,
                 created_at: Instant::now(),
+                failing_since: None,
             },
         );
 
@@ -912,7 +951,7 @@ impl Engine {
             let engine = self.clone();
             handles.push(tokio::spawn(async move {
                 while let Some(work) = rx.recv().await {
-                    engine.deliver_scoped(work).await;
+                    engine.enter_lane(work);
                 }
                 tracing::info!(shard, "subscription engine: delivery channel closed");
             }));
@@ -920,7 +959,37 @@ impl Engine {
         handles
     }
 
-    /// [`Self::deliver_notification`] on a worker task, in its own write
+    /// Hand `work` to its subscription's lane: behind the delivery in flight
+    /// if there is one, else on a new task that drains the lane and ends with
+    /// it. Never waits on a delivery, so no subscription waits on another's.
+    fn enter_lane(self: &Arc<Self>, work: DeliveryWork) {
+        {
+            let mut lanes = self.lanes.lock().unwrap();
+            if let Some(queue) = lanes.get_mut(&work.subscription_id) {
+                queue.push_back(work);
+                return;
+            }
+            lanes.insert(work.subscription_id.clone(), VecDeque::new());
+        }
+        let engine = self.clone();
+        spawn_task(async move {
+            let id = work.subscription_id.clone();
+            let mut next = Some(work);
+            while let Some(work) = next {
+                engine.deliver_scoped(work).await;
+                next = {
+                    let mut lanes = engine.lanes.lock().unwrap();
+                    let queued = lanes.get_mut(&id).and_then(VecDeque::pop_front);
+                    if queued.is_none() {
+                        lanes.remove(&id);
+                    }
+                    queued
+                };
+            }
+        });
+    }
+
+    /// [`Self::deliver_notification`] on a lane's task, in its own write
     /// scope (`entity_store::scope`, `PLAN-2026-11-18-a` step 1). The worker
     /// is a root: the delivery's dispatch joins this scope, and so does the
     /// `lost` marker a failed delivery binds, which was otherwise written
@@ -949,7 +1018,7 @@ impl Engine {
             let engine = self.clone();
             spawn_task(async move {
                 while let Some(work) = rx.recv().await {
-                    engine.deliver_scoped(work).await;
+                    engine.enter_lane(work);
                 }
                 tracing::info!(shard, "subscription engine: delivery channel closed");
             });
@@ -1326,12 +1395,16 @@ impl Engine {
         }
 
         // Build notification entity
+        // ⛔ §2.2: `hash` is *"absent on delete"* — a removal carries
+        // `previous_hash` only. The store's removal event carries the removed
+        // hash in `event.hash` too, so a deletion read as a put of it (G-21j-3).
+        let new_hash = (event.change_type != ChangeType::Deleted).then_some(&event.hash);
         let Some(notification_entity) = build_notification(
             &sub_data.subscription_id,
             event_name,
             sub_data.effective_disclosure(),
             &event.path,
-            &event.hash,
+            new_hash,
             event.previous_hash.as_ref(),
         ) else {
             return Outcome::Skip;
@@ -1461,6 +1534,7 @@ impl Engine {
                 if let Some(sub) = subs.get_mut(&work.subscription_id) {
                     sub.delivered_count += 1;
                     sub.last_delivery = Some(Instant::now());
+                    sub.failing_since = None;
                 }
                 drop(subs);
                 // §2.1 #7 deliver hook — success arm.
@@ -1534,8 +1608,47 @@ impl Engine {
                         hook(&event);
                     }
                 }
+                if self.fails_past_grace(&work.subscription_id, reason) {
+                    tracing::warn!(
+                        subscription_id = %work.subscription_id,
+                        code = reason,
+                        "subscription §5.4: no delivery has succeeded within its grace; \
+                         the subscription ends"
+                    );
+                    if let Err(e) = self
+                        .terminate_subscription_async(&work.subscription_id)
+                        .await
+                    {
+                        tracing::error!(
+                            subscription_id = %work.subscription_id,
+                            error = %e,
+                            "subscription §5.4: a subscription that only fails could not be ended"
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Record a failed delivery and say whether the subscription has now
+    /// failed, with no success between, for longer than its grace: the
+    /// subscriber's [`INBOX_GONE`] refusal (a transport failure's code is a
+    /// classifier constant, never that one) is judged against
+    /// [`FailureGrace::inbox_gone`], anything else against
+    /// [`FailureGrace::any`]. A subscription already ended is `false`.
+    fn fails_past_grace(&self, id: &str, code: &str) -> bool {
+        let now = Instant::now();
+        let mut subs = self.subscriptions.write().unwrap();
+        let Some(sub) = subs.get_mut(id) else {
+            return false;
+        };
+        let since = *sub.failing_since.get_or_insert(now);
+        let grace = if code == INBOX_GONE {
+            self.failure_grace.inbox_gone
+        } else {
+            self.failure_grace.any
+        };
+        now.duration_since(since) >= grace
     }
 
     /// [`entity_protocol::stored_capability_verifies`] over a capability this
@@ -1758,7 +1871,8 @@ fn check_limits(
 // ---------------------------------------------------------------------------
 
 /// The notification at the subscription's disclosure level (A-67 §14.1):
-/// at `hashes`, `uri`, `hash` and `previous_hash`; at `event`,
+/// at `hashes`, `uri`, `hash` and `previous_hash` (`hash` absent on a
+/// deletion, §2.2 — `None` here); at `event`,
 /// `subscription_id` and `event` and NOTHING else — every other member
 /// absent, never null or empty (one value, one encoding).
 fn build_notification(
@@ -1766,7 +1880,7 @@ fn build_notification(
     event: &str,
     disclosure: Disclosure,
     uri: &str,
-    hash: &Hash,
+    hash: Option<&Hash>,
     previous_hash: Option<&Hash>,
 ) -> Option<Entity> {
     let mut fields = vec![
@@ -1777,10 +1891,12 @@ fn build_notification(
         ),
     ];
     if disclosure == Disclosure::Hashes {
-        fields.push((
-            entity_ecf::text("hash"),
-            entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
-        ));
+        if let Some(hash) = hash {
+            fields.push((
+                entity_ecf::text("hash"),
+                entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
+            ));
+        }
         fields.push((entity_ecf::text("uri"), entity_ecf::text(uri)));
         if let Some(prev) = previous_hash {
             fields.push((
@@ -2508,7 +2624,7 @@ mod tests {
             "created",
             Disclosure::Hashes,
             "app/data",
-            &hash,
+            Some(&hash),
             None,
         )
         .unwrap();
@@ -3077,5 +3193,280 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── §5.4: a subscription whose deliveries only fail ends; one silent
+    // subscriber holds no other's delivery (browser-rust `-21-d`) ──
+
+    /// A token the engine decodes, so a notification reaches the deliverer.
+    fn decoding_token(store: &dyn ContentStore) -> Hash {
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        store.put(token).unwrap()
+    }
+
+    /// An engine over `index` with `grace`, one subscription `sub-1` on
+    /// `app/*` whose record is bound at its path, delivering through `deliver`,
+    /// its workers started.
+    fn failing_engine(
+        index: Arc<dyn LocationIndex>,
+        grace: FailureGrace,
+        deliver: DeliverFn,
+    ) -> Arc<Engine> {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let mut engine = Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            PEER.to_string(),
+        );
+        engine.failure_grace = grace;
+        let engine = Arc::new(engine);
+        let mut sub = make_sub_data("sub-1", "app/*");
+        sub.deliver_token = decoding_token(store.as_ref());
+        let record = Hash::compute("t", b"the subscription");
+        index.set(&engine.subscription_path("sub-1"), record);
+        engine.register_bound(sub, record);
+        *engine.deliver.write().unwrap() = Some(deliver);
+        let _workers = engine.start();
+        engine
+    }
+
+    /// One matching change, through the hook, the shard worker and the lane.
+    async fn change(engine: &Engine) {
+        let changed = Hash::compute("app/data", clock_nanos().to_string().as_bytes());
+        let event = TreeChangeEvent {
+            path: "app/data".to_string(),
+            hash: changed,
+            previous_hash: None,
+            new_hash: Some(changed),
+            change_type: ChangeType::Created,
+            context: None,
+        };
+        engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
+            .unwrap();
+    }
+
+    /// Wait until `calls` deliveries have been attempted and their lane is idle.
+    async fn settled(engine: &Engine, calls: &std::sync::atomic::AtomicUsize, want: usize) {
+        for _ in 0..400 {
+            if calls.load(std::sync::atomic::Ordering::SeqCst) >= want
+                && engine.lanes.lock().unwrap().is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{want} deliveries never settled");
+    }
+
+    fn refusing(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        answer: fn() -> HandlerError,
+    ) -> DeliverFn {
+        Arc::new(move |_req| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Err(answer()) })
+        })
+    }
+
+    fn inbox_gone() -> HandlerError {
+        crate::delivery_refused(404, "handler_not_found")
+    }
+
+    const ENDS_AT_ONCE: FailureGrace = FailureGrace {
+        inbox_gone: Duration::ZERO,
+        any: Duration::from_secs(3600),
+    };
+
+    /// ⛔ **The subscriber's `handler_not_found` ends the subscription once
+    /// its grace has passed** (§5.4 *Delivery failure*, §5.7): the record is
+    /// unbound and nothing more is delivered. It retried forever.
+    #[tokio::test]
+    async fn a_subscription_whose_inbox_is_gone_ends_after_its_grace() {
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = failing_engine(
+            index.clone(),
+            ENDS_AT_ONCE,
+            refusing(calls.clone(), inbox_gone),
+        );
+
+        change(&engine).await;
+        settled(&engine, &calls, 1).await;
+        assert_eq!(
+            lost_markers(index.as_ref()).len(),
+            1,
+            "the failure's §4.7 marker"
+        );
+        assert!(
+            index.get(&engine.subscription_path("sub-1")).is_none(),
+            "a subscription whose inbox is gone was not ended"
+        );
+        change(&engine).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an ended subscription was delivered to again"
+        );
+    }
+
+    /// ⛔ **Within its grace, and for any code but `handler_not_found`, a
+    /// failure ends nothing** — the code selects the grace: a refusal of the
+    /// token is §5.4's cleanup period, not the inbox's absence. A
+    /// `connection_broken` alone ends nothing (§5.6).
+    #[tokio::test]
+    async fn only_the_inbox_gone_refusal_ends_a_subscription_inside_the_cleanup_period() {
+        for (name, answer) in [
+            (
+                "capability_denied",
+                (|| crate::delivery_refused(403, "capability_denied")) as fn() -> HandlerError,
+            ),
+            ("connection_broken", || {
+                HandlerError::Internal("connection broken".into())
+            }),
+        ] {
+            let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let engine =
+                failing_engine(index.clone(), ENDS_AT_ONCE, refusing(calls.clone(), answer));
+            change(&engine).await;
+            change(&engine).await;
+            settled(&engine, &calls, 2).await;
+            assert!(
+                index.get(&engine.subscription_path("sub-1")).is_some(),
+                "{name}: a failure inside the cleanup period ended the subscription"
+            );
+        }
+        // The default inbox-gone grace holds a restarting subscriber's
+        // subscription through its first refusals (§5.7).
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = failing_engine(
+            index.clone(),
+            FAILURE_GRACE,
+            refusing(calls.clone(), inbox_gone),
+        );
+        change(&engine).await;
+        change(&engine).await;
+        settled(&engine, &calls, 2).await;
+        assert!(index.get(&engine.subscription_path("sub-1")).is_some());
+    }
+
+    /// ⛔ **A success starts the grace again**: failures either side of a
+    /// delivery that landed are not one failing run.
+    #[tokio::test]
+    async fn a_delivery_that_lands_restarts_the_failure_grace() {
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (counted, failing) = (calls.clone(), fail.clone());
+        let deliver: DeliverFn = Arc::new(move |_req| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let refuse = failing.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if refuse {
+                    Err(inbox_gone())
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let grace = FailureGrace {
+            inbox_gone: Duration::from_millis(300),
+            any: Duration::from_secs(3600),
+        };
+        let engine = failing_engine(index.clone(), grace, deliver);
+
+        change(&engine).await;
+        settled(&engine, &calls, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        change(&engine).await;
+        settled(&engine, &calls, 2).await;
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        change(&engine).await;
+        settled(&engine, &calls, 3).await;
+        assert!(
+            index.get(&engine.subscription_path("sub-1")).is_some(),
+            "a failure after a landed delivery was judged from the failure before it"
+        );
+        // And the run that follows does end, once its own grace has passed.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        change(&engine).await;
+        settled(&engine, &calls, 4).await;
+        assert!(index.get(&engine.subscription_path("sub-1")).is_none());
+    }
+
+    /// ⛔ **A subscriber that never answers holds no other subscription's
+    /// delivery** (browser-rust `-21-d` CR-21d-2). Both subscriptions hash to
+    /// one shard and the silent one is queued first; the shard's worker
+    /// awaited it, so the live one was never delivered.
+    #[tokio::test]
+    async fn a_silent_subscriber_holds_no_other_subscriptions_delivery() {
+        let ids: Vec<String> = (0..)
+            .map(|n| format!("sub-{n}"))
+            .filter(|id| shard_for(id) == 0)
+            .take(2)
+            .collect();
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
+            PEER.to_string(),
+        ));
+        for (id, uri) in ids.iter().zip(["silent/inbox", "live/inbox"]) {
+            let mut sub = make_sub_data(id, "app/*");
+            sub.deliver_uri = uri.to_string();
+            sub.deliver_token = decoding_token(store.as_ref());
+            engine.register(sub);
+        }
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = live.clone();
+        let deliver: DeliverFn = Arc::new(move |req| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                if req.deliver_uri == "silent/inbox" {
+                    std::future::pending::<()>().await;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        *engine.deliver.write().unwrap() = Some(deliver);
+        let _workers = engine.start();
+
+        change(&engine).await;
+        change(&engine).await;
+        for _ in 0..400 {
+            if live.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the live subscriber waited behind the silent one on their shard"
+        );
+        assert_eq!(
+            engine.lanes.lock().unwrap().get(&ids[0]).map(VecDeque::len),
+            Some(1),
+            "the silent subscriber's second notification waits in its own lane"
+        );
     }
 }

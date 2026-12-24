@@ -16,11 +16,11 @@ Development lands on `dev`; `master` carries the last release.
 ## [0.12.0] — 2026-12-21
 
 This section is the change from `0.11.0` to `0.12.0`. The protocol text this release implements is
-`ENTITY-CORE-PROTOCOL` 0.8.4.18 (`specs/ENTITY-CORE-PROTOCOL.md`, sha256
-`968d25c567ac1678facc657031c5e717407d0a5534a27803a2c4d727b3c96cb2`). Whether a `0.11.0` peer and a `0.12.0` peer
+`ENTITY-CORE-PROTOCOL` 0.8.4.20 (`specs/ENTITY-CORE-PROTOCOL.md`, sha256
+`304338e21ae8ac10051eaf24795e2472bd8a990a153fff8063476438c4e582d0`). Whether a `0.11.0` peer and a `0.12.0` peer
 interoperate has not been measured; treat them as not interoperating, and upgrade every peer you connect together.
 
-**Revision:** this release's default build implements `EXTENSION-REVISION` 3.21. The per-file merge that `EXTENSION-REVISION` 4.0 makes the only one is built with the `perfile` feature of `entity-revision` (`make build FEATURES=perfile` for the `entity` binary); it becomes the default in a later release. Entries below marked *per-file* apply only to that build.
+**Revision:** this release implements `EXTENSION-REVISION` 4.2 as its only merge: each path is decided by its own writes, going in decides nothing, and an open conflict is a record inside the prefix, at `.conflicts/{path}`, that travels in the version, so every peer holding the version shows it and a settlement reaches every peer like any other write. `EXTENSION-REVISION` 3.21's merge and its peer-local conflict store (`system/revision/{H}/conflicts/`) are removed, with no compatibility mode. The entries below that describe 3.21's merge (`caller_side`, `merge_order`, cross-links, a merge base or a virtual base, conflicts stored per peer) record steps this release passed through and do not describe it; entries marked *per-file* describe every build. The `perfile` cargo feature is kept and does nothing, so a build that names it still builds.
 
 The round below implements core `-F`, `-G`, `-H`, `-J` and `-K` and the `EXTENSION-COMPUTE` proposals *a
 reactive re-evaluation verifies the authority it runs under*, *code that arrives as data runs with no authority* and *the
@@ -29,13 +29,13 @@ content-store allowance is `true`, and `install` admits what it allows*, which h
 `-L` (*the code names what the peer cannot do*), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.14, and core `-P`
 (*a grant grants what each of its entries grants*, below), which has since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.16,
 and core `-N` (*a mint at a caller's request passes on no more than the capability could*), which has since folded as
-`ENTITY-CORE-PROTOCOL` 0.8.4.18. This tree is pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.18; 0.8.4.17's changes are
+`ENTITY-CORE-PROTOCOL` 0.8.4.18, and core `-M` (*what a reader verifies with travels to it, and two results are named*,
+with Amendments 1–5) and `-C` rows 57–70 (*where a copy disagrees with its home, the home governs*), which have since
+folded as `ENTITY-CORE-PROTOCOL` 0.8.4.19 and 0.8.4.20. This tree is pinned to `ENTITY-CORE-PROTOCOL` 0.8.4.20; 0.8.4.17's changes are
 wording (how a key pair names its key type, and whose view the peer-namespacing example shows); 0.8.4.15 removed core `-I` (*a dispatch marked
 `open_connection_only`*) from the protocol and from `EXTENSION-NETWORK` (1.26); the mode itself is kept, as the `SDK-OPERATIONS` draft *an open-only
 `execute` begins no session for anything it causes* (§4.1.4, §12.6), below. It also implements proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by
-Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-M` DRAFT 1 and Amendment 1 (*what a reader verifies with travels to
-it, and two results are named*), `-C` Amendment 5 rows 57, 59 and 60 and Amendment 6
-rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes*, the
+Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, the `EXTENSION-COMPUTE` draft *a closure's authority follows its road, never its bytes*, the
 `EXTENSION-CONTINUATION` draft *a resume is judged before it consumes*, R2 of the `EXTENSION-ROLE` draft *ROLE
 mints only under a caller's capability* (*`delegate` refuses at issue what C could never use*), and `EXTENSION-CONTENT` v3.9 (*the blob carries
 its chunk sizes*; *one chunker for all content*; *a trie key is routed by its own bytes*; *a chunk size is the sender's
@@ -49,11 +49,15 @@ requests now answer with a refusal where they were served. Three public structs 
 with a struct literal and no `..Default::default()`. `PeerError` gained a variant (`RecvTimeout`), which breaks
 an exhaustive `match`. Three public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
 takes the handler's recorded expression hash, `entity_handler::write_revocation_marker_async` no longer takes a
-revoker or an expiry, and `entity_revision::merge::store_conflict_async` takes only the caller's head, reading each conflict's two versions
-from `ConflictInfo`, which gained `version_local` and `version_remote`. `entity_revision::merge::merge_snapshots_with_rule`
-takes the merge's order. `entity_revision::dag::MergeBase::Base(Hash)` is now `Members(Vec<Hash>)`, every maximal
+revoker or an expiry. With 3.21's merge, `entity_revision::merge::{merge_snapshots, merge_snapshots_with_rule,
+normalize_merge_sides, store_conflict_async, find_merge_strategy, MergeResult, ConflictInfo}`,
+`entity_revision::engine::DEFAULT_MERGE_ORDER` and `RevisionConfig::merge_order`, and `entity_sdk::{RevisionConflict,
+ConflictSides}` are removed: a conflict is read with `entity_sdk::RevisionConflictRecord`. The published descriptors of
+`system/revision/conflict` (now `{path, frontier, shown}`) and `system/revision/entry` (gains `derived`) changed shape. A
+`system/revision` config carrying `merge_order` is no longer refused for its value, and the member is not read.
+`entity_revision::dag::MergeBase::Base(Hash)` is now `Members(Vec<Hash>)`, every maximal
 common ancestor, and `entity_revision::dag::find_common_ancestor` is removed: a criss-cross has no one held base.
-`entity_sdk::revision::RevisionConflict` gained `caller_is_remote`. `entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
+`entity_revision::dag::check_relationship` returns `RelationshipAnswer`, so a walk cut
 at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
@@ -180,8 +184,17 @@ that builds one with a struct literal; `entity_handler::authorizing_entry` state
   by the record's absolute path (`/{peer}/app/repos/{id}`), so a host builds one it keeps by the same call;
   `build(dispatch, host, whose, &Repo, version, key)`; every build record is filed at `app/builds/{H}/started/{id}`
   (`started_prefix`, `started_path`; `STARTED` is gone, `BUILDS` is the root) and the call's resource is that record;
-  `Started` gains `subject` (`{H}`); `build_grants` takes an optional `{H}`. A step's instance is `{H}` or
-  `{H}-{step}` (`entity_sdk_repos::build::instance_of`), never the `repo_id`.
+  `Started` gains `subject` (`{H}`); `build_grants` takes an optional `{H}`. A step's instance is `{H}/{step}`
+  (`entity_sdk_repos::build::instance_of`; the one step of a file with no `[steps]` is `{H}/build`), never the `repo_id`.
+- **A build's runs are kept in its repository's space, `app/builds/{H}/`** (`APP-CONVENTION-BUILD-FILE` Amendment 6
+  §15.1; browser-rust BLD-2). Each step runs as the grouped instance `host/workload/{H}/{step}`, so its ended run is kept
+  at `app/builds/{H}/runs/{run_hex}` and indexed at `app/builds/{H}/inputs/`, and a grant over `app/builds/{H}/*` and
+  `host/workload/{H}/*` covers one repository's builds and no other's. Runs kept before this change stay where they were
+  and are still served. ⚠ **Break, `entity-sdk-builds-handler`:** `app/builds` serves `get-request` on a kept run in a
+  group as well as a flat one, and `read_grant` is over `app/builds/*`, since a pattern cannot name `{group}/runs/` (the
+  body serves nothing but a kept run); `kept_at(host, at, run)` and `run_bytes(dispatch, host, at, run, blob)` take the
+  path the run was read at, which names its group. `entity_sdk_workload::client` gains `instance_of_run` and
+  `kept_run_path_of`.
 - **`entity-sdk-site`: a site carries its look** (browser-rust `B-413`; arch's `APP-CONVENTION-THEME` DRAFT 1 and
   Amendment 1). `blocks`: the `:::` container directive read from a page body, the floor reading that drops fences, and a
   block's `extends` walk (§2). `theme`: the `app/theme` record — core values, schemes, per-block values, ranked sheets,
@@ -300,12 +313,29 @@ signature over a published-root entity (`entity_tree::root_tracker::summary_excl
 another handler is now left out, and a tracking-config write is now summarized on the incremental road as the full
 build always did, so **the root a peer tracking `system/` publishes changes once**.
 
+**A merge a person asks for that decides nothing answers the sync merge's state** (`EXTENSION-REVISION` 4.2 §4.4.4,
+§5.1). A `merge` or `pull` carrying a per-call value whose values decided no path fell through to this peer's own
+configuration, which could then resolve the path. It now answers `merged_with_conflicts` with the path open, as the
+text says (*"Nothing decided, no version: the answer is the sync merge's"*); with no per-call value, this peer's own
+configuration still resolves what it can.
+
+**A folder's open conflict shows on every member, and settling it on one settles it on all** (`entity-sdk-files`;
+`APP-CONVENTION-FILES` Amendment 20, `FILES-CONFLICT-ON-EVERY-DEVICE-1`). The conflict is the record in the folder's own
+`.conflicts/`, so a member that pulls it shows it, and a person's choice is a version every member takes. A `keep-both`
+merge now leaves the conflict open, with the other edit beside the file as its kept copy; deleting either closes it
+(`folder_sync::keep_one_copy` commits, so the folder stops showing it at once). No sync holds its pull while the other
+member has a conflict open: `Hold::Respect` pulls as `Hold::TakeAnyway` does, since a hold would keep a third member from
+ever showing the conflict. `folder_sync::conflicts_prefix` names the folder's `.conflicts/`, and `folder_sync::open_conflicts` and
+`Conflict::from_record` are new. **Keep mine still keeps this peer's own edit**: the record names no side, so when a sync
+goes in this peer notes which of the conflict's writes it already held (`folder_sync::conflict_sides_path`, read with
+`decode_conflict_sides`), and a `Conflict`'s `ours` is that write; for a conflict that arrived already open it is the edit
+the folder shows. Keeping an edit the folder shows nowhere (under *Let me choose*) binds it at the name and commits.
+
 **A revision 4.0 conflict record can be read without the merge** (`EXTENSION-REVISION` 4.0 §4). Added:
 `entity_types::RevisionConflictRecord`, re-exported as `entity_sdk::RevisionConflictRecord`: the
 `system/revision/conflict` a per-file merge leaves at `{prefix}.conflicts/{path}`, decoded and encoded. It holds the
 path, the frontier writes as `(version, entity)` pairs (`entity` absent for a delete) and the entity `shown`, and it
-names no caller's side. It is the type the merge itself writes the record with. `entity_sdk::RevisionConflict` is
-3.21's shape and is read from the peer-local store that 4.0 retires.
+names no caller's side. It is the type the merge itself writes the record with, and it replaces `entity_sdk::RevisionConflict`, which is removed.
 
 **A revision conflict names the caller's side** (`EXTENSION-REVISION` 3.18 §2.2, §4.4.4). `system/revision/conflict`
 gains the required `caller_side` (`"local"` or `"remote"`; its descriptor gains the member), and its `version_local`
@@ -313,8 +343,7 @@ and `version_remote` are now the merge's ordered versions, as its `local` and `r
 were the caller's head and the version merged in, so **an entity a `merge` or a fast-forward wrote under
 `merge_order: "deterministic"` from the higher of the two heads now carries the two versions the other way round**.
 `entity_sdk::RevisionConflict::decode` reads `caller_side`, so its `version_local` is still the caller's head for an
-entity written either way. `entity_revision::merge::store_conflict_async` takes the merge's order after the two
-versions, and `entity_revision::merge::sides_swapped` is the one statement of when a merge swaps its sides.
+entity written either way.
 
 **A stale `merge`, `cherry-pick` or `revert` applies nothing, and every writer of a revision head waits for the
 others** (`EXTENSION-REVISION` §4.4.4 invariant (2), as the amendment folding as 3.19 restates it). Auto-version, a
@@ -352,7 +381,6 @@ them then merged against an older base and could conflict where it should have m
 cover the same content versions now hold one hash, so peers following each other settle with every lineage kept.
 `converged_identical` now carries `version`, the head after the merge; under `dry_run` it names the same version and
 nothing is stored or moved. A version this peer cannot read through answers `409 shallow_history`, as any merge does.
-Added: `entity_revision::dag::same_root_target` and `SameRootTarget`.
 
 **A merge no longer reads a version hash to choose anything at a path, and a criss-cross merges against a virtual
 base** (`EXTENSION-REVISION` §2.2–§2.4, §3.3, §5.1, the `FOLLOWING` amendments 11 and 12, folding as 3.21). Under the
@@ -1031,6 +1059,36 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **A peer names itself** (`entity-sdk-feed` `profile`): the peer's profile, an `app/feed/collection` at
+  `/{peer}/app/feed/profile` whose `title` is the name it gives itself (arch's FEED profile draft, DRAFT 1 §2.1).
+  `name_self` writes or renames it, keeping what the profile held; `read_profile` reads it from that peer in one
+  attempt with no establish ladder; `self_name` is what a view may show of it, bounded and without control
+  characters. `FeedCollection::new` and `from_entity` are no longer test-only. Binds and resolves nothing.
+  Additive. entity-browser-rust's lane (`B-441`).
+- **A builder's builds, planned for a static publication** (`entity-sdk-builds-handler` `publish::plan`):
+  for each repository `{H}` named, every kept run and its inputs index, the `build-provenance` records about
+  each output with their signatures, and by hash each run's log and each output's closure: what `published`
+  reads back. A build's own record (`started/`, which names who asked) is not carried. A run whose output is
+  not held refuses the plan. Writes and signs nothing. Additive.
+- **A builder's builds, read from its publication** (`entity-sdk-builds-handler` `published`): the runs
+  it kept under each repository's `{H}`, the `build-provenance` records about an output, an output's
+  files and their bytes, from a static origin's signed root and content route, with no peer answering.
+  Every body is checked against the hash that named it, a run against the hash it is kept under, an
+  output's files against its name, recomputed. A walk is bounded and says when it stopped short.
+  `pointed` reads what a link under `app/builds/` names (a kept run, or `provenance/{P}/…`), and
+  `runs_that_made` finds the runs that made P. `Road` and `run_bytes_over` read a run's bytes live or
+  published. Beside it: `OriginFeedSource::enumerate`, `Published::{get, enumerate, content, blob}` and
+  `entity_sdk_repos::bundle::bundle_files_in` (a bundle read by its name). Additive; no signature changed.
+
+- **`entity peer start --files-event-drop-modified N`**: a test fault for conformance suites. The reverse write loses
+  the first N tree changes that modify a file under a root, each reported as a lost change, so a suite can check that
+  a lost change is found from state and never rolled back. Off (`0`) by default; the same flag as the Go peer's.
+  `ReverseWriteSink::lose_modified` is the same fault in process, and `Peer::reverse_write_sink` reaches it.
+- **`entity peer start --serve-cap-scope INCLUDE[,INCLUDE...][:EXCLUDE[,EXCLUDE...]]`** (`EXTENSION-NETWORK` §6.5.6
+  Amendment 5): the HTTP poll routes serve what a capability granting `get` on those resource patterns covers, judged
+  by the same permission check the live surface uses, so an excluded path answers `404`, as a path not held does. A
+  bare pattern is this peer's. It needs `--http-poll-addr` or `--http-poll-mount-on-live`, is exclusive with
+  `--serve-namespace` and `--serve-closure-root`, and refuses an empty include set. The same flag as the Go peer's.
 - **The peer network** (`entity-sdk-peer-network`, and the shell's `network` verb). Any connected peer says what it
   serves: its handler roster, read over the link under the default connection grant, with nothing else shared.
   `classify` turns a roster into *native access* (it serves a `host/` handler) or *a browser peer*, and what it
@@ -1623,6 +1681,57 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Fixed
 
+- **A subscription's notification of a deletion no longer carries `hash`** (`EXTENSION-SUBSCRIPTION` §2.2: *"absent on
+  delete"*; a removal carries `previous_hash` only). At the `hashes` disclosure it carried the removed entity's hash in
+  `hash` as well, so a receiver following §6.3's mirror recipe read every removal as a `put` of that hash and refused
+  it, and the removed files stayed at the mirror. A creation and an update still carry `hash`.
+- **An entity-native handler's act on its caller's behalf is bounded by its serve bound** (core §6.1 and §6.3; `-C`
+  rows 65 and 70): its `max_scope` when it declares one, its own grant when not, matched on the bound's entries and
+  never tested as a capability. A `compute/apply` that supplies the caller's capability was bounded by the handler's
+  own grant whatever `max_scope` said, both when the expression checked it and when the request was dispatched, so
+  an act inside `max_scope` and outside the grant was refused and one inside the grant and outside a narrower
+  `max_scope` was admitted. A handler that declares no `max_scope` answers as before. `entity_capability::ServeBound`
+  gains `admits`.
+- **Revoking a caller's capability ends every authority minted on its behalf, however many hops down** (core §6.2
+  *Mints at a caller's request* rule 3). A stored grant's `minted_under` chain was read along `parent` links only, so a
+  handler that registered another handler on its own behalf, and that handler's own registrations in turn, kept
+  running after the capability of the caller who started the chain was revoked. Every `minted_under` a link carries is
+  now read as part of the chain, for revocation and for validity, at dispatch and wherever a policy entry is read.
+- **The handshake reads a policy entry's authority as every other reader does** (§4.4). It checked only whether the
+  capability the entry was minted under was revoked, so an entry whose chain held a link past its `expires_at` still
+  granted at the handshake. Such an entry now grants nothing there, as it already did at `request`.
+- **`entity-local-files`: what this peer last saw on a root's disk survives a start, and a start reconciles from it**
+  (`EXTENSION-HOST-FILESYSTEM` Amendment 15, A15-1 and A15-3). It was kept in memory only, so a pull bound while its
+  changes were never written to disk, because the peer stopped first, met a disk still holding the old files at the
+  next start, and the start's walk indexed each old file over the newer binding. It is now kept in the root's own state
+  at `.entity/host-filesystem/seen`, written within half a second of a change, and read when a watcher starts, before
+  the walk binds anything and only once the root is the directory recorded for it. A write missed while stopped is
+  then pending with no writer, and a deletion missed while stopped is moved to `.entity/host-filesystem/recovery/`
+  and stays unbound, rather than being bound again and sent back. A read-only root keeps no record. A root with no
+  record yet, as on the first start after upgrading, reconciles nothing at that start.
+- **`entity-local-files`: a change to a root's disk-state record writes that entry, not the whole record**
+  (`EXTENSION-HOST-FILESYSTEM` §5.6). Every pending write and every conflict was held in one entity, written again in
+  full at each change, so the storage a pull took grew with the square of its file count, and history kept every copy.
+  Each pending write and each conflict is now its own entity beneath the record, at
+  `system/config/host/filesystem/watch/{root}/disk-state/pending/` and `…/conflict/`, written when it changes and
+  unbound when it clears. The record keeps the root's identity, the last refusal, name collisions and names that are not
+  UTF-8. A record written by an earlier build is split at the root's first start, with no entry dropped.
+- **`entity-local-files`: a root whose configuration is removed is no longer served from that moment**
+  (`EXTENSION-HOST-FILESYSTEM` §8.1, Amendments 12 and 13). Roots were mapped when mounted and dropped only when a
+  mount was refused, so a root whose configuration at `system/config/host/filesystem/root/{root}` was unbound while
+  the peer ran kept answering every operation, and its watcher kept binding, until the next start. Every operation
+  under it now answers `404 root_mapping_not_found` once the removal is seen, and its watcher stops. Nothing bound
+  under the root is unbound: the files stay in the tree, and reach no disk.
+- **`entity-subscription`: a subscription whose deliveries only fail ends** (`EXTENSION-SUBSCRIPTION` §5.4
+  *Delivery failure* and *Server cleanup*). A failed delivery bound its `lost` marker and ended nothing, so a
+  subscription for a closed page was retried on every matching change, across restarts. It now ends, its record
+  unbound, once it has failed with no successful delivery between for 60 s when the subscriber answers
+  `handler_not_found` (the inbox is gone, §5.7), or for one hour for any other failure. A dropped connection alone
+  still ends nothing (§5.6). The period is counted in memory, so it starts again when the publisher restarts.
+- **`entity-subscription`: a subscriber that never answers delays no other subscription's notifications** (§5.2).
+  Each delivery worker awaited the delivery it was making, so one silent subscriber held every subscription sharing
+  its worker for the request timeout (30 s) per notification. Each subscription now has its own delivery lane, which
+  keeps its notifications in order.
 - **`entity-local-files`: a tree change the reverse write never received is found from state, and is written for
   nobody** (`EXTENSION-HOST-FILESYSTEM` Amendment 14, A14-2). The reverse write read the peer's tree-change broadcast
   (256 changes) and skipped past a lag silently, so a pull of a few hundred files wrote only some of them, and a later
@@ -1633,8 +1742,8 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   one, is detected; once the queue drains, each writable root is compared with what this peer last saw on its disk. A path the tree changed while the disk still holds what was last seen there is recorded pending with no
   writer, so no rescan indexes the old file over it, and it lands when the path is written again. A path where both
   changed is a conflict. A path seen and no longer bound runs the reverse delete. The owner's authority is never used
-  to write a found change. A change lost across a restart is not yet found this way: what this peer saw on its disk
-  is kept in memory only.
+  to write a found change. A change lost across a restart is found the same way at the next start (below). A lost
+  change is reconciled even when no later change follows it.
 - **`entity-local-files`: a directory renamed out of a root, or within it, reconciles the root** (`EXTENSION-HOST-FILESYSTEM`
   Amendment 14, A14-3). Its one event names none of its files, and the watcher unbound only the directory's own path,
   where nothing was bound, so every file under it stayed bound. A deletion event for a path with bindings beneath it

@@ -157,6 +157,11 @@ fn disk_relative(root: &RootMapping, relative: &str) -> Result<String, PathRefus
 /// watched or written by the reverse write.
 pub(crate) const RECOVERY_DIR: &str = ".entity/host-filesystem/recovery";
 
+/// A15-1: where what this peer last saw on a root's disk is kept, so it survives a start
+/// ([`crate::diskstate::RootDisk::keep_seen`]). Host state like [`RECOVERY_DIR`]: refused, never
+/// listed, watched, served or synced.
+pub(crate) const SEEN_FILE: &str = ".entity/host-filesystem/seen";
+
 /// What a build before A14-1 kept its trash in, at the root's top: still refused, and moved into
 /// [`RECOVERY_DIR`] when the root is configured ([`adopt_old_trash`]).
 pub(crate) const OLD_TRASH_DIR: &str = ".host-filesystem-trash";

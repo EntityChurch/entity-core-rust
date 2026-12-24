@@ -35,6 +35,8 @@ pub struct HostBridges {
     /// EXTENSION-HOST-FILESYSTEM here. The handler is the kernel's, always served; only a literal
     /// grant reaches it (§7.1). Matches go peer's `-host-filesystem-grant`.
     pub filesystem_grants: Vec<FilesystemGrant>,
+    /// `--files-event-drop-modified`: test fault injection, see `ReverseWriteSink::lose_modified`.
+    pub files_event_drop_modified: usize,
     /// `--serve-repos`: REPOS' `app/repos` (`entity_sdk_repos::serve`), as the browser's B serves
     /// it, so a repository this peer holds serves a file's bytes to whoever may read the file.
     pub serve_repos: bool,
@@ -741,6 +743,7 @@ mod tests {
             .unwrap()],
             serve_repos: false,
             serve_builds: false,
+            files_event_drop_modified: 0,
             repo_dirs: vec![],
         };
         let seeded = asked.seed_entries("me");
@@ -775,6 +778,7 @@ mod tests {
             filesystem_grants: vec![FilesystemGrant::parse(&format!("{p}=shared")).unwrap()],
             serve_repos: false,
             serve_builds: false,
+            files_event_drop_modified: 0,
             repo_dirs: vec![],
         };
         let entries: Vec<GrantEntry> = asked

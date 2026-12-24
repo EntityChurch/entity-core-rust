@@ -19,7 +19,6 @@ use entity_store::ContentStore;
 use entity_tree::trie;
 
 use crate::dag::{self, build_revision_entry, decode_revision_entry, MergeBase, RevisionEntryData};
-use crate::merge::{self, BaseRule};
 use crate::{RevError, RevisionHandler};
 
 /// What a merge runs against.
@@ -55,27 +54,6 @@ impl RevisionHandler {
     ) -> Result<Answer, RevError> {
         let answer = dag::merge_base(self.content_store.as_ref(), a, b).await?;
         self.resolve_answer(answer, store, &mut Memo::new()).await
-    }
-
-    /// ⛔ **The rule record a merge against `base` reads** (R-4 step 0, §5.1): the record bound at
-    /// `base`'s [`merge::MERGE_RULE_PATH`], never either head's. A record bound there whose body is
-    /// not held is never skipped — a rule that depended on what a peer happens to hold would split
-    /// the merge — and answers `409 shallow_history` naming the base. Independent histories have
-    /// none.
-    pub(crate) async fn base_rule_of(
-        &self,
-        base: &ResolvedBase,
-        store: &dyn ContentStore,
-    ) -> Result<Result<Option<BaseRule>, Hash>, RevError> {
-        match (base.name, base.bindings.get(merge::MERGE_RULE_PATH)) {
-            (Some(name), Some(at)) if *at != entity_entity::canonical_deletion_marker_hash() => {
-                match store.load(at).await? {
-                    Some(record) => Ok(Ok(BaseRule::from_entity(&record))),
-                    None => Ok(Err(name)),
-                }
-            }
-            _ => Ok(Ok(None)),
-        }
     }
 
     fn resolve_answer<'a>(

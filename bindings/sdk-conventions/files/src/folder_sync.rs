@@ -30,13 +30,18 @@
 //! follow-back did, and a peer we shared with could graft its own folder into ours
 //! (`B-215`); it is gone.
 //!
-//! ## Conflicts — the kernel records them, the person settles them
+//! ## Conflicts — the kernel records them in the folder, the person settles them
 //!
-//! When both peers changed a file while apart, the merge keeps one side at the
-//! path and writes a `system/revision/conflict` naming both records
-//! (`merge.rs::store_conflict`). [`conflicts`] reads those entries where the
-//! engine wrote them — through the engine's own `prefix_hash`, never a copy of
-//! it — and [`resolve`] is `system/revision:resolve`. Nothing here picks a side.
+//! When both peers changed a file while apart, the merge leaves the file's
+//! frontier open: the path shows one edit, under `keep-both` the other sits
+//! beside it as a kept copy, and a `system/revision/conflict` record sits at
+//! `.conflicts/{path}` **inside the folder** (`EXTENSION-REVISION` 4.0 §2.2,
+//! FILES A20-1). The record is in the version, so every member holding it shows
+//! the conflict, and a settlement is a write that travels like any other: no
+//! member carries another's choice and no member holds its pull for one.
+//! [`open_conflicts`] reads the records at [`conflicts_prefix`], and
+//! [`resolve`] is `system/revision:resolve` and a commit. Nothing here picks a
+//! side for a person's file.
 
 use crate::file_offer::HoldError;
 use entity_ecf::{text, to_ecf, Value};
@@ -170,16 +175,14 @@ impl SyncReport {
     }
 }
 
-/// ⭐ **Whether one sync honours the followed peer's open conflict**
-/// ([`crate::share::Share::unsettled`], `B-136` §3/§5).
+/// Whether one sync honoured the followed peer's open conflict (`B-136` §3/§5).
 ///
-/// [`Hold::TakeAnyway`] is **the person's escape, never a default**: the hold
-/// is unbounded while the other peer is online and does not act, and a person
-/// must be able to say *I'll take their version as it stands*. It is one-shot:
-/// the next sync honours the mark again, so it never silently becomes *ignore
-/// conflicts from now on*. What it costs is on the button, not hidden: the path
-/// gets whichever side the other peer's merge left there (`A-144`), and the
-/// other side survives in history and in their conflict.
+/// ⛔ **Since `EXTENSION-REVISION` 4.0 both variants pull.** A conflict is a
+/// record in the folder's own version (§2.2), so pulling a member with one open
+/// brings the conflict here too, and FILES A20-2 (`FILES-CONFLICT-ON-EVERY-DEVICE-1`)
+/// needs every member to show it after one pull. A hold would keep a third
+/// member from ever seeing it until a person acted. The share still says
+/// [`crate::share::Share::unsettled`]; no sync reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
     Respect,
@@ -269,20 +272,14 @@ async fn pull_and_sweep<R>(
     folder_id: &str,
     remote: &str,
     renew: Option<R>,
-    on_conflict: Hold,
+    _on_conflict: Hold,
 ) -> SyncReport
 where
     R: std::future::Future<Output = Result<String, String>>,
 {
     let head_before = person_files::folder_head(dispatch, folder_id).await;
-    let mut pull = if on_conflict == Hold::Respect
-        && their_copy_is_unsettled(dispatch, folder_id, remote).await
-    {
-        PullOutcome::Held(format!("{remote} has a conflict open on this folder"))
-    // i18n-ignore — a diagnostic; the surface's sentence is translated
-    } else {
-        person_files::pull_folder(dispatch, remote, folder_id, folder_id).await
-    };
+    let head_before_hash = folder_head_hash(dispatch, folder_id).await;
+    let mut pull = person_files::pull_folder(dispatch, remote, folder_id, folder_id).await;
     let mut renew = renew;
     if let PullOutcome::Refused(why) = &pull {
         if let Some(renew) = renew.take() {
@@ -332,12 +329,12 @@ where
             Ok(Some(_))
         );
     if matches!(pull, PullOutcome::Merged { .. }) {
+        note_my_sides(dispatch, folder_id, head_before_hash).await;
         settle_keep_both(dispatch, folder_id).await;
         if pull.conflicts().iter().any(|p| is_record(p)) {
             settle_records(dispatch, folder_id).await;
         }
     }
-    carry_their_settlement(dispatch, folder_id, remote, &pull).await;
     // `B-362` R3: a folder from before R3 gets its rule record once it is in
     // step with this member, never before the pull (a join takes theirs).
     if matches!(
@@ -438,35 +435,21 @@ where
     report
 }
 
-/// ⭐ **Hold the other side of every open conflict now, while `remote` still
-/// serves it.** A conflict's other side is displaced from our folder, so the byte
-/// pass never holds it, and the moment `remote` moves on its current file is
-/// something else and that version is not served (`A-23b-1`). *Keep theirs* and
-/// *keep both* then fail on a version sitting in our own history: measured, a
-/// two-member folder where the merge order put ours at the path and the other
-/// member took our merge before the person chose. Best effort: a side not held
-/// here is fetched again when the person picks it.
+/// ⭐ **Hold the other edit of every open conflict now, while `remote` still
+/// serves it.** Under a rule other than `keep-both` the other edit is bound at no
+/// path of ours, so the byte pass never holds it, and the moment `remote` moves on
+/// its current file is something else and that version is not served (`A-23b-1`).
+/// *Keep theirs* then fails on a version sitting in our own history. Best effort:
+/// an edit not held here is fetched again when the person picks it.
 async fn hold_their_sides(dispatch: &DispatchHandle, folder_id: &str, remote: &str) {
     let me = dispatch.local_peer_id();
-    let prefix = conflicts_prefix(&me, folder_id);
-    let Ok(keys) = person_files::list_keys(dispatch, None, &prefix).await else {
-        return;
-    };
     let folder = person_files::folder_prefix(&me, folder_id);
     let from = [remote.to_string()];
-    for key in keys.into_iter().filter(|k| !k.is_empty() && !is_record(k)) {
-        let Ok(Some(entity)) =
-            person_files::read_own_entity(dispatch, &format!("{prefix}{key}")).await
-        else {
+    for conflict in open_conflicts(dispatch, folder_id).await {
+        let Some(theirs) = conflict.theirs else {
             continue;
         };
-        let Ok(conflict) = entity_sdk::RevisionConflict::decode(&entity) else {
-            continue;
-        };
-        let Some(theirs) = conflict.caller_sides("deterministic").theirs else {
-            continue;
-        };
-        let Ok(Some(side)) = side_entity(dispatch, &folder, conflict.version_remote, theirs).await
+        let Ok(Some(side)) = side_entity(dispatch, &folder, conflict.theirs_version, theirs).await
         else {
             continue;
         };
@@ -477,13 +460,13 @@ async fn hold_their_sides(dispatch: &DispatchHandle, folder_id: &str, remote: &s
             dispatch,
             &from,
             folder_id,
-            &key,
+            &conflict.path,
             &record,
-            Some(conflict.version_remote),
+            Some(conflict.theirs_version),
         )
         .await
         {
-            tracing::info!(folder_id, path = %key, %why, "folder-sync: the other side of a conflict is not held yet");
+            tracing::info!(folder_id, path = %conflict.path, %why, "folder-sync: the other edit of a conflict is not held yet");
         }
     }
 }
@@ -673,13 +656,11 @@ async fn settle_keep_both(dispatch: &DispatchHandle, folder_id: &str) {
 }
 
 /// ⭐ **A conflict at one of the folder's own records is settled as the merge
-/// left it** (`B-362` R3). Under the rule record these merge field by field and
-/// never conflict; a merge with no rule record in its base reads the peer's
-/// cascade instead, whose default is `three-way`: the graft of two unrelated
-/// histories of one folder, or a folder's first round after R3. The record at
-/// the path is the `deterministic` merge's, the same at every member, as
-/// [`settle_keep_both`] keeps it; resolving to it commits, so the next merge
-/// reads a base with no open conflict there.
+/// shows it** (`B-362` R3): the label, or `.merge-rule` left open by two devices
+/// changing one member of the rule two ways (`EXTENSION-REVISION` 4.1 §2.3a, where
+/// the default rule decides every file until it is settled). What the path shows
+/// is the same at every member (§2.2), so two members settling it at once write
+/// one entity, which is no conflict (§3.5); resolving to it commits.
 async fn settle_records(dispatch: &DispatchHandle, folder_id: &str) {
     let me = dispatch.local_peer_id();
     let Ok(keys) = person_files::list_keys(dispatch, None, &conflicts_prefix(&me, folder_id)).await
@@ -699,50 +680,6 @@ async fn settle_records(dispatch: &DispatchHandle, folder_id: &str) {
     }
 }
 
-/// ⭐ **Does the peer we follow have conflicts open on its copy?** Read off its
-/// own share record of the folder ([`crate::share::Share::unsettled`]) — the one
-/// record a follower is already granted. Any failure to read it reads *no*: the
-/// hold is a courtesy, and the pull that follows answers for itself.
-async fn their_copy_is_unsettled(dispatch: &DispatchHandle, folder_id: &str, remote: &str) -> bool {
-    their_share_says_unsettled(dispatch, folder_id, remote)
-        .await
-        .unwrap_or(false)
-}
-
-/// What `remote`'s own share of the folder says of its conflicts: whether any
-/// are open, and the head it last settled at. `None` when it could not be read,
-/// which is no answer either way.
-async fn their_conflicts(
-    dispatch: &DispatchHandle,
-    folder_id: &str,
-    remote: &str,
-) -> Option<(bool, Option<Hash>)> {
-    let id = crate::share::Share::folder_share_id(remote, folder_id);
-    let path = entity_sdk_convention::app_paths::share_path(
-        entity_sdk_convention::app_paths::CONVENTION_NS,
-        remote,
-        &id,
-    );
-    // One attempt: with the peer away, the pull that follows says so itself.
-    match entity_sdk_dispatch::remote_read::read_entity_once(dispatch, remote, &path).await {
-        Ok(Some(entity)) => crate::share::decode_share(&entity, remote)
-            .ok()
-            .map(|s| (s.unsettled, s.settled_at)),
-        _ => None,
-    }
-}
-
-/// Whether `remote`'s share says it has conflicts open on the folder.
-async fn their_share_says_unsettled(
-    dispatch: &DispatchHandle,
-    folder_id: &str,
-    remote: &str,
-) -> Option<bool> {
-    their_conflicts(dispatch, folder_id, remote)
-        .await
-        .map(|(open, _)| open)
-}
-
 /// This folder's head here, whole (`person_files::folder_head` is its log form).
 async fn folder_head_hash(dispatch: &DispatchHandle, folder_id: &str) -> Option<Hash> {
     let me = dispatch.local_peer_id();
@@ -754,96 +691,6 @@ async fn folder_head_hash(dispatch: &DispatchHandle, folder_id: &str) -> Option<
     .ok()
     .flatten()
     .map(|e| e.content_hash)
-}
-
-/// ⭐ **The person on the other side settled a conflict we hold too: carry
-/// their choice** (`B-370`, core-rust `-11-j` `CR-11j-1`, kept-version §3f.2).
-///
-/// Both members can record one conflict (each merged the pair, or one followed
-/// the other's merge). When one person settles it, the other's record goes only
-/// if a version rebinds the path. A settlement that keeps the side the merge
-/// already bound rebinds nothing, so the version cannot say it happened (§3f.1).
-/// Then our record stays, our share says *unsettled*, and the other member holds
-/// every pull from us for good (`B-136` §3). Their share is the fact the version
-/// lacks.
-///
-/// So: when this pull left us **at their head** (`fast_forward` or
-/// `already_in_sync`; never `already_ahead`, where our head carries what they
-/// have not seen), their share, **read after the pull**, says nothing is open
-/// **and that they settled at the head we are at** ([`crate::share::Share::settled_at`]),
-/// and our conflicted path still binds the merge's bound side (`local`), it is
-/// resolved to that side.
-///
-/// ⛔ **A share that says nothing open and names no settlement at our head is no
-/// answer** (`B-371`'s leg, 12-12): both members merge the pair into one head,
-/// and each reads the other's share before the other's flag goes up. Read as
-/// *settled*, both carried a settlement nobody made and the person was never
-/// asked. The binding does not move, the person's choice is
-/// carried and not made again, and the resolve commits like any other.
-///
-/// ⚠ **Sound only where every member that holds a conflicted merge records
-/// it** (§3f.2's first sentence, core-rust `ff-records-own-conflict`): without
-/// that, a member that followed our merge says *settled* although nobody chose.
-/// A share that cannot be read is no answer, and nothing is resolved.
-async fn carry_their_settlement(
-    dispatch: &DispatchHandle,
-    folder_id: &str,
-    remote: &str,
-    pull: &PullOutcome,
-) {
-    let at_their_head = match pull {
-        PullOutcome::Merged { status, .. } => status == "fast_forward",
-        PullOutcome::NothingToBringOver { status } => status == "already_in_sync",
-        _ => false,
-    };
-    if !at_their_head {
-        return;
-    }
-    let me = dispatch.local_peer_id();
-    let prefix = conflicts_prefix(&me, folder_id);
-    let Ok(keys) = person_files::list_keys(dispatch, None, &prefix).await else {
-        return;
-    };
-    let open: Vec<String> = keys
-        .into_iter()
-        .filter(|k| !k.is_empty() && !is_record(k))
-        .collect();
-    if open.is_empty() {
-        return;
-    }
-    let here = folder_head_hash(dispatch, folder_id).await;
-    match their_conflicts(dispatch, folder_id, remote).await {
-        Some((false, Some(at))) if Some(at) == here => {}
-        _ => return,
-    }
-    for rel in open {
-        let Ok(Some(entity)) =
-            person_files::read_own_entity(dispatch, &format!("{prefix}{rel}")).await
-        else {
-            continue;
-        };
-        let Ok(conflict) = entity_sdk::RevisionConflict::decode(&entity) else {
-            continue;
-        };
-        let Ok(bound) =
-            person_files::read_own_entity(dispatch, &person_files::file_path(&me, folder_id, &rel))
-                .await
-                .map(|e| e.map(|e| e.content_hash))
-        else {
-            continue;
-        };
-        if bound != conflict.local {
-            continue;
-        }
-        match resolve_to(dispatch, folder_id, &rel, bound).await {
-            Ok(()) => {
-                tracing::info!(folder_id, %remote, path = %rel, "folder-sync: carried the other member's settlement")
-            }
-            Err(e) => {
-                tracing::warn!(folder_id, %remote, path = %rel, %e, "folder-sync: the other member's settlement was not carried")
-            }
-        }
-    }
 }
 
 /// ⭐ **Say on our own shares of `folder_id` whether we have conflicts open on
@@ -1334,29 +1181,274 @@ pub(crate) fn doorbell_pattern(folder_id: &str, remote: &str) -> String {
     person_files::revision_head_path(remote, &person_files::folder_prefix(remote, folder_id))
 }
 
-/// One conflicted path, as the engine recorded it.
+/// One conflicted path, as the folder's record shows it.
+///
+/// ⛔ **`EXTENSION-REVISION` 4.0 names no caller's side** (§2.2): a record lists
+/// the path's frontier writes and the one the folder shows, and *which write is
+/// mine is the reader's, and is computed*: a write reachable from the head this
+/// peer held before it went in. This crate computes it when a sync goes in and
+/// notes it ([`conflict_sides_path`]). So `ours` is this peer's own write, and
+/// `theirs` the other one (`B-135` §4: *keep mine* keeps mine, whichever edit
+/// the folder shows at the name). Where neither write is this peer's (a conflict
+/// that arrived already open), `ours` is the edit the folder shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     /// Inside the folder, as a file's name is (F-2).
     pub path: String,
-    /// Our record's entity hash, and theirs. `None` is a side that deleted it.
+    /// The shown edit's entity hash, and the other write's. `None` is a write
+    /// that deleted the file.
     pub ours: Option<Hash>,
     pub theirs: Option<Hash>,
-    /// The folder's revision prefix, and the version each side was read from —
-    /// ours our head when we merged (`version_local`), theirs the one merged in.
-    /// A side is READ through its version (`B-185`): since A-67 CONTENT
-    /// a hash named alone admits nothing, and the side the merge displaced is
-    /// bound only in that version's snapshot.
+    /// The folder's revision prefix, and the version that wrote each side. A
+    /// side is READ through its version (`B-185`): since A-67 CONTENT a hash
+    /// named alone admits nothing, and an edit the folder does not show is bound
+    /// only in that version's snapshot.
     pub prefix: String,
     pub ours_version: Hash,
     pub theirs_version: Hash,
 }
 
-/// Where the engine keeps a folder's open conflicts — through **its own**
-/// `prefix_hash`, so this cannot drift from where they were written.
+impl Conflict {
+    /// The conflict a 4.0 record states, for the folder at `prefix`. `mine` is
+    /// the frontier versions this peer noted as its own ([`decode_conflict_sides`]):
+    /// `ours` is the first of them in the frontier, else the shown write, and
+    /// `theirs` the first write binding something else. `None` for a record
+    /// whose frontier holds one binding, which is no conflict (§3.5).
+    pub fn from_record(
+        prefix: String,
+        record: &entity_sdk::RevisionConflictRecord,
+        mine: &[Hash],
+    ) -> Option<Self> {
+        let shown = record
+            .frontier
+            .iter()
+            .find(|(v, _)| mine.contains(v))
+            .or_else(|| {
+                record
+                    .frontier
+                    .iter()
+                    .find(|(_, e)| record.shown.is_some() && *e == record.shown)
+            })
+            .or_else(|| record.frontier.first())?;
+        let other = record.frontier.iter().find(|(_, e)| *e != shown.1)?;
+        Some(Self {
+            path: record.path.clone(),
+            ours: shown.1,
+            theirs: other.1,
+            prefix,
+            ours_version: shown.0,
+            theirs_version: other.0,
+        })
+    }
+}
+
+/// ⭐ **Where a folder's open conflicts are: `.conflicts/` at its top, inside the
+/// folder** (`EXTENSION-REVISION` 4.0 §2.2, FILES A20-1), named by the merge's
+/// own constant so this cannot drift from where they are written. The live tree
+/// transcribes the head's records; a `commit` keeps it in step.
 pub fn conflicts_prefix(me: &str, folder_id: &str) -> String {
-    let ph = entity_revision::prefix_hash(&person_files::folder_prefix(me, folder_id));
-    format!("/{me}/system/revision/{ph}/conflicts/")
+    format!(
+        "{}{}",
+        person_files::folder_prefix(me, folder_id),
+        entity_revision::perfile::CONFLICTS_DIR
+    )
+}
+
+/// ⭐ **The folder's open conflicts, at the person's files**: every record at
+/// [`conflicts_prefix`] but the folder's own ([`is_record`]), in path order. A
+/// record that does not decode is skipped.
+pub async fn open_conflicts(dispatch: &DispatchHandle, folder_id: &str) -> Vec<Conflict> {
+    let me = dispatch.local_peer_id();
+    let prefix = conflicts_prefix(&me, folder_id);
+    let Ok(keys) = person_files::list_keys(dispatch, None, &prefix).await else {
+        return Vec::new();
+    };
+    let folder = person_files::folder_prefix(&me, folder_id);
+    let mut out = Vec::new();
+    for key in keys.into_iter().filter(|k| !k.is_empty() && !is_record(k)) {
+        let Ok(Some(entity)) =
+            person_files::read_own_entity(dispatch, &format!("{prefix}{key}")).await
+        else {
+            continue;
+        };
+        let Ok(record) = entity_sdk::RevisionConflictRecord::from_entity(&entity) else {
+            continue;
+        };
+        let mine = person_files::read_own_entity(
+            dispatch,
+            &conflict_sides_path(&me, folder_id, &record.path),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|e| decode_conflict_sides(&e))
+        .unwrap_or_default();
+        if let Some(c) = Conflict::from_record(folder.clone(), &record, &mine) {
+            out.push(c);
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// The type of [`conflict_sides_path`]'s note: `{mine: [version]}`, the
+/// frontier versions at one open conflict that are this peer's own writes.
+pub const CONFLICT_SIDES_TYPE: &str = "app/files/conflict-sides";
+
+/// Where this peer notes which writes of the open conflict at `path`, in
+/// `folder_id`, are its own. Peer-local; read with [`decode_conflict_sides`].
+pub fn conflict_sides_path(me: &str, folder_id: &str, path: &str) -> String {
+    format!(
+        "{}{path}",
+        entity_sdk_convention::app_paths::conflict_sides_prefix(
+            entity_sdk_convention::app_paths::CONVENTION_NS,
+            me,
+            folder_id
+        )
+    )
+}
+
+/// The versions a [`conflict_sides_path`] note names. Anything else reads as none.
+pub fn decode_conflict_sides(entity: &Entity) -> Vec<Hash> {
+    if entity.entity_type != CONFLICT_SIDES_TYPE {
+        return Vec::new();
+    }
+    let Ok(Value::Map(m)) = ciborium::from_reader::<Value, _>(entity.data.as_slice()) else {
+        return Vec::new();
+    };
+    m.iter()
+        .find(|(k, _)| k.as_text() == Some("mine"))
+        .and_then(|(_, v)| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// ⭐ **Note, for each open conflict this sync left, which writes are this
+/// peer's own**: those reachable from `head_before`, the head it held before it
+/// went in (REVISION 4.0 §2.2, informative). Computed when the conflict first
+/// shows here and kept while its frontier holds what it names: a later head
+/// descends from every write in the frontier.
+/// A conflict none of whose writes is ours (it arrived open) gets no note. A
+/// note whose conflict closed is removed.
+async fn note_my_sides(dispatch: &DispatchHandle, folder_id: &str, head_before: Option<Hash>) {
+    let me = dispatch.local_peer_id();
+    let records = conflicts_prefix(&me, folder_id);
+    let sides = entity_sdk_convention::app_paths::conflict_sides_prefix(
+        entity_sdk_convention::app_paths::CONVENTION_NS,
+        &me,
+        folder_id,
+    );
+    let open: Vec<String> = person_files::list_keys(dispatch, None, &records)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| !k.is_empty() && !is_record(k))
+        .collect();
+    for noted in person_files::list_keys(dispatch, None, &sides)
+        .await
+        .unwrap_or_default()
+    {
+        if !noted.is_empty() && !open.contains(&noted) {
+            let _ = dispatch.remove(format!("{sides}{noted}")).await;
+        }
+    }
+    let Some(head_before) = head_before else {
+        return;
+    };
+    let mut reached: Option<std::collections::BTreeSet<Hash>> = None;
+    for path in open {
+        let note = format!("{sides}{path}");
+        let Ok(Some(entity)) =
+            person_files::read_own_entity(dispatch, &format!("{records}{path}")).await
+        else {
+            continue;
+        };
+        let Ok(record) = entity_sdk::RevisionConflictRecord::from_entity(&entity) else {
+            continue;
+        };
+        // A note is this conflict's while every version it names is in the
+        // frontier; one left from an earlier conflict at the path is not.
+        let noted = person_files::read_own_entity(dispatch, &note)
+            .await
+            .ok()
+            .flatten()
+            .map(|e| decode_conflict_sides(&e))
+            .unwrap_or_default();
+        if !noted.is_empty()
+            && noted
+                .iter()
+                .all(|v| record.frontier.iter().any(|(f, _)| f == v))
+        {
+            continue;
+        }
+        if reached.is_none() {
+            reached = Some(versions_under(dispatch, folder_id, head_before).await);
+        }
+        let Some(reached) = reached.as_ref() else {
+            continue;
+        };
+        let mine: Vec<Hash> = record
+            .frontier
+            .iter()
+            .map(|(v, _)| *v)
+            .filter(|v| reached.contains(v))
+            .collect();
+        if mine.is_empty() || mine.len() == record.frontier.len() {
+            if !noted.is_empty() {
+                let _ = dispatch.remove(note).await;
+            }
+            continue;
+        }
+        let data = to_ecf(&Value::Map(vec![(
+            text("mine"),
+            Value::Array(
+                mine.iter()
+                    .map(|h| Value::Bytes(h.to_bytes().to_vec()))
+                    .collect(),
+            ),
+        )]));
+        match Entity::new(CONFLICT_SIDES_TYPE, data) {
+            Ok(e) => {
+                if let Err(e) = dispatch.put(note, e).await {
+                    tracing::warn!(folder_id, %path, %e, "folder-sync: which side is ours was not noted");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(folder_id, %path, %e, "folder-sync: the side note did not encode")
+            }
+        }
+    }
+}
+
+/// `head` and the versions under it in the folder's history, to [`SIDE_DEPTH`].
+async fn versions_under(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    head: Hash,
+) -> std::collections::BTreeSet<Hash> {
+    let prefix = person_files::folder_prefix(&dispatch.local_peer_id(), folder_id);
+    let mut out = std::collections::BTreeSet::from([head]);
+    let Ok(r) = dispatch
+        .execute(
+            "system/revision".into(),
+            "log".into(),
+            entity_sdk::revision::build_log_params(prefix, Some(SIDE_DEPTH), Some(head)),
+            Default::default(),
+        )
+        .await
+    else {
+        return out;
+    };
+    if r.status < 400 {
+        if let Ok(log) = entity_sdk::revision::decode_log_result(&r.result) {
+            out.extend(log.versions);
+        }
+    }
+    out
 }
 
 /// Which version of a conflicted file the person keeps.
@@ -1371,15 +1463,20 @@ pub enum Side {
 }
 
 /// ⭐ **The person picked** — `system/revision:resolve` with the chosen side's
-/// entity hash, then `commit` (§4.4.5: resolve binds and records no version;
-/// *"the caller SHOULD commit"*), so a later pull from us carries the choice.
-/// Keeping theirs holds its bytes, so the choice is a file that opens, not a
-/// name.
+/// entity hash, then `commit` (§4.4.5: resolve binds and records no version), so
+/// the choice is a write in the next version and closes the conflict at every
+/// member that receives it (§2.2). Keeping theirs holds its bytes, so the choice
+/// is a file that opens, not a name.
 ///
-/// Both hashes come from the conflict record, and both entities are already in
-/// our store — ours was our own binding, theirs arrived with the pull — so
-/// nothing is read from the other peer except, for theirs, bytes not held yet.
-/// A side that deleted the file (`None`) resolves by unbinding it.
+/// ⚠ **`resolve` admits only what the unit shows** (§4.4.5): the name, or a kept
+/// copy under `keep-both`. Under another rule only one edit is shown, so keeping
+/// the other (*keep theirs*, or *keep mine* where the folder shows theirs) is
+/// §2.2's other act, *bind it at the path*: a `put` of that entity, read through
+/// the version that wrote it, then the same commit.
+///
+/// Both hashes come from the conflict record, and both entities are in our
+/// history, so nothing is read from the other peer except, for theirs, bytes
+/// not held yet. A side that deleted the file (`None`) resolves by unbinding it.
 ///
 /// Returns the conflict copy's name when [`Side::Both`] wrote one. The copy is
 /// an ordinary file write, put **before** the commit, so it travels with it.
@@ -1432,7 +1529,16 @@ pub async fn resolve(
         Side::Ours | Side::Both => conflict.ours,
         Side::Theirs => conflict.theirs,
     };
-    resolve_to(dispatch, folder_id, &conflict.path, chosen).await?;
+    match resolve_to(dispatch, folder_id, &conflict.path, chosen).await {
+        Err(Unresolved::NotShown) => {
+            let at = match side {
+                Side::Ours | Side::Both => conflict.ours_version,
+                Side::Theirs => conflict.theirs_version,
+            };
+            take(dispatch, folder_id, conflict, chosen, at).await?
+        }
+        other => other.map_err(String::from)?,
+    }
     if chosen.is_some() {
         let bound = person_files::read_own_entity(
             dispatch,
@@ -1754,7 +1860,35 @@ pub async fn keep_one_copy(
             .put(person_files::file_path(&me, folder_id, original), entity)
             .await?;
     }
-    dispatch.remove(copy_path).await.map_err(String::from)
+    dispatch.remove(copy_path).await.map_err(String::from)?;
+    // Deleting a kept copy closes its conflict in the version (§2.2); the commit
+    // brings the live tree's record in step, so the folder stops showing it.
+    commit_folder(dispatch, folder_id).await
+}
+
+/// Why [`resolve_to`] did not close a conflict.
+#[derive(Debug)]
+enum Unresolved {
+    /// `404 resolved_not_found`: the entity is not one the unit shows (§4.4.5).
+    NotShown,
+    Failed(String),
+}
+
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unresolved::NotShown => {
+                f.write_str("resolve refused: that edit is not one the folder shows")
+            }
+            Unresolved::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<Unresolved> for String {
+    fn from(u: Unresolved) -> Self {
+        u.to_string()
+    }
 }
 
 /// Bind `resolved` at `path` inside the folder (or unbind it for `None`),
@@ -1764,20 +1898,62 @@ async fn resolve_to(
     folder_id: &str,
     path: &str,
     resolved: Option<Hash>,
-) -> Result<(), String> {
+) -> Result<(), Unresolved> {
     let me = dispatch.local_peer_id();
     let prefix = person_files::folder_prefix(&me, folder_id);
     let result = dispatch
         .execute(
             "system/revision".into(),
             "resolve".into(),
-            entity_sdk::revision::build_resolve_params(prefix.clone(), path.to_string(), resolved),
+            entity_sdk::revision::build_resolve_params(prefix, path.to_string(), resolved),
             Default::default(),
         )
-        .await?;
-    if result.status >= 400 {
-        return Err(format!("resolve refused: status {}", result.status));
+        .await
+        .map_err(|e| Unresolved::Failed(e.to_string()))?;
+    let code = entity_handler::decode_error_entity(&result.result).and_then(|(code, _)| code);
+    if result.status == 404 && code.as_deref() == Some("resolved_not_found") {
+        return Err(Unresolved::NotShown);
     }
+    if result.status >= 400 {
+        return Err(Unresolved::Failed(format!(
+            "resolve refused: status {}",
+            result.status
+        )));
+    }
+    commit_folder(dispatch, folder_id)
+        .await
+        .map_err(Unresolved::Failed)
+}
+
+/// *Take the other one* where the folder does not show it (§2.2): bind the
+/// chosen edit at the path, read through `version`, the version that wrote it,
+/// and commit. A write to the path supersedes the frontier, so the version
+/// closes the conflict.
+async fn take(
+    dispatch: &DispatchHandle,
+    folder_id: &str,
+    conflict: &Conflict,
+    chosen: Option<Hash>,
+    version: Hash,
+) -> Result<(), String> {
+    let me = dispatch.local_peer_id();
+    let at = person_files::file_path(&me, folder_id, &conflict.path);
+    match chosen {
+        Some(chosen) => {
+            let entity = side_entity(dispatch, &conflict.prefix, version, chosen)
+                .await?
+                .ok_or("this peer no longer holds that version")?;
+            dispatch.put(at, entity).await?;
+        }
+        None => dispatch.remove(at).await.map_err(String::from)?,
+    }
+    commit_folder(dispatch, folder_id).await
+}
+
+/// `commit` the folder: records what the live tree holds, and keeps its
+/// `.conflicts/` in step with the version it answers (§2.2), moved or not.
+async fn commit_folder(dispatch: &DispatchHandle, folder_id: &str) -> Result<(), String> {
+    let prefix = person_files::folder_prefix(&dispatch.local_peer_id(), folder_id);
     let committed = dispatch
         .execute(
             "system/revision".into(),

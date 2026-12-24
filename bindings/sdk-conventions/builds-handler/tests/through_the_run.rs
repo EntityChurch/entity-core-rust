@@ -30,6 +30,10 @@ use entity_sdk_workload::{
     bundle, BuildStep, Cancel, Described, Driver, EndedBy, RunEnd, RunSpec, Supervisor,
 };
 
+/// The group a build's step runs in (its repository's `{H}`), and the instance.
+const GROUP: &str = "0a1b";
+const INSTANCE: &str = "0a1b/tool";
+
 const DIGEST: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 const LOG: &[u8] = b"compiling tool\nfinished\n";
 const README: &[u8] = b"built by the scripted driver\n";
@@ -274,21 +278,22 @@ async fn a_runs_log_and_output_files_are_read_through_the_run_and_nothing_else_i
         }),
         supplied,
     };
-    let applied = client::apply_job(&builder, &host_pid, "tool", &ask)
+    // A build's step runs grouped, `{H}/{step}` (BUILD-FILE Am. 6 §15.1): its run is kept in the group.
+    let applied = client::apply_job(&builder, &host_pid, INSTANCE, &ask)
         .await
         .expect("applied");
-    let mut ended: Option<Run> = None;
+    let mut ended: Option<(String, Run)> = None;
     for _ in 0..400 {
-        let runs = client::runs(&builder, &host_pid, "tool").await.unwrap();
-        if let Some((_, r)) = runs.into_iter().find(|(_, r)| r.id == applied.run) {
+        let runs = client::runs(&builder, &host_pid, INSTANCE).await.unwrap();
+        if let Some((at, r)) = runs.into_iter().find(|(_, r)| r.id == applied.run) {
             if r.state == "ended" {
-                ended = Some(r);
+                ended = Some((at, r));
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let run = ended.expect("the run ended");
+    let (at, run) = ended.expect("the run ended");
     assert_eq!(run.exit_code, Some(0));
     let out = run.outputs["out"];
     let files = client::held_files(&builder, &host_pid, &out)
@@ -299,47 +304,57 @@ async fn a_runs_log_and_output_files_are_read_through_the_run_and_nothing_else_i
     // ⭐ What the run printed and made.
     let log = run.log.expect("the run kept its log");
     assert_eq!(
-        run_bytes(&builder, &host_pid, &run, &log).await.unwrap(),
+        run_bytes(&builder, &host_pid, &at, &run, &log)
+            .await
+            .unwrap(),
         LOG
     );
     let tool = file_content(&files, "bin/tool");
     assert_eq!(
-        run_bytes(&builder, &host_pid, &run, &tool).await.unwrap(),
+        run_bytes(&builder, &host_pid, &at, &run, &tool)
+            .await
+            .unwrap(),
         big(),
         "a multi-chunk file two levels into the output"
     );
     let readme = file_content(&files, "README");
     assert_eq!(
-        run_bytes(&builder, &host_pid, &run, &readme).await.unwrap(),
+        run_bytes(&builder, &host_pid, &at, &run, &readme)
+            .await
+            .unwrap(),
         README
     );
 
     // ⛔ What the run did not make: the input it was handed, and a blob the host keeps for itself.
     let handed = file_content(&source.entries, "secret.c");
     assert_eq!(
-        run_bytes(&builder, &host_pid, &run, &handed).await,
+        run_bytes(&builder, &host_pid, &at, &run, &handed).await,
         Err(ClosureMiss::NotServed),
         "an input is held as an output is, and is not the run's to serve"
     );
     assert_eq!(
-        run_bytes(&builder, &host_pid, &run, &private).await,
+        run_bytes(&builder, &host_pid, &at, &run, &private).await,
         Err(ClosureMiss::NotServed)
     );
 
     // ⛔ No grant: refused, never *not held*.
-    match run_bytes(&stranger, &host_pid, &run, &log).await {
+    match run_bytes(&stranger, &host_pid, &at, &run, &log).await {
         Err(ClosureMiss::Refused { status: 403, .. }) => {}
         other => panic!("a stranger is refused, not {other:?}"),
     }
 
     // ⛔ A path that is not a kept run, or a run kept under another name: `404`.
-    let kept = kept_at(&host_pid, &run).unwrap();
+    let kept = kept_at(&host_pid, &at, &run).unwrap();
+    assert!(
+        kept.starts_with(&format!("/{host_pid}/app/builds/{GROUP}/runs/")),
+        "a grouped run is kept in its group: {kept}"
+    );
     assert!(
         host.store().load(&kept).await.unwrap().is_some(),
         "the run is kept where it is read"
     );
     let misnamed = format!(
-        "/{host_pid}/app/builds/runs/{}",
+        "/{host_pid}/app/builds/{GROUP}/runs/{}",
         Hash::compute("test", b"x").to_hex()
     );
     host.store()
@@ -349,6 +364,13 @@ async fn a_runs_log_and_output_files_are_read_through_the_run_and_nothing_else_i
     for at in [
         misnamed.clone(),
         format!("/{host_pid}/app/builds/runs/nothex"),
+        format!("/{host_pid}/app/builds/{GROUP}/runs/nothex"),
+        // The run's own name, outside the group it is kept in.
+        kept.replace(&format!("/{GROUP}/runs/"), "/runs/"),
+        format!(
+            "/{host_pid}/app/builds/{GROUP}/x/runs/{}",
+            kept.rsplit('/').next().unwrap()
+        ),
     ] {
         let miss = entity_sdk_content_handler::client::closure_through(
             &builder,
@@ -366,6 +388,9 @@ async fn a_runs_log_and_output_files_are_read_through_the_run_and_nothing_else_i
 
     // The host reading its own: from its store, no handler asked.
     let own = DispatchHandle::Direct(host.clone());
-    assert_eq!(run_bytes(&own, &host_pid, &run, &log).await.unwrap(), LOG);
+    assert_eq!(
+        run_bytes(&own, &host_pid, &at, &run, &log).await.unwrap(),
+        LOG
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

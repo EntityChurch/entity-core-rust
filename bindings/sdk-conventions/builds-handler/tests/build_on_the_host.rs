@@ -357,10 +357,14 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
         "a refusal writes nothing"
     );
     assert!(
-        entity_sdk_workload::client::runs(&hd, &host_pid, "demo-fetch")
-            .await
-            .unwrap()
-            .is_empty(),
+        entity_sdk_workload::client::runs(
+            &hd,
+            &host_pid,
+            &entity_sdk_repos::build::instance_of(&host_pid, &demo(), Some("fetch"))
+        )
+        .await
+        .unwrap()
+        .is_empty(),
         "and runs nothing"
     );
 
@@ -405,6 +409,46 @@ async fn a_build_is_walked_on_the_host_and_the_caller_is_checked_at_the_door() {
         .expect("the caller reads its record")
         .expect("bound");
     assert_eq!(read, ended);
+    // ⭐ BUILD-FILE Am. 6 §15.1: a build's space is its repository's `{H}` — each step's ended run is
+    // kept, and indexed by input, under `app/builds/{H}/`, and none of it flat (the supervisor's own
+    // probe, an instance of no group, is the one run kept there).
+    let h = entity_sdk_repos::kept::subject_of(&host_pid, &demo());
+    let group = format!("/{host_pid}/{BUILDS}{h}/");
+    let kept: Vec<String> = host
+        .store()
+        .list_entities_async(&format!("/{host_pid}/{BUILDS}"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    for step in &ended.steps {
+        let at = step.run.as_deref().expect("named");
+        let run = entity_sdk_workload::client::read_run(&hd, &host_pid, at)
+            .await
+            .unwrap();
+        let k = entity_sdk_builds_handler::kept_at(&host_pid, at, &run).unwrap();
+        assert!(
+            k.starts_with(&format!("{group}runs/")),
+            "{}: kept at {k}",
+            step.step
+        );
+        assert!(
+            kept.contains(&k),
+            "{} is read at {k}, which is not where it is kept",
+            step.step
+        );
+        let name = k.rsplit('/').next().unwrap();
+        let outside: Vec<&String> = kept
+            .iter()
+            .filter(|p| p.ends_with(name) && !p.starts_with(&group))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{}: kept or indexed outside its group: {outside:?}",
+            step.step
+        );
+    }
 
     // ── a repeat, and a key reused ──
     let again = build(&d, &host_pid, &host_pid, &demo(), &v, "k1")

@@ -89,31 +89,7 @@ pub async fn edit(d: &DispatchHandle, folder: &str, bytes: &[u8]) -> entity_hash
 }
 
 pub async fn open_conflicts(d: &DispatchHandle, folder: &str) -> Vec<Conflict> {
-    let me = d.local_peer_id();
-    let prefix = folder_sync::conflicts_prefix(&me, folder);
-    let mut out = Vec::new();
-    for key in person_files::list_keys(d, None, &prefix)
-        .await
-        .expect("the conflicts list")
-        .into_iter()
-        .filter(|k| !k.is_empty() && !folder_sync::is_record(k))
-    {
-        let entity = person_files::read_own_entity(d, &format!("{prefix}{key}"))
-            .await
-            .expect("read")
-            .expect("the conflict");
-        let record = entity_sdk::RevisionConflict::decode(&entity).expect("a conflict");
-        let sides = record.caller_sides("deterministic");
-        out.push(Conflict {
-            path: key,
-            ours: sides.mine,
-            theirs: sides.theirs,
-            prefix: person_files::folder_prefix(&me, folder),
-            ours_version: record.version_local,
-            theirs_version: record.version_remote,
-        });
-    }
-    out
+    folder_sync::open_conflicts(d, folder).await
 }
 
 pub async fn says_unsettled(d: &DispatchHandle, folder: &str) -> bool {

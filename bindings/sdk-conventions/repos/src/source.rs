@@ -18,6 +18,7 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_sdk_feed::origin::OriginFeedSource;
 use entity_sdk_port::fetch::BinSource;
+use entity_sdk_published::signed_fetch::{Enumeration, EnumerationBudget};
 
 use crate::bundle::{version_files_in, VersionFiles};
 use crate::create::RepoActError;
@@ -48,6 +49,47 @@ impl Published {
 
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// The entity the signed root binds at `key` (peer-relative); `None`: not bound there.
+    pub async fn get(&self, key: String) -> Result<Option<Entity>, RepoActError> {
+        crate::read::Tree(self.tree.as_ref())
+            .get(key)
+            .await
+            .map_err(RepoActError::Dispatch)
+    }
+
+    /// Every key the signed root binds under `prefix` (peer-relative), bounded: read
+    /// [`Enumeration::complete`] before taking the keys as all of them.
+    pub async fn enumerate(
+        &self,
+        prefix: &str,
+        budget: EnumerationBudget,
+    ) -> Result<Enumeration, RepoActError> {
+        self.tree
+            .enumerate(prefix, budget)
+            .await
+            .map_err(|e| RepoActError::Dispatch(e.to_string()))
+    }
+
+    /// The origin's content route, read by hash, each body checked against it.
+    pub fn content(&self) -> Origin<'_> {
+        Origin {
+            bin: self.bin.as_ref(),
+            origin: &self.origin,
+        }
+    }
+
+    /// **The bytes of `blob`**: it and its chunks from the content route, each checked as it arrives.
+    pub async fn blob(&self, blob: &Hash) -> Result<Vec<u8>, RepoActError> {
+        let closure =
+            entity_sdk_published::http::fetch_blob_closure(self.bin.as_ref(), &self.origin, blob)
+                .await
+                .map_err(|e| RepoActError::Dispatch(format!("{e:?}")))?;
+        let by_hash: HashMap<Hash, Entity> =
+            closure.into_iter().map(|e| (e.content_hash, e)).collect();
+        entity_sdk_files::blob::reassemble_blob(*blob, |h| by_hash.get(h).cloned())
+            .map_err(|e| RepoActError::Bundle(format!("{e:?}")))
     }
 }
 
@@ -80,13 +122,7 @@ pub async fn version(src: &Source, repo: &Repo, v: &Hash) -> Result<VersionFiles
         Source::Live(live) => {
             crate::live::fetch_version(live.dispatch(), live.author(), repo, v).await
         }
-        Source::Published(p) => {
-            let origin = Origin {
-                bin: p.bin.as_ref(),
-                origin: &p.origin,
-            };
-            version_files_in(&origin, v).await
-        }
+        Source::Published(p) => version_files_in(&p.content(), v).await,
     }
 }
 
@@ -105,16 +141,11 @@ pub async fn file_bytes(
             crate::live::file_bytes(live.dispatch(), live.author(), repo, rel, version, content)
                 .await
         }
-        Source::Published(p) => {
-            let closure =
-                entity_sdk_published::http::fetch_blob_closure(p.bin.as_ref(), &p.origin, content)
-                    .await
-                    .map_err(|e| RepoActError::Dispatch(format!("{rel}: {e:?}")))?;
-            let by_hash: HashMap<Hash, Entity> =
-                closure.into_iter().map(|e| (e.content_hash, e)).collect();
-            entity_sdk_files::blob::reassemble_blob(*content, |h| by_hash.get(h).cloned())
-                .map_err(|e| RepoActError::Bundle(format!("{rel}: {e:?}")))
-        }
+        Source::Published(p) => p.blob(content).await.map_err(|e| match e {
+            RepoActError::Dispatch(why) => RepoActError::Dispatch(format!("{rel}: {why}")),
+            RepoActError::Bundle(why) => RepoActError::Bundle(format!("{rel}: {why}")),
+            other => other,
+        }),
     }
 }
 

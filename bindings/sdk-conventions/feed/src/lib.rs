@@ -13,6 +13,8 @@ pub mod gatherers;
 pub mod kept;
 pub mod mirror;
 pub mod origin;
+/// ⭐ A peer names itself at `app/feed/profile` (the FEED profile draft, browser-rust B-441).
+pub mod profile;
 pub mod read;
 pub mod records;
 pub mod route;

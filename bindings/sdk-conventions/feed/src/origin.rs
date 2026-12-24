@@ -10,7 +10,9 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 
 use entity_sdk_published::http::{BinSource, PollError};
-use entity_sdk_published::signed_fetch::{PinnedPublisher, SignedFetchError, SignedSession};
+use entity_sdk_published::signed_fetch::{
+    Enumeration, EnumerationBudget, PinnedPublisher, SignedFetchError, SignedSession,
+};
 
 use crate::body::BlobMiss;
 use entity_sdk_exchange::tree::{SourceError, TreeSource};
@@ -116,6 +118,31 @@ impl<B: BinSource + 'static> OriginFeedSource<B> {
     /// (DX §20-2, `B-344`).
     pub fn refused(&self) -> Option<String> {
         self.refused.borrow().clone()
+    }
+
+    /// ⭐ **Every key the signed root binds under `prefix`** (peer-relative, as [`TreeSource::get`]
+    /// takes them), through the same session, so a walk and the reads after it are under one root.
+    /// Bounded: read [`Enumeration::complete`] before showing the keys as all of them. An origin with
+    /// no root for this author publishes nothing here, which is an empty, complete answer, as
+    /// [`TreeSource::get`] answers `None` for it.
+    pub async fn enumerate(
+        &self,
+        prefix: &str,
+        budget: EnumerationBudget,
+    ) -> Result<Enumeration, SourceError> {
+        match self
+            .session
+            .enumerate_bounded(self.bin.as_ref(), prefix, budget)
+            .await
+        {
+            Ok(e) => Ok(e),
+            Err(SignedFetchError::NoRoot(_)) => Ok(Enumeration {
+                keys: Vec::new(),
+                complete: true,
+                nodes_walked: 0,
+            }),
+            Err(e) => Err(noting_refusal(&self.refused, e).into()),
+        }
     }
 }
 

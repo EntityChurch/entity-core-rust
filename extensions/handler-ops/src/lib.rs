@@ -2510,4 +2510,101 @@ mod tests {
             "a grant carries no caveat of its own"
         );
     }
+
+    /// ⛔ **Rule 4 reads every `minted_under` hop** (core §6.2 *Mints at a
+    /// caller's request* rule 4, *"a hop is a holder"*: a handler's own-behalf
+    /// mint reads *"the grant followed by the chain its `minted_under`
+    /// names"*; B-617, the rule-4 twin of A-21h-1's rule 3). A caller's C
+    /// carries `max_delegation_depth`; G1 is minted under C, G2 under G1, and
+    /// each registers on its own behalf. Under G2 the chain is `[G2, G1, C]`, C
+    /// three hops above what is minted: depth 2 refuses, depth 3 admits. A walk
+    /// that stops at G1's `minted_under`, or never crosses one, reads no caveat
+    /// and admits both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn n_rule4_an_own_behalf_register_reads_every_minted_under_hop() {
+        let pattern = "app/h3";
+        let grant_path = format!("/{TEST_PID}/system/capability/grants/{pattern}");
+        // (C's depth, the dispatching grant's index, the answer)
+        for (depth, at, want) in [
+            (2u64, 0usize, 200u32), // [G1, C]: C two hops above, 0 left
+            (1, 0, 403),            // [G1, C]: exhausted at the first hop
+            (3, 1, 200),            // [G2, G1, C]: C three hops above, 0 left
+            (2, 1, 403),            // [G2, G1, C]: exhausted only at C
+        ] {
+            let handler = test_handler();
+            let c = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: entity_capability::unrestricted_handler_scope(),
+                granter: entity_capability::Granter::Single(test_identity_hash()),
+                grantee: Hash::compute("test", b"author"),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: Some(entity_capability::DelegationCaveats {
+                    no_delegation: None,
+                    max_delegation_depth: Some(depth),
+                    max_delegation_ttl: None,
+                    unknown_keys: Vec::new(),
+                }),
+                nonce: None,
+            };
+            let mut under = handler.content_store.put(c.to_entity().unwrap()).unwrap();
+            let mut grants = Vec::new();
+            for _ in 0..2 {
+                let g = entity_capability::CapabilityToken {
+                    minted_under: Some(under),
+                    grants: entity_capability::unrestricted_handler_scope(),
+                    granter: entity_capability::Granter::Single(handler.identity_hash),
+                    grantee: handler.identity_hash,
+                    parent: None,
+                    created_at: 0,
+                    expires_at: None,
+                    not_before: None,
+                    delegation_caveats: None,
+                    nonce: Some(entity_capability::Nonce::fresh()),
+                };
+                under = handler.content_store.put(g.to_entity().unwrap()).unwrap();
+                grants.push((g, under));
+            }
+            let (grant, hash) = grants[at].clone();
+            let mut ctx = ctx_with_params(
+                build_register_request(pattern, true, None),
+                "register",
+                pattern,
+            );
+            ctx.principal_capability = None;
+            ctx.caller_capability = None;
+            ctx.capability_hash = None;
+            ctx.dispatching_grant = Some((grant, hash));
+            let result = handler.handle(&ctx).await.unwrap();
+            let row = format!("C depth {depth}, registering under G{}", at + 1);
+            assert_eq!(
+                (result.status, code_of(&result).as_deref()),
+                (want, (want == 403).then_some("capability_denied")),
+                "{row}: {:?}",
+                decode_data(&result.result)
+            );
+            if want == 200 {
+                let bound = handler
+                    .location_index
+                    .get(&grant_path)
+                    .expect("{row}: the grant is bound");
+                let minted = entity_capability::CapabilityToken::from_entity(
+                    &handler.content_store.load(&bound).await.unwrap().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    minted.minted_under,
+                    Some(hash),
+                    "{row}: minted under the dispatching grant (rule 3)"
+                );
+            } else {
+                assert!(
+                    handler.location_index.get(&grant_path).is_none(),
+                    "{row}: nothing minted"
+                );
+            }
+        }
+    }
 }

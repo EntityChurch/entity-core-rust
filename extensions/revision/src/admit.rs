@@ -382,29 +382,6 @@ impl RevisionHandler {
         }
     }
 
-    /// A-67 §1's `resolve` row: `resolved` is admitted only if it is bound at
-    /// the conflict's original path or at its conflict path and the caller may
-    /// `get` that path — and held. An owner's resolve is not judged: held.
-    pub(crate) async fn admit_resolved(
-        &self,
-        ctx: &HandlerContext,
-        at: &[&str],
-        resolved: Hash,
-    ) -> Result<bool, RevError> {
-        if resolved.is_zero() || !self.content_store.has(&resolved) {
-            return Ok(false);
-        }
-        if reader(ctx) == Reader::Owner {
-            return Ok(true);
-        }
-        for p in at {
-            if self.location_index.lookup(p).await? == Some(resolved) && self.may_get(ctx, p) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// A-67 §12.3's `fetch-entities` row: a caller-named trie root is admitted
     /// only as the root of a version reachable from a reference of `prefix`'s
     /// history, which the principal may read. Applied to every reader: the

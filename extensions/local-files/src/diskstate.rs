@@ -10,13 +10,19 @@
 //! ⛔ **It is bounded and never evicts**: at [`RECORD_BOUND`] entries the root's watcher reports
 //! `"error"` and the root stops reconciling — a dropped pending write would read as *no pending
 //! write*, which is the deletion the record exists to prevent.
+//! ⛔ **An entry a batch adds is its own record** ([`entry_path`]): each pending write and each
+//! conflict is bound beneath the head, so a change writes that entry and no other. One entity
+//! rewritten whole at every change was quadratic in a pull, and history kept every copy (go
+//! `-20-j`: 10.2 MB stored for a 300-file pull whose files were 0.3 MB). *"Where the record is
+//! stored is the implementation's"* (§5.6).
 //!
-//! **Beside it, in memory:** which entity this peer saw on its own disk at each path — bound
-//! there by the watcher from the disk, or written there by a reverse write that landed. ⛔ An
-//! enumeration unbinds a path only if the entity bound there is the one seen on disk: a binding
-//! whose write never reached the disk was never seen there, and its absence is no deletion. So
-//! an enumeration right after a start unbinds nothing it did not itself find gone since — which
-//! §6.4 allows (unbinding nothing is never wrong; arch `-14-m`). And the current hold (§6.4).
+//! **Beside it:** which entity this peer saw on its own disk at each path — bound there by the
+//! watcher from the disk, or written there by a reverse write that landed. ⛔ An enumeration
+//! unbinds a path only if the entity bound there is the one seen on disk: a binding whose write
+//! never reached the disk was never seen there, and its absence is no deletion. ⛔ **It survives
+//! a start** (A15-1): kept in the root's own state at [`crate::config::SEEN_FILE`]
+//! ([`RootDisk::keep_seen`]), so a start reconciles a change it missed while down (A14-2) rather
+//! than indexing the old disk bytes over it. And the current hold (§6.4), in memory.
 //!
 //! **And what each pending write waits for** ([`RootDisk::await_hashes`]): the hashes of its blob
 //! and chunks not yet held and admitted for its writer, so an arrival ([`DiskStates::note_arrived`])
@@ -24,8 +30,9 @@
 //! judged for: an entry restored after a restart awaits nothing (A10-4 as corrected).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use ciborium::Value;
 use entity_ecf::{text, to_ecf, ValueExt};
@@ -40,12 +47,51 @@ use crate::writes::TreeWrites;
 /// names that are not UTF-8 and conflicts together.
 pub(crate) const RECORD_BOUND: usize = 10_000;
 
+/// A15-1: how soon a change to what this peer saw on a root's disk is kept there. *"How often it
+/// is written is the host's"*: a record older than the disk is read as a change (A14-2), so a
+/// stop inside this window loses no write, only the evidence for the newest.
+pub(crate) const SEEN_WRITE_EVERY: Duration = Duration::from_millis(500);
+
 /// Where a root's record is bound, beneath its watcher state.
 pub(crate) fn disk_state_path(peer_id: &str, root: &str) -> String {
     format!(
         "{}/disk-state",
         crate::handler::watcher_config_path(peer_id, root)
     )
+}
+
+/// The kinds of entry kept one record each, beneath the head at [`disk_state_path`].
+pub(crate) const PENDING_ENTRIES: &str = "pending";
+pub(crate) const CONFLICT_ENTRIES: &str = "conflict";
+
+/// Where `bare`'s entry of `kind` is bound: one segment per path, whatever the path holds.
+pub(crate) fn entry_path(head: &str, kind: &str, bare: &str) -> String {
+    use sha2::Digest;
+    let sum = sha2::Sha256::digest(bare.as_bytes());
+    let key: String = sum.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{head}/{kind}/{key}")
+}
+
+fn pending_row(path: &str, p: &PendingWrite) -> Value {
+    let mut row = vec![
+        (text("path"), text(path.to_string())),
+        (text("entity"), hash_to_record(&p.entity)),
+    ];
+    if let Some(d) = p.disk {
+        row.push((text("disk"), hash_to_record(&d)));
+    }
+    Value::Map(row)
+}
+
+fn pending_from_row(row: &Value) -> Option<(String, PendingWrite)> {
+    let path = row.get("path")?.as_text()?.to_string();
+    let entity = decode_hash_record(row.get("entity")?).ok()?;
+    let disk = row.get("disk").and_then(|h| decode_hash_record(h).ok());
+    Some((path, PendingWrite { entity, disk }))
+}
+
+fn conflict_row(path: &str) -> Value {
+    Value::Map(vec![(text("path"), text(path.to_string()))])
 }
 
 /// One pending reverse write (§5.3): the entity the tree holds at the path, and what the disk
@@ -101,16 +147,7 @@ impl DiskRecord {
             let rows = self
                 .pending
                 .iter()
-                .map(|(path, p)| {
-                    let mut row = vec![
-                        (text("path"), text(path.clone())),
-                        (text("entity"), hash_to_record(&p.entity)),
-                    ];
-                    if let Some(d) = p.disk {
-                        row.push((text("disk"), hash_to_record(&d)));
-                    }
-                    Value::Map(row)
-                })
+                .map(|(path, p)| pending_row(path, p))
                 .collect();
             m.push((text("pending"), Value::Array(rows)));
         }
@@ -156,6 +193,18 @@ impl DiskRecord {
         Value::Map(m)
     }
 
+    /// The head: everything but the entries kept one record each.
+    fn head(&self) -> Self {
+        DiskRecord {
+            identity: self.identity.clone(),
+            pending: BTreeMap::new(),
+            last_refusal: self.last_refusal.clone(),
+            collisions: self.collisions.clone(),
+            not_utf8: self.not_utf8.clone(),
+            conflicts: BTreeSet::new(),
+        }
+    }
+
     /// A record this handler wrote. A member that does not decode is dropped and the rest kept:
     /// the record is local state, and a partial one is better than none.
     fn from_value(v: &Value) -> Self {
@@ -169,14 +218,9 @@ impl DiskRecord {
             ..Default::default()
         };
         for row in arr("pending") {
-            let (Some(path), Some(entity)) = (
-                txt(&row, "path"),
-                row.get("entity").and_then(|h| decode_hash_record(h).ok()),
-            ) else {
-                continue;
-            };
-            let disk = row.get("disk").and_then(|h| decode_hash_record(h).ok());
-            out.pending.insert(path, PendingWrite { entity, disk });
+            if let Some((path, p)) = pending_from_row(&row) {
+                out.pending.insert(path, p);
+            }
         }
         if let Some(r) = v.get("last_refusal") {
             if let (Some(path), Some(code)) = (txt(r, "path"), txt(r, "code")) {
@@ -242,6 +286,10 @@ struct RootState {
     record: DiskRecord,
     loaded: bool,
     evidence: HashMap<String, Hash>,
+    /// A15-1: where the evidence is kept on the disk and the tree prefix its names are relative
+    /// to, once [`RootDisk::keep_seen`] has read it; and whether it changed since last kept.
+    seen_file: Option<(PathBuf, String)>,
+    seen_dirty: bool,
     held: Option<Held>,
     /// §6.4: a root whose identity changed binds and unbinds nothing until its configuration
     /// is written again.
@@ -284,6 +332,9 @@ pub(crate) struct Persist {
 pub struct RootDisk {
     state: Mutex<RootState>,
     persist: OnceLock<Persist>,
+    /// One write of the record at a time, each of what the state holds when it runs: two writes
+    /// of one entry never land in the reverse of the order they were read.
+    writing: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for RootDisk {
@@ -343,10 +394,53 @@ impl RootDisk {
                 None => DiskRecord::default(),
             },
         };
-        let mut s = self.state.lock().unwrap();
-        if !s.loaded {
+        let mut record = record;
+        // A head written before the split carries its entries inline: they are kept one record
+        // each from here, and the head is written without them.
+        let inline: Vec<String> = record.pending.keys().cloned().collect();
+        let inline_conflicts: Vec<String> = record.conflicts.iter().cloned().collect();
+        for (kind, entry) in [(PENDING_ENTRIES, true), (CONFLICT_ENTRIES, false)] {
+            let prefix = format!("{}/{kind}/", p.path);
+            for e in entity_store::scan_all(p.index.as_ref(), &prefix)
+                .await
+                .map_err(|e| format!("disk-state record: {e}"))?
+            {
+                let Some(ent) = p
+                    .content_store
+                    .load(&e.hash)
+                    .await
+                    .map_err(|e| format!("disk-state record: {e}"))?
+                else {
+                    continue;
+                };
+                let Ok(v) = ciborium::from_reader::<Value, _>(ent.data.as_slice()) else {
+                    continue;
+                };
+                if entry {
+                    if let Some((path, w)) = pending_from_row(&v) {
+                        record.pending.insert(path, w);
+                    }
+                } else if let Some(path) = v.get("path").and_then(|x| x.as_text()) {
+                    record.conflicts.insert(path.to_string());
+                }
+            }
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.loaded {
+                return Ok(());
+            }
             s.record = record;
             s.loaded = true;
+        }
+        if !inline.is_empty() || !inline_conflicts.is_empty() {
+            for bare in &inline {
+                self.write_pending(bare).await;
+            }
+            for bare in &inline_conflicts {
+                self.write_conflict(bare).await;
+            }
+            self.save().await;
         }
         Ok(())
     }
@@ -355,7 +449,8 @@ impl RootDisk {
     /// governs this session, and the next change writes it again.
     pub(crate) async fn save(&self) {
         let Some(p) = self.persist.get() else { return };
-        let value = self.state.lock().unwrap().record.to_value();
+        let _one = self.writing.lock().await;
+        let value = self.state.lock().unwrap().record.head().to_value();
         let written = async {
             let entity = Entity::new("primitive/any", to_ecf(&value)).map_err(|e| e.to_string())?;
             let h = p
@@ -370,6 +465,61 @@ impl RootDisk {
         .await;
         if let Err(e) = written {
             tracing::warn!(path = %p.path, error = %e, "host-filesystem: the disk-state record was not written");
+        }
+    }
+
+    /// Write `bare`'s pending entry as it stands: bound if pending, unbound if not.
+    async fn write_pending(&self, bare: &str) {
+        let Some(p) = self.persist.get() else { return };
+        let _one = self.writing.lock().await;
+        let row = self
+            .state
+            .lock()
+            .unwrap()
+            .record
+            .pending
+            .get(bare)
+            .map(|w| pending_row(bare, w));
+        self.write_entry(p, &entry_path(&p.path, PENDING_ENTRIES, bare), row)
+            .await;
+    }
+
+    /// Write `bare`'s conflict entry. A conflict is never cleared here, so it is only bound.
+    async fn write_conflict(&self, bare: &str) {
+        let Some(p) = self.persist.get() else { return };
+        let _one = self.writing.lock().await;
+        self.write_entry(
+            p,
+            &entry_path(&p.path, CONFLICT_ENTRIES, bare),
+            Some(conflict_row(bare)),
+        )
+        .await;
+    }
+
+    /// Bind `row` at `path`, or unbind `path` when there is none. Not written is logged, as
+    /// [`Self::save`] logs it.
+    async fn write_entry(&self, p: &Persist, path: &str, row: Option<Value>) {
+        let written = async {
+            match row {
+                Some(v) => {
+                    let entity =
+                        Entity::new("primitive/any", to_ecf(&v)).map_err(|e| e.to_string())?;
+                    let h = p
+                        .content_store
+                        .put(entity)
+                        .map_err(|e| format!("store: {e}"))?;
+                    p.writes.bind(path, h).await
+                }
+                None => match p.index.lookup(path).await.map_err(|e| e.to_string())? {
+                    None => Ok(()),
+                    Some(_) => p.writes.unbind(path).await,
+                },
+            }
+            .map_err(|_| "the binding was refused".to_string())
+        }
+        .await;
+        if let Err(e) = written {
+            tracing::warn!(path = %path, error = %e, "host-filesystem: a disk-state entry was not written");
         }
     }
 
@@ -429,15 +579,112 @@ impl RootDisk {
     // --- evidence (§6.4) ---
 
     pub(crate) fn saw(&self, bare: &str, h: Hash) {
-        self.state
-            .lock()
-            .unwrap()
-            .evidence
-            .insert(bare.to_string(), h);
+        let mut s = self.state.lock().unwrap();
+        if s.evidence.insert(bare.to_string(), h) != Some(h) {
+            s.seen_dirty = true;
+        }
     }
 
     pub(crate) fn forget(&self, bare: &str) {
-        self.state.lock().unwrap().evidence.remove(bare);
+        let mut s = self.state.lock().unwrap();
+        if s.evidence.remove(bare).is_some() {
+            s.seen_dirty = true;
+        }
+    }
+
+    /// ⛔ **A15-1: what this peer last saw on its disk survives a start.** Read what the root kept
+    /// at [`crate::config::SEEN_FILE`] once, under what this process saw since (newer), and keep
+    /// it from now on: a task writes it within [`SEEN_WRITE_EVERY`] of a change, and ends with this
+    /// root's state. `true` when there is evidence a start may reconcile against: a record was
+    /// read, or this process already keeps one. Call it only for a writable root whose identity
+    /// is the recorded one: a read-only root keeps none, and another directory's record is not
+    /// this root's.
+    pub(crate) fn keep_seen(self: &Arc<Self>, fs_root: &Path, prefix: &str) -> bool {
+        let file = fs_root.join(crate::config::SEEN_FILE);
+        if self.state.lock().unwrap().seen_file.is_some() {
+            return true;
+        }
+        let kept: Vec<(String, Hash)> = match std::fs::read(&file) {
+            Ok(bytes) => match ciborium::from_reader::<Value, _>(bytes.as_slice()) {
+                Ok(Value::Map(rows)) => rows
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        Some((
+                            format!("{prefix}{}", k.as_text()?),
+                            decode_hash_record(v).ok()?,
+                        ))
+                    })
+                    .collect(),
+                _ => {
+                    tracing::warn!(file = %file.display(), "host-filesystem: what this peer last saw on the disk did not decode; the start reconciles nothing (A15-1)");
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                tracing::warn!(file = %file.display(), error = %e, "host-filesystem: what this peer last saw on the disk could not be read; the start reconciles nothing (A15-1)");
+                Vec::new()
+            }
+        };
+        let read = !kept.is_empty();
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.seen_file.is_some() {
+                return true;
+            }
+            for (bare, h) in kept {
+                s.evidence.entry(bare).or_insert(h);
+            }
+            s.seen_file = Some((file, prefix.to_string()));
+            s.seen_dirty = true;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let disk = Arc::downgrade(self);
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(SEEN_WRITE_EVERY).await;
+                    let Some(disk) = disk.upgrade() else { break };
+                    disk.write_seen();
+                }
+            });
+        }
+        read
+    }
+
+    /// Keep what this peer saw on the root's disk, if it changed since last kept (A15-1). A write
+    /// that fails is logged and tried again at the next tick.
+    pub(crate) fn write_seen(&self) {
+        let (file, bytes) = {
+            let mut s = self.state.lock().unwrap();
+            let Some((file, prefix)) = s.seen_file.clone() else {
+                return;
+            };
+            if !s.seen_dirty {
+                return;
+            }
+            s.seen_dirty = false;
+            let mut rows: Vec<(&String, &Hash)> = s.evidence.iter().collect();
+            rows.sort();
+            let rows = rows
+                .into_iter()
+                .filter_map(|(bare, h)| {
+                    Some((
+                        text(bare.strip_prefix(prefix.as_str())?.to_string()),
+                        hash_to_record(h),
+                    ))
+                })
+                .collect();
+            (file, to_ecf(&Value::Map(rows)))
+        };
+        let written = match file.parent() {
+            Some(dir) => std::fs::create_dir_all(dir),
+            None => Ok(()),
+        }
+        .and_then(|()| crate::atomic::atomic_write(&file, &bytes));
+        if let Err(e) = written {
+            self.state.lock().unwrap().seen_dirty = true;
+            tracing::warn!(file = %file.display(), error = %e, "host-filesystem: what this peer saw on the disk was not kept; tried again (A15-1)");
+        }
     }
 
     pub(crate) fn seen_as(&self, bare: &str) -> Option<Hash> {
@@ -514,7 +761,7 @@ impl RootDisk {
                 return Ok(());
             }
         }
-        self.save().await;
+        self.write_pending(bare).await;
         Ok(())
     }
 
@@ -528,7 +775,7 @@ impl RootDisk {
             s.record.pending.remove(bare).is_some()
         };
         if had {
-            self.save().await;
+            self.write_pending(bare).await;
         }
     }
 
@@ -610,7 +857,7 @@ impl RootDisk {
             }
             s.record.conflicts.insert(bare.to_string());
         }
-        self.save().await;
+        self.write_conflict(bare).await;
         Ok(())
     }
 
@@ -812,6 +1059,7 @@ pub(crate) fn root_identity(_dir: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[test]
@@ -859,6 +1107,129 @@ mod tests {
             DiskRecord::default().to_value(),
             Value::Map(vec![]),
             "one value, one encoding: nothing empty written"
+        );
+    }
+
+    fn persisted() -> (
+        Arc<entity_store::MemoryContentStore>,
+        Arc<entity_store::MemoryLocationIndex>,
+        Persist,
+    ) {
+        let cs = Arc::new(entity_store::MemoryContentStore::new());
+        let idx = Arc::new(entity_store::MemoryLocationIndex::new());
+        let persist = Persist {
+            content_store: cs.clone(),
+            index: idx.clone(),
+            writes: TreeWrites {
+                pipeline: Arc::new(entity_store::Unhooked::new(idx.clone())),
+            },
+            path: "/p/system/config/host/filesystem/watch/r/disk-state".into(),
+        };
+        (cs, idx, persist)
+    }
+
+    fn disk(persist: &Persist) -> RootDisk {
+        let d = RootDisk::default();
+        d.attach(persist.clone());
+        d
+    }
+
+    /// ⛔ **A batch writes each entry once, never the whole record** (go `-20-j`'s finding at
+    /// rust; §5.6). 300 pending writes and 300 conflicts land as 600 entries and the head is
+    /// never written; what the store holds is linear in the batch. Whole-record: 600 growing
+    /// copies, ~10 MB — RED on the byte bound and on the head. Each entry clears alone, and what
+    /// is pending is read back by a fresh start.
+    #[tokio::test]
+    async fn a_batch_writes_each_entry_once_and_a_start_reads_them_back() {
+        const N: usize = 300;
+        let (cs, idx, persist) = persisted();
+        let d = disk(&persist);
+        d.load().await.unwrap();
+        let h = |i: usize| Hash::compute("t", &i.to_be_bytes());
+        for i in 0..N {
+            let bare = format!("host/filesystem/r/dir/file-{i:04}.txt");
+            d.record_pending(&bare, h(i), Some(h(i + N)), None)
+                .await
+                .unwrap();
+            d.record_conflict(&bare).await.unwrap();
+        }
+        assert_eq!(idx.get(&persist.path), None, "the head is never written");
+        let under = |kind: &str| idx.list(&format!("{}/{kind}/", persist.path)).len();
+        assert_eq!((under(PENDING_ENTRIES), under(CONFLICT_ENTRIES)), (N, N));
+        let stored: usize = cs.entries().iter().map(|(_, e)| e.data.len()).sum();
+        assert!(
+            stored < 2 * N * 160,
+            "linear in the batch: {stored} bytes for {N} pending writes and {N} conflicts"
+        );
+
+        d.clear_pending("host/filesystem/r/dir/file-0007.txt").await;
+        assert_eq!(under(PENDING_ENTRIES), N - 1, "one entry clears alone");
+
+        let again = disk(&persist);
+        again.load().await.unwrap();
+        assert_eq!(
+            again.pending().len(),
+            N - 1,
+            "a start reads every entry back"
+        );
+        assert_eq!(
+            again.pending_for("host/filesystem/r/dir/file-0008.txt"),
+            Some(PendingWrite {
+                entity: h(8),
+                disk: Some(h(8 + N)),
+            })
+        );
+        assert_eq!(
+            again.pending_for("host/filesystem/r/dir/file-0007.txt"),
+            None
+        );
+        assert_eq!(again.state.lock().unwrap().record.conflicts.len(), N);
+    }
+
+    /// A head written before the split carries its entries inline: a start keeps every one, one
+    /// record each, and writes the head without them. Dropping them would read as *no pending
+    /// write* (§5.6).
+    #[tokio::test]
+    async fn a_record_written_whole_is_split_at_its_first_start() {
+        let (cs, idx, persist) = persisted();
+        let h = |b: u8| Hash::compute("t", &[b]);
+        let mut old = DiskRecord {
+            identity: Some("fsid=1:ino=2".into()),
+            ..Default::default()
+        };
+        old.pending.insert(
+            "host/filesystem/r/a".into(),
+            PendingWrite {
+                entity: h(1),
+                disk: None,
+            },
+        );
+        old.conflicts.insert("host/filesystem/r/c".into());
+        let head = cs
+            .put(Entity::new("primitive/any", to_ecf(&old.to_value())).unwrap())
+            .unwrap();
+        idx.set(&persist.path, head);
+
+        let d = disk(&persist);
+        d.load().await.unwrap();
+        assert_eq!(d.state.lock().unwrap().record, old, "nothing lost");
+        let entry = |kind, bare| idx.get(&entry_path(&persist.path, kind, bare));
+        assert!(entry(PENDING_ENTRIES, "host/filesystem/r/a").is_some());
+        assert!(entry(CONFLICT_ENTRIES, "host/filesystem/r/c").is_some());
+        let now = idx.get(&persist.path).unwrap();
+        let v: Value = ciborium::from_reader(cs.get_now(&now).unwrap().data.as_slice()).unwrap();
+        assert_eq!(
+            DiskRecord::from_value(&v),
+            old.head(),
+            "the head carries no entry"
+        );
+
+        let again = disk(&persist);
+        again.load().await.unwrap();
+        assert_eq!(
+            again.state.lock().unwrap().record,
+            old,
+            "and reads back whole"
         );
     }
 

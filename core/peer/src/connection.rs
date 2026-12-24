@@ -5382,7 +5382,7 @@ async fn dispatch_request_unsaved(
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
-    let execute_fn = make_execute_fn_under(
+    let execute_fn = make_execute_fn_marked(
         shared.clone(),
         Some(verified.author_hash),
         included.clone(),
@@ -5392,6 +5392,8 @@ async fn dispatch_request_unsaved(
         Some(verified.capability.clone()),
         DispatchCeiling::Handler(handler_grant.clone().map(Box::new)),
         handler_grant_hash,
+        false,
+        caller_behalf_ceiling(&resolved, handler_grant.as_ref()),
     );
 
     // The `deliver_to` branch below builds a second `execute_fn` for the
@@ -6974,6 +6976,32 @@ fn dispatched_with_no_authority(
             .is_none_or(|s| s.is_empty())
 }
 
+/// ⛔ **The ceiling on an ENTITY-NATIVE handler's act on the caller's behalf
+/// is its serve bound** (core 0.8.4.20 §6.1, `-C` Am. 10 row 70: *"the ceiling
+/// is the handler's serve bound (§6.8): its `max_scope` when declared, and this
+/// same grant when not"*) — what its sub-dispatches armed with a principal's
+/// capability are checked against ([`make_execute_fn_marked`]).
+///
+/// Entity-native is §6.8's own definition, *one with an `expression_path`*, on
+/// the handler whose body runs: a tree-only resolution. `None` for a compiled
+/// handler, whose armed sub-dispatches keep its grant as their ceiling, and for
+/// a handler with no grant, which is never dispatched.
+fn caller_behalf_ceiling(
+    resolved: &entity_handler::ResolvedHandler,
+    grant: Option<&entity_capability::CapabilityToken>,
+) -> Option<entity_capability::ServeBound> {
+    let manifest = resolved.manifest.as_ref()?;
+    let entity_native = resolved.handler.is_none()
+        && entity_wire::cbor_map_field_raw(&manifest.data, "expression_path").is_some();
+    if !entity_native {
+        return None;
+    }
+    Some(entity_capability::ServeBound::from_manifest(
+        Some(manifest),
+        grant?,
+    ))
+}
+
 fn handler_grant_path(local_pid: &str, bare_pattern: &str) -> String {
     format!("/{}/system/capability/grants/{}", local_pid, bare_pattern)
 }
@@ -7875,6 +7903,7 @@ pub fn make_execute_fn_under(
         ceiling,
         ceiling_grant_hash,
         false,
+        None,
     )
 }
 
@@ -7916,6 +7945,11 @@ where
 /// [`ExecuteOptions::open_connection_only`], so a sub-request may add the mark
 /// and none may drop it. A root (`make_execute_fn`, `make_execute_fn_under`)
 /// inherits nothing: its mark is the one its caller sets in the options.
+///
+/// `armed_ceiling` is the dispatching handler's ceiling on a sub-dispatch it
+/// ARMS with a principal's capability, when that is not its grant: an
+/// entity-native handler's serve bound ([`caller_behalf_ceiling`]). `None`
+/// keeps the grant as the ceiling on every sub-dispatch.
 #[allow(clippy::too_many_arguments)]
 fn make_execute_fn_marked(
     shared: Arc<PeerShared>,
@@ -7926,6 +7960,7 @@ fn make_execute_fn_marked(
     ceiling: DispatchCeiling,
     ceiling_grant_hash: Option<entity_hash::Hash>,
     inherited_open_connection_only: bool,
+    armed_ceiling: Option<entity_capability::ServeBound>,
 ) -> ExecuteFn {
     Arc::new(
         move |handler_path: String,
@@ -7958,6 +7993,7 @@ fn make_execute_fn_marked(
             // sub-dispatch never sees it (`-C` Am. 6 row 64, at the builder).
             let parent_caller_capability = parent_caller_capability.clone();
             let ceiling = ceiling.clone();
+            let armed_ceiling = armed_ceiling.clone();
             Box::pin(async move {
                 // ⛔ **A local root runs in a write scope** (`entity_store::scope`):
                 // what it writes is kept before its result is handed out, and a
@@ -8658,18 +8694,38 @@ fn make_execute_fn_marked(
                 // against nothing".
                 {
                     let target_peer = EntityUri::extract_peer(&qualified, local_pid.as_str());
+                    // ⛔ **An entity-native handler's act on the caller's behalf
+                    // is ceilinged by its SERVE BOUND, not its grant** (core
+                    // 0.8.4.20 §6.1; `-C` Am. 10 row 70). That act is this
+                    // sub-dispatch armed with a principal's capability — one
+                    // that decodes, so the principal is judged below; one that
+                    // does not keeps the grant. The grant read here refused an
+                    // act inside `max_scope` and outside the grant one layer
+                    // under compute's own check.
+                    let armed = opts.capability.as_ref().is_some_and(|c| {
+                        entity_capability::CapabilityToken::from_entity(c).is_ok()
+                    });
                     let allowed = match ceiling {
                         // The peer dispatching in its own namespace as root.
                         DispatchCeiling::PeerRoot => true,
                         DispatchCeiling::Handler(Some(ref grant)) => {
-                            entity_capability::check_permission(
-                                &operation,
-                                &resolved.pattern,
-                                &target_peer,
-                                resource_target.as_ref(),
-                                grant,
-                                local_pid.as_str(),
-                            )
+                            match armed_ceiling.as_ref().filter(|_| armed) {
+                                Some(bound) => bound.admits(
+                                    &operation,
+                                    &resolved.pattern,
+                                    &target_peer,
+                                    resource_target.as_ref(),
+                                    local_pid.as_str(),
+                                ),
+                                None => entity_capability::check_permission(
+                                    &operation,
+                                    &resolved.pattern,
+                                    &target_peer,
+                                    resource_target.as_ref(),
+                                    grant,
+                                    local_pid.as_str(),
+                                ),
+                            }
                         }
                         DispatchCeiling::Handler(None) => false,
                     };
@@ -8805,6 +8861,8 @@ fn make_execute_fn_marked(
                 // the spawned delivery re-dispatch further down — both need this
                 // after `child_handler_grant` is moved into the context builder.
                 let delivery_ceiling_grant = child_handler_grant.clone();
+                let delivery_armed_ceiling =
+                    caller_behalf_ceiling(&resolved, child_handler_grant.as_ref());
 
                 // Build child context — params entity passed directly (already parsed)
                 // ⛔ `SDK-OPERATIONS` §4.1.4 (open-only): the child's own sub-dispatches run under
@@ -8818,6 +8876,7 @@ fn make_execute_fn_marked(
                     DispatchCeiling::Handler(child_handler_grant.clone().map(Box::new)),
                     child_grant_hash,
                     open_connection_only,
+                    caller_behalf_ceiling(&resolved, child_handler_grant.as_ref()),
                 );
 
                 let log_name = resolved_handler_name(&resolved).to_string();
@@ -9240,6 +9299,7 @@ fn make_execute_fn_marked(
                         DispatchCeiling::Handler(delivery_ceiling_grant.map(Box::new)),
                         child_grant_hash,
                         open_connection_only,
+                        delivery_armed_ceiling,
                     );
 
                     tracing::debug!(
@@ -10102,41 +10162,27 @@ async fn decode_policy_entry(
     // boundary from the normative sentence, then sweep it."* The sentence names
     // **three** readers and we built one. The grep that would have found it in
     // the same edit: `TYPE_CAP_POLICY_ENTRY` — two decoders, two files.
-    if let Some(exp) = expires_at {
-        if !entity_capability::capability_validity(
-            0,
-            None,
-            Some(exp),
-            &entity_capability::Clocks::now(),
-        )
-        .is_valid()
-        {
-            tracing::debug!(
-                path = %path,
-                "handshake: policy entry is past its own `expires_at` — it still \
-                 MATCHES and grants nothing (B C-9 / revision 15 ruling 1)"
-            );
-            live = false;
-        }
-    }
-    if let Some(m) = minted_under {
-        // Durable state, read ahead: a link or a marker that could not be
-        // READ is `Err` (the handshake's `500 storage_error`), never dead.
-        let view = entity_protocol::DurableRevocationView {
-            local_peer_id: shared.peer_id.as_str(),
-            content_store: shared.content_store.as_ref(),
-            location_index: shared.location_index.as_ref(),
-        };
-        if !shared.content_store.has(&m) || view.is_revoked_async(&m).await? {
-            tracing::debug!(
-                path = %path,
-                minted_under = %m,
-                "handshake: policy entry's `minted_under` is revoked or unresolvable — \
-                 it still MATCHES and grants nothing (B C-9 / revision 15 ruling 1; \
-                 S-15 rule 3, B C-10)"
-            );
-            live = false;
-        }
+    //
+    // ⛔ **And it is the ONE statement of the rule** (A-21h-1, arch `-21-h`):
+    // this read `has` + `is_revoked` over the entry's `minted_under` alone, so
+    // a link outside its validity interval (§4.4: *"a link that is not valid"*)
+    // and every `minted_under` hop above the first were never read here.
+    // Durable state, read ahead: a link or a marker that could not be READ is
+    // `Err` (the handshake's `500 storage_error`), never dead.
+    let view = entity_protocol::DurableRevocationView {
+        local_peer_id: shared.peer_id.as_str(),
+        content_store: shared.content_store.as_ref(),
+        location_index: shared.location_index.as_ref(),
+    };
+    if !entity_protocol::stored_authority_live_async(expires_at, minted_under, &view).await? {
+        tracing::debug!(
+            path = %path,
+            minted_under = ?minted_under,
+            "handshake: policy entry is past its own `expires_at`, or its `minted_under` \
+             chain is revoked, unresolvable or outside its validity — it still MATCHES \
+             and grants nothing (B C-9 / revision 15 ruling 1; §6.2 rule 3)"
+        );
+        live = false;
     }
 
     // ⛔ **A dead entry's grants are DROPPED, not returned and filtered
@@ -11322,6 +11368,149 @@ mod withdrawal_names_what_a_dropped_record_leaves {
                 Some(_) => None,
                 None => Some(refusal.code()),
             }
+        }
+    }
+
+    /// ⛔ **Rule 3 reads every `minted_under` hop** (core §6.2 *Mints at a
+    /// caller's request* rule 3, §6.8 item 5; A-21h-1, arch `-21-h` §1; keystone
+    /// `-21-f` §1's scenario, F371). A caller holding C registers H1 (G1
+    /// `minted_under` C); H1 on its own behalf registers H2 (G2 `minted_under`
+    /// G1); H2 the same for H3. C is revoked, and each grant is read as dispatch
+    /// reads it. Parent-only, H2 and H3 stayed dispatched on authority their
+    /// caller had lost. The policy-entry reader (`request`, the handshake,
+    /// IDENTITY) answers through the same walk.
+    #[tokio::test]
+    async fn revoking_the_caller_ends_every_grant_minted_on_its_behalf_at_every_hop() {
+        let kp = entity_crypto::Keypair::from_seed([0xa2; 32]);
+        let peer = crate::PeerBuilder::new()
+            .keypair(entity_crypto::Keypair::from_seed([0xa2; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let pid = shared.peer_id.as_str().to_string();
+        let identity = shared.identity_hash;
+        let local_identity = shared.content_store.load(&identity).await.unwrap().unwrap();
+        let now = entity_capability::wall_clock_ms();
+        let token = |grantee: entity_hash::Hash, minted_under: Option<entity_hash::Hash>| {
+            entity_capability::CapabilityToken {
+                minted_under,
+                grants: vec![],
+                granter: entity_capability::Granter::Single(identity),
+                grantee,
+                parent: None,
+                created_at: now - 7_200_000,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: Some(entity_capability::Nonce::fresh()),
+            }
+            .to_entity()
+            .unwrap()
+        };
+        let c = token(r_identity(), None);
+        shared.content_store.put(c.clone()).unwrap();
+        let mut under = c.content_hash;
+        let mut grants = Vec::new();
+        for pattern in ["app/h1", "app/h2", "app/h3"] {
+            let grant = token(identity, Some(under));
+            let gh = shared.content_store.put(grant.clone()).unwrap();
+            let bound = shared
+                .pipeline
+                .set_async(
+                    &handler_grant_path(&pid, pattern),
+                    gh,
+                    entity_store::EmitContext::default(),
+                )
+                .await;
+            entity_handler::refused_as_store_error(&bound, "the grant binds").unwrap();
+            let sig = entity_types::SignatureData {
+                target: grant.content_hash,
+                signer: identity,
+                signature: kp.sign(&grant.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            entity_handler::keep_with_identity_async(
+                &sig,
+                &local_identity,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+                &shared.retentions,
+            )
+            .await
+            .expect("the grant's signature is kept");
+            grants.push(gh);
+            under = gh;
+        }
+        let dispatch = |pattern: &'static str| {
+            let shared = shared.clone();
+            let pid = pid.clone();
+            let public = kp.public_key_bytes();
+            async move {
+                let (admitted, _, refusal) = load_local_handler_grant(
+                    pattern,
+                    shared.location_index.as_ref(),
+                    shared.content_store.as_ref(),
+                    &pid,
+                    shared.identity_hash,
+                    entity_crypto::KeyType::Ed25519,
+                    &public,
+                )
+                .await
+                .unwrap();
+                admitted.map_or(Some(refusal.code()), |_| None)
+            }
+        };
+        let view = entity_protocol::DurableRevocationView {
+            local_peer_id: &pid,
+            content_store: shared.content_store.as_ref(),
+            location_index: shared.location_index.as_ref(),
+        };
+        let entry_live = |under: entity_hash::Hash| {
+            let view = &view;
+            async move {
+                entity_protocol::stored_authority_live_async(None, Some(under), view)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for pattern in ["app/h1", "app/h2", "app/h3"] {
+            assert_eq!(
+                dispatch(pattern).await,
+                None,
+                "fixture: {pattern} is dispatched before C is revoked"
+            );
+        }
+        assert!(
+            entry_live(grants[1]).await,
+            "fixture: an entry minted under G2 is live"
+        );
+
+        entity_handler::write_revocation_marker_async(
+            &pid,
+            &c.content_hash,
+            entity_capability::wall_clock_ms(),
+            shared.content_store.as_ref(),
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .unwrap();
+
+        for (hop, pattern) in ["app/h1", "app/h2", "app/h3"].into_iter().enumerate() {
+            assert_eq!(
+                dispatch(pattern).await,
+                Some("permission_denied"),
+                "⛔ rule 3: {pattern}, {hop} own-behalf hop(s) below C's grant, is still \
+                 dispatched after C was revoked"
+            );
+        }
+        for (hop, g) in grants.iter().enumerate() {
+            assert!(
+                !entry_live(*g).await,
+                "⛔ rule 3: an entry minted under G{} is live after C was revoked",
+                hop + 1
+            );
         }
     }
 

@@ -1,25 +1,23 @@
 //! ⭐ **One person settles a conflict both members hold, and the other member
-//! carries it** (entity-browser-rust `B-370`; core-rust `-11-j` `CR-11j-1`;
-//! kept-version §3f.1, §3f.2, §3g.3).
+//! has it settled by the version** (entity-browser-rust `B-370`;
+//! `EXTENSION-REVISION` 4.0 §2.2; FILES A20-2).
 //!
 //! Two members of one folder on *Let me choose*, each pulling the other. Both
 //! edit `notes.txt` and both pull at once, as two browsers' doorbells do, so
-//! **both** merge the pair and both record the conflict. B's person keeps its own.
-//! When B's version rebinds `notes.txt`, A's fast-forward settles A's record
-//! (§3f.2, the kernel's). When it keeps the side the merge already bound, no
-//! version says so (§3f.1), and only B's share, which now says *settled*, does:
-//! [`folder_sync`] carries the choice. Before this, A's record stayed, A's share
-//! said *unsettled* for good, and B held every pull from A.
+//! **both** merge the pair and both hold its record. B's person picks. Under 3.21
+//! a pick that kept the side already bound was a version that said nothing, and
+//! this crate carried the choice off B's share. Under 4.0 every pick is a write
+//! to the path (§2.2: *accept what is shown* removes the record), so A's pull
+//! of B's version closes A's conflict and nothing is carried.
 //!
-//! Every variant runs until both arms have happened (the arm is two hashes'
-//! order). **Falsify:** drop `carry_their_settlement`'s call (red: in the arm
-//! that keeps the bound side, A still holds its conflict).
+//! Both arms run: B keeps what the folder shows, and B takes the other edit,
+//! which under *Let me choose* the folder shows nowhere, so it is bound at the
+//! path ([`folder_sync::resolve`]). **Falsify:** resolve *keep theirs* through
+//! `system/revision:resolve` only (red: `404 resolved_not_found`).
 //!
 //! And the converse: a member that took our conflicted merge **without
-//! choosing** says nothing about our conflict, so ours stays. **Falsify:** run
-//! without §3f.2's first sentence (core-rust `ff-records-own-conflict`): the
-//! follower records nothing, its share says *settled*, and our conflict is
-//! resolved with nobody having chosen (red).
+//! choosing** holds the same record, so ours stays open, and no share settles
+//! anything.
 
 mod common;
 
@@ -35,8 +33,8 @@ enum Arm {
     KeepsTheBoundSide,
 }
 
-/// `B-370`, once: both edit, both pull at once, B keeps its own, A pulls B.
-async fn race_once(seed: u8, variant: u8) -> Arm {
+/// `B-370`, once: both edit, both pull at once, B picks `side`, A pulls B.
+async fn race_once(seed: u8, variant: u8, side: Side) -> Arm {
     let t = two(seed).await;
     let (ad, bd, folder) = (&t.a, &t.b, t.folder.as_str());
     edit(
@@ -74,19 +72,16 @@ async fn race_once(seed: u8, variant: u8) -> Arm {
 
     let on_b = open_conflicts(bd, folder).await;
     assert_eq!(on_b.len(), 1, "{on_b:?}");
-    // *Keep mine*, not the browsers' *keep both*: both bind B's side at the
-    // name, and keeping both must also fetch A's side, which A stopped serving
-    // the moment its own merge displaced it (`A-23b-1`; timing, not this row).
     folder_sync::resolve(
         bd,
         folder,
         std::slice::from_ref(&t.pa),
         &on_b[0],
-        Side::Ours,
+        side,
         "conflict copy",
     )
     .await
-    .expect("B keeps its own");
+    .unwrap_or_else(|e| panic!("B's {side:?}: {e}"));
     assert!(
         !says_unsettled(bd, folder).await,
         "B settled and still says unsettled"
@@ -140,11 +135,13 @@ async fn race_once(seed: u8, variant: u8) -> Arm {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settlement_on_one_member_settles_the_conflict_both_recorded() {
     let mut arms = std::collections::BTreeSet::new();
-    for variant in 0u8..6 {
-        arms.insert(race_once(40 + variant * 2, variant).await);
-        if arms.len() == 2 && variant >= 3 {
-            break;
-        }
+    for variant in 0u8..4 {
+        let side = if variant % 2 == 0 {
+            Side::Ours
+        } else {
+            Side::Theirs
+        };
+        arms.insert(race_once(40 + variant * 2, variant, side).await);
     }
     assert_eq!(
         arms.len(),
@@ -178,11 +175,9 @@ async fn a_member_that_followed_our_merge_without_choosing_settles_nothing() {
     assert!(says_unsettled(bd, folder).await);
 }
 
-/// ⛔ **A share that has not marked yet is not a settlement** (`B-371`'s leg, 12-12). Both
-/// merge the pair into one head; B's flag is not up yet when A reads it (here B's share is put
-/// back to exactly that state: nothing open, no settlement named). A must keep its conflict:
-/// nobody chose. **Falsify:** accept a share with no `settled_at` in `carry_their_settlement`
-/// (red: A's conflict is resolved with nobody having chosen).
+/// ⛔ **A share is not a settlement** (`B-371`'s leg, 12-12). Both merge the pair into one
+/// head; B's share is put to *nothing open, no settlement named*. A must keep its conflict:
+/// nobody chose, and since 4.0 only a version settles one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_share_that_has_not_marked_yet_settles_nothing() {
     use entity_sdk_convention::app_paths::{self, CONVENTION_NS};

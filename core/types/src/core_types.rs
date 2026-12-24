@@ -1884,16 +1884,7 @@ fn system_tree_snapshot_node() -> TypeDefinition {
 // Revision extension types (EXTENSION-REVISION §2)
 // ============================================================================
 
-#[cfg(not(feature = "perfile"))]
-fn system_revision_entry() -> TypeDefinition {
-    TypeDefBuilder::new("system/revision/entry")
-        .field("parents", arr(t("system/hash")))
-        .field("root", t("system/hash"))
-        .build()
-}
-
 /// Per-file DRAFT 7 §9.2: `derived`, written only when true.
-#[cfg(feature = "perfile")]
 fn system_revision_entry() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/entry")
         .field("derived", opt("primitive/bool"))
@@ -1905,27 +1896,11 @@ fn system_revision_entry() -> TypeDefinition {
 /// Per-file DRAFT 7 §4: the record names a frontier. ⚠ The element's members
 /// (`{version, entity?}`) are go's spike's and its named type is arch's to give
 /// (SPEC-AMBIGUITIES `PF-RECORD-SHAPE`), so it is described as `primitive/any`.
-#[cfg(feature = "perfile")]
 fn system_revision_conflict() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/conflict")
         .field("frontier", arr(t("primitive/any")))
         .field("path", t("primitive/string"))
         .field("shown", opt("system/hash"))
-        .build()
-}
-
-#[cfg(not(feature = "perfile"))]
-fn system_revision_conflict() -> TypeDefinition {
-    TypeDefBuilder::new("system/revision/conflict")
-        .field("base", opt("system/hash"))
-        .field("caller_side", t("primitive/string"))
-        .field("local", opt("system/hash"))
-        .field("path", t("primitive/string"))
-        .field("remote", opt("system/hash"))
-        .field("strategy", t("primitive/string"))
-        .field("supersedes", opt("system/hash"))
-        .field("version_local", t("system/hash"))
-        .field("version_remote", t("system/hash"))
         .build()
 }
 

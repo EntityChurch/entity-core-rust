@@ -792,7 +792,6 @@ pub struct FeedCollection {
 impl FeedCollection {
     /// A new, empty collection. `created_at` and `updated_at` start equal — an
     /// album nobody has edited was last edited when it was made.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn new(title: impl Into<String>, created_at: u64) -> Self {
         Self {
             title: title.into(),
@@ -845,7 +844,6 @@ impl FeedCollection {
     /// there is nothing to check it against and a namespace parameter would be
     /// a argument nobody reads. The publisher is the namespace, which is
     /// `decode_share`'s rule one convention over.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn from_entity(entity: &Entity) -> Result<Self, FeedError> {
         let map = body_map(entity, FEED_COLLECTION_TYPE)?;
         let members = match field(&map, "members") {

@@ -10,6 +10,11 @@
 //! in-memory transports, both edit `notes.txt`, and the follower's pull keeps
 //! both. Falsify: return `keep_both_original` to the pre-item-4 form (red: the
 //! copy is not found).
+//!
+//! Since `EXTENSION-REVISION` 4.0 the merge leaves the conflict open, and the
+//! person closes it by deleting the copy (FILES A20-1): the row deletes it and
+//! reads the folder's records. **Falsify:** drop `keep_one_copy`'s commit (red:
+//! the live tree still holds the record).
 
 use std::sync::Arc;
 
@@ -156,9 +161,10 @@ async fn a_kept_copy_of_notes_txt_made_by_a_real_merge_is_recognised() {
     edit(&hd, &folder, b"H's edit").await;
     edit(&fd, &folder, b"F's edit").await;
     let both = sync(&fd, &folder, &h_pid).await;
+    // FILES A20-1: keep-both leaves the conflict open, the copy beside the name.
     assert!(
-        both.current() && both.conflicts.is_empty(),
-        "keep-both raised a conflict or did not merge: {both:?}"
+        both.current() && both.conflicts == [NAME],
+        "keep-both did not leave notes.txt open, or did not merge: {both:?}"
     );
 
     let listed = person_files::read_own_folder(&fd, &folder)
@@ -183,5 +189,16 @@ async fn a_kept_copy_of_notes_txt_made_by_a_real_merge_is_recognised() {
         folder_sync::keep_both_pairs(&listed),
         vec![(NAME.to_string(), copy.to_string())],
         "the person is not asked to look at the pair"
+    );
+
+    // ── FILES A20-1: the person closes it by deleting one of the two.
+    assert_eq!(folder_sync::open_conflicts(&fd, &folder).await.len(), 1);
+    folder_sync::keep_one_copy(&fd, &folder, NAME, copy, false)
+        .await
+        .expect("F keeps notes.txt");
+    assert_eq!(
+        folder_sync::open_conflicts(&fd, &folder).await,
+        Vec::new(),
+        "deleting the kept copy did not close the conflict"
     );
 }

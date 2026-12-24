@@ -175,9 +175,10 @@ async fn merge_once(
     let h_edit = edit(&hd, &folder, h_bytes, h_at).await;
     let f_edit = edit(&fd, &folder, f_bytes, f_at).await;
     let both = sync(&fd, &folder, &h_pid).await;
+    // FILES A20-1: keep-both leaves the conflict open, the copy beside the name.
     assert!(
-        both.current() && both.conflicts.is_empty(),
-        "keep-both raised a conflict or did not merge: {both:?}"
+        both.current() && both.conflicts == [NAME],
+        "keep-both did not leave notes.txt open, or did not merge: {both:?}"
     );
     let listed = person_files::read_own_folder(&fd, &folder)
         .await

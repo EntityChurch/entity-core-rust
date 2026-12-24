@@ -1409,6 +1409,12 @@ clean and been wrong about three dozen sites.
 
 **Provenance.** post-`0.8.3.29` DRAFT 1 build, 2026-10-19.
 
+⚠ **The same scanner reads a PATH-QUALIFIED return type as a construction** (2026-12-21 (e), `--serve-cap-scope`):
+`) -> entity_core::capability::CapabilityToken {` counted, because the skip tests `pre.ends_with("->")` and the text
+before the match ends `::`. **Import the type so the signature reads `-> CapabilityToken {`.** ⛔ Do not widen the skip
+to `::`: a path-qualified LITERAL (`entity_capability::CapabilityToken { .. }`) ends the same way, and every such mint
+site would go invisible. That is the widening that narrows. The noisy direction is the safe one.
+
 ---
 
 ## Four rows of one round passed with their guard off, each for a reason only the mutation showed (2026-11-24)
@@ -2712,3 +2718,31 @@ bytes come from (`entity_sdk_process::named_set::first_outside`), and call it at
 through** (`screen_of`), not in each row. Then a new row cannot take a screen without it. Before answering *"we have
 that check"*, name the instrument it runs on. **Enforcement:** `screen_of`'s call; the wire `PROC-31` red under ED
 after 1049 *through the set check* (the panic names 24.4), not through the cells.
+
+
+## ⛔ A watcher starts on TWO roads: `watch` and `start_watcher` (2026-12-21, A15-1)
+
+*An instance of AGENTS.md's ratified ⛔ A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.* A15-1's start reconcile was
+first wired into `LocalFilesHandler::start_watcher` (peer boot, the SDK), and the new row, driving the `watch`
+operation, found the record never written: `operations.rs` called `Watcher::start_writes` directly. **Both roads now
+go through `start_watcher_writes`**, and the row `what_a_peer_last_saw_survives_a_start.rs` runs its scenario once per
+road (each bypass is red, naming its road). **Grep before adding a step to a watcher's start:**
+`Watcher::start_writes(` outside `start_watcher_writes` and the in-crate tests.
+
+
+## ⛔ A ceiling stated at TWO LAYERS: a fix at one is refused at the other, and a row that mocks the dispatcher sees only the first (2026-12-21, `-C` row 70)
+
+*(An instance of the ratified* a row that calls the checked function directly cannot witness the call site *and* one rule,
+every statement.*)* Row 70 moved the ceiling on an entity-native handler's caller-behalf act from its grant to its serve
+bound. At rust that ceiling was stated **twice**: compute's `resolve_apply_capability`, and the Level-2 ceiling every
+sub-dispatch passes in `make_execute_fn_marked`. Either alone, fixed, still refused the admitted arm one layer down,
+measured by mutating each in turn. **go's and py's rows for the same rule mock the dispatcher** (`Execute: func … {
+dispatched = true }`), so they witness the first layer only. They are green whatever the second layer does. **When a
+row's subject is a ceiling, drive it through the real dispatch (`server::run` + a wire `EXECUTE`, and the in-process
+road beside it, since each road builds its own sub-dispatch function), and mutate every site that states the bound.**
+Gate: `core/peer/tests/an_entity_native_caller_behalf_act_is_ceilinged_by_the_serve_bound.rs`.
+
+**The same session's second instance, by message shape:** every `subscriptions` row, ours and go's, read a *creation's*
+notification, so `hash` present on a *deletion* (§2.2: absent) was invisible until go added a row that removes the
+binding. **A message whose members differ by event is rowed once per event.** Gate:
+`a_deletion_notification_carries_previous_hash_only.rs`.

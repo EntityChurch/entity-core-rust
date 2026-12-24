@@ -740,8 +740,7 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     };
     // The watcher outlives this request: its flushes are the handler's own
     // code, under its own grant (core -C Am. 8 §14).
-    let watcher_result =
-        crate::watcher::Watcher::start_writes(root, debounce_ms, h.watcher_bridge()).await;
+    let watcher_result = h.start_watcher_writes(root, debounce_ms).await;
     let watcher = match watcher_result {
         Ok(w) => w,
         Err(e) => {
