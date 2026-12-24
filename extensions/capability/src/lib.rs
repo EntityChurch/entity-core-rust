@@ -2163,19 +2163,18 @@ fn grants_list_shape_refusal(params: &Entity) -> Option<HandlerResult> {
 
 fn issuable_grants_refusal(grants: &[GrantEntry]) -> Option<HandlerResult> {
     // Rung 2 — readability, before any dimension and before the `peers` value.
-    if let Some(i) = grants
-        .iter()
-        .position(|g| !entity_capability::grant_readable(g))
-    {
+    // ⚠ The SHAPE flag, not `grant_readable` (which also judges `peers`
+    // values): §3.6 rule 1 answers a value that is not a peer-id at rung 3a or
+    // 3b, by whether it decodes, never here.
+    if let Some(i) = grants.iter().position(|g| !g.readable) {
         return Some(HandlerResult::error(
             STATUS_BAD_REQUEST,
             error_entity(
                 "invalid_request",
                 &format!(
                     "grant entry {i} is unreadable — a required dimension is missing, null \
-                     or ill-typed, a scope is not a map of text-string arrays, a `peers` \
-                     value is neither `*` nor a peer-id, or `constraints`/`allowances` is \
-                     present and not a map (§3.6, §5.2 grant_readable, 0.8.3.24). A grant \
+                     or ill-typed, a scope is not a map of text-string arrays, or \
+                     `constraints`/`allowances` is present and not a map (§3.6, §5.2 grant_readable, 0.8.3.24). A grant \
                      the verifier cannot read grants nothing, so minting one is refused \
                      before the subset bound"
                 ),

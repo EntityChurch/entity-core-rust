@@ -942,6 +942,15 @@ because our responder ignores a received `authenticate.grant`**, so a gap now ho
 ruling. **When a ruling makes one end do something new, grep the other end's rows for the
 absence it used to guarantee.**
 
+⚠ **Same shape, 2026-12-18: an INTERIM CHOICE whose condition was a fact of our own code.**
+`SPEC-AMBIGUITIES.md` (2026-10-05) kept `peers` VALUES out of §5.6 readability *because* our §1.4
+address gate ran after `verify_request`, and said the literal reading follows if the gate moves.
+We moved the gate (`X-2`) and nobody re-read the entry, so `define` admitted
+`peers: ["{peer_id}"]` for weeks while go and py refused it. arch found it (`-18-l` A-18l-3), not
+us. **An interim conditioned on our own code is a claim about that code: when you change the code
+it names, grep `SPEC-AMBIGUITIES.md` for the symbol and re-take the entry in the same edit.**
+Fixed in `grant_readable`, `19b8a4a4`.
+
 **Symptom.** A `pub fn` is more permissive than the current spec, there is a green test asserting
 the old behaviour, and two other tests in the same file assert the new one. The suite passes.
 
@@ -2530,3 +2539,38 @@ for it the same day. **Fix:** one function, `passing_entries` (`connection.rs`),
 local road an armed principal that passes nothing is `403 capability_denied` before the child runs.
 **Enforcement:** `core/peer/tests/an_armed_dispatch_hands_its_child_the_principals_passing_entries.rs`, two rows, each
 red under its own mutation (entries not set → `scope_not_authorized`; empty set not refused → the pair moves).
+
+## ⛔ Our own responder serves MORE than the spec lets a receiver assume, and a same-side row inherits the masking (2026-12-18)
+
+*(Per-file `REV-DERIVED-IN-ORDER`, `775c34ca`.)* §13.1 says a receiver computes its derived
+versions oldest first, because a writing version's base state is the older derived tree, which is
+computed and never fetched (§12.4 site 1). The row passed, and **the "newest first" mutation of the
+transfer's loop also passed.** Two probes (A1, not committed) showed why: our `fetch` responder puts
+**every** version's root node in `included` (3.21 §4.4.6), derived versions too. The receiver
+computing `D2` first read `D1`'s carried root, and `D1`'s own check verified it afterwards. That's
+safe, but the order was invisible. go's responder need not serve those nodes, and against such a
+responder the mutation answers `502 incomplete_walk`.
+
+**Do:** when a receiver rule exists because the counterpart may withhold something, the row's wire
+withholds it. Our in-process `pull` hands the receiver our responder, and anything that responder
+serves beyond the spec's floor is a fallback the row never sees fire. Same family as *a fallback that
+dials hides the gap* above, from the other end of the wire. **Enforcement:** the row's own wire
+strips derived roots from `fetch` (`perfile_rev_derived_in_order`). Its doc names the PASS the
+mutation gives against our own responder.
+
+## ⛔ A mutated file restored with its OLD mtime leaves cargo serving the MUTANT as fresh (2026-12-18)
+
+**Symptom:** a row fails deterministically on the committed source, in the gate and in your own runs, and then
+passes as soon as you touch any file in the crate (adding a debug print "fixes" it).
+
+**Cause, measured.** A mutation script backed the file up (`shutil.copy`, mtime = then), wrote the mutant (newer
+mtime), ran the row (cargo built the mutant), and restored it with `shutil.move` from the backup, **an mtime older than
+the mutant's build**. Cargo's fingerprint compares source mtime against its last build, so it saw nothing newer and
+kept the mutant binary. The target cache is the one `make test` uses (keyed by checkout), so **the gate at `551865e6`
+measured the mutant**: `perfile_a_pick_applies_a_file_only_shaped_like_a_kept_copy` red 30/30, then green 30/30 once a
+probe edit rebuilt the crate. This also meant the mutation check run right after it proved nothing (red either way).
+
+**Rule.** Restore a mutated file by **writing** its original bytes (a new mtime), never by moving a backup, and
+`touch` it after any restore you did not write. ⚠ Better still, mutate in a `git worktree` with its own
+`CARGO_TARGET_DIR` (`CONFORMANCE-GATES.md`'s A/B recipe): the gate's cache is then never the mutant's. **And no edit or
+mutation in this checkout while a gate verb runs**: the gate compiles from the bind-mounted tree.

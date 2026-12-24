@@ -13,7 +13,7 @@ use super::{copy_owner, decide::Record, keep_both_copy, writes_at, CONFLICTS_DIR
 /// The conflict unit `base` holds that `k` is a member of (§4), from its
 /// bindings: `(p, members)`. `Err(h)`: the record `h` is not held, which is
 /// no answer (§13.1), never *no record*.
-fn unit_of(
+pub(super) fn unit_of(
     base: &BTreeMap<String, Hash>,
     k: &str,
     get: &dyn Fn(&Hash) -> Option<Entity>,

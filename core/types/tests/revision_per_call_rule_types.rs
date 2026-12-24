@@ -182,3 +182,50 @@ fn since_is_a_list_of_hashes_on_fetch_and_pull() {
         assert!(since.optional, "{name}.since is optional");
     }
 }
+
+/// ⛔ **The two picks' params and results** (§4.4.15, §4.4.16). Per-file DRAFT
+/// 10 §18.3 adds the per-call `strategy` to both params, which had no
+/// descriptor here at all; the results' `conflicts` is
+/// `array_of system/tree/path`, where ours declared (and emitted) a count from
+/// the first release.
+#[test]
+fn the_picks_declare_strategy_and_name_their_conflicts() {
+    for name in [
+        "system/revision/cherry-pick-params",
+        "system/revision/revert-params",
+    ] {
+        expect(
+            name,
+            &[
+                ("prefix", false),
+                ("version", false),
+                ("parent", true),
+                ("strategy", true),
+            ],
+        );
+    }
+    for (name, named) in [
+        ("system/revision/cherry-pick-result", "source"),
+        ("system/revision/revert-result", "reverted"),
+    ] {
+        expect(
+            name,
+            &[
+                ("status", false),
+                (named, false),
+                ("version", true),
+                ("conflicts", true),
+                ("cascade_warnings", true),
+            ],
+        );
+        let def = all_core_types()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap();
+        let conflicts = format!("{:?}", def.fields.get("conflicts").unwrap());
+        assert!(
+            conflicts.contains("system/tree/path") && !conflicts.contains("primitive/uint"),
+            "{name}.conflicts is the paths: {conflicts}"
+        );
+    }
+}

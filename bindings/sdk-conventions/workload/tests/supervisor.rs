@@ -1995,3 +1995,174 @@ async fn a_running_run_is_read_as_it_prints_and_its_ended_log_names_the_whole() 
         .unwrap();
     assert!(after.pages.is_empty() && after.ended);
 }
+
+/// [`Fake`] with no probe image of its own: its no-op runs on whatever image it is handed.
+struct NoOwnProbe(Arc<Fake>);
+
+#[async_trait::async_trait]
+impl Driver for NoOwnProbe {
+    fn environment_kind(&self) -> &'static str {
+        self.0.environment_kind()
+    }
+    async fn describe(&self) -> Result<Described, String> {
+        self.0.describe().await
+    }
+    fn admit(&self, stack: &Stack) -> Result<(), String> {
+        self.0.admit(stack)
+    }
+    async fn run(&self, spec: RunSpec, cancel: Arc<Cancel>) -> RunEnd {
+        self.0.run(spec, cancel).await
+    }
+    fn isolation(&self, stack: &Stack) -> Isolation {
+        self.0.isolation(stack)
+    }
+    fn probe_stack(&self) -> Option<Stack> {
+        None
+    }
+    fn probe_stack_on(&self, environment: &Environment) -> Option<Stack> {
+        let mut s = stack(&[]);
+        s.environment = environment.clone();
+        s.command = vec!["/bin/noop".into()];
+        Some(s)
+    }
+}
+
+/// ⭐ **A host told no probe image probes on the first apply's own image** (R-11e-2: nothing is
+/// offered before a no-op passes). Without `probe_on_first_apply` an apply is refused, as before; with
+/// it, a no-op that fails refuses the apply with its reason and offers nothing, and one that passes
+/// offers the runner and the apply runs. Falsify: `apply` not probing ⇒ the third apply is refused
+/// `no_runner_offered`, RED; the failed probe swallowed ⇒ its refusal does not name the no-op, RED.
+#[tokio::test]
+async fn a_host_told_no_probe_image_probes_on_the_first_applys_image() {
+    let ctx = Arc::new(
+        PeerContextBuilder::new()
+            .generate_keypair()
+            .build()
+            .unwrap(),
+    );
+    let fake = Fake::new(Script::Exit(1));
+    *fake.peer.lock().unwrap() = Arc::downgrade(&ctx);
+    let dir = scratch("first-apply");
+    let sup = Supervisor::new(&ctx, Arc::new(NoOwnProbe(fake.clone())), dir.join("runs"));
+    assert!(
+        sup.probe(Resources::default(), None).await.is_err(),
+        "no image of its own"
+    );
+    let d = describe(&ctx, &stack(&[]), Resources::default()).await;
+    let apply = |key: &str| sup.apply(request("j", d, key, BTreeMap::new()), Authority::PeerOwnAct);
+
+    let r = apply("k1").await.unwrap_err();
+    assert_eq!(r.code, "no_runner_offered", "{}", r.message);
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "nothing probed");
+
+    sup.probe_on_first_apply(Resources::default(), None);
+    let r = apply("k2").await.unwrap_err();
+    assert_eq!(r.code, "no_runner_offered");
+    assert!(
+        r.message.contains("no-op run on this image did not pass"),
+        "{}",
+        r.message
+    );
+    assert!(ctx
+        .store()
+        .load(&sup.offered_path("container"))
+        .await
+        .unwrap()
+        .is_none());
+
+    *fake.script.lock().unwrap() = Script::Exit(0);
+    let before = fake.runs.load(Ordering::SeqCst);
+    apply("k3")
+        .await
+        .expect("probed on its image, then admitted");
+    assert!(
+        ctx.store()
+            .load(&sup.offered_path("container"))
+            .await
+            .unwrap()
+            .is_some(),
+        "offered"
+    );
+    for _ in 0..200 {
+        if fake.runs.load(Ordering::SeqCst) == before + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fake.runs.load(Ordering::SeqCst),
+        before + 2,
+        "the no-op, then the job"
+    );
+    // The no-op's own run record ends as every run's does: a list of the host's runs shows it ended.
+    let probes = ctx
+        .store()
+        .list_entities_async(&format!("{}/runs/", sup.instance_path("probe-container")))
+        .await
+        .unwrap();
+    let states: Vec<String> = probes
+        .iter()
+        .filter(|(p, _)| !p.ends_with("/log") && !p.contains("/log/"))
+        .filter_map(|(_, e)| Run::from_entity(e).ok())
+        .map(|r| r.state)
+        .collect();
+    assert!(
+        states.contains(&"ended".to_string()),
+        "the passing no-op's record: {states:?}"
+    );
+    assert!(
+        !states.contains(&"starting".to_string()),
+        "no no-op is left starting: {states:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ⛔ **The first apply's no-op ends in the tree on a store that defers its commit** (B's SQLite;
+/// measured on B 12-18 (a): its run and instance read `starting` for good, and the Builds window
+/// followed that "going" run for the whole build). A dispatch runs in a write scope that commits when
+/// it answers; a no-op run inside it put `starting` in that scope while its run task, a task of its
+/// own, put `running` and `ended` at once — so the scope's commit landed `starting` last. The memory
+/// store commits inline and cannot show it, so this row runs on SQLite, inside a scope as dispatch
+/// runs a handler. Falsify: the probe run inside `apply`'s own task ⇒ `starting`, RED.
+#[tokio::test]
+async fn the_first_applys_no_op_ends_on_a_store_that_defers_its_commit() {
+    let dir = scratch("first-apply-sqlite");
+    let ctx = Arc::new(
+        PeerContextBuilder::new()
+            .generate_keypair()
+            .sqlite(dir.join("store.db"))
+            .build()
+            .unwrap(),
+    );
+    let fake = Fake::new(Script::Exit(0));
+    *fake.peer.lock().unwrap() = Arc::downgrade(&ctx);
+    let sup = Supervisor::new(&ctx, Arc::new(NoOwnProbe(fake.clone())), dir.join("runs"));
+    sup.probe_on_first_apply(Resources::default(), None);
+    let d = describe(&ctx, &stack(&[]), Resources::default()).await;
+    let (applied, commit) = entity_store::scope::run(
+        sup.apply(request("j", d, "k", BTreeMap::new()), Authority::PeerOwnAct),
+    )
+    .await;
+    applied.expect("probed, then admitted");
+    commit.expect("the scope commits");
+    let prefix = format!("{}/runs/", sup.instance_path("probe-container"));
+    let mut states = Vec::new();
+    for _ in 0..200 {
+        states = ctx
+            .store()
+            .list_entities_async(&prefix)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(p, _)| !p[prefix.len()..].contains('/'))
+            .filter_map(|(_, e)| Run::from_entity(&e).ok())
+            .map(|r| r.state)
+            .collect();
+        if states == ["ended"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(states, ["ended"], "the no-op's run, as the tree holds it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -47,6 +47,6 @@ tokio = { version = "1", features = ["sync", "time", "process", "fs", "io-util",
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 # A second peer applying over the wire, under a root this peer signs and records (-K).
-entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["attestation", "content", "revision", "kernel-access"] }
+entity-sdk = { path = "../../../bindings/sdk", default-features = false, features = ["attestation", "content", "revision", "kernel-access", "sqlite"] }
 entity-peer = { path = "../../../core/peer" }
 entity-wire = { path = "../../../core/wire" }

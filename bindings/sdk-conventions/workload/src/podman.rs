@@ -12,7 +12,9 @@
 //! **The flags, and the rule each rests on** ([`podman_args`] builds them, without podman):
 //!
 //! - `--pull=never`: the host fetches every byte (RUNNER §2's first MUST); a runner reads nothing
-//!   the run does not hand it. An image not held locally is a start failure, never a pull.
+//!   the run does not hand it. An image not held locally is a start failure, never a pull. ⭐ **The
+//!   host's fetch is [`PodmanImages`]** (`crate::images`): held, else pulled by digest, else built
+//!   from the version's recipe, before the run; a host that does not call it runs only what it holds.
 //! - The image by `<repository>@sha256:<digest>`: podman resolves a manifest digest only through
 //!   a repository holding it (a bare digest is "image not known"), so the reference is found among
 //!   the local images' `RepoDigests` — the digest is the name (12.6), the repository only the
@@ -62,7 +64,12 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::Instant;
 
+use entity_hash::Hash;
+use entity_sdk::PeerContext;
+
 use crate::driver::{Cancel, Described, Driver, EndedBy, RunEnd, RunSpec};
+use crate::images::{Images, Obtained};
+use crate::manifest::ImageFrom;
 use crate::records::{
     is_oci_digest, Environment, Isolation, Mount, MountDir, Resources, RunnerRecord, Stack,
     ENV_CONTAINER,
@@ -88,8 +95,9 @@ const ATTACH_GRACE: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub struct PodmanDriver {
     program: PathBuf,
-    probe_repository: String,
-    probe_digest: String,
+    /// The probe image, `(repository, digest)`, when the host names one; otherwise the probe runs on
+    /// the image a first apply names ([`Driver::probe_stack_on`]).
+    probe: Option<(String, String)>,
     probe_command: Vec<String>,
     ceilings: Resources,
     time_ms: Option<u64>,
@@ -114,10 +122,19 @@ impl PodmanDriver {
                 "`{digest}` is not an OCI manifest digest (`sha256:` and 64 lowercase hex digits)"
             ));
         }
-        Ok(Self {
+        let mut d = Self::on_host();
+        d.probe = Some((repository.to_string(), digest.to_string()));
+        Ok(d)
+    }
+
+    /// ⭐ **Rootless podman with no probe image of its own**: what a host serves when it was told
+    /// nothing. Its no-op runs on the image the first apply names, once a caller whose grant admits
+    /// a `container-stack` asks ([`crate::Supervisor::probe_on_first_apply`]); until then it is not
+    /// offered. Which images a build runs on is the build file's to say, never the host's.
+    pub fn on_host() -> Self {
+        Self {
             program: PathBuf::from("podman"),
-            probe_repository: repository.to_string(),
-            probe_digest: digest.to_string(),
+            probe: None,
             probe_command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -129,7 +146,7 @@ impl PodmanDriver {
             },
             time_ms: None,
             holds: AtomicBool::new(false),
-        })
+        }
     }
 
     /// `<repository>@sha256:<64 hex>`, as `podman run` takes it.
@@ -185,77 +202,35 @@ impl PodmanDriver {
         self.time_ms
     }
 
-    pub fn probe_reference(&self) -> String {
-        format!("{}@{}", self.probe_repository, self.probe_digest)
+    /// The probe image as `<repository>@<digest>`, when the host named one.
+    pub fn probe_reference(&self) -> Option<String> {
+        self.probe.as_ref().map(|(r, d)| format!("{r}@{d}"))
     }
 
     async fn podman<S: AsRef<std::ffi::OsStr>>(
         &self,
         args: &[S],
     ) -> Result<std::process::Output, String> {
-        let verb = args
-            .first()
-            .map(|a| a.as_ref().to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let child = Command::from(host_command(&self.program))
-            .args(args)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        match tokio::time::timeout(CONTROL_BOUND, child).await {
-            Ok(Ok(out)) => Ok(out),
-            Ok(Err(e)) => Err(format!(
-                "`{}` cannot be started: {e}",
-                self.program.display()
-            )),
-            Err(_) => Err(format!(
-                "`podman {verb}` did not finish within {} s",
-                CONTROL_BOUND.as_secs()
-            )),
-        }
+        podman_bounded(&self.program, args, CONTROL_BOUND).await
     }
 
     /// `podman <args>`, its stdout trimmed, or why not.
     async fn podman_text(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.podman(args).await?;
-        if !out.status.success() {
-            return Err(format!(
-                "`podman {}` failed ({}): {}",
-                args.first().copied().unwrap_or_default(),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        podman_text(&self.program, args).await
     }
 
     /// The local reference podman runs `digest` by: a `RepoDigests` entry naming it, the probe's
     /// repository preferred. Never a pull.
     async fn resolve(&self, digest: &str) -> Result<String, String> {
-        let listed = self
-            .podman_text(&[
-                "images",
-                "--no-trunc",
-                "--format",
-                "{{range .RepoDigests}}{{.}}\n{{end}}",
-            ])
-            .await?;
-        let held: BTreeSet<&str> = listed
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.rsplit_once('@').is_some_and(|(_, d)| d == digest))
-            .collect();
-        let preferred = format!("{}@{digest}", self.probe_repository);
-        if held.contains(preferred.as_str()) {
-            return Ok(preferred);
-        }
-        let first = held.into_iter().next().map(str::to_string);
-        first.ok_or_else(|| {
-            format!(
-                "the image {digest} is held under no local reference (`podman images --digests`); \
-                 this runner never pulls — the host fetches (RUNNER §2)"
-            )
-        })
+        let preferred = self.probe.as_ref().map(|(r, _)| r.as_str());
+        held_reference(&self.program, digest, preferred)
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "the image {digest} is held under no local reference (`podman images --digests`); \
+                     this runner never pulls — the host fetches (RUNNER §2), and nothing fetched it"
+                )
+            })
     }
 
     async fn remove(&self, guard: &mut Remove<'_>, log: &mut File) {
@@ -295,6 +270,282 @@ struct Remove<'a> {
     program: &'a Path,
     name: String,
     armed: bool,
+}
+
+/// `podman <args>` with the host's environment, ended if it outlives `bound`.
+async fn podman_bounded<S: AsRef<std::ffi::OsStr>>(
+    program: &Path,
+    args: &[S],
+    bound: Duration,
+) -> Result<std::process::Output, String> {
+    let verb = args
+        .first()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let child = Command::from(host_command(program))
+        .args(args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(bound, child).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("`{}` cannot be started: {e}", program.display())),
+        Err(_) => Err(format!(
+            "`podman {verb}` did not finish within {} s",
+            bound.as_secs()
+        )),
+    }
+}
+
+/// `podman <args>` under [`CONTROL_BOUND`], its stdout trimmed, or why not.
+async fn podman_text(program: &Path, args: &[&str]) -> Result<String, String> {
+    let out = podman_bounded(program, args, CONTROL_BOUND).await?;
+    if !out.status.success() {
+        return Err(format!(
+            "`podman {}` failed ({}): {}",
+            args.first().copied().unwrap_or_default(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A local reference podman holds `digest` under — a `RepoDigests` entry naming it, `preferred`'s
+/// repository first — or `None`. Never a pull.
+async fn held_reference(
+    program: &Path,
+    digest: &str,
+    preferred: Option<&str>,
+) -> Result<Option<String>, String> {
+    let listed = podman_text(
+        program,
+        &[
+            "images",
+            "--no-trunc",
+            "--format",
+            "{{range .RepoDigests}}{{.}}\n{{end}}",
+        ],
+    )
+    .await?;
+    let held: BTreeSet<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.rsplit_once('@').is_some_and(|(_, d)| d == digest))
+        .collect();
+    if let Some(p) = preferred.map(|r| format!("{r}@{digest}")) {
+        if held.contains(p.as_str()) {
+            return Ok(Some(p));
+        }
+    }
+    let first = held.into_iter().next().map(str::to_string);
+    Ok(first)
+}
+
+/// The longest a `podman pull` may take.
+const PULL_BOUND: Duration = Duration::from_secs(60 * 60);
+/// The longest a `podman build` of a step's image may take: a toolchain image compiles for long.
+const BUILD_BOUND: Duration = Duration::from_secs(3 * 60 * 60);
+/// The repository an image built from a version's recipe is tagged under, by the recipe's content,
+/// so a held image is never untagged by another recipe's build (an untagged image has no
+/// `RepoDigests`, and so no digest a run can name it by).
+pub const BUILT_REPOSITORY: &str = "localhost/entity-build";
+
+/// ⭐ **The host's fetch for podman** ([`Images`], RUNNER §2): held, else pulled by digest, else built
+/// from the version's recipe. The driver it serves still never pulls. One fetch at a time: a second
+/// step on the same image waits and finds it held.
+#[derive(Debug)]
+pub struct PodmanImages {
+    program: PathBuf,
+    /// Where a version is laid out as a build's context, and each build's log kept.
+    scratch: PathBuf,
+    one: tokio::sync::Mutex<()>,
+}
+
+impl PodmanImages {
+    pub fn new(scratch: impl Into<PathBuf>) -> Self {
+        Self {
+            program: PathBuf::from("podman"),
+            scratch: scratch.into(),
+            one: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The podman binary to run (default `podman`, found on `PATH`).
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    async fn pull(&self, repository: &str, digest: &str) -> Result<Obtained, String> {
+        let reference = format!("{repository}@{digest}");
+        tracing::info!("images: pulling {reference}");
+        let out =
+            podman_bounded(&self.program, &["pull", "--quiet", &reference], PULL_BOUND).await?;
+        if !out.status.success() {
+            return Err(format!(
+                "`podman pull {reference}` failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        match held_reference(&self.program, digest, Some(repository)).await? {
+            Some(_) => Ok(Obtained::Pulled(reference)),
+            None => Err(format!(
+                "`podman pull {reference}` succeeded and the digest is still not held"
+            )),
+        }
+    }
+
+    async fn build(
+        &self,
+        ctx: &PeerContext,
+        containerfile: &str,
+        version: &Hash,
+    ) -> Result<Obtained, String> {
+        let bundle = crate::bundle::read_held(ctx, version)
+            .await?
+            .ok_or_else(|| format!("the version's bundle {} is not held here", version.to_hex()))?;
+        let recipe = match bundle.entries.get(containerfile) {
+            Some(entity_local_files::BundleEntry::File { content, .. }) => content.to_hex(),
+            _ => return Err(format!("the version has no file `{containerfile}`")),
+        };
+        // By the recipe's content: the same recipe is the same tag, and podman's layer cache makes
+        // its second build quick.
+        let tag = format!(
+            "{BUILT_REPOSITORY}:{}",
+            &recipe[recipe.len().saturating_sub(16)..]
+        );
+        let dir = self.scratch.join("images");
+        let context = dir.join(format!("context-{}", std::process::id()));
+        let log_at = dir.join(format!(
+            "{}.log",
+            &recipe[recipe.len().saturating_sub(16)..]
+        ));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        remove_laid_out(&context).await?;
+        let not_presented = crate::bundle::materialize(ctx, &bundle, &context).await?;
+        if !not_presented.is_empty() {
+            tracing::warn!(
+                "images: {} entries of the version not laid out for the build: {}",
+                not_presented.len(),
+                not_presented.join("; ")
+            );
+        }
+        tracing::info!(
+            "images: building {tag} from `{containerfile}` (log: {})",
+            log_at.display()
+        );
+        let file = context.join(containerfile);
+        let args: Vec<&std::ffi::OsStr> = vec![
+            "build".as_ref(),
+            "--pull=missing".as_ref(),
+            "-f".as_ref(),
+            file.as_os_str(),
+            "-t".as_ref(),
+            tag.as_ref(),
+            context.as_os_str(),
+        ];
+        let built = podman_bounded(&self.program, &args, BUILD_BOUND).await;
+        let _ = remove_laid_out(&context).await;
+        let out = built?;
+        let mut log = out.stdout.clone();
+        log.extend_from_slice(&out.stderr);
+        let _ = tokio::fs::write(&log_at, &log).await;
+        if !out.status.success() {
+            let text = String::from_utf8_lossy(&log);
+            let tail: Vec<&str> = text.lines().rev().take(12).collect();
+            return Err(format!(
+                "building the image from `{containerfile}` failed ({}); the whole log is {}:\n{}",
+                out.status,
+                log_at.display(),
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            ));
+        }
+        let digest = podman_text(
+            &self.program,
+            &["image", "inspect", "--format", "{{.Digest}}", &tag],
+        )
+        .await?;
+        if !is_oci_digest(&digest) {
+            return Err(format!(
+                "the image built as {tag} has no manifest digest (`{digest}`)"
+            ));
+        }
+        tracing::info!("images: built {tag} = {digest}");
+        Ok(Obtained::Built {
+            containerfile: containerfile.to_string(),
+            digest,
+        })
+    }
+}
+
+/// Remove a context [`crate::bundle::materialize`] laid out, whose directories it left read-only.
+async fn remove_laid_out(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if tokio::fs::symlink_metadata(dir).await.is_err() {
+        return Ok(());
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let _ = tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).await;
+        let mut read = tokio::fs::read_dir(&d)
+            .await
+            .map_err(|e| format!("{}: {e}", d.display()))?;
+        while let Ok(Some(entry)) = read.next_entry().await {
+            if entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    tokio::fs::remove_dir_all(dir)
+        .await
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+#[async_trait::async_trait]
+impl Images for PodmanImages {
+    async fn holds(&self, digest: &str) -> Result<bool, String> {
+        Ok(held_reference(&self.program, digest, None).await?.is_some())
+    }
+
+    async fn ensure(
+        &self,
+        ctx: &PeerContext,
+        digest: &str,
+        from: &ImageFrom,
+        version: &Hash,
+    ) -> Result<Obtained, String> {
+        let _one = self.one.lock().await;
+        if held_reference(&self.program, digest, None).await?.is_some() {
+            return Ok(Obtained::Held);
+        }
+        let mut tried = Vec::new();
+        if let Some(repository) = &from.pull {
+            match self.pull(repository, digest).await {
+                Ok(o) => return Ok(o),
+                Err(why) => tried.push(why),
+            }
+        }
+        if let Some(containerfile) = &from.containerfile {
+            match self.build(ctx, containerfile, version).await {
+                Ok(o) => return Ok(o),
+                Err(why) => tried.push(why),
+            }
+        }
+        if tried.is_empty() {
+            return Err(format!(
+                "the image {digest} is not held here, and the build file names nowhere to get it \
+                 (`[image]` with `pull = \"<repository>\"` or `containerfile = \"<path>\"`)"
+            ));
+        }
+        Err(format!(
+            "the image {digest} is not held here, and could not be got: {}",
+            tried.join("; then ")
+        ))
+    }
 }
 
 /// ⛔ **Every `podman` this driver starts starts here, with the host's environment**
@@ -956,8 +1207,23 @@ impl Driver for PodmanDriver {
     }
 
     /// The probe image, its argv (default `/bin/sh -c 'echo ok > /out/probe'`, a shell it names)
-    /// and one directory `out` mount, [`PROBE_MOUNT`] at [`PROBE_AT`].
+    /// and one directory `out` mount, [`PROBE_MOUNT`] at [`PROBE_AT`]. `None` with no probe image.
     fn probe_stack(&self) -> Option<Stack> {
+        let (_, digest) = self.probe.as_ref()?;
+        Some(self.noop_on(digest))
+    }
+
+    /// The same no-op on the image a first apply names.
+    fn probe_stack_on(&self, environment: &Environment) -> Option<Stack> {
+        match environment {
+            Environment::ContainerOci(digest) => Some(self.noop_on(digest)),
+            Environment::Other(_) => None,
+        }
+    }
+}
+
+impl PodmanDriver {
+    fn noop_on(&self, digest: &str) -> Stack {
         let mut mounts = std::collections::BTreeMap::new();
         mounts.insert(
             PROBE_MOUNT.to_string(),
@@ -967,13 +1233,13 @@ impl Driver for PodmanDriver {
                 is_file: false,
             },
         );
-        Some(Stack {
-            environment: Environment::ContainerOci(self.probe_digest.clone()),
+        Stack {
+            environment: Environment::ContainerOci(digest.to_string()),
             command: self.probe_command.clone(),
             env: Default::default(),
             workdir: None,
             mounts,
-        })
+        }
     }
 }
 

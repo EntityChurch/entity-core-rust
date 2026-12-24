@@ -1,0 +1,20 @@
+[package]
+name = "entity-sdk-notices"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "entity-core app SDK — a person's notifications as records in their tree: raise one, see, dismiss and delete them; for any front end and for B"
+publish = false
+
+# ⭐ browser-rust's toolset model §6b (`B-392`): *a standard pattern* for how anything notifies. A producer raises a
+# record; every face (a bell, a window, a shell verb, B) reads and acts on the same records through these ops.
+
+[dependencies]
+entity-sdk-convention = { path = "../convention" }
+entity-sdk-dispatch = { path = "../dispatch" }
+# `write::{rewrite_awaited, change_from, Change, Rewrite}`: the bound read-modify-write (`B-178`).
+entity-sdk-port = { path = "../port" }
+entity-entity = { path = "../../../core/entity" }
+entity-ecf = { path = "../../../core/ecf" }
+ciborium = "0.2"
+tracing = "0.1"

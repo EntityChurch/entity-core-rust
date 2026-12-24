@@ -690,3 +690,22 @@ addressing stays out of any field something counts by.** Pass the real value (`N
 **Enforcement:** `a_chainless_subscriptions_failures_never_accumulate_into_a_chain`
 (`extensions/subscription/src/chain_error.rs`), 40 failures on the bound's own index, red with the fallback
 restored (2026-12-15).
+
+## ⚠ An unbiased `select!` between a shutdown and an event source takes a post-stop event half the time (2026-12-18)
+
+**Symptom:** a watcher, loop or worker that was stopped still acts on something that happened **after** the stop: a row
+red about one run in fifty, in a crate nobody touched.
+
+**What happened** (`local-files` `watcher.rs`, `551865e6`). `stop()` only `try_send`s on a shutdown channel and
+returns. The task still owns the event source (the notify handle), so an event raised after `stop` reaches it. When the
+task is next polled, both branches are ready, and `tokio::select!` picks **at random**: half the time it handled the
+event, and the shutdown branch's last flush then acted on it. Here that unbound a file past §6.4's hold.
+
+**Rule.** In a loop with a shutdown branch, write `biased;` and put shutdown first. A stop then wins over anything
+queued with it. **To row it, force both ready at one poll:** on the single-threaded test runtime, block the thread
+(`std::thread::sleep`) while the source delivers, then yield, and repeat it enough times that a 50% bug cannot pass
+(`an_event_after_a_stop_is_never_flushed`, 16 rounds). **Grep:** `tokio::select!` near `shutdown` with no `biased;`.
+
+⚠ **A failure in a crate your diff does not touch is still not "pre-existing" until bisected.** Here the parent arm
+went 0 of 120 and HEAD 3 of 141 with identical watcher code. The parent was the lucky arm, and only a probe on each
+unbind road named the cause.

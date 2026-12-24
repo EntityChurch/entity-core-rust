@@ -970,6 +970,69 @@ async fn define_rl2_fails_closed_when_caller_authority_insufficient() {
     assert_eq!(result.status, STATUS_FORBIDDEN);
 }
 
+/// ⛔ **A role grant naming `peers: ["{peer_id}"]` is refused by `define` at
+/// EVERY definer** (arch `-18-l` §2, A-18l-3): ROLE §5.2 leaves `peers`
+/// unsubstituted, so `{peer_id}` is neither `*` nor a peer-id, the grant is
+/// unreadable (core §3.6), and §5.6's `grant_subset` refuses it before any
+/// dimension: `403 scope_exceeds_authority` (ROLE §9.6), whatever `peers` the
+/// definer holds. The control: a LITERAL peer id there is readable and
+/// admitted from a definer holding `peers: ["*"]`. Until `-18-l` this row
+/// admitted the template under `*` (shape-only readability in attenuation).
+/// **Mutation:** `grant_readable` without the `peers` value clause → RED at
+/// the wildcard arm.
+#[tokio::test]
+async fn define_refuses_a_peers_template_from_every_definer() {
+    let (handler, _cs, li, pid, identity_hash) = fixture();
+    let caller = |peers: Option<IdScope>| {
+        make_caller_cap(
+            vec![GrantEntry {
+                readable: true,
+                handlers: PathScope::all(),
+                resources: PathScope::new(vec!["/*/*".into()]),
+                operations: IdScope::all(),
+                peers,
+                constraints: None,
+                allowances: None,
+            }],
+            identity_hash,
+        )
+    };
+    let refused = (STATUS_FORBIDDEN, "scope_exceeds_authority");
+    for (peers, value, want, role) in [
+        (None, "{peer_id}", refused, "absent"),
+        (Some(IdScope::all()), "{peer_id}", refused, "wildcard"),
+        (
+            Some(IdScope::all()),
+            pid.as_str(),
+            (STATUS_OK, ""),
+            "literal",
+        ),
+    ] {
+        let mut grant = shared_template_grant();
+        grant.peers = Some(IdScope::new(vec![value.into()]));
+        let role_path = format!("/{}/{}", pid, path_role_definition("admin", role));
+        let ctx = build_ctx(
+            "define",
+            &role_path,
+            define_params(std::slice::from_ref(&grant)),
+            Some(caller(peers)),
+            &pid,
+            identity_hash,
+        );
+        let r = handler.handle(&ctx).await.unwrap();
+        let got = (
+            r.status,
+            if r.status == STATUS_OK {
+                String::new()
+            } else {
+                code_of(&r)
+            },
+        );
+        assert_eq!((got.0, got.1.as_str()), want, "definer {role}");
+        assert_eq!(li.get(&role_path).is_some(), want.0 == STATUS_OK, "{role}");
+    }
+}
+
 #[tokio::test]
 async fn define_rejects_reserved_role_names() {
     let (handler, _cs, _li, pid, identity_hash) = fixture();

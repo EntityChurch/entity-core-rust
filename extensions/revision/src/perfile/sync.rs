@@ -21,6 +21,24 @@ pub struct PfMerge {
     pub cover: Vec<Hash>,
     /// The paths whose conflict is open in the state, sorted.
     pub open: Vec<String>,
+    /// The paths where the cover's members differ (§3 step 2): at the path,
+    /// its record, or a kept copy of it. A conflict open anywhere else is
+    /// inherited, and the merge's answer does not count it (DRAFT 9 §16.1).
+    pub differ: BTreeSet<String>,
+}
+
+impl PfMerge {
+    /// ⛔ **The open paths a merge's answer names** (DRAFT 9 §16.1): those it
+    /// computes, where the cover's members differ. A conflict every member
+    /// already binds is inherited; `.conflicts/` shows it, the answer does
+    /// not. `open` is what is open after the merge (a decision a person asked
+    /// for closes some); the test is this merge's cover, whatever closed.
+    pub fn said(&self, open: &[String]) -> Vec<String> {
+        open.iter()
+            .filter(|p| self.differ.contains(*p))
+            .cloned()
+            .collect()
+    }
 }
 
 /// ⛔ **A version that does not recompute** (§9.2, §10.4, §12.3): `409
@@ -53,14 +71,18 @@ impl PfWalk<'_> {
                     root: None,
                     cover,
                     open: Vec::new(),
+                    differ: BTreeSet::new(),
                 })
             }
             [one] => {
                 let open = self.open_in(*one)?;
+                // One member computes nothing: every conflict it shows is
+                // inherited (§16.1).
                 return Ok(PfMerge {
                     root: Some(*one),
                     cover,
                     open,
+                    differ: BTreeSet::new(),
                 });
             }
             _ => {}
@@ -76,27 +98,30 @@ impl PfWalk<'_> {
                 cand.insert(k);
             }
         }
-        // A record any member binds holds its path open to a re-read (§12.2).
-        cand.extend(
-            bound
-                .iter()
-                .filter(|k| k.starts_with(CONFLICTS_DIR))
-                .cloned(),
-        );
-        let mut paths: BTreeSet<String> = BTreeSet::new();
+        // Where the members differ, before any record is held open (§16.1).
+        let mut differ: BTreeSet<String> = BTreeSet::new();
         for k in &cand {
             match k.strip_prefix(CONFLICTS_DIR) {
                 Some(p) => {
-                    paths.insert(p.to_string());
+                    differ.insert(p.to_string());
                 }
                 None => {
-                    paths.insert(k.clone());
+                    differ.insert(k.clone());
                     if let Some(o) = copy_owner(k) {
-                        paths.insert(o);
+                        differ.insert(o);
                     }
                 }
             }
         }
+        // A record any member binds holds its path open to a re-read (§12.2).
+        let held: Vec<String> = bound
+            .iter()
+            .filter(|k| k.starts_with(CONFLICTS_DIR))
+            .cloned()
+            .collect();
+        let mut paths = differ.clone();
+        paths.extend(held.iter().map(|k| k[CONFLICTS_DIR.len()..].to_string()));
+        cand.extend(held);
         // A kept copy some member binds, of a path decided here, is decided too.
         for k in &bound {
             if copy_owner(k).is_some_and(|o| paths.contains(&o)) {
@@ -194,6 +219,7 @@ impl PfWalk<'_> {
             root: Some(edit.root),
             cover,
             open,
+            differ,
         })
     }
 

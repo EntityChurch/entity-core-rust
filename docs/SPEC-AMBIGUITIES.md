@@ -6860,6 +6860,15 @@ literal transcription took `entity-core-go`'s
 `authz.dispatch_inbound_foreign_namespace_refused` from `400 invalid_request` to
 `403 capability_denied` on a live run against our peer.*
 
+**Closed 2026-12-18: the literal reading is built.** This entry's own condition was met when our
+§1.4 address gate was hoisted ahead of `verify_request` (`X-2`, `connection.rs`), and the interim
+choice outlived it: the `peers` values stayed out of attenuation, so ROLE `define` admitted
+`peers: ["{peer_id}"]` under a `*` definer while go and py refused it. arch `-18-l` §2 (A-18l-3)
+reads it from landed text (core §3.6 item 2, §5.6 `grant_subset`, ROLE §9.6), and
+`grant_readable` now judges the values: one predicate for attenuation (every mint, every chain
+link), dispatch and listings. Decode still judges only the shape, so re-encoding and `request`'s
+§3.6 rule 1 codes are unchanged. The text below is the history.
+
 **The passage.** §5.2 / §3.6 (0.8.3.24): *"A grant-entry is readable when it is a map;
 `handlers`, `resources` and `operations` are each present and readable; **`peers`, if present and
 not null, is readable and holds only `*` and peer-ids**; and `constraints` and `allowances`, if
@@ -9042,6 +9051,57 @@ record, which is now the marker), the folder drift §11.3 was written against; a
 resolves the conflict would still leave its copy (3.21's H-8 row `h8_a_per_call_keep_both_fields_outranks_the_records`
 read that way). The overridden side stays in history. *Recommendation:* §5 gains *"A decided conflict's displays end:
 its kept copies are unbound with its record."*
+
+## `PF-PICK-COPIES` — per-file DRAFT 10 §18.3: the kept copies of a unit a pick closes
+
+**Passage.** §18.3: *"`source-wins` binds what the pick applies … and closes an open unit there"*; *"A pick binds no
+record and writes no kept copy."* §11.3: *"A kept copy and a record are displays … When the target's state no longer
+shows one, the display ended, and the apply unbinds it."*
+
+**Ambiguity.** Under `keep-both`, a `source-wins` pick over an open conflict writes `p` and so closes its unit (the
+marker at the record, by the writer rule). §18.3 does not say whether the unit's kept copies stay in the pick's version
+or end with the record. go (`pfPickRoot`, `34cd30ed`) keeps them.
+
+**Interim (built, `perfile::pick::pick`).** They end, as an asked merge's do (`PF-ASKED-COPIES`): a copy that still binds
+the frontier entity its name was made from is left out of the version, and the apply unbinds it where the live tree
+still holds it. An edited copy is a person's write and is not the unit's, so it stands. Kept, the copies would be files
+nobody wrote, beside a record that is now the marker, so no later merge would end them. **This differs from go** on
+a pick of a path open under `keep-both`; no §18.4 row reaches it (both pick rows run under the default rule).
+*Recommendation:* §18.3 gains *"closes an open unit there: its record and its kept copies end, as a decided
+conflict's do (§5)."*
+
+## `PF-PICK-COPY-SHAPE` — per-file DRAFT 10 §18.3: which paths are "a copy the picked change carries"
+
+**Passage.** §18.3: *"A pick binds no record and writes no kept copy."* §18.1: *"A kept copy is the unit's while it
+binds the frontier entity its name was made from. A copy a person edited is that person's write."*
+
+**Ambiguity.** A pick must not apply a display the picked change carries. go's `pfPickRoot` (`keptCopyOwner`) and our
+first build skipped every path whose **name** has a copy's shape. That drops a change to a person's edited copy, or to
+an ordinary file with such a name, and still answers `cherry_picked`. py found it (SA-PY-190) and pins it as a strict
+xfail.
+
+**Interim (built, `perfile::pick::is_a_units_copy`).** A copy-shaped path is skipped only where it is a member of a unit
+the ancestor or the picked version holds: its owner's record there lists a frontier entity the path binds (§4). Any other
+path is a write and is applied. This is py's proposal. It differs from go until go moves.
+*Recommendation:* §18.3 reads *"A pick does not apply a record, or a kept copy of a unit the picked change's ancestor
+or the picked version holds."*
+
+## `PF-PICK-WRITTEN-SINCE` — per-file DRAFT 10 §18.3: "has written it since" read by value
+
+**Passage.** §18.3: *"A path needs the caller's decision when the pick would write it and either the local head has
+written it since the picked change's ancestor, to an entity other than the one the pick would bind, or the local head
+holds an open conflict there."*
+
+**Ambiguity.** *"Has written it since"* is a history predicate: a write to `p` in the head's history above the
+ancestor. But the picked change's ancestor need not be in the head's history (a cherry-pick from a branch the head
+never took in), so there may be no *since* to walk. And where the head did write `p` and later wrote it back to the
+ancestor's entity, the history reading needs a decision and a value reading does not.
+
+**Interim (built, `perfile::pick::pick`; go's `pfPickRoot` reads it the same way).** By value: the head binds at `p`
+something other than the ancestor binds there (the marker read as unbound), and other than what the pick would bind.
+Where the head binds what the change was made from, applying the change loses nothing the head shows. *Recommendation:*
+§18.3 says it in those words: *"the local head binds at it an entity other than both the picked change's ancestor's and
+the one the pick would bind."*
 
 ## `PF-ASKED-OTHER-VALUES` — per-file DRAFT 8 §5: a per-call value other than `source-wins` / `target-wins`
 

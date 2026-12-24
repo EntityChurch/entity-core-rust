@@ -57,6 +57,7 @@ use entity_sdk_dispatch::dispatch_handle::DispatchHandle;
 use entity_sdk_repos::build::{self, BuildError, Outputs, PlannedStep, Prepared};
 use entity_sdk_repos::records::RepoId;
 use entity_sdk_workload::client::instance_path;
+use entity_sdk_workload::images::Images;
 use entity_sdk_workload::records::OP_APPLY;
 
 use crate::record::{started_id, started_path, Started, State, Step, StepState, STARTED};
@@ -122,6 +123,13 @@ pub(crate) struct Kept {
     included: HashMap<Hash, Entity>,
 }
 
+/// What a walk is handed beyond the build: the caller's authority to check each step against again,
+/// and the host's fetch of each step's image.
+struct WalkWith {
+    authority: Option<StepAuthority>,
+    images: Option<Arc<dyn Images>>,
+}
+
 /// What each step is checked against again: the kept capability, read as the door read it.
 struct StepAuthority {
     kept: Kept,
@@ -137,6 +145,7 @@ pub(crate) async fn serve(
     repository: String,
     version: Hash,
     key: String,
+    images: Option<Arc<dyn Images>>,
 ) -> HandlerResult {
     let by = match &asker {
         Asker::Host => local_pid.clone(),
@@ -257,7 +266,8 @@ pub(crate) async fn serve(
     if let Err(e) = peer.store().put_async(&at, entity.clone()).await {
         return refuse(500, "storage_error", &e.to_string());
     }
-    tokio::spawn(walk(peer, local_pid, at, record, prepared, key, authority));
+    let with = WalkWith { authority, images };
+    tokio::spawn(walk(peer, local_pid, at, record, prepared, key, with));
     HandlerResult::error(STATUS_ACCEPTED, entity)
 }
 
@@ -288,6 +298,29 @@ fn door_step(
     local_pid: &str,
     step: &PlannedStep,
 ) -> Result<(), String> {
+    let passing = passing(token, granter, local_pid, step)?;
+    if !entity_sdk_workload::supervisor::admits_kind(&passing, &step.kind) {
+        return Err(format!(
+            "you may not run a `{}` here (step `{}`)",
+            step.kind, step.step
+        ));
+    }
+    if step.network && !entity_sdk_workload::supervisor::admits_reach(&passing, &step.kind) {
+        return Err(format!(
+            "step `{}` asks for the network, and you may not give a build the network here",
+            step.step
+        ));
+    }
+    Ok(())
+}
+
+/// The caller's entries that pass for one step's `apply`; `Err` when none does.
+fn passing(
+    token: &CapabilityToken,
+    granter: Option<&str>,
+    local_pid: &str,
+    step: &PlannedStep,
+) -> Result<Vec<entity_capability::GrantEntry>, String> {
     let granter = granter.ok_or("your token's granter is not one this host can resolve")?;
     let passing = check_permission_passing(
         OP_APPLY,
@@ -308,17 +341,50 @@ fn door_step(
             step.step
         ));
     }
-    if !entity_sdk_workload::supervisor::admits_kind(&passing, &step.kind) {
-        return Err(format!(
-            "you may not run a `{}` here (step `{}`)",
-            step.kind, step.step
-        ));
+    Ok(passing)
+}
+
+/// ⭐ **Before a step, its image held here** ([`Images::ensure`]): fetched or built as the build
+/// file's `[image]` says, when the host does not hold it. **Getting it uses the network**, so a
+/// caller's entries must give a build the network, as a step asking for it is judged
+/// ([`door_step`]). An image built under another digest is the one the step runs on
+/// ([`Prepared::run_on`]), and its run records it.
+async fn fetch_image(
+    peer: &PeerContext,
+    local_pid: &str,
+    images: &dyn Images,
+    prepared: &mut Prepared,
+    step: &PlannedStep,
+    authority: Option<&StepAuthority>,
+) -> Result<(), String> {
+    let Some((digest, from)) = prepared.image(&step.step) else {
+        return Ok(());
+    };
+    if images.holds(&digest).await? {
+        return Ok(());
     }
-    if step.network && !entity_sdk_workload::supervisor::admits_reach(&passing, &step.kind) {
-        return Err(format!(
-            "step `{}` asks for the network, and you may not give a build the network here",
-            step.step
-        ));
+    if let (Some(a), false) = (authority, from.is_empty()) {
+        let passing = passing(&a.token, a.granter.as_deref(), local_pid, step)
+            .map_err(|why| format!("capability_denied: {why}"))?;
+        if !entity_sdk_workload::supervisor::admits_reach(&passing, &step.kind) {
+            return Err(format!(
+                "capability_denied: step `{}` needs its image fetched, which uses the network, and \
+                 you may not give a build the network here",
+                step.step
+            ));
+        }
+    }
+    let obtained = images
+        .ensure(peer, &digest, &from, &prepared.bundle())
+        .await?;
+    tracing::info!(
+        "build: step `{}`: {}",
+        step.step,
+        obtained.describe(&digest)
+    );
+    let on = obtained.digest(&digest).to_string();
+    if on != digest {
+        prepared.run_on(&step.step, &on);
     }
     Ok(())
 }
@@ -413,20 +479,35 @@ async fn walk(
     local_pid: String,
     at: String,
     mut record: Started,
-    prepared: Prepared,
+    mut prepared: Prepared,
     key: String,
-    authority: Option<StepAuthority>,
+    with: WalkWith,
 ) {
+    let WalkWith { authority, images } = with;
     let dispatch = DispatchHandle::Direct(peer.clone());
     let mut outputs = Outputs::new();
     let planned = prepared.steps();
     for name in prepared.order() {
+        let Some(step) = planned.iter().find(|s| s.step == name) else {
+            let why = format!("step `{name}` is not in the plan");
+            return fail(&peer, &at, &mut record, &name, None, why).await;
+        };
         if let Some(authority) = &authority {
-            let Some(step) = planned.iter().find(|s| s.step == name) else {
-                let why = format!("step `{name}` is not in the plan");
-                return fail(&peer, &at, &mut record, &name, None, why).await;
-            };
             if let Err(why) = recheck(&peer, &local_pid, authority, step).await {
+                return fail(&peer, &at, &mut record, &name, None, why).await;
+            }
+        }
+        if let Some(images) = &images {
+            let fetched = fetch_image(
+                &peer,
+                &local_pid,
+                images.as_ref(),
+                &mut prepared,
+                step,
+                authority.as_ref(),
+            )
+            .await;
+            if let Err(why) = fetched {
                 return fail(&peer, &at, &mut record, &name, None, why).await;
             }
         }

@@ -3604,8 +3604,10 @@ pub fn encode_grant_entry(g: &GrantEntry) -> Result<entity_ecf::Value, Capabilit
     // from an authentic one downstream. `bindings/sdk/src/role.rs` is the live
     // decode→re-encode path in this tree, which is why this returns a `Result`
     // rather than trusting its callers: the signature is the enforcement point,
-    // and the compiler names every site.
-    if !grant_readable(g) {
+    // and the compiler names every site. ⚠ The SHAPE flag, not
+    // `grant_readable`: a `peers` value that is not a peer-id is carried
+    // verbatim, so re-encoding it forges nothing.
+    if !g.readable {
         return Err(CapabilityError::Invalid(
             "refusing to re-encode an unreadable grant: the ill-typed value was \
              normalized at decode, so the output would be a well-formed grant \
@@ -4015,8 +4017,24 @@ fn read_text_array(value: &ciborium::Value) -> Option<Vec<String>> {
 /// so that adding a loop and forgetting the gate is a visible omission rather
 /// than a silent one. Grep: a `for grant in` / `.grants.iter()` with no
 /// `grant_readable` above it.
+///
+/// ⛔ **The whole of §5.2's clause, `peers` VALUES included** (core §3.6: a
+/// grant is readable only if `peers`, when present, *"holds only `*` and
+/// peer-ids"*; arch `-18-l` A-18l-3). Decode judges only the shape
+/// (`GrantEntry::readable`); the values are judged here, so §5.6's
+/// `grant_subset` refuses an unreadable grant on EITHER side of every pair,
+/// and every mint at a caller's request (ROLE `define`, `register`,
+/// `configure`, IDENTITY, continuation install) and every chain link reads one
+/// rule. The values were once left out of attenuation because our §1.4 address
+/// gate ran after `verify_request` (`SPEC-AMBIGUITIES.md`); it now runs first
+/// (`X-2`), which was that entry's condition for the literal reading.
+///
+/// ⚠ **Not the predicate for "decode found it well-typed"**: the re-encode
+/// refusal and `request`'s rung 2 read `GrantEntry::readable`, because a
+/// `peers` value carried verbatim normalizes nothing, and §3.6 rule 1 gives a
+/// non-canonical value its own code below rung 2.
 pub fn grant_readable(grant: &GrantEntry) -> bool {
-    grant.readable
+    grant.readable && grant.peers.as_ref().is_none_or(peers_scope_readable)
 }
 
 /// ⛔ **S-13: a `constraints` key the target handler does not declare makes
@@ -5496,7 +5514,7 @@ mod tests {
     fn delegation_attenuates_operations_and_peers_as_literal_id_scope() {
         let child_ops = make_token(vec![{
             let mut g = make_grant(&["*"], &["*"], &["pwn/escalate"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into()]));
             g
         }]);
         let parent_ops = make_token(vec![{
@@ -5506,7 +5524,7 @@ mod tests {
             // to `/{local}/…` and the parent's include list, read as paths, no
             // longer says what it says as identifiers.
             let mut g = make_grant(&["*"], &["*"], &["/*/pwn/escalate"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into()]));
             g
         }]);
         assert!(
@@ -5520,18 +5538,18 @@ mod tests {
 
         let child_peers = make_token(vec![{
             let mut g = make_grant(&["*"], &["*"], &["*"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into(), "peer-b".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into(), OTHER_PEER.into()]));
             g
         }]);
         let parent_peers = make_token(vec![{
             let mut g = make_grant(&["*"], &["*"], &["*"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into()]));
             g
         }]);
         assert!(
             !is_attenuated(&child_peers, &parent_peers, "local"),
             "peers is one of the four attenuated dimensions (§5.6): a child that \
-             adds `peer-b` reaches a peer its parent never granted. Skipping the \
+             adds `OTHER_PEER` reaches a peer its parent never granted. Skipping the \
              dimension in the subset check is 0.8.2.16 defect (2)."
         );
 
@@ -5540,12 +5558,12 @@ mod tests {
         // `false` unconditionally satisfies every assertion here.
         let honest = make_token(vec![{
             let mut g = make_grant(&["*"], &["*"], &["get"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into()]));
             g
         }]);
         let broad = make_token(vec![{
             let mut g = make_grant(&["*"], &["*"], &["*"]);
-            g.peers = Some(IdScope::new(vec!["peer-a".into(), "peer-b".into()]));
+            g.peers = Some(IdScope::new(vec![LOCAL_PEER.into(), OTHER_PEER.into()]));
             g
         }]);
         assert!(

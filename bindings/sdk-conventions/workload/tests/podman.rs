@@ -336,10 +336,26 @@ fn a_container_name_is_the_run_id_in_podmans_alphabet() {
 
 // ── the constructor, describe without podman, isolation before describe ──────────────────────────
 
+/// ⭐ A host told nothing has no probe image of its own and is not offered until a first apply's
+/// image runs the no-op (R-11e-2). Falsify: `on_host` with a default probe image ⇒ `probe_stack` is
+/// `Some`, RED; `probe_stack_on` ignoring the image ⇒ the no-op names another digest, RED.
+#[test]
+fn a_host_told_nothing_probes_on_the_image_a_first_apply_names() {
+    let d = PodmanDriver::on_host();
+    assert!(d.probe_reference().is_none());
+    assert!(d.probe_stack().is_none(), "no image of its own to probe on");
+    let noop = d
+        .probe_stack_on(&Environment::ContainerOci(DIGEST.into()))
+        .expect("a no-op on the apply's image");
+    assert_eq!(noop.environment, Environment::ContainerOci(DIGEST.into()));
+    assert_eq!(noop.command, driver().probe_stack().unwrap().command);
+    assert!(d.probe_stack_on(&Environment::Other("vm".into())).is_none());
+}
+
 #[test]
 fn the_constructor_takes_a_repository_and_a_manifest_digest() {
     let d = PodmanDriver::from_reference(IMAGE).unwrap();
-    assert_eq!(d.probe_reference(), IMAGE);
+    assert_eq!(d.probe_reference().as_deref(), Some(IMAGE));
     assert!(PodmanDriver::new("localhost/x", "sha256:ABC").is_err());
     assert!(PodmanDriver::new("", DIGEST).is_err());
     assert!(PodmanDriver::from_reference("localhost/x:latest").is_err());
@@ -417,7 +433,12 @@ fn real_driver() -> PodmanDriver {
 }
 
 fn digest_of(d: &PodmanDriver) -> String {
-    d.probe_reference().rsplit_once('@').unwrap().1.to_string()
+    d.probe_reference()
+        .expect("a probe image")
+        .rsplit_once('@')
+        .unwrap()
+        .1
+        .to_string()
 }
 
 /// A scratch directory under `$HOME/.cache/scratch/wl-podman-test/`, removed when dropped.

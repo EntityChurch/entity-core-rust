@@ -271,6 +271,10 @@ pub struct Supervisor {
     /// The host's ceiling when the runner states none (12.1: a job with no limit runs under it).
     default_limit_ms: u64,
     offered: Mutex<Option<OfferedRunner>>,
+    /// Set by [`Supervisor::probe_on_first_apply`]: the ceilings a probe on a first apply's image
+    /// states. One such probe at a time ([`Self::probing`]).
+    first_apply: std::sync::Mutex<Option<(Resources, Option<u64>)>>,
+    probing: Mutex<()>,
     /// Admission is one at a time, so a key seen twice at once starts one run (WL-3).
     admission: Mutex<()>,
     running: std::sync::Mutex<BTreeMap<String, Arc<Cancel>>>,
@@ -290,6 +294,8 @@ impl Supervisor {
             scratch: scratch.into(),
             default_limit_ms: 60 * 60 * 1000,
             offered: Mutex::new(None),
+            first_apply: std::sync::Mutex::new(None),
+            probing: Mutex::new(()),
             admission: Mutex::new(()),
             running: std::sync::Mutex::new(BTreeMap::new()),
         })
@@ -336,6 +342,26 @@ impl Supervisor {
         ceilings: Resources,
         time_ms: Option<u64>,
     ) -> Result<Offered, String> {
+        self.probe_with(ceilings, time_ms, self.driver.probe_stack())
+            .await
+    }
+
+    /// ⭐ **Probe on the first apply's own image** (R-11e-2, for a host that names no probe image):
+    /// until a no-op passes nothing is offered, and the first `apply` from a caller whose grant
+    /// admits a `container-stack` runs the driver's no-op on the image that apply names
+    /// ([`Driver::probe_stack_on`]) before it is admitted. A probe that fails refuses that apply
+    /// with its reason, and the next tries again. `ceilings` and `time_ms` are what the entry states,
+    /// as [`Self::probe`]'s are.
+    pub fn probe_on_first_apply(&self, ceilings: Resources, time_ms: Option<u64>) {
+        *self.first_apply.lock().unwrap_or_else(|p| p.into_inner()) = Some((ceilings, time_ms));
+    }
+
+    async fn probe_with(
+        self: &Arc<Self>,
+        ceilings: Resources,
+        time_ms: Option<u64>,
+        stack: Option<Stack>,
+    ) -> Result<Offered, String> {
         let peer = self.peer().map_err(|r| r.message)?;
         let kind = self.driver.environment_kind();
         let withdraw = || async {
@@ -349,7 +375,7 @@ impl Supervisor {
                 return Err(format!("probe: describe failed: {e}"));
             }
         };
-        let Some(stack) = self.driver.probe_stack() else {
+        let Some(stack) = stack else {
             withdraw().await;
             return Err("probe: the driver has no probe stack, so it is not offered".into());
         };
@@ -431,11 +457,91 @@ impl Supervisor {
         authority: Authority,
     ) -> Result<Applied, Refusal> {
         let peer = self.peer()?;
-        let offered = self.offered.lock().await.clone();
+        let mut offered = self.offered.lock().await.clone();
+        if offered.is_none() {
+            if let Some((ceilings, time_ms, noop, kind)) =
+                self.first_apply_noop(&peer, &request, &authority).await
+            {
+                // ⛔ **In a task of its own, outside the caller's dispatch.** A dispatch runs in a
+                // write scope that commits when it answers (`entity_store::scope`); a no-op inside it
+                // put `starting` there while its run task put `running` and `ended` at once, so on a
+                // store that defers its commit (SQLite) the scope landed `starting` last and the run
+                // read `starting` for good (measured on B, browser-rust 12-18 (a)).
+                let this = self.clone();
+                let probed = tokio::spawn(async move {
+                    let _one = this.probing.lock().await;
+                    if this.offered.lock().await.is_some() {
+                        return Ok(());
+                    }
+                    this.probe_with(ceilings, time_ms, Some(noop))
+                        .await
+                        .map(|_| ())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("the no-op's task failed: {e}")));
+                if let Err(why) = probed {
+                    return Err(refused(
+                        503,
+                        CODE_NO_RUNNER_OFFERED,
+                        format!(
+                            "no `{kind}` runner is offered here: its no-op run on this image did not pass: {why}"
+                        ),
+                    ));
+                }
+                tracing::info!(
+                    "host/workload: the runner passed its no-op run on the first apply's image"
+                );
+            }
+            offered = self.offered.lock().await.clone();
+        }
         let (applied, _handle) = self
             .admit_and_start(&peer, request, authority, offered.as_ref())
             .await?;
         Ok(applied)
+    }
+
+    /// [`Self::probe_on_first_apply`]'s no-op, on `request`'s own image, and the ceilings it states:
+    /// `None` when there is none to run (not set, a caller not admitted a `container-stack`, or a
+    /// request admission will refuse anyway), so admission answers as it would have. Reads only.
+    async fn first_apply_noop(
+        &self,
+        peer: &Arc<PeerContext>,
+        request: &ApplyRequest,
+        authority: &Authority,
+    ) -> Option<(Resources, Option<u64>, Stack, String)> {
+        let (ceilings, time_ms) = self
+            .first_apply
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        if !authority.admits_kind(KIND_CONTAINER_STACK) {
+            return None;
+        }
+        let description = admitted(
+            peer,
+            &request.admission,
+            &request.description,
+            "description",
+        )
+        .await
+        .ok()?;
+        let description = Description::from_entity(&description).ok()?;
+        let stack = admitted(
+            peer,
+            &request.admission,
+            &description.payload,
+            "payload stack",
+        )
+        .await
+        .ok()?;
+        let stack = Stack::from_entity(&stack).ok()?;
+        let noop = self.driver.probe_stack_on(&stack.environment)?;
+        Some((
+            ceilings,
+            time_ms,
+            noop,
+            stack.environment.kind().to_string(),
+        ))
     }
 
     /// `stop` (§4.1): ends the instance's current run with `ended_by: "caller"`.

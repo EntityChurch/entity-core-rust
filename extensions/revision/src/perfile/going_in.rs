@@ -48,14 +48,25 @@ pub(crate) fn derived_mismatch_result(m: &Mismatch) -> Result<HandlerResult, Han
     Ok(HandlerResult::error(STATUS_CONFLICT, entity))
 }
 
-/// ⛔ **The word a merge answers, from what its version leaves open**
-/// (`EXTENSION-REVISION` 3.21 §4.4.4, which per-file §3 step 4 does not
-/// replace; go G-17h-1): a written merge is `merged`, or
-/// `merged_with_conflicts` where a conflict stays open; a dry run is
-/// `would_merge` / `would_conflict` by the same test. Every other word passes
-/// through. One function for both answers, so the dry run and the write agree.
-fn merge_word(status: &'static str, open: &[String], dry_run: bool) -> &'static str {
-    match (status, open.is_empty(), dry_run) {
+/// Where the remote stands once [`RevisionHandler::placed`] has answered the
+/// cases where nothing comes in.
+enum Placed {
+    Behind,
+    Diverged,
+}
+
+/// ⛔ **The word a merge answers, from the conflicts it computes and leaves
+/// open** (`EXTENSION-REVISION` 3.21 §4.4.4, which per-file §3 step 4 does
+/// not replace; DRAFT 9 §16.1): a written merge is `merged`, or
+/// `merged_with_conflicts` where one stays open; a dry run is `would_merge` /
+/// `would_conflict` by the same test. Every other word passes through. One
+/// function for both answers, so the dry run and the write agree. ⛔ `said`
+/// is [`PfMerge::said`], never the version's whole `open`: an inherited
+/// conflict is not counted (§16.1).
+///
+/// [`PfMerge::said`]: super::sync::PfMerge::said
+fn merge_word(status: &'static str, said: &[String], dry_run: bool) -> &'static str {
+    match (status, said.is_empty(), dry_run) {
         ("merged", true, true) => "would_merge",
         ("merged", false, true) => "would_conflict",
         ("merged", false, false) => "merged_with_conflicts",
@@ -64,6 +75,32 @@ fn merge_word(status: &'static str, open: &[String], dry_run: bool) -> &'static 
 }
 
 impl RevisionHandler {
+    /// ⛔ **Where the remote stands against the local head, before anything is
+    /// decided** (`EXTENSION-REVISION` 3.21 §4.4.4, which per-file §3 step 4
+    /// does not replace): `already_in_sync` and `already_ahead` are the answer
+    /// for the sync merge **and for a merge a person asks for** (§5: *"the sync
+    /// merge of §3, followed by the caller's decisions"*, and the sync merge of
+    /// a head and its ancestor computes nothing; go G-18a-3). A shallow
+    /// placement is `409 shallow_history`. Otherwise what is left to go in.
+    async fn placed(
+        &self,
+        local: Hash,
+        remote: Hash,
+    ) -> Result<Result<Placed, HandlerResult>, RevError> {
+        let rel = match check_relationship(self.content_store.as_ref(), local, remote).await? {
+            RelationshipAnswer::Found(rel) => rel,
+            RelationshipAnswer::Shallow(v) => return Ok(Err(shallow_history_result(v)?)),
+        };
+        Ok(match rel {
+            Relationship::InSync => {
+                Err(merge_status_result("already_in_sync", None, &[], 0, 0, &[]))
+            }
+            Relationship::Ahead => Err(merge_status_result("already_ahead", None, &[], 0, 0, &[])),
+            Relationship::Behind => Ok(Placed::Behind),
+            Relationship::Diverged => Ok(Placed::Diverged),
+        })
+    }
+
     /// ⛔ **One per-file walk over what this operation holds** (`carried`,
     /// then the store), run under the read-ahead, **kept only when it
     /// answered** (§13.1). Returns the answer and what the walk computed
@@ -126,24 +163,17 @@ impl RevisionHandler {
 
         // Where the two heads stand, placed by their covers (§3.4, §14.3).
         let mut made = HashMap::new();
-        let mut open: Vec<String> = Vec::new();
+        let mut said: Vec<String> = Vec::new();
         let (target, status) = match local_head {
             None => (remote, "fast_forward"),
             Some(local) => {
-                let rel =
-                    match check_relationship(self.content_store.as_ref(), local, remote).await? {
-                        RelationshipAnswer::Found(rel) => rel,
-                        RelationshipAnswer::Shallow(v) => return Ok(shallow_history_result(v)?),
-                    };
+                let rel = match self.placed(local, remote).await? {
+                    Ok(rel) => rel,
+                    Err(answer) => return Ok(answer),
+                };
                 match rel {
-                    Relationship::InSync => {
-                        return Ok(merge_status_result("already_in_sync", None, &[], 0, 0, &[]))
-                    }
-                    Relationship::Ahead => {
-                        return Ok(merge_status_result("already_ahead", None, &[], 0, 0, &[]))
-                    }
-                    Relationship::Behind => (remote, "fast_forward"),
-                    Relationship::Diverged => {
+                    Placed::Behind => (remote, "fast_forward"),
+                    Placed::Diverged => {
                         let (merged, m_made) = self
                             .pf_walk(carried, |w| w.sync_merge(&[local, remote]))
                             .await?;
@@ -151,7 +181,7 @@ impl RevisionHandler {
                             Ok(m) => m,
                             Err(stop) => return Ok(Self::pf_stop_result("merge", stop)?),
                         };
-                        open = merged.open.clone();
+                        said = merged.said(&merged.open);
                         match merged.cover.as_slice() {
                             // §3 step 3: one member is the version; a writing
                             // version both hold, so a fast-forward to it.
@@ -195,11 +225,11 @@ impl RevisionHandler {
         };
 
         if dry_run {
-            let s = merge_word(status, &open, true);
+            let s = merge_word(status, &said, true);
             return Ok(merge_status_result(
                 s,
                 Some(target).filter(|_| s == "fast_forward"),
-                &open,
+                &said,
                 0,
                 0,
                 &[],
@@ -248,9 +278,9 @@ impl RevisionHandler {
             Err(refusal) => return refusal.into_answer("merge"),
         };
         Ok(merge_status_result(
-            merge_word(status, &open, false),
+            merge_word(status, &said, false),
             Some(target),
-            &open,
+            &said,
             target_bindings.len(),
             0,
             &warnings,
@@ -282,6 +312,12 @@ impl RevisionHandler {
             Ok(None) | Err(PfStop::Shallow(_)) => {}
             Err(stop) => return Ok(Self::pf_stop_result("merge", stop)?),
         }
+        // Nothing comes in, nothing is decided (G-18a-3): placed first.
+        if let Some(local) = local_head {
+            if let Err(answer) = self.placed(local, remote).await? {
+                return Ok(answer);
+            }
+        }
         let (asked, made) = self
             .pf_walk(carried, |w| w.asked_merge(local_head, remote, call))
             .await?;
@@ -294,9 +330,10 @@ impl RevisionHandler {
                 .perfile_merge(ctx, prefix, ph, local_head, remote, supplied, dry_run)
                 .await;
         };
+        let said = asked.merged.said(&asked.open);
         if dry_run {
-            let s = merge_word("merged", &asked.open, true);
-            return Ok(merge_status_result(s, None, &asked.open, 0, 0, &[]));
+            let s = merge_word("merged", &said, true);
+            return Ok(merge_status_result(s, None, &said, 0, 0, &[]));
         }
         for e in made.into_values() {
             self.content_store
@@ -340,9 +377,9 @@ impl RevisionHandler {
             Err(refusal) => return refusal.into_answer("merge"),
         };
         Ok(merge_status_result(
-            merge_word("merged", &asked.open, false),
+            merge_word("merged", &said, false),
             Some(target),
-            &asked.open,
+            &said,
             target_bindings.len(),
             0,
             &warnings,

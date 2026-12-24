@@ -28,6 +28,8 @@ pub mod decide;
 mod going_in;
 pub(crate) use going_in::derived_mismatch_result as derived_mismatch_answer;
 pub(crate) mod live;
+pub mod pick;
+mod resolve;
 pub mod sync;
 pub mod writer;
 

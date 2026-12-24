@@ -116,4 +116,12 @@ pub trait Driver: Send + Sync {
     /// R-11e-2: the no-op stack a host runs before it offers this runner, and again when what the
     /// runner rests on changes. `None`: this driver has nothing to probe with, and is not offered.
     fn probe_stack(&self) -> Option<Stack>;
+
+    /// ⭐ **The same no-op on `environment`, the image a first apply names**, for a host that names no
+    /// probe image of its own: R-11e-2 still holds (nothing is offered before a no-op run passes), and
+    /// the image is the one the work chose, never one the host had to be told
+    /// ([`crate::Supervisor::probe_on_first_apply`]). `None`: this driver probes only its own stack.
+    fn probe_stack_on(&self, _environment: &crate::records::Environment) -> Option<Stack> {
+        None
+    }
 }

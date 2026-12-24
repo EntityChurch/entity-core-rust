@@ -105,10 +105,45 @@ pub fn build_grants(host: &str) -> Vec<GrantEntry> {
 }
 
 /// Register `app/builds` on `ctx`. **Hold the registration for the peer's lifetime** — dropping it
-/// unregisters.
+/// unregisters. A build walked here runs a step only on an image the host already holds; a host that
+/// can fetch one registers through [`install_with_images`].
 pub async fn install_on(
     ctx: &Arc<PeerContext>,
     peer_id: &str,
+) -> Result<RegisteredHandler, OpError> {
+    install(ctx, peer_id, Hooks::default()).await
+}
+
+/// ⭐ [`install_on`], and **before each step the walk makes the step's image held through `images`**:
+/// held, else pulled, else built from the version's recipe, as the build file's `[image]` says
+/// (RUNNER §2: the host fetches; `entity_sdk_workload::images`).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn install_with_images(
+    ctx: &Arc<PeerContext>,
+    peer_id: &str,
+    images: Arc<dyn entity_sdk_workload::images::Images>,
+) -> Result<RegisteredHandler, OpError> {
+    install(
+        ctx,
+        peer_id,
+        Hooks {
+            images: Some(images),
+        },
+    )
+    .await
+}
+
+/// What a host hands the walk beyond the peer.
+#[derive(Clone, Default)]
+struct Hooks {
+    #[cfg(not(target_arch = "wasm32"))]
+    images: Option<Arc<dyn entity_sdk_workload::images::Images>>,
+}
+
+async fn install(
+    ctx: &Arc<PeerContext>,
+    peer_id: &str,
+    hooks: Hooks,
 ) -> Result<RegisteredHandler, OpError> {
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut ops = vec![OperationSpec::new(GET_REQUEST)
@@ -139,7 +174,7 @@ pub async fn install_on(
             constraints: None,
             allowances: None,
         }]);
-    ctx.register_handler(spec, body(Arc::downgrade(ctx), peer_id.to_string()))
+    ctx.register_handler(spec, body(Arc::downgrade(ctx), peer_id.to_string(), hooks))
         .await
         .map_err(|e| {
             OpError::Dispatch(DispatchError::Peer {
@@ -151,7 +186,8 @@ pub async fn install_on(
 }
 
 /// **Weak**, because the handler lives in the peer's own registry.
-fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn body(peer: Weak<PeerContext>, local_pid: String, hooks: Hooks) -> HandlerBody {
     Arc::new(move |ctx: &HandlerContext| {
         #[cfg(not(target_arch = "wasm32"))]
         if ctx.operation == OP_BUILD {
@@ -161,6 +197,7 @@ fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
                 .as_ref()
                 .map(|p| build_op::Asker::of(ctx, p, &local_pid));
             let local_pid = local_pid.clone();
+            let images = hooks.images.clone();
             return Box::pin(async move {
                 let (Some(peer), Some(asker)) = (peer, asker) else {
                     return Ok(refuse(
@@ -171,7 +208,8 @@ fn body(peer: Weak<PeerContext>, local_pid: String) -> HandlerBody {
                 };
                 Ok(match params {
                     Ok((repository, version, key)) => {
-                        build_op::serve(peer, local_pid, asker, repository, version, key).await
+                        build_op::serve(peer, local_pid, asker, repository, version, key, images)
+                            .await
                     }
                     Err(why) => refuse(STATUS_BAD_REQUEST, "invalid_params", &why),
                 })

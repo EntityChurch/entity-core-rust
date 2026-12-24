@@ -388,8 +388,7 @@ impl RevisionHandler {
     pub(crate) async fn admit_resolved(
         &self,
         ctx: &HandlerContext,
-        original_path: &str,
-        conflict_path: &str,
+        at: &[&str],
         resolved: Hash,
     ) -> Result<bool, RevError> {
         if resolved.is_zero() || !self.content_store.has(&resolved) {
@@ -398,7 +397,7 @@ impl RevisionHandler {
         if reader(ctx) == Reader::Owner {
             return Ok(true);
         }
-        for p in [original_path, conflict_path] {
+        for p in at {
             if self.location_index.lookup(p).await? == Some(resolved) && self.may_get(ctx, p) {
                 return Ok(true);
             }

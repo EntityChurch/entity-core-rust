@@ -22,6 +22,8 @@ pub mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod images;
+#[cfg(not(target_arch = "wasm32"))]
 mod live_log;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod podman;

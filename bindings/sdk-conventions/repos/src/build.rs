@@ -29,8 +29,8 @@ use entity_local_files::BundleEntry;
 use entity_sdk_dispatch::dispatch_handle::{delay_ms, DispatchHandle};
 use entity_sdk_dispatch::op_error::OpError;
 use entity_sdk_workload::client::{self, Applied, JobAsk};
-use entity_sdk_workload::manifest::{self, InputFrom};
-use entity_sdk_workload::records::{BuildStep, Run, KIND_CONTAINER_STACK};
+use entity_sdk_workload::manifest::{self, ImageFrom, InputFrom};
+use entity_sdk_workload::records::{BuildStep, Environment, Run, KIND_CONTAINER_STACK};
 
 use crate::create::RepoActError;
 use crate::live;
@@ -211,6 +211,26 @@ impl Prepared {
     /// The version's bundle name, which the build is handed as its input.
     pub fn bundle(&self) -> Hash {
         self.bundle
+    }
+
+    /// ⭐ **The image step `name` runs on, and where its file says to get it** (`[image]`), when its
+    /// environment is an image named by digest: what a host fetches before the step
+    /// (`entity_sdk_workload::images`).
+    pub fn image(&self, name: &str) -> Option<(String, ImageFrom)> {
+        let step = self.file.steps.get(name)?;
+        match &step.stack.environment {
+            Environment::ContainerOci(d) => Some((d.clone(), step.image.clone())),
+            Environment::Other(_) => None,
+        }
+    }
+
+    /// Run step `name` on `digest`, not the image its file names: the host held no image by that
+    /// digest and built another from the file's recipe. The step's stack, and so its description,
+    /// is then the one it really ran.
+    pub fn run_on(&mut self, name: &str, digest: &str) {
+        if let Some(step) = self.file.steps.get_mut(name) {
+            step.stack.environment = Environment::ContainerOci(digest.to_string());
+        }
     }
 
     /// Whether a later step takes `step`'s output, so the walk waits on it before going on.

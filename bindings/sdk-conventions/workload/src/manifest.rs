@@ -65,6 +65,20 @@
 //! step = "deps"
 //! ```
 //!
+//! ⭐ **Where the host gets a step's image when it does not hold it** names `[image]` beside the step's
+//! stack, a table that is **not the stack's** either ([`ImageFrom`]): RUNNER §2 has the host fetch every
+//! byte by name and the runner pull nothing, so the file says where the host may fetch it from.
+//! `pull` is a repository the image is pulled from **by the stack's digest**, which the runtime
+//! checks; `containerfile` is a recipe in the version being built, built with the version's root as
+//! its context. The host tries what it holds, then `pull`, then `containerfile`; an image it builds
+//! may have another digest than the one written, and the run records the one it ran on.
+//!
+//! ```toml
+//! [steps.deps.image]
+//! containerfile = "Dockerfile"
+//! pull = "docker.io/library/rust"   # optional
+//! ```
+//!
 //! A format is only a surface: the file is read into the stack entity's data and checked by
 //! [`Stack::from_entity`], so a member a runner does not implement is refused by name, never dropped
 //! (RUNNER 20.3), and two files that say the same stack name the same hash. Another format (CBOR
@@ -78,7 +92,7 @@ use std::collections::BTreeMap;
 use ciborium::Value;
 use entity_hash::Hash;
 
-use crate::records::{entity_of, MountDir, Stack, TYPE_STACK};
+use crate::records::{entity_of, Environment, MountDir, Stack, TYPE_STACK};
 
 /// Where a repository keeps its build file, relative to the repository's root.
 pub const BUILD_FILE: &str = ".entity/build.toml";
@@ -91,6 +105,9 @@ const STEPS: &str = "steps";
 
 /// A step's own key, not a member of its stack: whether its run is given the network.
 const NETWORK: &str = "network";
+
+/// A step's own table, not a member of its stack: where the host gets its image ([`ImageFrom`]).
+const IMAGE: &str = "image";
 
 /// The one step of a file that names no `[steps]`.
 pub const ONE_STEP: &str = "build";
@@ -112,6 +129,26 @@ pub struct Step {
     pub inputs: BTreeMap<String, InputFrom>,
     /// `network = true`: the run asks `requests.reach = {connect: "any"}` (RUNNER 12.4).
     pub network: bool,
+    /// `[image]`: where the host gets the stack's image when it does not hold it.
+    pub image: ImageFrom,
+}
+
+/// ⭐ **Where the host gets a step's image when it does not hold it** (`[image]`; the module doc). Both
+/// empty: only an image the host already holds runs the step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageFrom {
+    /// `pull`: a repository, pulled from as `<pull>@<the stack's digest>`; the runtime checks the digest.
+    pub pull: Option<String>,
+    /// `containerfile`: a path in the version being built, relative to its root, built with that root
+    /// as the context.
+    pub containerfile: Option<String>,
+}
+
+impl ImageFrom {
+    /// Names nowhere to get an image from.
+    pub fn is_empty(&self) -> bool {
+        self.pull.is_none() && self.containerfile.is_none()
+    }
 }
 
 impl Step {
@@ -174,9 +211,9 @@ pub fn stack_from_toml(text: &str) -> Result<Stack, String> {
         ));
     }
     let step = file.steps.remove(ONE_STEP).expect("one step");
-    if !step.inputs.is_empty() || step.network {
+    if !step.inputs.is_empty() || step.network || !step.image.is_empty() {
         return Err(format!(
-            "`[{INPUTS}]` and `{NETWORK}` are read by a build of a repository, not here"
+            "`[{INPUTS}]`, `{NETWORK}` and `[{IMAGE}]` are read by a build of a repository, not here"
         ));
     }
     Ok(step.stack)
@@ -225,9 +262,14 @@ pub fn build_file_from_toml(text: &str) -> Result<BuildFile, String> {
             Some(toml::Value::Boolean(b)) => b,
             Some(_) => return Err(format!("`{at}{NETWORK}` is not true or false")),
         };
+        let image = t.remove(IMAGE);
         let data = value_of(&toml::Value::Table(t), "")?;
         let entity = entity_of(TYPE_STACK, &data)?;
         let stack = Stack::from_entity(&entity).map_err(|e| format!("{at}{e}"))?;
+        let image = match image {
+            None => ImageFrom::default(),
+            Some(v) => image_from(&stack, &at, &v)?,
+        };
         let inputs = match bound {
             None => BTreeMap::new(),
             Some(toml::Value::Table(t)) => t
@@ -242,6 +284,7 @@ pub fn build_file_from_toml(text: &str) -> Result<BuildFile, String> {
                 stack,
                 inputs,
                 network,
+                image,
             },
         );
     }
@@ -313,6 +356,53 @@ pub fn build_file_from_toml(text: &str) -> Result<BuildFile, String> {
         done.push(next.0.as_str());
     }
     Ok(file)
+}
+
+fn image_from(stack: &Stack, step_at: &str, v: &toml::Value) -> Result<ImageFrom, String> {
+    let at = format!("{step_at}{IMAGE}");
+    let toml::Value::Table(t) = v else {
+        return Err(format!("`{at}` is not a table"));
+    };
+    if !matches!(stack.environment, Environment::ContainerOci(_)) {
+        return Err(format!(
+            "`{at}`: only an image named by `environment.container.oci` is fetched"
+        ));
+    }
+    if let Some(k) = t
+        .keys()
+        .find(|k| !matches!(k.as_str(), "pull" | "containerfile"))
+    {
+        return Err(format!("`{at}.{k}` is not a member of `{IMAGE}`"));
+    }
+    let text = |k: &str| match t.get(k) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{at}.{k}` is not a name")),
+    };
+    let pull = text("pull")?;
+    if let Some(p) = &pull {
+        if p.contains('@') || p.contains(char::is_whitespace) {
+            return Err(format!(
+                "`{at}.pull` is a repository; the digest is the stack's, never written here"
+            ));
+        }
+    }
+    let containerfile = text("containerfile")?;
+    if let Some(c) = &containerfile {
+        if !c.split('/').all(entity_entity::is_safe_path_segment) {
+            return Err(format!(
+                "`{at}.containerfile` is not a path inside the version"
+            ));
+        }
+    }
+    let image = ImageFrom {
+        pull,
+        containerfile,
+    };
+    if image.is_empty() {
+        return Err(format!("`{at}` names no `pull` or `containerfile`"));
+    }
+    Ok(image)
 }
 
 fn input_from(
@@ -583,6 +673,59 @@ mod tests {
         assert!(e.contains("belongs to a step"), "{e}");
         let e = build_file_from_toml(&step("Bad_Name", "")).unwrap_err();
         assert!(e.contains("step name"), "{e}");
+    }
+
+    /// `[image]` says where the host gets a step's image, and is not the stack's: the stack (and its
+    /// hash) is the same with or without it. Falsify: leave `image` in the table ⇒ `Stack::from_entity`
+    /// refuses `image` as a member, RED; skip `image_from`'s checks ⇒ the digest-in-`pull` and `..` rows
+    /// read `Ok`, RED.
+    #[test]
+    fn image_says_where_the_host_gets_the_image_and_is_not_the_stack() {
+        let text = format!(
+            "{}[steps.zz.image]\ncontainerfile = \"tools/Containerfile\"\npull = \"docker.io/library/rust\"\n",
+            step("zz", "")
+        );
+        let f = build_file_from_toml(&text).unwrap();
+        assert_eq!(
+            f.steps["zz"].image,
+            ImageFrom {
+                pull: Some("docker.io/library/rust".into()),
+                containerfile: Some("tools/Containerfile".into()),
+            }
+        );
+        let bare = build_file_from_toml(&step("zz", "")).unwrap();
+        assert!(bare.steps["zz"].image.is_empty());
+        assert_eq!(
+            f.steps["zz"].stack, bare.steps["zz"].stack,
+            "not the stack's"
+        );
+
+        let refused = |image: &str, says: &str| {
+            let e = build_file_from_toml(&format!("{}[steps.zz.image]\n{image}\n", step("zz", "")))
+                .unwrap_err();
+            assert!(e.contains(says), "{image}: {e}");
+        };
+        refused(
+            &format!("pull = \"x/y@{DIGEST}\""),
+            "the digest is the stack's",
+        );
+        refused(
+            "containerfile = \"../Dockerfile\"",
+            "not a path inside the version",
+        );
+        refused(
+            "containerfile = \"/Dockerfile\"",
+            "not a path inside the version",
+        );
+        refused("tag = \"latest\"", "`steps.zz.image.tag` is not a member");
+        refused("", "names no `pull` or `containerfile`");
+        // One step with no `[steps]`: `[image]` beside the stack, read by a build, not by `stack_from_toml`.
+        let one = file("[image]\ncontainerfile = \"Dockerfile\"");
+        assert!(build_file_from_toml(&one).unwrap().steps[ONE_STEP]
+            .image
+            .containerfile
+            .is_some());
+        assert!(stack_from_toml(&one).unwrap_err().contains("[image]"));
     }
 
     /// RUNNER 20.3: a member no runner implements is refused by name, never dropped. Falsify: skip

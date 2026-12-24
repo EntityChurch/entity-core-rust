@@ -158,12 +158,15 @@ pub const MERGE_RULE: &str = entity_revision::merge::MERGE_RULE_PATH;
 /// ⛔ **Nothing at or below `files/{id}/.folder` is a file** (FILES A14-2, F-1's
 /// reservation widened): the folder record, and every declaration under
 /// `.folder/declared/`; **nor is [`MERGE_RULE`]**, the folder's rule record
-/// (R-4). `rel` is relative to the folder's prefix. **Every reader of a folder
+/// (R-4); **nor is `.conflicts` or anything below it** where the build's merge
+/// keeps its conflict records there (per-file §9.5 item 1,
+/// [`entity_types::is_conflicts_reserved`]). `rel` is relative to the folder's prefix. **Every reader of a folder
 /// asks this, never `rel == FOLDER_RECORD`**: a recursive scan that skipped only
 /// the record listed each declaration as an unreadable file.
 pub fn is_folder_reserved(rel: &str) -> bool {
     rel == FOLDER_RECORD
         || rel == MERGE_RULE
+        || entity_types::is_conflicts_reserved(rel)
         || rel
             .strip_prefix(FOLDER_RECORD)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -365,7 +368,8 @@ pub fn normalize_segment(segment: &str) -> Result<String, String> {
 /// ⛔ **[`MERGE_RULE`] is refused at the top of a folder only** (REVISION DRAFT 2
 /// §4.3 item 1): there it is the folder's rule record, and a file bound over it
 /// would leave every later merge of the folder ruled by each peer's own config.
-/// Deeper, it is an ordinary name.
+/// Deeper, it is an ordinary name. **So is `.conflicts`**, in a build whose
+/// merge keeps its records there ([`entity_types::CONFLICTS_RESERVED`]).
 pub fn normalize_relative(rel: &str) -> Result<String, String> {
     if rel.is_empty() {
         return Err("a file's path inside a folder is its name, and cannot be empty".into());
@@ -377,6 +381,16 @@ pub fn normalize_relative(rel: &str) -> Result<String, String> {
     if out.first().map(String::as_str) == Some(MERGE_RULE) {
         return Err(format!(
             "{MERGE_RULE} at the top of a folder is the folder's merge rule"
+        ));
+    }
+    // Per-file §9.5 item 1: a file or a directory of that name, at the top.
+    if out
+        .first()
+        .is_some_and(|top| entity_types::is_conflicts_reserved(top))
+    {
+        return Err(format!(
+            "{} at the top of a folder holds the folder's open conflicts",
+            out[0]
         ));
     }
     Ok(out.join("/"))

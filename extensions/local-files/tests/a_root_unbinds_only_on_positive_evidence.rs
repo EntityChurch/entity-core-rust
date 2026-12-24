@@ -531,3 +531,31 @@ async fn a_running_watcher_is_released_by_the_owners_write_naming_the_hold() {
     );
     assert_eq!(rig.watch("stop").await.status, 200);
 }
+
+/// ⛔ §6.4: **a stopped watcher takes no event that arrives after the stop.** `stop` only signals
+/// the task, which holds the notify handle, so a file removed after `stop` returns still raises an
+/// event. When the task next runs, the shutdown and that event are ready together. An unbiased
+/// `select!` took the event first one time in two, and the shutdown's last flush then unbound the
+/// file past the hold. `a_running_watcher_is_released_by_the_owners_write_naming_the_hold` failed
+/// about one run in fifty on it. Here the thread blocks while the notify thread delivers, so both are
+/// ready at the first poll: sixteen files make a red run all but certain under the bug.
+///
+/// Falsified: the `biased;` removed from the watcher task's `select!` → RED.
+#[tokio::test]
+async fn an_event_after_a_stop_is_never_flushed() {
+    let names: Vec<String> = (0..16).map(|i| format!("f{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let rig = Rig::with(&refs, true).await;
+    for n in &names {
+        assert_eq!(rig.watch("start").await.status, 200, "fixture: {n}");
+        assert_eq!(rig.watch("stop").await.status, 200, "fixture: {n}");
+        std::fs::remove_file(rig.root.join(n)).unwrap();
+        // Block, so the notify thread delivers while the stopped task cannot run.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            rig.bound(n).is_some(),
+            "⛔ {n}: an event after the stop was flushed, past the hold"
+        );
+    }
+}

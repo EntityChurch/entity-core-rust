@@ -295,40 +295,26 @@ fn null_on_an_optional_field_is_absent_and_the_grant_stays_readable() {
     assert!(decoded.handlers.exclude.is_empty());
 }
 
-/// ⛔ **The `peers` VALUE clause is NOT decode-time readability, and this row
-/// is the one that says so — because the literal transcription of §5.2 is what
-/// `entity-core-go`'s gate caught.**
+/// ⛔ **A `peers` value that is not a peer-id makes the grant UNREADABLE
+/// (§5.2 `grant_readable`), and it is still not ILL-TYPED** (core §3.6; arch
+/// `-18-l` A-18l-3).
 ///
 /// §5.2 reads *"`peers`, if present and not null, is readable and holds only
-/// `*` and peer-ids"*, so a literal implementation marks the grant unreadable
-/// at decode. This tree did exactly that for one commit, and
-/// `authz.dispatch_inbound_foreign_namespace_refused` went from
-/// `400 invalid_request` to **`403 capability_denied`**.
+/// `*` and peer-ids"*, and §5.6's `grant_subset` opens with `grant_readable`
+/// over both grants. So the grant is unreadable: it covers nothing and is
+/// covered by nothing, in every attenuation (every mint at a caller's request,
+/// every chain link) and at dispatch.
 ///
-/// The mechanism: that check delegates a cap carrying a *syntactic-but-unowned*
-/// `peers` value and sends an EXECUTE at a FOREIGN handler uri. go's comment on
-/// its own fixture — *"the peers scope on the delegated cap is irrelevant, **the
-/// gate fires ahead of authorization**, so any scope exercises it"*. An
-/// unreadable grant fails §5.6 attenuation inside `verify_request`, which §6.5
-/// runs **before** the §1.4 address gate — so the address refusal §6.5 step 3
-/// calls *"a gate, not an ordering preference"* never fires, and the peer
-/// answers an authorization verdict about a request it owed an address refusal.
-///
-/// ⚠ **So the SHAPE of `peers` is readability and its VALUES are not**, and the
-/// effect §3.6 rule 2 requires is delivered where it already was:
-/// `peers_dimension_admits` answers *"this grant satisfies no dispatch"* at the
-/// dispatch check, and `non_canonical_peers_value` refuses it at mint with
-/// `400 unsupported_key_type` — which is the code §3.6 names there anyway, not
-/// a readability refusal.
-///
-/// The underlying cross-impl question is **routed, not decided**: whether §3.6
-/// rule 2's *"peer-ids"* means the SHAPE check (`is_peer_id`, ≥46 Base58 — what
-/// go's fixture is built to satisfy) or the FORM check (§1.5's table, what our
-/// `is_canonical_peer_id` applies), and whether the clause belongs in
-/// attenuation readability at all given that ordering. See
-/// `docs/SPEC-AMBIGUITIES.md`.
+/// ⚠ **The judgment is in `grant_readable`, not at decode**: the shape flag
+/// (`GrantEntry::readable`) stays `true`, because the value is carried
+/// verbatim (re-encoding forges nothing) and `request`'s rung 3a/3b give it
+/// §3.6 rule 1's own code. This row once asserted the grant READABLE: the
+/// values were kept out of attenuation while our §1.4 address gate ran after
+/// `verify_request` (go's `dispatch_inbound_foreign_namespace_refused` measured
+/// the reordering). The gate now runs first (`X-2`), which was the condition
+/// `SPEC-AMBIGUITIES.md` set for the literal reading.
 #[test]
-fn a_peers_value_that_is_not_a_peer_id_is_not_a_decode_time_readability_failure() {
+fn a_peers_value_that_is_not_a_peer_id_is_unreadable_but_not_ill_typed() {
     for position in ["include", "exclude"] {
         let g = wide_grant_with(|e| {
             let mut inner = vec![(text("include"), Value::Array(vec![text("*")]))];
@@ -337,8 +323,12 @@ fn a_peers_value_that_is_not_a_peer_id_is_not_a_decode_time_readability_failure(
         });
         let decoded = decode_grant_entry(&g).expect("decodes");
         assert!(
-            grant_readable(&decoded),
-            "peers.{position} holding a non-peer-id is SHAPED, so the grant stays              readable at decode. Marking it unreadable here reorders the refusal ahead              of §6.5's §1.4 address gate — measured by go's              `dispatch_inbound_foreign_namespace_refused`"
+            decoded.readable,
+            "peers.{position}: a non-peer-id value is well-typed; decode does not judge it"
+        );
+        assert!(
+            !grant_readable(&decoded),
+            "peers.{position}: §5.2 grant_readable refuses a value that is neither `*` nor a peer-id"
         );
     }
 

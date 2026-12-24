@@ -155,8 +155,11 @@ endef
 STACK_ROW := cargo test -p entity-sdk-files --test a_two_peer_run_fits_a_test_threads_stack
 
 # ⛔ Per-file DRAFT 7 is behind `entity-revision`'s `perfile` feature, off by default: its rows
-# run only in this lane, so the lane is part of `test` (a gate is only as wide as its shapes).
-PERFILE_ROWS := cargo test --release -p entity-revision --features perfile --lib perfile
+# run only in this lane, so the lane is part of `test` (a gate is only as wide as its shapes). The files
+# convention's half of §9.5 item 1 (`.conflicts` reserved) reads the build's merge, so its row runs here too.
+PERFILE_ROWS := cargo test --release -p entity-revision --features perfile --lib perfile \
+	&& cargo test --release -p entity-sdk-files --features entity-revision/perfile \
+	   --test the_conflicts_directory_is_the_merges_at_a_folders_top
 
 test: toolchain
 	$(call RUN_TOOLCHAIN,cargo test --release && $(PERFILE_ROWS) && $(STACK_ROW))
@@ -382,7 +385,7 @@ wasm-test-image:
 # ⛔ **The one `-native` lane, and why it cannot be in-container:** `host/workload`'s first driver
 # (G10, R-11e-2) IS rootless podman, which does not run inside the toolchain container. `make test`
 # covers the supervisor against a scripted driver and the driver's argv; this runs the `#[ignore]`d
-# rows that start real containers (`tests/podman.rs`, `tests/end_to_end.rs`, and the `entity` binary's
+# rows that start real containers (`tests/podman.rs`, `tests/podman_images.rs`, `tests/end_to_end.rs`, and the `entity` binary's
 # `the_entity_binary_serves_host_workload.rs`), so the host needs
 # `cargo` and rootless podman as well. The image is `make build`'s, run by its manifest digest
 # (RUNNER 12.6), and must hold `/bin/sh`. Every container it starts is named `wl-*` and removed.
@@ -393,7 +396,7 @@ test-workload-podman-native:
 	@test -n "$(WORKLOAD_PODMAN_IMAGE)" || { echo "no $(IMAGE):latest with a digest: run make build first"; exit 1; }
 	$(call PREP_TARGET,$(NATIVE_TARGET_CACHE))
 	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(NATIVE_TARGET_CACHE) CARGO_INCREMENTAL=0 \
-		cargo test -p entity-sdk-workload --test podman --test end_to_end -- --include-ignored
+		cargo test -p entity-sdk-workload --test podman --test podman_images --test end_to_end -- --include-ignored
 	WORKLOAD_PODMAN_IMAGE=$(WORKLOAD_PODMAN_IMAGE) CARGO_TARGET_DIR=$(NATIVE_TARGET_CACHE) CARGO_INCREMENTAL=0 \
 		cargo test -p entity-cli --test the_entity_binary_serves_host_workload -- --include-ignored
 

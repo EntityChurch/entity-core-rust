@@ -405,6 +405,30 @@ impl RevisionHandler {
     fn qualify_tree_prefix(&self, prefix: &str) -> String {
         qualify_tree_prefix(prefix, &self.local_peer_id)
     }
+
+    /// ⛔ **Every path under `prefix` with an open conflict**, relative to it:
+    /// the peer-local store `store_conflict_async` writes, or, **under
+    /// per-file, the records the live tree carries** at `.conflicts/` (§6.1
+    /// retires the store, §11.2). The one statement of where a conflict is,
+    /// for `status` and per-file `resolve`.
+    async fn open_conflicts(&self, prefix: &str) -> Result<Vec<String>, RevError> {
+        #[cfg(feature = "perfile")]
+        let dir = format!(
+            "{}{}",
+            self.qualify_tree_prefix(prefix),
+            perfile::CONFLICTS_DIR
+        );
+        #[cfg(not(feature = "perfile"))]
+        let dir = rev_conflicts_prefix(
+            &self.local_peer_id,
+            &prefix_hash(&resolve_prefix(prefix, &self.local_peer_id)),
+        );
+        Ok(entity_store::scan_all(self.location_index.as_ref(), &dir)
+            .await?
+            .into_iter()
+            .filter_map(|e| e.path.strip_prefix(&dir).map(str::to_string))
+            .collect())
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -1522,13 +1546,12 @@ impl RevisionHandler {
         let head_path = rev_head_path(&self.local_peer_id, &ph);
         let head_hash = self.location_index.lookup(&head_path).await?;
 
-        // Count conflicts at readable paths (`conflicts/{path}`, `path`
-        // relative to the prefix, as `store_conflict_async` writes it).
-        let conflict_prefix = rev_conflicts_prefix(&self.local_peer_id, &ph);
-        let conflict_count = entity_store::scan_all(self.location_index.as_ref(), &conflict_prefix)
+        // Count conflicts at readable paths ([`Self::open_conflicts`]).
+        let conflict_count = self
+            .open_conflicts(&prefix)
             .await?
             .iter()
-            .filter(|e| paths.may_read(e.path.strip_prefix(&conflict_prefix).unwrap_or("")))
+            .filter(|p| paths.may_read(p))
             .count();
 
         // Read remote heads
@@ -2896,11 +2919,30 @@ impl RevisionHandler {
         if let Some(refused) = refuse_no_principal(ctx, "resolve") {
             return Ok(refused);
         }
+        // ⛔ Per-file §6.1 retires the peer-local store: the conflict is the
+        // record the live tree carries (`perfile::resolve`).
+        #[cfg(feature = "perfile")]
+        let answer = self
+            .perfile_resolve(ctx, &prefix, &path, resolved_hash)
+            .await;
+        #[cfg(not(feature = "perfile"))]
+        let answer = self.store_resolve(ctx, &prefix, &path, resolved_hash).await;
+        answer
+    }
 
-        let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
+    /// `resolve` over 3.21's peer-local conflict store.
+    #[cfg_attr(feature = "perfile", allow(dead_code))]
+    async fn store_resolve(
+        &self,
+        ctx: &HandlerContext,
+        prefix: &str,
+        path: &str,
+        resolved_hash: Option<Hash>,
+    ) -> Result<HandlerResult, RevError> {
+        let abs_prefix = resolve_prefix(prefix, &self.local_peer_id);
         let ph = prefix_hash(&abs_prefix);
 
-        let conflict_path = rev_conflict_path(&self.local_peer_id, &ph, &path);
+        let conflict_path = rev_conflict_path(&self.local_peer_id, &ph, path);
         if self.location_index.lookup(&conflict_path).await?.is_none() {
             return Ok(error_result(
                 STATUS_NOT_FOUND,
@@ -2909,24 +2951,9 @@ impl RevisionHandler {
             ));
         }
 
-        let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
-
-        // ⛔ **`resolve` is not one of the three operations rev 6 (#10) names,
-        // and it is guarded anyway.** A merge that excludes a reserved subtree
-        // can still have *recorded a conflict* at one, and `resolve` then binds
-        // a caller-chosen hash there — which is the displacement of a verified
-        // signature slot S-10 forbids outright, arrived at by a second hop.
-        // The normative sentence is S-10's *"a verified binding is never
-        // displaced"*, which is total; closing only the three named operations
-        // would leave the defect in the tree and the rule looking enforced.
-        if entity_hash::path_is_revision_reserved(&full_path) {
-            return Ok(error_result(
-                STATUS_FORBIDDEN,
-                "permission_denied",
-                "the path is in a reserved subtree — a marker, a withdrawal, a peer \
-                 revocation, a succession, a held group or a signature slot is a \
-                 statement, and no revision operation delivers one (S-7 rev 6, S-10)",
-            ));
+        let full_path = format!("{}{}", self.qualify_tree_prefix(prefix), path);
+        if let Some(refused) = resolve_reserved_refusal(&full_path) {
+            return Ok(refused);
         }
 
         if let Some(hash) = resolved_hash {
@@ -2937,7 +2964,7 @@ impl RevisionHandler {
             // written first with `system/tree:put`, then resolved by its hash.
             // It was `has`, then bound — a hash the caller named, bound for it.
             if !self
-                .admit_resolved(ctx, &full_path, &conflict_path, hash)
+                .admit_resolved(ctx, &[&full_path, &conflict_path], hash)
                 .await?
             {
                 return Ok(error_result(
@@ -2964,30 +2991,58 @@ impl RevisionHandler {
                 .await?
                 .len();
 
-        let mut fields = vec![
-            (entity_ecf::text("path"), entity_ecf::text(&path)),
-            (
-                entity_ecf::text("remaining_conflicts"),
-                entity_ecf::integer(remaining_conflicts as i64),
-            ),
-        ];
-        if let Some(hash) = resolved_hash {
-            fields.push((
-                entity_ecf::text("resolved"),
-                entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
-            ));
-        }
-        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        let result = Entity::new("system/revision/resolve-result", data)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        Ok(HandlerResult {
-            status: STATUS_OK,
-            result,
-            included: std::collections::HashMap::new(),
-        })
+        resolve_result(path, remaining_conflicts, resolved_hash)
     }
+}
+
+/// ⛔ **`resolve` is not one of the three operations rev 6 (#10) names, and it is
+/// guarded anyway.** A merge that excludes a reserved subtree can still have *recorded a
+/// conflict* at one, and `resolve` then binds a caller-chosen hash there — which is the
+/// displacement of a verified signature slot S-10 forbids outright, arrived at by a second
+/// hop. The normative sentence is S-10's *"a verified binding is never displaced"*, which
+/// is total; closing only the three named operations would leave the defect in the tree and
+/// the rule looking enforced. One refusal for both builds' `resolve`.
+fn resolve_reserved_refusal(full_path: &str) -> Option<HandlerResult> {
+    entity_hash::path_is_revision_reserved(full_path).then(|| {
+        error_result(
+            STATUS_FORBIDDEN,
+            "permission_denied",
+            "the path is in a reserved subtree — a marker, a withdrawal, a peer \
+             revocation, a succession, a held group or a signature slot is a \
+             statement, and no revision operation delivers one (S-7 rev 6, S-10)",
+        )
+    })
+}
+
+/// `system/revision/resolve-result`: `path`, `remaining_conflicts`, and
+/// `resolved` when one was bound. One builder for both builds' `resolve`.
+fn resolve_result(
+    path: &str,
+    remaining_conflicts: usize,
+    resolved: Option<Hash>,
+) -> Result<HandlerResult, RevError> {
+    let mut fields = vec![
+        (entity_ecf::text("path"), entity_ecf::text(path)),
+        (
+            entity_ecf::text("remaining_conflicts"),
+            entity_ecf::integer(remaining_conflicts as i64),
+        ),
+    ];
+    if let Some(hash) = resolved {
+        fields.push((
+            entity_ecf::text("resolved"),
+            entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
+        ));
+    }
+    fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+    let result = Entity::new("system/revision/resolve-result", data)
+        .map_err(|e| HandlerError::Internal(e.to_string()))?;
+    Ok(HandlerResult {
+        status: STATUS_OK,
+        result,
+        included: std::collections::HashMap::new(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3118,12 +3173,102 @@ impl RevisionHandler {
 // Cherry-pick (§4.3.14)
 // ---------------------------------------------------------------------------
 
+/// Which pick, and what its answer names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PickOp {
+    CherryPick,
+    Revert,
+}
+
+impl PickOp {
+    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+
+    /// The status of a pick that applied with nothing left over.
+    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
+    pub(crate) fn applied(self) -> &'static str {
+        match self {
+            Self::CherryPick => "cherry_picked",
+            Self::Revert => "reverted",
+        }
+    }
+}
+
+/// ⛔ **A pick's answer, one encoding for every road** (§4.4.15, §4.4.16):
+/// `cherry-pick-result` names `source`, `revert-result` `reverted`.
+/// **`conflicts` is the paths** (`array_of system/tree/path`), absent when
+/// there are none; it was a count, against both result types, from the first
+/// release. `version` is absent where none was adopted (`stale_local_head_retry`,
+/// per-file's `undecided`).
+pub(crate) fn pick_result(
+    op: PickOp,
+    named: Hash,
+    status: &str,
+    version: Option<Hash>,
+    cascade_warnings: &[CascadeWarning],
+    conflicts: &[String],
+) -> Result<HandlerResult, RevError> {
+    let (ty, named_key) = match op {
+        PickOp::CherryPick => ("system/revision/cherry-pick-result", "source"),
+        PickOp::Revert => ("system/revision/revert-result", "reverted"),
+    };
+    let mut fields = vec![
+        (
+            entity_ecf::text(named_key),
+            entity_ecf::Value::Bytes(named.to_bytes().to_vec()),
+        ),
+        (entity_ecf::text("status"), entity_ecf::text(status)),
+    ];
+    if let Some(v) = version {
+        fields.push((
+            entity_ecf::text("version"),
+            entity_ecf::Value::Bytes(v.to_bytes().to_vec()),
+        ));
+    }
+    if let Some(warnings_val) = encode_cascade_warnings(cascade_warnings) {
+        fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
+    }
+    if !conflicts.is_empty() {
+        fields.push((
+            entity_ecf::text("conflicts"),
+            entity_ecf::Value::Array(conflicts.iter().map(entity_ecf::text).collect()),
+        ));
+    }
+    fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+    let result = Entity::new(ty, data).map_err(|e| HandlerError::Internal(e.to_string()))?;
+    Ok(HandlerResult {
+        status: STATUS_OK,
+        result,
+        included: std::collections::HashMap::new(),
+    })
+}
+
 impl RevisionHandler {
+    #[cfg_attr(feature = "perfile", allow(unreachable_code))]
     async fn handle_cherry_pick(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         if let Some(refused) = refuse_no_principal(ctx, "cherry-pick") {
             return Ok(refused);
         }
+        // ⛔ Per-file §18.3: `strategy` is validated as `merge`'s is, before
+        // anything is read.
+        #[cfg(feature = "perfile")]
+        let strategy = match perfile::pick::PickStrategy::from_call(vop.strategy.as_deref()) {
+            Ok(s) => s,
+            Err(reason) => {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "invalid_strategy",
+                    &reason,
+                ))
+            }
+        };
         let prefix = vop.prefix;
         let version_hash = vop.version;
 
@@ -3184,6 +3329,24 @@ impl RevisionHandler {
         let ancestor_bindings = self.get_version_bindings(parent_hash).await?;
         let local_bindings = self.get_version_bindings(local_head).await?;
         let version_bindings = self.get_version_bindings(version_hash).await?;
+
+        // ⛔ Per-file §18.3: one writing version or none, no record. 3.21's
+        // pick below runs only in a build without `perfile`.
+        #[cfg(feature = "perfile")]
+        return self
+            .perfile_pick(
+                ctx,
+                &prefix,
+                &ph,
+                PickOp::CherryPick,
+                version_hash,
+                local_head,
+                &local_bindings,
+                &ancestor_bindings,
+                &version_bindings,
+                strategy,
+            )
+            .await;
 
         let mut merge_result = merge_snapshots(
             Some(&ancestor_bindings),
@@ -3279,39 +3442,15 @@ impl RevisionHandler {
         } else {
             "cherry_picked_with_conflicts"
         };
-
-        let mut fields = vec![
-            (
-                entity_ecf::text("source"),
-                entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
-            ),
-            (entity_ecf::text("status"), entity_ecf::text(status)),
-        ];
-        if !stale {
-            fields.push((
-                entity_ecf::text("version"),
-                entity_ecf::Value::Bytes(new_vh.to_bytes().to_vec()),
-            ));
-        }
-        if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
-            fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
-        }
-        if !conflicts.is_empty() {
-            fields.push((
-                entity_ecf::text("conflicts"),
-                entity_ecf::integer(conflicts.len() as i64),
-            ));
-        }
-        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        let result = Entity::new("system/revision/cherry-pick-result", data)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        Ok(HandlerResult {
-            status: STATUS_OK,
-            result,
-            included: std::collections::HashMap::new(),
-        })
+        let paths: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
+        pick_result(
+            PickOp::CherryPick,
+            version_hash,
+            status,
+            (!stale).then_some(new_vh),
+            &cascade_warnings,
+            &paths,
+        )
     }
 }
 
@@ -3320,11 +3459,25 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
+    #[cfg_attr(feature = "perfile", allow(unreachable_code))]
     async fn handle_revert(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         if let Some(refused) = refuse_no_principal(ctx, "revert") {
             return Ok(refused);
         }
+        // ⛔ Per-file §18.3: `strategy` is validated as `merge`'s is, before
+        // anything is read.
+        #[cfg(feature = "perfile")]
+        let strategy = match perfile::pick::PickStrategy::from_call(vop.strategy.as_deref()) {
+            Ok(s) => s,
+            Err(reason) => {
+                return Ok(error_result(
+                    STATUS_BAD_REQUEST,
+                    "invalid_strategy",
+                    &reason,
+                ))
+            }
+        };
         let prefix = vop.prefix;
         let version_hash = vop.version;
 
@@ -3375,6 +3528,24 @@ impl RevisionHandler {
         let ancestor_bindings = self.get_version_bindings(version_hash).await?;
         let local_bindings = self.get_version_bindings(local_head).await?;
         let parent_bindings_raw = self.get_version_bindings(parent_hash).await?;
+
+        // ⛔ Per-file §18.3, as cherry-pick: the change from the reverted
+        // version to its parent. 3.21's pick below runs only without `perfile`.
+        #[cfg(feature = "perfile")]
+        return self
+            .perfile_pick(
+                ctx,
+                &prefix,
+                &ph,
+                PickOp::Revert,
+                version_hash,
+                local_head,
+                &local_bindings,
+                &ancestor_bindings,
+                &parent_bindings_raw,
+                strategy,
+            )
+            .await;
 
         // EXTENSION-REVISION v3.1 §4.4.4 Amendment 3 + cross-impl
         // absorption (Rust SPEC-AMBIGUITIES Q2 → validator
@@ -3488,39 +3659,15 @@ impl RevisionHandler {
         } else {
             "reverted_with_conflicts"
         };
-
-        let mut fields = vec![
-            (
-                entity_ecf::text("reverted"),
-                entity_ecf::Value::Bytes(version_hash.to_bytes().to_vec()),
-            ),
-            (entity_ecf::text("status"), entity_ecf::text(status)),
-        ];
-        if !stale {
-            fields.push((
-                entity_ecf::text("version"),
-                entity_ecf::Value::Bytes(new_vh.to_bytes().to_vec()),
-            ));
-        }
-        if let Some(warnings_val) = encode_cascade_warnings(&cascade_warnings) {
-            fields.push((entity_ecf::text("cascade_warnings"), warnings_val));
-        }
-        if !conflicts.is_empty() {
-            fields.push((
-                entity_ecf::text("conflicts"),
-                entity_ecf::integer(conflicts.len() as i64),
-            ));
-        }
-        fields.sort_by(|(a, _), (b, _)| ecf_key_cmp(a, b));
-
-        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        let result = Entity::new("system/revision/revert-result", data)
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        Ok(HandlerResult {
-            status: STATUS_OK,
-            result,
-            included: std::collections::HashMap::new(),
-        })
+        let paths: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
+        pick_result(
+            PickOp::Revert,
+            version_hash,
+            status,
+            (!stale).then_some(new_vh),
+            &cascade_warnings,
+            &paths,
+        )
     }
 }
 
@@ -6036,9 +6183,13 @@ struct VersionOpParams {
     prefix: String,
     version: Hash,
     parent: Option<Hash>,
+    /// Per-file DRAFT 10 §18.3's per-call decision; read only by a per-file
+    /// build (a default build's pick decides by 3.21's cascade).
+    #[cfg_attr(not(feature = "perfile"), allow(dead_code))]
+    strategy: Option<String>,
 }
 
-/// Decode params for cherry-pick and revert: {prefix, version, parent?}
+/// Decode params for cherry-pick and revert: {prefix, version, parent?, strategy?}
 fn decode_version_op_params(data: &[u8]) -> Result<VersionOpParams, HandlerError> {
     let val: ciborium::Value = ciborium::from_reader(data)
         .map_err(|e| HandlerError::InvalidParams(format!("decode: {}", e)))?;
@@ -6049,6 +6200,7 @@ fn decode_version_op_params(data: &[u8]) -> Result<VersionOpParams, HandlerError
     let mut prefix = None;
     let mut version = None;
     let mut parent = None;
+    let mut strategy = None;
 
     for (k, v) in map {
         match k.as_text() {
@@ -6063,6 +6215,11 @@ fn decode_version_op_params(data: &[u8]) -> Result<VersionOpParams, HandlerError
                     parent = Hash::from_bytes(b).ok();
                 }
             }
+            Some("strategy") => {
+                strategy = Some(v.as_text().map(str::to_string).ok_or_else(|| {
+                    HandlerError::InvalidParams("'strategy' must be a string".into())
+                })?)
+            }
             _ => {}
         }
     }
@@ -6073,6 +6230,7 @@ fn decode_version_op_params(data: &[u8]) -> Result<VersionOpParams, HandlerError
         prefix,
         version,
         parent,
+        strategy,
     })
 }
 
@@ -18045,6 +18203,31 @@ mod tests {
                 ctx.execute_fn = Some(wire);
                 self.h.handle(&ctx).await.unwrap()
             }
+            /// Client-mode `fetch` from `from` (following, no going in),
+            /// `depth` versions when set.
+            async fn fetch_from(&self, from: &Side, depth: Option<i64>) -> HandlerResult {
+                let other = from.h.clone();
+                let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                    let other = other.clone();
+                    Box::pin(async move { other.handle(&owner_ctx(&op, params)).await })
+                });
+                let mut members = vec![("remote", entity_ecf::text(remote_peer_id()))];
+                members.extend(depth.map(|d| ("depth", entity_ecf::integer(d))));
+                let mut ctx = owner_ctx("fetch", make_params("data/", members));
+                ctx.execute_fn = Some(wire);
+                self.h.handle(&ctx).await.unwrap()
+            }
+            /// `merge` of `remote` into this side's head.
+            async fn merge_in(&self, remote: Hash) -> HandlerResult {
+                let params = make_params(
+                    "data/",
+                    vec![(
+                        "remote_version",
+                        entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+                    )],
+                );
+                self.h.handle(&owner_ctx("merge", params)).await.unwrap()
+            }
             async fn pull_ok(&self, from: &Side) {
                 let r = self.pull(from, &Log::default()).await;
                 assert_eq!(r.status, STATUS_OK, "pull: {:?}", status_and_code(&r));
@@ -18064,6 +18247,283 @@ mod tests {
             a.commit().await;
             b.pull_ok(&a).await;
             (a, b)
+        }
+
+        /// ⛔ **`REV-DERIVED-SHALLOW-UNCHECKED`** (per-file §10.3, §8): A's head
+        /// is a derived version `D`. C fetches A at depth 1, holding `D` and
+        /// not its parents, and goes in: the fast-forward proceeds, and `D`
+        /// is **unchecked**, neither refused nor recorded as checked. The
+        /// deepen that brings `D`'s parents (a full `fetch`, then going in)
+        /// checks it. **Mutations:** a check that meets the boundary refusing
+        /// (`409 shallow_history` on the fast-forward) → RED; one recording the
+        /// version as checked → RED.
+        #[tokio::test]
+        async fn perfile_rev_derived_shallow_unchecked() {
+            let (a, b) = two_sides_from_one_base("shared").await;
+            a.put("a", "from a");
+            a.commit().await;
+            b.put("b", "from b");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let d = a.head().unwrap();
+            assert!(a.entry(d).is_derived(), "setup: A's head is derived");
+
+            let c = side();
+            let r = c.fetch_from(&a, Some(1)).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            for p in a.entry(d).parents {
+                assert!(c.get(&p).is_none(), "setup: depth 1 holds no parent of D");
+            }
+            let r = c.merge_in(d).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "fast_forward");
+            assert_eq!(c.head(), Some(d), "the fast-forward proceeds");
+            assert!(c.live("a").is_some() && c.live("b").is_some());
+            assert!(
+                !c.h.pf_kept.is_checked(&d),
+                "unchecked, not recorded as checked"
+            );
+
+            let r = c.fetch_from(&a, None).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            let r = c.merge_in(d).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert!(c.h.pf_kept.is_checked(&d), "the deepen checks it (§10.3)");
+        }
+
+        /// ⛔ **`REV-SHALLOW-REREAD`** (per-file §12.4's one retry, §8): C fetches
+        /// A at depth 1, so it holds A's derived head and none of its parents,
+        /// cannot compute the tree and fetches it. A goes in again after
+        /// answering `fetch`, so the tree it named is reached by nothing and
+        /// `fetch-entities` is refused `404 snapshot_not_found`. **Once:** the
+        /// transfer re-reads, completes, and the pointer is the head the
+        /// re-read named. **Four times running:** `502 remote_refused` after
+        /// three re-reads (four `fetch`es). **Mutation:** no re-read (the first
+        /// refusal is the answer) → RED on the first case.
+        #[tokio::test]
+        async fn perfile_rev_shallow_reread() {
+            for (moves, ok) in [(1usize, true), (4, false)] {
+                let (a, b) = two_sides_from_one_base("shared").await;
+                a.put("a", "from a");
+                a.commit().await;
+                b.put("b", "from b");
+                b.commit().await;
+                a.pull_ok(&b).await;
+                assert!(a.entry(a.head().unwrap()).is_derived(), "setup");
+
+                let fetches = Arc::new(std::sync::Mutex::new(Vec::<Hash>::new()));
+                let (ah, al, a_s) = (a.h.clone(), a.l.clone(), a.s.clone());
+                let (bh, bl, b_s) = (b.h.clone(), b.l.clone(), b.s.clone());
+                let seen = fetches.clone();
+                let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                    let (a, b) = (
+                        Side {
+                            h: ah.clone(),
+                            s: a_s.clone(),
+                            l: al.clone(),
+                        },
+                        Side {
+                            h: bh.clone(),
+                            s: b_s.clone(),
+                            l: bl.clone(),
+                        },
+                    );
+                    let seen = seen.clone();
+                    Box::pin(async move {
+                        let r = a.h.handle(&owner_ctx(&op, params)).await?;
+                        if op == "fetch" {
+                            let n = {
+                                let mut s = seen.lock().unwrap();
+                                s.push(a.head().unwrap());
+                                s.len()
+                            };
+                            // A goes in again: the head it just named is
+                            // reached by nothing.
+                            if n <= moves {
+                                b.put(&format!("c{n}"), "more");
+                                b.commit().await;
+                                a.pull_ok(&b).await;
+                            }
+                        }
+                        Ok(r)
+                    })
+                });
+                let c = side();
+                let params = make_params(
+                    "data/",
+                    vec![
+                        ("remote", entity_ecf::text(remote_peer_id())),
+                        ("depth", entity_ecf::integer(1)),
+                    ],
+                );
+                let mut ctx = owner_ctx("fetch", params);
+                ctx.execute_fn = Some(wire);
+                let r = c.h.handle(&ctx).await.unwrap();
+                let named = fetches.lock().unwrap().clone();
+                if ok {
+                    assert_eq!(r.status, STATUS_OK, "once: {:?}", status_and_code(&r));
+                    assert_eq!(named.len(), 2, "one re-read");
+                    let pointer = c.l.get(&rev_remote_path(
+                        &test_peer_id(),
+                        &test_ph("data/"),
+                        &remote_peer_id(),
+                    ));
+                    assert_eq!(pointer, Some(named[1]), "the head the re-read named");
+                } else {
+                    assert_eq!(
+                        status_and_code(&r),
+                        (STATUS_BAD_GATEWAY, Some("remote_refused".to_string())),
+                        "four times running"
+                    );
+                    assert_eq!(named.len(), 1 + transfer::SHALLOW_REREADS, "three re-reads");
+                }
+            }
+        }
+
+        /// ⛔ **`REV-DERIVED-IN-ORDER`** (per-file §13.1, §8): `D1` is the
+        /// derived version over two edits of `p`, its record open; A commits
+        /// `W` on it, B commits `X` on it, and A goes in to `D2` over `W` and
+        /// `X`. A fresh peer C pulls A: **one transfer carries `W` above `D1`
+        /// and the derived `D2` above both**. C admits all of it, its head is
+        /// `D2` with `p`'s record carried, and a fourth peer pulling C
+        /// recomputes the same; no derived tree is fetched. C's responder
+        /// serves no derived root node (§12.4 site 1). **Mutation:** the
+        /// receiver computing its derived versions newest first (`D2` before
+        /// `D1`) → RED, `502 incomplete_walk`: `W`'s base state is `D1`'s tree,
+        /// not yet computed (§13.1). ⚠ Against our own responder, which serves
+        /// every version's root node (3.21 §4.4.6), the same mutation PASSES:
+        /// `D2` reads `D1`'s carried root, and `D1`'s own check verifies it
+        /// after. Safe, but it hides the order, so the row strips the roots.
+        #[tokio::test]
+        async fn perfile_rev_derived_in_order() {
+            let (a, b) = two_sides_from_one_base("p").await;
+            a.put("p", "x");
+            a.commit().await;
+            b.put("p", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            b.pull_ok(&a).await;
+            let d1 = a.head().unwrap();
+            assert!(a.entry(d1).is_derived(), "setup: D1 is derived");
+            let record = format!("{CONFLICTS_DIR}p");
+            assert!(a.live(&record).is_some(), "setup: D1 holds p open");
+            a.put("q", "from a");
+            let w = a.commit().await;
+            b.put("r", "from b");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let d2 = a.head().unwrap();
+            assert!(a.entry(d2).is_derived(), "setup: D2 is derived");
+            assert!(a.entry(w).parents.contains(&d1), "setup: W is above D1");
+
+            // A responder that serves no derived tree (§12.4 site 1): `fetch`'s
+            // `included` without a derived version's root node. Ours serves
+            // every version's root (3.21 §4.4.6), and a receiver that reads
+            // `D1`'s carried root before computing `D1` is then masked.
+            let c = side();
+            let log = Log::default();
+            let other = a.h.clone();
+            let seen = log.clone();
+            let wire: entity_handler::ExecuteFn = Arc::new(move |_h, op, params, _o| {
+                let other = other.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push((op.clone(), params.clone()));
+                    let mut r = other.handle(&owner_ctx(&op, params)).await?;
+                    if op == "fetch" && r.status == STATUS_OK {
+                        let (root, included) = decode_envelope(&r.result.data).unwrap();
+                        let derived_roots: Vec<Hash> = included
+                            .iter()
+                            .filter_map(|(_, e)| decode_entry(e))
+                            .filter(|e| e.is_derived())
+                            .map(|e| e.root)
+                            .collect();
+                        let kept = included
+                            .into_iter()
+                            .filter(|(h, _)| !derived_roots.contains(h))
+                            .collect();
+                        r.result = build_envelope_result(root, kept);
+                    }
+                    Ok(r)
+                })
+            });
+            let mut ctx = owner_ctx(
+                "pull",
+                make_params(
+                    "data/",
+                    vec![("remote", entity_ecf::text(remote_peer_id()))],
+                ),
+            );
+            ctx.execute_fn = Some(wire);
+            let r = c.h.handle(&ctx).await.unwrap();
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(c.head(), Some(d2), "one cover, one version");
+            // Neither derived tree is fetched (§12.4 site 1).
+            let snapshots: Vec<Hash> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(op, _)| op == "fetch-entities")
+                .filter_map(|(_, p)| decode_result_field(p, "snapshot"))
+                .filter_map(|v| v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()))
+                .collect();
+            assert!(
+                snapshots.contains(&a.entry(w).root),
+                "control: W's tree is fetched"
+            );
+            for d in [d1, d2] {
+                assert!(
+                    !snapshots.contains(&a.entry(d).root),
+                    "a derived tree is computed in order, never fetched (§13.1)"
+                );
+            }
+            assert!(c.live(&record).is_some(), "p's record travels");
+            assert!(c.live("q").is_some() && c.live("r").is_some());
+            let e = side();
+            let r = e.pull(&c, &Log::default()).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(e.head(), Some(d2), "and every peer recomputes it");
+        }
+
+        /// ⛔ **`REV-DIR-ENTRY-BELOW`** (per-file §9.4, §8): A empties `d` (its
+        /// last file deleted, its directory entry bound at `d`); B adds `d/y`.
+        /// Going in records no conflict and keeps both writes, the entry at `d`
+        /// and the file at `d/y`; a third peer that pulls materializes `d/y`.
+        /// No mutation: nothing here decides it. The extension knows no
+        /// directory type, and `d` and `d/y` are two paths (§9.4, *"a binding
+        /// at `d` beside bindings below it is a well-formed tree"*). The row
+        /// holds that against any rule that would relate them.
+        #[tokio::test]
+        async fn perfile_rev_dir_entry_below() {
+            let (a, b) = two_sides_from_one_base("d/x").await;
+            a.remove("d/x");
+            let entry = a.put("d", "app/file-bundle/directory");
+            a.commit().await;
+            let y = b.put("d/y", "from b");
+            b.commit().await;
+            let r = a.pull(&b, &Log::default()).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "merged", "nothing to tell a person");
+            let read = |h: &Hash| a.get(h);
+            let tree = trie::collect_all_bindings_with(&read, a.entry(a.head().unwrap()).root);
+            assert_eq!(tree.get("d"), Some(&entry), "the entry A wrote");
+            assert_eq!(tree.get("d/y"), Some(&y), "the file B wrote");
+            // In a version a delete is the marker (§10.2, §10.6).
+            assert_eq!(
+                tree.get("d/x"),
+                Some(&entity_entity::canonical_deletion_marker_hash()),
+                "A's delete stands"
+            );
+            assert_eq!(a.live("d/x"), None);
+            assert!(
+                !tree.keys().any(|k| k.starts_with(CONFLICTS_DIR)),
+                "no record: {tree:?}"
+            );
+            let c = side();
+            c.pull_ok(&a).await;
+            assert_eq!(c.live("d/y"), Some(y), "a third peer materializes d/y");
+            assert_eq!(c.live("d"), Some(entry));
+            assert_eq!(c.live("d/x"), None);
         }
 
         /// ⛔ **`REV-DERIVED-MARKED`, `REV-SYNC-ONE-ROOT` through `pull`**: two
@@ -18416,6 +18876,688 @@ mod tests {
             }
         }
 
+        /// ⛔ **A merge a person asks for, with nothing coming in, decides
+        /// nothing** (per-file §5 read with 3.21 §4.4.4; go G-18a-3, our
+        /// recommendation in `-18-c`): A is at `D`, two edits of `p` open. Asked
+        /// `target-wins` of B's write, which `D` covers, the answer is
+        /// `already_ahead`; of `D` itself, `already_in_sync`. A's head does not
+        /// move and `p` stays open. **Mutation:** the asked merge not placed
+        /// first → RED (`target-wins` mints a version taking A's own edit, and
+        /// answers `merged`).
+        #[tokio::test]
+        async fn perfile_an_asked_merge_with_nothing_coming_in_decides_nothing() {
+            let (a, b) = two_sides_from_one_base("p").await;
+            a.put("p", "x");
+            a.commit().await;
+            b.put("p", "y");
+            let wb = b.commit().await;
+            a.pull_ok(&b).await;
+            let d = a.head().unwrap();
+            let record = format!("{CONFLICTS_DIR}p");
+            assert!(a.live(&record).is_some(), "setup: open");
+            for (remote, word) in [(wb, "already_ahead"), (d, "already_in_sync")] {
+                let params = make_params(
+                    "data/",
+                    vec![
+                        (
+                            "remote_version",
+                            entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+                        ),
+                        ("strategy", entity_ecf::text("target-wins")),
+                    ],
+                );
+                let r = a.h.handle(&owner_ctx("merge", params)).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{word}: {:?}", status_and_code(&r));
+                assert_eq!(h7_status(&r), word);
+                assert_eq!(a.head(), Some(d), "{word}: nothing minted");
+                assert!(a.live(&record).is_some(), "{word}: p stays open");
+            }
+        }
+
+        /// ⛔ **`resolve` and `status` read the record in the live tree** (per-file
+        /// §4, §6.1, §11.2, §11.3, §13.2; go `-18-a` G-18a-1, py SA-PY-187). Under
+        /// `keep-both` two edits of `doc` leave its record and the other side at
+        /// its copy. `status` counts 1. A principal's `resolved` bound outside
+        /// the unit is `404 resolved_not_found`; taking the other is admitted
+        /// because it is bound at the copy (the copies are the unit's). It binds
+        /// `doc` to it and unbinds the record and the copy in one act,
+        /// `remaining_conflicts` 0, `status` 0; the next commit binds the choice,
+        /// the marker at the record and at the copy (a delete, §10.2); a second
+        /// `resolve` is `404 no_conflict`.
+        /// Then, by deletion, **a copy a person edited stands** (§11.3).
+        /// **Mutations:** `open_conflicts` reading the retired store under
+        /// per-file → RED (`status` 0 at the open conflict); the copies left
+        /// out of what `resolved` is admitted at → RED (`404` on taking the
+        /// other); the copies left bound → RED.
+        #[tokio::test]
+        async fn perfile_resolve_reads_the_record_and_writes_the_unit_in_one_act() {
+            let status = |s: &Side| {
+                let h = s.h.clone();
+                async move {
+                    let r = h
+                        .handle(&owner_ctx("status", make_params("data/", vec![])))
+                        .await
+                        .unwrap();
+                    assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+                    decode_result_field(&r.result, "conflicts")
+                        .and_then(|v| v.as_integer())
+                        .map(i128::from)
+                }
+            };
+            let resolve = |s: &Side, resolved: Option<Hash>| {
+                let h = s.h.clone();
+                async move {
+                    let mut m = vec![("path", entity_ecf::text("doc"))];
+                    m.extend(
+                        resolved
+                            .map(|h| ("resolved", entity_ecf::Value::Bytes(h.to_bytes().to_vec()))),
+                    );
+                    // A principal reaching everything: A-67 judges it, where
+                    // the owner's resolve is not judged (-L row 3).
+                    let mut ctx = owner_ctx("resolve", make_params("data/", m));
+                    arm_row1(&mut ctx, row1_cap(&["/*/*"]));
+                    h.handle(&ctx).await.unwrap()
+                }
+            };
+            let open = || async {
+                let (a, b) = (side(), side());
+                a.put_rule("keep-both", None);
+                a.put("doc", "o");
+                a.commit().await;
+                b.pull_ok(&a).await;
+                let x = a.put("doc", "x");
+                a.commit().await;
+                let y = b.put("doc", "y");
+                b.commit().await;
+                a.pull_ok(&b).await;
+                let shown = a.live("doc").unwrap();
+                let other = if shown == x { y } else { x };
+                (a, other)
+            };
+            let record = format!("{CONFLICTS_DIR}doc");
+
+            let (a, other) = open().await;
+            let copy = crate::perfile::keep_both_copy("doc", &other);
+            assert!(a.live(&record).is_some(), "setup: open");
+            assert_eq!(a.live(&copy), Some(other), "setup: the other side beside");
+            assert_eq!(status(&a).await, Some(1), "status counts the record");
+            let stray = a.put("elsewhere", "stray");
+            let r = resolve(&a, Some(stray)).await;
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_NOT_FOUND, Some("resolved_not_found".to_string()))
+            );
+            let r = resolve(&a, Some(other)).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(
+                decode_result_field(&r.result, "remaining_conflicts")
+                    .and_then(|v| v.as_integer())
+                    .map(i128::from),
+                Some(0)
+            );
+            assert_eq!(a.live("doc"), Some(other), "the choice is bound");
+            assert_eq!(a.live(&record), None, "the record is unbound");
+            assert_eq!(a.live(&copy), None, "and the copy, in one act");
+            assert_eq!(status(&a).await, Some(0));
+            let v = a.commit().await;
+            let read = |h: &Hash| a.get(h);
+            let tree = trie::collect_all_bindings_with(&read, a.entry(v).root);
+            assert_eq!(tree.get("doc"), Some(&other));
+            assert_eq!(
+                tree.get(&record),
+                Some(&entity_entity::canonical_deletion_marker_hash()),
+                "the next version closes it (§13.2)"
+            );
+            // In a version a delete is the marker (§10.2): no copy.
+            assert_eq!(
+                tree.get(&copy),
+                Some(&entity_entity::canonical_deletion_marker_hash()),
+                "{tree:?}"
+            );
+            let r = resolve(&a, None).await;
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_NOT_FOUND, Some("no_conflict".to_string()))
+            );
+
+            // By deletion, with the copy edited: the person's write stands.
+            let (a, other) = open().await;
+            let copy = crate::perfile::keep_both_copy("doc", &other);
+            let edited = a.put(&copy, "the person's own edit");
+            let r = resolve(&a, None).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(a.live("doc"), None, "unbound");
+            assert_eq!(a.live(&record), None);
+            assert_eq!(a.live(&copy), Some(edited), "an edited copy stands (§11.3)");
+        }
+
+        /// ⛔ **`REV-RESOLVE-UNIT-ONLY`, the owner's arm** (DRAFT 10 §18.1; arch
+        /// A-18i-2): the binding half of `resolved`'s admission holds for every
+        /// caller. The peer's own `resolve` (no principal) naming a held entity
+        /// bound neither at `doc` nor at a kept copy is `404
+        /// resolved_not_found`: nothing bound, the record and copy still bound.
+        /// Taking the other, which the copy binds, is admitted. The principal's
+        /// arm is in the row above; no wire row reaches an owner's `resolve`.
+        /// **Mutation:** the owner admitted on `has` alone (3.21's
+        /// `admit_resolved`) → RED.
+        #[tokio::test]
+        async fn perfile_rev_resolve_unit_only_holds_for_the_owner() {
+            let (a, b) = (side(), side());
+            a.put_rule("keep-both", None);
+            a.put("doc", "o");
+            a.commit().await;
+            b.pull_ok(&a).await;
+            let x = a.put("doc", "x");
+            a.commit().await;
+            let y = b.put("doc", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let shown = a.live("doc").unwrap();
+            let other = if shown == x { y } else { x };
+            let record = format!("{CONFLICTS_DIR}doc");
+            let copy = crate::perfile::keep_both_copy("doc", &other);
+            let rec = a.live(&record).expect("setup: open");
+            assert_eq!(a.live(&copy), Some(other), "setup: the other side beside");
+            let resolve = |resolved: Hash| {
+                let h = a.h.clone();
+                async move {
+                    let m = vec![
+                        ("path", entity_ecf::text("doc")),
+                        (
+                            "resolved",
+                            entity_ecf::Value::Bytes(resolved.to_bytes().to_vec()),
+                        ),
+                    ];
+                    h.handle(&owner_ctx("resolve", make_params("data/", m)))
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let stray = a.put("elsewhere", "held, readable, bound in the prefix");
+            let r = resolve(stray).await;
+            assert_eq!(
+                status_and_code(&r),
+                (STATUS_NOT_FOUND, Some("resolved_not_found".to_string()))
+            );
+            assert_eq!(a.live("doc"), Some(shown), "nothing bound");
+            assert_eq!(a.live(&record), Some(rec), "the record still bound");
+            assert_eq!(a.live(&copy), Some(other), "and the copy");
+
+            let r = resolve(other).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(a.live("doc"), Some(other));
+            assert_eq!(a.live(&record), None);
+        }
+
+        /// A pick of `version` on this side, with `strategy` when given.
+        async fn pick(s: &Side, op: &str, version: Hash, strategy: Option<&str>) -> HandlerResult {
+            let mut m = vec![(
+                "version",
+                entity_ecf::Value::Bytes(version.to_bytes().to_vec()),
+            )];
+            m.extend(strategy.map(|st| ("strategy", entity_ecf::text(st))));
+            s.h.handle(&owner_ctx(op, make_params("data/", m)))
+                .await
+                .unwrap()
+        }
+
+        /// The `conflicts` a pick answered: the paths.
+        fn pick_conflicts(r: &HandlerResult) -> Option<Vec<String>> {
+            match decode_result_field(&r.result, "conflicts")? {
+                ciborium::Value::Array(a) => Some(
+                    a.iter()
+                        .map(|v| v.as_text().expect("a path").to_string())
+                        .collect(),
+                ),
+                other => panic!("conflicts is the paths, not {other:?}"),
+            }
+        }
+
+        /// No record anywhere: none in the live tree's `.conflicts/`, none in
+        /// the head's trie, nothing in the retired store.
+        fn no_record_anywhere(s: &Side, why: &str) {
+            assert!(
+                s.l.list(&live_path(CONFLICTS_DIR)).is_empty(),
+                "{why}: a record in the live tree"
+            );
+            let read = |h: &Hash| s.get(h);
+            let tree = trie::collect_all_bindings_with(&read, s.entry(s.head().unwrap()).root);
+            let marker = entity_entity::canonical_deletion_marker_hash();
+            assert!(
+                !tree
+                    .iter()
+                    .any(|(k, h)| k.starts_with(CONFLICTS_DIR) && *h != marker),
+                "{why}: a record in the version"
+            );
+            assert!(
+                s.l.list(&rev_conflicts_prefix(&test_peer_id(), &test_ph("data/")))
+                    .is_empty(),
+                "{why}: a conflict in the retired store"
+            );
+        }
+
+        /// ⛔ **`REV-PICK-DECIDES-OR-WRITES-NOTHING`** (DRAFT 10 §18.3, §18.4;
+        /// arch A-18i-3). `v0` binds `p`, `q`; `V` writes `p` → x, `q` → q1 and
+        /// adds `s`; the head since wrote `p` → y and put `q` back. Picking
+        /// `V` (or reverting it) must write `p`, which the head wrote since
+        /// the ancestor, so `p` needs the caller's decision; `q` (cherry-pick)
+        /// and `s` (revert) do not.
+        /// - **No `strategy`:** `200 undecided`, `conflicts: ["p"]`, no
+        ///   `version`, head unmoved, nothing written, no record anywhere.
+        /// - **`source-wins`:** `p` binds what the pick applies; the clean path
+        ///   is applied; one version on the head; no record.
+        /// - **`target-wins`:** `p` unchanged; the clean path applied; no record.
+        /// - **`keep-both`:** `400 invalid_strategy` (no other value is
+        ///   admitted for a pick).
+        ///
+        /// **Mutation:** an absent strategy read as `source-wins` → RED.
+        #[tokio::test]
+        async fn perfile_rev_pick_decides_or_writes_nothing() {
+            struct Case {
+                a: Side,
+                v: Hash,
+                head: Hash,
+                o: Hash,
+                x: Hash,
+                y: Hash,
+                q0: Hash,
+                q1: Hash,
+            }
+            let setup = || async {
+                let a = side();
+                let o = a.put("p", "o");
+                let q0 = a.put("q", "o");
+                a.commit().await;
+                let x = a.put("p", "x");
+                let q1 = a.put("q", "q1");
+                a.put("s", "s1");
+                let v = a.commit().await;
+                let y = a.put("p", "y");
+                a.l.set(&live_path("q"), q0);
+                let head = a.commit().await;
+                Case {
+                    a,
+                    v,
+                    head,
+                    o,
+                    x,
+                    y,
+                    q0,
+                    q1,
+                }
+            };
+            for op in ["cherry-pick", "revert"] {
+                let applied = if op == "cherry-pick" {
+                    "cherry_picked"
+                } else {
+                    "reverted"
+                };
+                // What `p` binds when the pick's side is taken.
+                let picked_p = |c: &Case| if op == "cherry-pick" { c.x } else { c.o };
+                // The clean path, applied whatever the strategy.
+                let clean = |c: &Case| {
+                    if op == "cherry-pick" {
+                        assert_eq!(c.a.live("q"), Some(c.q1), "{op}: q applied");
+                    } else {
+                        assert_eq!(c.a.live("s"), None, "{op}: s unbound");
+                    }
+                };
+
+                let c = setup().await;
+                let r = pick(&c.a, op, c.v, None).await;
+                assert_eq!(r.status, STATUS_OK, "{op}: {:?}", status_and_code(&r));
+                assert_eq!(h7_status(&r), "undecided", "{op}");
+                assert_eq!(pick_conflicts(&r), Some(vec!["p".to_string()]), "{op}");
+                assert!(decode_result_field(&r.result, "version").is_none(), "{op}");
+                assert_eq!(c.a.head(), Some(c.head), "{op}: head unmoved");
+                assert_eq!(c.a.live("p"), Some(c.y), "{op}: nothing written");
+                assert_eq!(c.a.live("q"), Some(c.q0), "{op}: not even the clean path");
+                assert!(c.a.live("s").is_some(), "{op}: s untouched");
+                no_record_anywhere(&c.a, op);
+
+                for (st, want_p) in [("source-wins", None), ("target-wins", Some(()))] {
+                    let c = setup().await;
+                    let r = pick(&c.a, op, c.v, Some(st)).await;
+                    assert_eq!(r.status, STATUS_OK, "{op} {st}: {:?}", status_and_code(&r));
+                    assert_eq!(h7_status(&r), applied, "{op} {st}");
+                    assert_eq!(pick_conflicts(&r), None, "{op} {st}");
+                    let v = extract_version_hash(&r.result);
+                    assert_eq!(c.a.head(), Some(v), "{op} {st}");
+                    assert_eq!(c.a.entry(v).parents, vec![c.head], "{op} {st}: one parent");
+                    let p = want_p.map_or_else(|| picked_p(&c), |_| c.y);
+                    assert_eq!(c.a.live("p"), Some(p), "{op} {st}: p");
+                    clean(&c);
+                    no_record_anywhere(&c.a, &format!("{op} {st}"));
+                }
+
+                let c = setup().await;
+                let r = pick(&c.a, op, c.v, Some("keep-both")).await;
+                assert_eq!(
+                    status_and_code(&r),
+                    (STATUS_BAD_REQUEST, Some("invalid_strategy".to_string())),
+                    "{op}"
+                );
+                assert_eq!(c.a.head(), Some(c.head), "{op}: nothing minted");
+            }
+        }
+
+        /// ⛔ **`REV-PICK-OVER-AN-OPEN-CONFLICT`** (DRAFT 10 §18.3, §18.4): A's
+        /// head `D` holds `p` open. B takes `D` in and writes `p` → z on it
+        /// (`V`, whose parent is `D`); A fetches B. **The picked change is
+        /// made off the open version itself**, so its ancestor binds what A's
+        /// head shows and only the open conflict makes `p` need a decision
+        /// (go's design point; off the fork's base the first clause alone
+        /// would). Cherry-picking `V`:
+        /// - **no `strategy`:** `undecided`, `conflicts: ["p"]`, `p` still open;
+        /// - **`source-wins`:** `p` → z, the unit written: the record closes
+        ///   (the marker in the version), and a fresh reader sees no conflict;
+        /// - **`target-wins`:** `p` stays as shown, and stays open.
+        ///
+        /// `V` carries B's close (the marker at `p`'s record); a pick does not
+        /// apply it. **Mutation:** the open conflict not read (`open` ignored)
+        /// → RED at *no strategy*.
+        #[tokio::test]
+        async fn perfile_rev_pick_over_an_open_conflict() {
+            let setup = || async {
+                let (a, b) = two_sides_from_one_base("p").await;
+                a.put("p", "x");
+                a.commit().await;
+                b.put("p", "y");
+                b.commit().await;
+                a.pull_ok(&b).await;
+                let d = a.head().unwrap();
+                assert!(a.record_names("p").is_some(), "setup: open at A");
+                b.pull_ok(&a).await;
+                assert_eq!(b.head(), Some(d), "setup: B at D");
+                let z = b.put("p", "z");
+                let v = b.commit().await;
+                let f = a.fetch_from(&b, None).await;
+                assert_eq!(f.status, STATUS_OK, "setup: {:?}", status_and_code(&f));
+                assert_eq!(a.head(), Some(d), "setup: A still at D");
+                (a, d, v, z)
+            };
+            let record = format!("{CONFLICTS_DIR}p");
+
+            let (a, d, v, _) = setup().await;
+            let shown = a.live("p");
+            let r = pick(&a, "cherry-pick", v, None).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "undecided");
+            assert_eq!(pick_conflicts(&r), Some(vec!["p".to_string()]));
+            assert_eq!(a.head(), Some(d));
+            assert_eq!(a.live("p"), shown);
+            assert!(a.live(&record).is_some(), "p stays open");
+
+            let (a, d, v, z) = setup().await;
+            let r = pick(&a, "cherry-pick", v, Some("source-wins")).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "cherry_picked");
+            let w = extract_version_hash(&r.result);
+            assert_eq!(a.entry(w).parents, vec![d]);
+            assert_eq!(a.live("p"), Some(z));
+            assert_eq!(a.live(&record), None, "the record leaves the live tree");
+            assert_eq!(a.record_names("p"), None, "the version closes it");
+            let c = side();
+            c.pull_ok(&a).await;
+            assert_eq!(c.record_names("p"), None, "a fresh reader sees no conflict");
+            assert_eq!(c.live(&record), None);
+
+            let (a, _, v, _) = setup().await;
+            let shown = a.live("p");
+            let r = pick(&a, "cherry-pick", v, Some("target-wins")).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(a.live("p"), shown);
+            assert!(a.record_names("p").is_some(), "p stays open in the version");
+            assert!(a.live(&record).is_some(), "and in the live tree");
+        }
+
+        /// ⛔ **§9.5 on per-file's pick road** (G-20c-1 item 3; DRAFT 10 §18.3):
+        /// a caller who may put nothing under `data/` picks `V`, which needs a
+        /// decision at `p` and has a clean path besides (`q` for cherry-pick,
+        /// `s` for revert). Either `strategy` writes, so each is `403
+        /// capability_denied` before the first write: head and live tree
+        /// unmoved. With none the pick writes nothing (`undecided`), so nothing
+        /// is refused. 3.21's row (`a_cherry_pick_or_revert_into_a_path_the_…`)
+        /// does not reach this road: under per-file it meets `undecided`.
+        /// **Mutation:** `perfile_pick` without `authorize_snapshot_diff` → RED.
+        #[tokio::test]
+        async fn perfile_a_pick_into_a_path_the_caller_may_not_put_writes_nothing() {
+            for op in ["cherry-pick", "revert"] {
+                for st in [Some("source-wins"), Some("target-wins"), None] {
+                    let a = side();
+                    a.put("p", "o");
+                    let q0 = a.put("q", "o");
+                    a.commit().await;
+                    a.put("p", "x");
+                    a.put("q", "q1");
+                    a.put("s", "s1");
+                    let v = a.commit().await;
+                    a.put("p", "y");
+                    a.l.set(&live_path("q"), q0);
+                    let head = a.commit().await;
+                    let live = |a: &Side| ["p", "q", "s"].map(|k| a.live(k));
+                    let before = live(&a);
+                    let mut m = vec![("version", entity_ecf::Value::Bytes(v.to_bytes().to_vec()))];
+                    m.extend(st.map(|s| ("strategy", entity_ecf::text(s))));
+                    let mut ctx = owner_ctx(op, make_params("data/", m));
+                    arm_row1(&mut ctx, put_denied_cap());
+                    let r = a.h.handle(&ctx).await.unwrap();
+                    let why = format!("{op} {st:?}");
+                    if st.is_some() {
+                        assert_capability_denied(&r, &why);
+                    } else {
+                        assert_eq!(r.status, STATUS_OK, "{why}: {:?}", status_and_code(&r));
+                        assert_eq!(h7_status(&r), "undecided", "{why}");
+                    }
+                    assert_eq!(live(&a), before, "{why}: nothing written");
+                    assert_eq!(a.head(), Some(head), "{why}: head unmoved");
+                }
+            }
+        }
+
+        /// ⛔ **A file shaped like a kept copy is a write unless it is its
+        /// unit's** (§18.1, §18.3; py SA-PY-190, `PF-PICK-COPY-SHAPE`). An
+        /// ordinary file named `doc.keep-both-0a0b0c0d` (no conflict anywhere)
+        /// is changed by `V`; reverting `V` restores it (`cherry-pick` reads
+        /// the same guard). **Mutation:** a pick
+        /// skipping every copy-shaped path (`copy_owner(q).is_some()`, go's
+        /// `keptCopyOwner` guard) → RED: the change is dropped and the answer
+        /// is still `reverted`.
+        #[tokio::test]
+        async fn perfile_a_pick_applies_a_file_only_shaped_like_a_kept_copy() {
+            let f = "doc.keep-both-0a0b0c0d";
+            assert_eq!(
+                crate::perfile::copy_owner(f).as_deref(),
+                Some("doc"),
+                "setup: the name has a copy's shape"
+            );
+            let a = side();
+            let one = a.put(f, "one");
+            a.commit().await;
+            a.put(f, "two");
+            let v = a.commit().await;
+            let r = pick(&a, "revert", v, None).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "reverted");
+            assert_eq!(a.live(f), Some(one), "the person's file is restored");
+        }
+
+        /// ⛔ **A pick binds no record and writes no kept copy** (§18.3), and
+        /// a unit it closes ends its copies (§11.3; `PF-PICK-COPIES`). Under
+        /// `keep-both`, A's head holds `doc` open with the other side at its
+        /// copy; B's change off that head writes `doc` and carries its own
+        /// close and copy removal. `source-wins` binds B's `doc`, the record
+        /// closes, the copy ends, and nothing B's version carried under
+        /// `.conflicts/` or as a copy is applied. **Mutation:** the closed
+        /// unit's copies left bound → RED.
+        #[tokio::test]
+        async fn perfile_a_pick_carries_no_record_or_copy_and_ends_a_closed_units_copies() {
+            let (a, b) = (side(), side());
+            a.put_rule("keep-both", None);
+            a.put("doc", "o");
+            a.commit().await;
+            b.pull_ok(&a).await;
+            let x = a.put("doc", "x");
+            a.commit().await;
+            let y = b.put("doc", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            let d = a.head().unwrap();
+            let shown = a.live("doc").unwrap();
+            let other = if shown == x { y } else { x };
+            let copy = crate::perfile::keep_both_copy("doc", &other);
+            assert_eq!(a.live(&copy), Some(other), "setup: the copy");
+            b.pull_ok(&a).await;
+            assert_eq!(b.head(), Some(d), "setup");
+            let z = b.put("doc", "z");
+            // B's own close by deletion, carried in V: not A's to apply.
+            b.remove(&format!("{CONFLICTS_DIR}doc"));
+            b.remove(&copy);
+            let v = b.commit().await;
+            a.fetch_from(&b, None).await;
+
+            let r = pick(&a, "cherry-pick", v, Some("source-wins")).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            let w = extract_version_hash(&r.result);
+            assert_eq!(a.live("doc"), Some(z));
+            assert_eq!(a.live(&copy), None, "the closed unit's copy ends");
+            assert_eq!(a.record_names("doc"), None);
+            let read = |h: &Hash| a.get(h);
+            let tree = trie::collect_all_bindings_with(&read, a.entry(w).root);
+            assert_eq!(tree.get(&copy), None, "no copy in the version");
+            assert_eq!(
+                tree.get(&format!("{CONFLICTS_DIR}doc")),
+                Some(&entity_entity::canonical_deletion_marker_hash()),
+                "the record closes by the writer rule, not by V's carried close"
+            );
+        }
+
+        /// ⛔ **`REV-PICK-JUDGED-BY-VALUE`** (DRAFT 11 §19.1, §19.7): the head
+        /// wrote `p` and then wrote back the ancestor's entity; a cherry-pick
+        /// of a change to `p`, with no `strategy`, applies it: `cherry_picked`,
+        /// `p` binds the picked entity. **Mutation:** a history walk (the head
+        /// wrote `p` since the ancestor → `undecided`) → RED.
+        #[tokio::test]
+        async fn perfile_a_pick_is_judged_by_what_the_head_binds() {
+            let a = side();
+            let o = a.put("p", "o");
+            a.commit().await;
+            let x = a.put("p", "x");
+            let v = a.commit().await;
+            a.put("p", "y");
+            a.commit().await;
+            a.l.set(&live_path("p"), o);
+            let head = a.commit().await;
+            let r = pick(&a, "cherry-pick", v, None).await;
+            assert_eq!(r.status, STATUS_OK, "{:?}", status_and_code(&r));
+            assert_eq!(h7_status(&r), "cherry_picked");
+            assert_eq!(pick_conflicts(&r), None);
+            let w = extract_version_hash(&r.result);
+            assert_eq!(a.entry(w).parents, vec![head]);
+            assert_eq!(a.live("p"), Some(x));
+        }
+
+        /// ⛔ **`REV-PICK-WRITES-NOTHING`** (DRAFT 11 §19.5, §19.7): a pick
+        /// that writes no path mints no version and leaves the head where it
+        /// is, answering its applied word. Two roads to it: `target-wins` on
+        /// the only changed path, which needs a decision; and a change the
+        /// head already binds (no `strategy` needed). Both ops.
+        /// **Mutation:** the §19.5 guard removed (a version minted) → RED.
+        #[tokio::test]
+        async fn perfile_a_pick_that_writes_nothing_mints_nothing() {
+            for op in ["cherry-pick", "revert"] {
+                let applied = if op == "cherry-pick" {
+                    "cherry_picked"
+                } else {
+                    "reverted"
+                };
+                // `target-wins` where `p` needs a decision.
+                let a = side();
+                a.put("p", "o");
+                a.commit().await;
+                a.put("p", "x");
+                let v = a.commit().await;
+                let y = a.put("p", "y");
+                let head = a.commit().await;
+                let r = pick(&a, op, v, Some("target-wins")).await;
+                assert_eq!(r.status, STATUS_OK, "{op}: {:?}", status_and_code(&r));
+                assert_eq!(h7_status(&r), applied, "{op}");
+                assert!(
+                    decode_result_field(&r.result, "version").is_none(),
+                    "{op}: no version"
+                );
+                assert_eq!(pick_conflicts(&r), None, "{op}");
+                assert_eq!(a.head(), Some(head), "{op}: head unmoved");
+                assert_eq!(a.live("p"), Some(y), "{op}");
+
+                // The head already binds what the pick would.
+                let a = side();
+                let o = a.put("p", "o");
+                a.commit().await;
+                let x = a.put("p", "x");
+                let v = a.commit().await;
+                let want = if op == "cherry-pick" { x } else { o };
+                a.l.set(&live_path("p"), want);
+                let head = a.commit().await;
+                let r = pick(&a, op, v, None).await;
+                assert_eq!(r.status, STATUS_OK, "{op} bound: {:?}", status_and_code(&r));
+                assert_eq!(h7_status(&r), applied, "{op} bound");
+                assert!(
+                    decode_result_field(&r.result, "version").is_none(),
+                    "{op} bound: no version"
+                );
+                assert_eq!(a.head(), Some(head), "{op} bound: head unmoved");
+            }
+        }
+
+        /// ⛔ **`undecided` names only what its caller may read** (DRAFT 11
+        /// §19.4). `p` and `r` both need a decision. The peer's own act names
+        /// both; a caller reading the history and `p` only names `p`; a caller
+        /// reading the history and neither path is still `undecided`, with
+        /// `conflicts` absent. Nothing is written in any arm.
+        /// **Mutation:** every path named, unfiltered → RED at the two callers.
+        #[tokio::test]
+        async fn perfile_undecided_names_only_what_the_caller_may_read() {
+            let pid = test_peer_id();
+            let prefix_itself = format!("/{pid}/data/");
+            for (label, cap, want) in [
+                ("the peer's own act", None, Some(vec!["p", "r"])),
+                (
+                    "a reader of p",
+                    Some(row1_cap(&[&prefix_itself, &format!("/{pid}/data/p")])),
+                    Some(vec!["p"]),
+                ),
+                (
+                    "a reader of neither",
+                    Some(row1_cap(&[&prefix_itself])),
+                    None,
+                ),
+            ] {
+                let a = side();
+                a.put("p", "o");
+                a.put("r", "o");
+                a.commit().await;
+                a.put("p", "x");
+                a.put("r", "x");
+                let v = a.commit().await;
+                a.put("p", "y");
+                a.put("r", "y");
+                let head = a.commit().await;
+                let m = vec![("version", entity_ecf::Value::Bytes(v.to_bytes().to_vec()))];
+                let mut ctx = owner_ctx("cherry-pick", make_params("data/", m));
+                if let Some(cap) = cap {
+                    arm_row1(&mut ctx, cap);
+                }
+                let r = a.h.handle(&ctx).await.unwrap();
+                assert_eq!(r.status, STATUS_OK, "{label}: {:?}", status_and_code(&r));
+                assert_eq!(h7_status(&r), "undecided", "{label}");
+                let want = want.map(|w| w.into_iter().map(String::from).collect::<Vec<_>>());
+                assert_eq!(pick_conflicts(&r), want, "{label}");
+                assert_eq!(a.head(), Some(head), "{label}: head unmoved");
+            }
+        }
+
         /// ⛔ **`REV-NO-SPURIOUS-CONFLICT`** (§8; FOLLOWING G-16a-1's
         /// criss-cross): A and B open a conflict at `doc`, and both settle it
         /// on one entity, each as its own write; each takes the other's in.
@@ -18646,11 +19788,15 @@ mod tests {
         /// §3 step 4 does not replace; go G-17h-1): a sync merge that leaves
         /// `p` open answers `merged_with_conflicts` naming it, and its dry run
         /// `would_conflict`; one that leaves nothing open answers `merged`; a
-        /// decision a person asks for closes `p` and answers `merged`.
-        /// **Mutation:** `merge_word` answering `merged` for a written merge
+        /// decision a person asks for closes `p` and answers `merged`; a merge
+        /// of two writes over one conflict both already carry answers `merged`
+        /// naming nothing, dry run `would_merge`, the record still in the
+        /// version (DRAFT 9 §16.1, go G-17m-1).
+        /// **Mutations:** `merge_word` answering `merged` for a written merge
         /// with a conflict open (what go's wire row
         /// `merge_config_cascade_control_no_config_conflicts` read at
-        /// `d2e3673e`) → RED.
+        /// `d2e3673e`) → RED; `PfMerge::said` naming every open path (the
+        /// inherited conflict counted) → RED.
         #[tokio::test]
         async fn perfile_a_merge_that_leaves_a_conflict_open_says_so() {
             let said = |r: &HandlerResult| {
@@ -18699,6 +19845,48 @@ mod tests {
             b.commit().await;
             let r = a.pull(&b, &Log::default()).await;
             assert_eq!(said(&r), ("merged".into(), vec![]));
+
+            // Inherited (DRAFT 9 §16.1, go's `rev_pf_merge_word_inherited`):
+            // both members carry the one open record at `p`, and each writes
+            // another path. The merge computes no conflict, so it names none,
+            // and `.conflicts/p` still shows it.
+            let (a, b) = two_sides_from_one_base("p").await;
+            a.put("p", "x");
+            a.commit().await;
+            b.put("p", "y");
+            b.commit().await;
+            a.pull_ok(&b).await;
+            b.pull_ok(&a).await;
+            let record = format!("{CONFLICTS_DIR}p");
+            assert!(a.live(&record).is_some() && b.live(&record).is_some());
+            a.put("q", "from a");
+            let wq = a.commit().await;
+            b.put("r", "from b");
+            let wr = b.commit().await;
+            let r = a.pull(&b, &Log::default()).await;
+            assert_eq!(said(&r), ("merged".into(), vec![]), "inherited (§16.1)");
+            let read = |h: &Hash| a.get(h);
+            let tree = trie::collect_all_bindings_with(&read, a.entry(a.head().unwrap()).root);
+            assert!(tree.contains_key(&record), "the version still shows it");
+            assert!(a.live(&record).is_some(), "and so does the live tree");
+            // A now holds B's write; its head set back, the dry run.
+            a.l.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), wq);
+            let dry = make_params(
+                "data/",
+                vec![
+                    (
+                        "remote_version",
+                        entity_ecf::Value::Bytes(wr.to_bytes().to_vec()),
+                    ),
+                    ("dry_run", entity_ecf::Value::Bool(true)),
+                ],
+            );
+            let r = a.h.handle(&owner_ctx("merge", dry)).await.unwrap();
+            assert_eq!(
+                said(&r),
+                ("would_merge".into(), vec![]),
+                "inherited, dry run"
+            );
 
             // A decision closes `p`: `merged`, nothing left open.
             let (a, b) = two_sides_from_one_base("p").await;

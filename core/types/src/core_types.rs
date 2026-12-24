@@ -2132,13 +2132,37 @@ fn system_revision_checkout_result() -> TypeDefinition {
         .build()
 }
 
+/// `system/revision/cherry-pick-params` (EXTENSION-REVISION §4.4.15), with
+/// per-file DRAFT 10 §18.3's per-call `strategy` (`source-wins` /
+/// `target-wins`), read only by a per-file build.
+fn system_revision_cherry_pick_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/cherry-pick-params")
+        .field("parent", opt("system/hash"))
+        .field("prefix", t("system/tree/path"))
+        .field("strategy", opt("primitive/string"))
+        .field("version", t("system/hash"))
+        .build()
+}
+
+/// `system/revision/revert-params` (EXTENSION-REVISION §4.4.16), as
+/// `cherry-pick-params`.
+fn system_revision_revert_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/revert-params")
+        .field("parent", opt("system/hash"))
+        .field("prefix", t("system/tree/path"))
+        .field("strategy", opt("primitive/string"))
+        .field("version", t("system/hash"))
+        .build()
+}
+
 fn system_revision_cherry_pick_result() -> TypeDefinition {
     TypeDefBuilder::new("system/revision/cherry-pick-result")
         .field(
             "cascade_warnings",
             opt_arr(t("system/revision/cascade-warning")),
         )
-        .field("conflicts", opt("primitive/uint"))
+        // `array_of system/tree/path` (§4.4.15): the paths, never a count.
+        .field("conflicts", opt_arr(t("system/tree/path")))
         .field("source", t("system/hash"))
         .field("status", t("primitive/string"))
         // Absent on `stale_local_head_retry` (kept-version §3q.3).
@@ -2152,7 +2176,8 @@ fn system_revision_revert_result() -> TypeDefinition {
             "cascade_warnings",
             opt_arr(t("system/revision/cascade-warning")),
         )
-        .field("conflicts", opt("primitive/uint"))
+        // `array_of system/tree/path` (§4.4.16): the paths, never a count.
+        .field("conflicts", opt_arr(t("system/tree/path")))
         .field("reverted", t("system/hash"))
         .field("status", t("primitive/string"))
         // Absent on `stale_local_head_retry` (kept-version §3q.3).
@@ -3220,7 +3245,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_clock_tick(),
         // Tree snapshot node (trie)
         system_tree_snapshot_node(),
-        // Revision extension (20 types)
+        // Revision extension (23 types)
         system_revision_entry(),
         system_revision_conflict(),
         system_revision_applying(),
@@ -3239,7 +3264,9 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_pull_params(),
         system_revision_ancestor_params(),
         system_revision_checkout_result(),
+        system_revision_cherry_pick_params(),
         system_revision_cherry_pick_result(),
+        system_revision_revert_params(),
         system_revision_revert_result(),
         system_revision_branch_result(),
         // Query extension (5 types)

@@ -260,6 +260,26 @@ fn error_code_of(error: &Entity) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
+/// How many times a transfer re-reads a head whose derived tree the remote no longer serves
+/// (per-file §12.4: *"at most three times, then answers as today"*).
+pub(crate) const SHALLOW_REREADS: usize = 3;
+
+/// Whether `answer` is [`remote_leg_failure`]'s `remote_refused` carrying the remote's `code`.
+#[cfg(feature = "perfile")]
+fn remote_code_is(answer: &HandlerResult, code: &str) -> bool {
+    let Ok(ciborium::Value::Map(m)) =
+        ciborium::from_reader::<ciborium::Value, _>(answer.result.data.as_slice())
+    else {
+        return false;
+    };
+    let text = |key: &str| {
+        m.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .and_then(|(_, v)| v.as_text())
+    };
+    text("code") == Some("remote_refused") && text("remote_code") == Some(code)
+}
+
 /// One remote `fetch` page, decoded.
 struct Page {
     head: Option<Hash>,
@@ -273,10 +293,36 @@ impl RevisionHandler {
     /// ⛔ **One transfer** (module doc): `Ok(Ok(transfer))` when every version the pointer makes
     /// reachable is admitted, persisted and the pointer written; `Ok(Err(answer))` when a remote
     /// leg failed or the remote did not complete what it declared — nothing persisted, no pointer.
+    ///
+    /// ⛔ **Per-file §12.4's one retry.** A derived version whose parents lie beyond a shallow
+    /// boundary cannot be computed, so its tree is fetched (§10.3), and the remote may have gone
+    /// in again since its head was read: `404 snapshot_not_found`. The transfer then re-reads the
+    /// head and runs again, **at most [`SHALLOW_REREADS`] times**, and otherwise answers as
+    /// before. Only where the remote names the head: a deepen's head is fixed, and a re-read
+    /// would name it again. Nothing sets the flag in a build without `perfile`.
     pub(crate) async fn transfer(
         &self,
         ctx: &HandlerContext,
         p: TransferParams<'_>,
+    ) -> Result<Result<Transfer, HandlerResult>, RevError> {
+        let mut refused = false;
+        let mut answer = self.transfer_once(ctx, &p, &mut refused).await?;
+        let mut rereads = 0;
+        while refused && p.head.is_none() && rereads < SHALLOW_REREADS {
+            refused = false;
+            rereads += 1;
+            answer = self.transfer_once(ctx, &p, &mut refused).await?;
+        }
+        Ok(answer)
+    }
+
+    /// One pass of [`Self::transfer`]. `derived_refused` is set when the answer is the remote
+    /// refusing a derived tree this peer had to fetch (§12.4).
+    async fn transfer_once(
+        &self,
+        ctx: &HandlerContext,
+        p: &TransferParams<'_>,
+        #[cfg_attr(not(feature = "perfile"), allow(unused_variables))] derived_refused: &mut bool,
     ) -> Result<Result<Transfer, HandlerResult>, RevError> {
         let Some(execute_fn) = ctx.execute_fn.clone() else {
             return Ok(Err(error_result(
@@ -298,7 +344,7 @@ impl RevisionHandler {
             .fetch_page(
                 &execute_fn,
                 &remote_uri,
-                &p,
+                p,
                 p.frontier.clone(),
                 p.frontier_declared_by
                     .zip(p.frontier.iter().min().copied())
@@ -336,7 +382,7 @@ impl RevisionHandler {
                     .fetch_page(
                         &execute_fn,
                         &remote_uri,
-                        &p,
+                        p,
                         asked,
                         Some((want, declared_by)),
                         &mut received,
@@ -415,7 +461,7 @@ impl RevisionHandler {
                 .admit_trie(
                     &execute_fn,
                     &remote_uri,
-                    &p,
+                    p,
                     *version,
                     *root,
                     &local,
@@ -471,7 +517,7 @@ impl RevisionHandler {
                             .admit_trie(
                                 &execute_fn,
                                 &remote_uri,
-                                &p,
+                                p,
                                 *version,
                                 *root,
                                 &local,
@@ -479,6 +525,7 @@ impl RevisionHandler {
                             )
                             .await?
                         {
+                            *derived_refused = remote_code_is(&answer, "snapshot_not_found");
                             return Ok(Err(answer));
                         }
                     }

@@ -46,7 +46,8 @@ at a shallow boundary is no longer read as `diverged`. `CapabilityToken::to_ecf`
 `delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
 `system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
 `system/protocol/error` are now exactly their core blocks, and `since` on `system/revision/fetch-params` and
-`system/revision/pull-params` is now a list of hashes. `system/continuation:resume` now runs the resumed
+`system/revision/pull-params` is now a list of hashes. `conflicts` on `system/revision/cherry-pick-result` and
+`system/revision/revert-result` is now the paths (`array_of system/tree/path`), as the text types it, where it was a count. `system/continuation:resume` now runs the resumed
 request under the resumer's capability, so a resume its caller's capability does not cover is refused. Two more public structs
 gained a field: `entity_types::TypeDefinition` (`writes_empty_fields`) and `entity_peer::remote::PendingEntry`
 (`audience`), and `entity_sdk_workload::driver::RunSpec` gained `reach`. `entity_types::TYPE_TREE_PUT_RESULT` is removed and the `system/tree/put-result` type is no longer
@@ -137,6 +138,13 @@ earlier entry that grants less no longer hides a later one that grants the acces
 `passing_grants` (every entry dispatch passed, in order, read through `HandlerContext::passing`), which breaks a caller
 that builds one with a struct literal; `entity_handler::authorizing_entry` states the selection and
 `entity_capability::check_permission_passing` returns the entries. For `system/query`:
+- **`entity-sdk-notices`: the person owns each kind's delivery, and `ops::raise` applies it** (browser-rust's toolset
+  model §6c, `B-392`). `records::Delivery` (count · list only · off) is chosen per kind and kept at
+  `/{peer}/app/entity-browser/notices/delivery/{kind}` (`delivery_prefix`, `delivery_path`; a reserved folder, never a
+  kind); `ops::{delivery, set_delivery}` read and set it. ⚠ **`ops::raise` takes a new `default: Delivery`** (the
+  kind's, from `records::KINDS` / `default_delivery`) and reads the person's choice before it writes: off writes
+  nothing, list only writes the record already seen. Its one caller, browser-rust, moved in the same landing. `entity_sdk_notices::ops::raise` takes a `default: Delivery` (below).
+
 - **A query names its scope.** `system/query/expression` gains `scope`: `"tree"` (the default) or `"content_store"`;
   anything else is refused `400 invalid_scope`. An entry's `allowances.scope` no longer makes a query a content-store
   query, so **a query naming no `scope` is a tree query whatever the grant**, answered with tree-bound results only
@@ -948,6 +956,14 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
 
 ### Added
 
+- **`entity-sdk-notices`: a person's notifications as records in their tree, and the ops every face uses on them**
+  (browser-rust's toolset model §6b, `B-392`). A record lives at `/{peer}/app/entity-browser/notices/{kind}/{key}`
+  (type `app/entity-browser/notice`); `ops::raise` is the one call a producer makes, and raising the same address
+  again is the same record, counted and new again. `ops::{mark_seen, dismiss, delete, set_mark}` are bound
+  read-modify-writes (`entity_sdk_port::write`), `async fn(&DispatchHandle, …)`, so a page, B and a test run the
+  same body. Pure parts (`records`): the merge, a producer's *new since its mark* (the first look is quiet), the
+  history's bound. New package; nothing existing changed.
+
 - **Every shell verb is one record in a command registry** (`entity-shell`, `registry`; `GUIDE-SHELL-FRAMING` §5.2,
   *every verb declares its parameter schema*). `SHELL_COMMANDS` gives each verb and each sub-op its name, aliases,
   tier, one-line summary, parameters (path, peer, hash, choice, flag…), effect class (`Navigate`, `Act`, `Destroy` —
@@ -1217,6 +1233,22 @@ code: a chain link, leaf token or granter identity that does not decode is `403 
   step and the record ends `failed` there, naming the code. A repeated key answers its build; a build still walking
   when the host starts is ended `failed`, and building again reuses every step that succeeded. `build` and
   `read_started` are the caller's half; `build_grants` is what starting and following builds on a host takes.
+- **A build step's image is fetched by the host before the step** (RUNNER §2: the host fetches every byte, and the
+  runner pulls nothing; browser-rust's builds on a machine that had never built the image failed to start). A build
+  file's step may name `[image]`, which is not part of its stack: `pull`, a repository the image is pulled from by the
+  stack's digest, and `containerfile`, a recipe in the version being built. `entity_sdk_workload::images::Images` is
+  the host's half, and `podman::PodmanImages` implements it: the image if it is held, else pulled, else built with the
+  version's root as the context and tagged under `localhost/entity-build` by the recipe's content. An image built
+  under another digest than the one written is the one the step runs on, and its run records it.
+  `entity_sdk_builds_handler::install_with_images` hands the walk the fetch. Because fetching uses the network, the
+  caller's entries must give a build the network, as they must for a step that asks for it. The driver still runs with `--pull=never`.
+- **A host serves `host/workload` without being told a probe image** (R-11e-2 unchanged: nothing is offered before a
+  no-op run passes). `PodmanDriver::on_host()` has no image of its own; `Supervisor::probe_on_first_apply` makes the
+  first `apply` from a caller whose grant admits a `container-stack` run the driver's no-op on the image that apply
+  names (`Driver::probe_stack_on`, default `None`) before it is admitted, and a failed probe refuses that apply with
+  its reason. The no-op runs in a task of its own, outside the caller's dispatch: inside it, its `starting` record
+  joined the dispatch's write scope and, on a store that defers its commit (SQLite), landed after its own `ended`. Which image a build runs on is its build file's to say. **Breaking:** `PodmanDriver::probe_reference`
+  answers `Option<String>`.
 - **`entity-sdk-repos` follows REPOS Amendment 5**: `commits`, `listings` and `catalog` are never a `repo_id`. A writer
   refuses one, and a reader reads one as no repository: no catalog row, and a record naming one is refused.
 - **`entity-sdk-file-bundle`: a file bundle's name and checks, in a crate the page links** (FILE-BUNDLE §2.1, §2.2;
@@ -1446,6 +1478,18 @@ program `entity-sdk-process` starts. Outside an AppImage nothing changes. Added:
 and `host_environment_from`, which remove what an AppImage set (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, `GTK_THEME`,
 `GDK_BACKEND`) and drop the bundle's entries from every path list, removing a list left empty.
 
+- **A stopped watcher no longer unbinds a file removed after the stop** (`EXTENSION-HOST-FILESYSTEM` §6.4). `stop`
+  signals the watcher's task, which still held the notify handle, so a removal just after `stop` raised an event. When
+  the shutdown and that event were ready together, the task took the event first about half the time, and the
+  shutdown's last flush unbound the file without the mass-unbind hold. The task now takes the shutdown first.
+- **A pick names the paths it left in conflict** (`EXTENSION-REVISION` §4.4.15, §4.4.16). `cherry-pick` and `revert`
+  answered `conflicts` as a count, against both result types' `array_of system/tree/path`, from the first release. They
+  now answer the paths, and `system/revision/cherry-pick-params` and `system/revision/revert-params` are published,
+  each with an optional `strategy` that only a build of the per-file merge reads.
+- **A role's templates substitute into `handlers` and `resources` only** (`EXTENSION-ROLE` 2.10 §5.2).
+  `resolve_grant_templates` also substituted `{context}` and `{peer_id}` into `operations` and `peers`, so a role grant
+  naming `op-{context}` derived a different capability here than the text does. Both are now copied as written. No
+  shipped role definition templates either dimension.
 - **A put that lands while `checkout` runs is no longer overwritten** (`EXTENSION-REVISION` §4.4.4 invariant (2)).
   Each of checkout's bindings is now bound only where the path still holds the committed head's value, the check and
   the write one step, as a merge's already were; a live write made during the checkout stands and is versioned by the

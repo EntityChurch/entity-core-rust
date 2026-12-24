@@ -234,7 +234,12 @@ impl Watcher {
                     }
                     None => Duration::from_secs(3600),
                 };
+                // ⛔ `biased`, shutdown first (§6.4): `stop` only signals this task, which
+                // still holds the notify handle, so an event can arrive after the stop. Unbiased,
+                // `select!` took it before the shutdown one time in two, and the shutdown's last
+                // flush unbound the file past the hold (`an_event_after_a_stop_is_never_flushed`).
                 tokio::select! {
+                    biased;
                     _ = shutdown_rx.recv() => {
                         flush_scoped(&root_for_task, &pending_for_task, &bridge_for_task).await;
                         break;

@@ -5,11 +5,11 @@
 //!   helper MUST return a defined answer regardless of bootstrap ordering;
 //!   a missing exclusion entity returns `false`.
 //! - `resolve_grant_templates` — substitutes `{context}` and `{peer_id}`
-//!   into all path-shaped fields of a grant entry per §5.2.
+//!   into a grant entry's `handlers` and `resources` only, per §5.2.
 
 use std::sync::Arc;
 
-use entity_capability::{GrantEntry, IdScope, PathScope};
+use entity_capability::{GrantEntry, PathScope};
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex, StoreError, WritePipeline};
 
@@ -174,19 +174,22 @@ pub(crate) async fn write_marker_on(
     .await
 }
 
-/// Resolve `{context}` and `{peer_id}` template variables in every path
-/// string of a grant entry per §5.2. Pure textual substitution — no path
-/// canonicalization or validation.
+/// Resolve `{context}` and `{peer_id}` template variables per §5.2. Pure
+/// textual substitution — no path canonicalization or validation.
+///
+/// ⛔ **`handlers` and `resources` only** (§5.2: *"Templates substitute into
+/// `handlers` and `resources` dimensions only (not `peers`, `operations`, or
+/// constraints)"*). Substituted values are matched as tree paths; an operation
+/// name or a peer id is not one. `operations` and `peers` are copied as
+/// written. This substituted every dimension from the first release, as go
+/// did (arch `-18-j` A-18j-1; go's row `ROLE-TEMPLATE-DIMENSIONS`).
 pub fn resolve_grant_templates(grant: &GrantEntry, context: &str, peer_id: &str) -> GrantEntry {
     GrantEntry {
         readable: true,
         handlers: resolve_path_scope(&grant.handlers, context, peer_id),
         resources: resolve_path_scope(&grant.resources, context, peer_id),
-        operations: resolve_id_scope(&grant.operations, context, peer_id),
-        peers: grant
-            .peers
-            .as_ref()
-            .map(|p| resolve_id_scope(p, context, peer_id)),
+        operations: grant.operations.clone(),
+        peers: grant.peers.clone(),
         constraints: grant.constraints.clone(),
         allowances: grant.allowances.clone(),
     }
@@ -207,26 +210,12 @@ fn resolve_path_scope(scope: &PathScope, context: &str, peer_id: &str) -> PathSc
     )
 }
 
-fn resolve_id_scope(scope: &IdScope, context: &str, peer_id: &str) -> IdScope {
-    IdScope::with_exclude(
-        scope
-            .include
-            .iter()
-            .map(|s| resolve_template_str(s, context, peer_id))
-            .collect(),
-        scope
-            .exclude
-            .iter()
-            .map(|s| resolve_template_str(s, context, peer_id))
-            .collect(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them.
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use entity_capability::IdScope;
     use entity_hash::Hash;
     use entity_store::MemoryLocationIndex;
 
@@ -259,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn template_resolution_substitutes_id_scopes() {
+    fn template_resolution_leaves_operations_and_peers_as_written() {
         let grant = GrantEntry {
             readable: true,
             handlers: PathScope::new(vec!["*".into()]),
@@ -270,7 +259,8 @@ mod tests {
             allowances: None,
         };
         let resolved = resolve_grant_templates(&grant, "ctx", "peerXYZ");
-        assert_eq!(resolved.operations.include[0], "op-ctx");
-        assert_eq!(resolved.peers.as_ref().unwrap().include[0], "peerXYZ");
+        // §5.2: the id dimensions are not templated.
+        assert_eq!(resolved.operations.include[0], "op-{context}");
+        assert_eq!(resolved.peers.as_ref().unwrap().include[0], "{peer_id}");
     }
 }
