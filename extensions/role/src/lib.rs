@@ -19,9 +19,6 @@ pub mod paths;
 pub mod policy;
 pub mod startup;
 
-#[cfg(test)]
-mod tests;
-
 pub use data::{
     decode_grant_array_value, hex_segment, RoleAssignmentData, RoleData, RoleDerivedTokenLinkData,
     RoleExclusionData, RoleInitialGrantPolicyData, MODE_ANONYMOUS_ALLOW, MODE_ANONYMOUS_DENY,
@@ -99,3 +96,6 @@ pub enum RoleError {
     #[error("assigner authority insufficient for role {role}")]
     AssignerAuthorityInsufficient { role: String },
 }
+
+#[cfg(test)]
+mod tests;

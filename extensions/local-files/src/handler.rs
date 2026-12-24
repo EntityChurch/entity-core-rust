@@ -398,3 +398,19 @@ pub(crate) fn resource_bare_path(
     )?;
     Ok(EntityUri::strip_peer_prefix(&target).to_string())
 }
+
+/// [`resource_bare_path`] for `list`, whose resource names a directory: a
+/// trailing `/` asks for the listing (§1.4) and is not refused as a binding
+/// would be (post-0.8.4 -E E7).
+#[allow(clippy::result_large_err)]
+pub(crate) fn resource_listing_path(
+    ctx: &HandlerContext,
+    local_peer_id: &str,
+) -> Result<String, HandlerResult> {
+    let target = entity_handler::require_single_listing_path(
+        ctx.resource_target.as_ref(),
+        local_peer_id,
+        "system/local-files:list (the directory)",
+    )?;
+    Ok(EntityUri::strip_peer_prefix(&target).to_string())
+}

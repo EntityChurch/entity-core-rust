@@ -16,9 +16,6 @@ pub mod handler;
 pub mod helpers;
 pub mod resolver;
 
-#[cfg(test)]
-mod tests;
-
 pub use cache::{SignerSet, SignerSetCache};
 pub use data::{hex_segment, path_quorum, path_quorum_event, QuorumData};
 pub use handler::QuorumHandler;
@@ -96,3 +93,6 @@ pub enum QuorumError {
         cycle_at_hex: String,
     },
 }
+
+#[cfg(test)]
+mod tests;

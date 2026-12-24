@@ -406,3 +406,18 @@ reach question, and `patterns_overlap` stays `pub`.
 grant subscribe to `/{P}/*` and each family `(200, None)`; an `exclude: ["system/capability/*"]` grant is refused
 `(403, capability_denied)` there and admitted at `/{P}/app/*`) and `reload_tests::a_pattern_covering_a_family_subscribes_under_a_grant_that_covers_it`
 (handler entry point). Both go red with the gate restored.
+
+## A trailing `/` is refused where an operation names a BINDING, not wherever a resource is required (2026-12-06, `-E` E7)
+
+**Symptom:** after E7, a listing operation (`local-files:list` on `shared/`) answers `400 malformed_resource`.
+
+**Mechanism.** E7's sentence is about an operation that requires a resource **because it targets a binding**; a
+trailing `/` names a listing (§1.4). Putting the refusal in the one shared helper reached every caller of it,
+including an extension op whose subject IS a listing. The routed pointer (*"resource-requiring operation"*) was
+narrower than the normative reason, and the reason decides.
+
+**Enforcement:** `entity_handler::require_single_listing_path` for an operation whose subject is a listing (the
+pattern refusal stands there); everything else goes through `require_single_resource_path`. A new listing
+operation owes the listing form. Rows `a_put_at_a_trailing_slash_is_malformed_resource` and local-files'
+`list_returns_directory_entries`.
+

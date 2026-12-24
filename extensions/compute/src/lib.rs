@@ -24,8 +24,6 @@ use entity_handler::{
     Bounds, ExecuteOptions, Handler, HandlerContext, HandlerError, HandlerResult,
     STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
-#[cfg(test)]
-use entity_hash::Hash;
 use entity_store::{ContentStore, LocationIndex};
 
 use crate::eval::EvalContext;
@@ -1195,7 +1193,7 @@ impl Handler for ComputeHandler {
     /// because that is the key a grant entry carries — S-13's rule is keyed on
     /// the container, never on the field inside it.
     fn constraint_keys(&self) -> &[&str] {
-        &["system/compute"]
+        COMPUTE_CONSTRAINT_KEYS
     }
 
     /// ⛔ **S-13 rev 6 — fail-closed INSIDE `system/compute` `[MUST]`.**
@@ -1210,19 +1208,32 @@ impl Handler for ComputeHandler {
     /// read the companion and not the core item fails open here by following
     /// its documentation. Rev 6 §12.2 #12 names that passage for the fold.
     fn constraint_value_understood(&self, key: &str, value: &ciborium::Value) -> bool {
-        if key != "system/compute" {
-            return true;
-        }
-        let Some(map) = value.as_map() else {
-            return false;
-        };
-        map.iter().all(|(k, _)| {
-            matches!(
-                k.as_text(),
-                Some("max_compute_operations") | Some("max_compute_depth")
-            )
-        })
+        compute_constraint_understood(key, value)
     }
+}
+
+/// The constraint keys this handler declares (S-13): one statement, read by
+/// [`Handler::constraint_keys`] and by the reactive road's entry selection
+/// (`engine::installation_entry`), which asks `check_permission_with_grant`
+/// what dispatch asked at install.
+pub(crate) const COMPUTE_CONSTRAINT_KEYS: &[&str] = &["system/compute"];
+
+/// S-13 rev 6's shape predicate for `system/compute`: a map holding only
+/// `max_compute_operations` and `max_compute_depth`. One statement, read by
+/// [`Handler::constraint_value_understood`] and by the reactive road.
+pub(crate) fn compute_constraint_understood(key: &str, value: &ciborium::Value) -> bool {
+    if key != "system/compute" {
+        return true;
+    }
+    let Some(map) = value.as_map() else {
+        return false;
+    };
+    map.iter().all(|(k, _)| {
+        matches!(
+            k.as_text(),
+            Some("max_compute_operations") | Some("max_compute_depth")
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,7 +1578,9 @@ pub fn init_budget(
     Budget::new(operations, cap_depth)
 }
 
-fn extract_compute_constraints(grant: Option<&entity_capability::GrantEntry>) -> (u64, u64) {
+pub(crate) fn extract_compute_constraints(
+    grant: Option<&entity_capability::GrantEntry>,
+) -> (u64, u64) {
     let grant = match grant {
         Some(g) => g,
         None => return (PEER_DEFAULT_MAX_OPS, PEER_DEFAULT_MAX_DEPTH),
@@ -1834,6 +1847,9 @@ fn make_error_entity(code: &str, message: &str) -> Entity {
 // ---------------------------------------------------------------------------
 // Entity-native dispatch tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+use entity_hash::Hash;
 
 #[cfg(test)]
 mod entity_native_tests {

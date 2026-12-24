@@ -2232,9 +2232,93 @@ landed"* is about a refused COMMIT, not a failed body. The handshake mint wrote 
 → slot, so a slot write that failed left the remote's live token revoked and the fresh record bound (arch `-29-h`:
 *"revoke-then-fail does not conform"*). go and py had the same order. Now: record → slot → revoke LAST, with the
 slot restored as read and the fresh record dropped on any failure (`mint_or_reuse_handshake_token`, `191d3ca`).
+⚠ **Post-0.8.4 -F withdrew the revoke itself** (a mint revokes nothing): the mint is record → slot, and the slot's
+undo is the record's drop.
 
-**Enforcement.** `a_mint_that_fails_leaves_the_state_before_it` (`a_token_a_new_mint_replaces_is_revoked.rs`): an
-index that refuses one path's WRITE (its previous-binding `lookup`) while `probe` answers, so the mint's own reads
-pass. Two arms, each red at the old order, **run separately**: a loop that stops at the first failing arm cannot
+**Enforcement.** `a_mint_that_fails_leaves_the_state_before_it`
+(`a_mint_revokes_nothing_and_a_withdrawal_names_every_root.rs`): an index that refuses one path's WRITE (its
+previous-binding `lookup`) while `probe` answers, so the mint's own reads pass. Its marker arm became
+`a_fresh_mint_writes_no_marker` with -F. Arms **run separately**: a loop that stops at the first failing arm cannot
 witness the second. **Before writing a step that makes more than one binding:** name the destructive write, put it
 last, and give each earlier write an undo.
+
+## A token the counterpart delivered and we parsed and kept nothing of is invisible until a rule names it (2026-12-06, `-E` E1; reader withdrawn 2026-12-07, `-F`)
+
+**Symptom (while E1 stood):** a `connect:renew` over a connection the counterpart DIALLED was refused `403
+capability_revoked`, while the same renew over a connection we dialled was served.
+
+**Mechanism.** E1's `replaces` was *"the handshake token you hold from this granter"*. A serving dialer delivers one
+in `authenticate.grant` (§4.4). Our responder parsed `AuthenticateData::grant` and kept nothing (only
+`relay_forwarder` read it), so the accepted endpoint sent `ZERO_HASH` and was refused. Nothing read the delivered
+token before E1, so no row could see it. **The general lesson stands: a value parsed and kept nowhere is invisible
+until some rule reads it, and then it fails on exactly one road.**
+
+**Now:** -F (with -E Amendment 2) withdrew E1, and `renew` is bare again, so the reader went and
+`with_authenticate_grant` / `handshake_token_held` went with it. The accepted endpoint again keeps nothing of
+`authenticate.grant`, and still does not ORIGINATE under it (go does: `AcceptGrant`). That is a K-27-scale change,
+not taken. If a rule ever reads that token again, it starts at `connection.rs`'s accept path. The surviving
+cross-road row is `a_second_renew_is_served_on_either_road`.
+
+## ⛔ A rule whose SCOPE was widened reaches only the consumer its old wording named (2026-12-07, arch `-06-k` row 30)
+
+**Symptom:** a listing shows a child, with its content hash, that no dispatch would let the caller read; the
+child's own `get` is admitted inside the handler too, though the request's dispatch check refused that grant.
+
+**Mechanism.** §3.6 rule 2 said a grant whose `peers` holds a value that is neither `*` nor a peer-id *"satisfies
+no dispatch"*. `0.8.4.3` widened it to *"satisfies no check that decides authority"*, and arch's row 30 says
+*"listings included"*. We had built it where the old wording put it, in `peers_dimension_admits` on the dispatch
+road. The path loop (`grants_admit_path`, behind `check_path_permission`, `check_caller_path` and every listing
+filter) never read `peers`, and its doc comment said so on purpose: *"The `peers` dimension is the dispatch
+boundary's and is not re-asked here."* That sentence was true of the peer MATCH and false of the readability half
+once the rule widened. A capability minted elsewhere carrying such a value is not stopped at mint here
+(`non_canonical_peers_value` only judges our own mints).
+
+**Do:** when a rule's scope widens (*"no dispatch"* → *"no check"*), grep for every loop that decides authority,
+not the one the old wording named, and re-read any comment that excludes the rule's dimension: it was written
+for the old scope. **Fix:** `grants_admit_path` requires `peers_scope_readable` when `peers` is present (the
+readability half only; the match stays the dispatch boundary's). **Enforcement:**
+`a_listing_omits_a_child_only_an_unreadable_peers_grant_covers` (`core/tree`): both positions plus a `*` control,
+the listing and the direct read, the pair, and red with the line removed (`scripts/mutate.sh`).
+
+**Second bite, same comment, the other half (core `-G`, 2026-12-07).** The fix above kept *"the match stays the
+dispatch boundary's"*, and that clause was the defect: a token whose grant A passes dispatch and whose grant B
+covers `app/secret` but is scoped to another peer had `secret` listed, extracted and merged into here, while a
+`get` naming it was refused. The routed observation (*"the listing filter reads no peers"*) is what arch built
+`-G` from. **Do:** when you fix half of a dimension a comment excludes, the half you leave needs its own reason
+from the spec, not the comment's. **Fix:** `grant_admits_local_peer` (the match against the local peer, absent =
+this peer, readability inside), called by `grants_admit_path` and by the HTTP live surface's ancestor arm.
+**Enforcement:** `a_path_check_matches_peers_against_the_local_peer` (G-4, rows 1 and 2), red with the line
+reverted; go's G-1..G-3 on the wire.
+
+## A field decoder that does not read the TYPE is a verifier for every type (core `-H`, 2026-12-07)
+
+**Symptom:** a chain verifies whose link is not a capability. `decode_capability_chain_fields` reads `granter`,
+`grantee` and `parent` from any entity's `data`, and two walkers used it as their only reading of a link: the
+chain collector and `persisted_chain_async` (the naming's walk goes through `CapabilityToken::from_entity`, which
+tests the type). A holder's real signature over an open-typed document whose
+fields read as a token verified as that holder's delegation: a one-link chain verified directly was accepted, a
+handler grant over a persisted chain holding one dispatched, and the two refusals that did fire answered `400
+verification_failed` (a decode error mapped to `Invalid`), not `403 capability_denied`. **Do:** a reader of an
+authority-bearing entity tests its type where it reads its fields — the type is inside the hash, and reading it is
+the only thing that makes §7.3's separation real. **Enforcement:** `chain_structure`'s `2-H1` loop and
+`persisted_chain_async`'s type test; rows `h_every_link_is_a_capability_token.rs` (three, red at the parent
+verifier) and `h3_a_persisted_chain_link_of_another_type_ends_the_handler`. ⚠ **Still type-blind, filed:** the
+other `collect_authority_chain` callers (`subscription`, `compute`, IDENTITY `configure`) read a chain already
+verified at dispatch, and are not re-checked.
+
+## An optional field read as absent when its value is the WRONG TYPE fails open wherever its presence refuses (2026-12-07, the `-07-f` review)
+
+**Symptom:** an entry whose `minted_under` is a text reads as resting on nothing. `CapabilityToken::from_entity`'s
+arm was `if let Some(b) = v.as_bytes()`, and `decode_capability_chain_fields`'s was `as_bytes()` then
+`from_bytes(b).ok()`. Any other value fell through to *absent*. Everywhere the field's PRESENCE drives a refusal, the
+fall-through skipped it: the withdrawal naming passed over a stored grant (§11.3 says fail closed), dispatch never
+read the grant's chain (live: F12's forbidden reading), and C-10 never refused a presented link carrying the field.
+The policy-entry arm and the any-type arm of the same walk already failed closed on the same value, so the rows on
+those arms were green while the token arm, the main home of the field, was open. **Do:** an optional field has three
+readings and only three: absent or `null` means none (§1.3); a value of the declared type means that value; anything
+else does not decode. Write the arm as a `match` over the value with an explicit error arm, never as an `if let` on
+the right type. When two decoders read one field (the full token and the chain fields), change both in the same edit:
+with only the token decoder strict, a presented leaf answered `400 verification_failed` instead of `403`.
+**Enforcement:** `f11_f12_a_stored_token_whose_minted_under_is_not_a_hash_does_not_decode` (`core/peer/src/connection.rs`),
+`a_minted_under_that_is_not_a_hash_does_not_decode.rs` (`core/protocol/tests`). ⚠ **Same shape, filed, not fixed:**
+`from_entity`'s `parent` and `grantee` arms.

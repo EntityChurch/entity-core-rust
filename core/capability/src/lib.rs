@@ -2132,9 +2132,13 @@ pub fn admit_resource_target(
 /// `get` — disclosure rather than mutation.
 ///
 /// `path` MUST come from [`effective_targets`], never `resource.targets[0]`.
-/// Unlike [`check_permission`] this consults three dimensions, not four:
-/// `handlers`, `operations`, `resources`. The `peers` dimension is the dispatch
-/// boundary's and is not re-asked here (§6.3's pseudocode).
+/// Like [`check_permission`] this consults all four dimensions from one grant
+/// (core -G G1): `handlers`, `operations`, `peers` and `resources`. `peers` is
+/// matched against `local_peer_id` — a path check touches this peer's tree —
+/// with absent meaning this peer alone, and §3.6 rule 2's readability with it
+/// ([`grant_admits_local_peer`]). Until -G this read three and left the `peers`
+/// match to dispatch, so a grant scoped to another peer, beside a sibling that
+/// passed dispatch, admitted this peer's paths.
 ///
 /// **Two canonicalization frames, as at §5.2 (PR-8).** §6.3's pseudocode passes
 /// one `local_peer_id` and predates PR-8; taking it literally would let a
@@ -2195,7 +2199,30 @@ pub fn check_path_permission(
     )
 }
 
-/// The three-dimension loop §6.3 runs over a set of grant entries — the body of
+/// ⛔ **Does `grant`'s `peers` dimension admit the local peer?** (core -G G1,
+/// §6.3 `check_path_permission`.) A path check touches THIS peer's tree, so
+/// the peer under test is `local_peer_id` on every dispatch class — a path
+/// under a foreign peer-id prefix is local namespace (§6.3 *Peers vs
+/// resources*). Absent is `{include: [local_peer_id]}`, a default and not a
+/// skip (§3.6); an unreadable value admits nothing (§3.6 rule 2). §6.8's
+/// relaxation of Dimension 4 is outbound-only and never reaches a path check.
+///
+/// ⭐ **The one statement for every view that decides a path from a grant**
+/// without calling [`check_path_permission`] (-G §7: *"any listing filter or
+/// precompiled view that decides without calling the function"*).
+pub fn grant_admits_local_peer(grant: &GrantEntry, local_peer_id: &str) -> bool {
+    let default_peers;
+    let peers = match grant.peers.as_ref() {
+        Some(p) => p,
+        None => {
+            default_peers = IdScope::new(vec![local_peer_id.into()]);
+            &default_peers
+        }
+    };
+    peers_dimension_admits(local_peer_id, peers)
+}
+
+/// The four-dimension loop §6.3 runs over a set of grant entries (three until core -G) — the body of
 /// [`check_path_permission`], factored out because **row 1 evaluates it twice**
 /// (0.8.3.1): once over the principal's grants and once over the ceiling's.
 ///
@@ -2237,6 +2264,17 @@ fn grants_admit_path(
         // the declaration is the empty one, which fails closed (§2.10).
         grant_readable(grant)
             && ConstraintDeclaration::keys_only(NO_DECLARED_CONSTRAINT_KEYS).enforceable(grant)
+            // ⛔ **core -G G1: `peers`, matched against THIS peer, in the same
+            // grant** — readability (§3.6 rule 2, row 30) and the match both.
+            // This loop read readability only and left the match to dispatch
+            // ("the peer MATCH stays the dispatch boundary's"), which is the
+            // reading -G reverses: a grant scoped to another peer beside a
+            // sibling that passed dispatch admitted this peer's paths —
+            // listed, extracted, merged into — while a `get` naming the path
+            // was refused. Gates:
+            // `a_listing_omits_a_child_only_an_unreadable_peers_grant_covers`,
+            // `a_path_check_matches_peers_against_the_local_peer` (G-4).
+            && grant_admits_local_peer(grant, local_peer_id)
             && matches_scope(
                 handler_pattern,
                 &grant.handlers.include,
@@ -3366,14 +3404,28 @@ impl CapabilityToken {
                         );
                     }
                 }
-                Some("minted_under") => {
-                    if let Some(b) = v.as_bytes() {
+                // ⛔ **-F Am. 3 F11/F12: a `minted_under` that is present, not
+                // `null` and not a `system/hash` is a token that DOES NOT
+                // DECODE — never one that carries none.** This arm read any
+                // non-bytes value as absent, so a stored handler grant whose
+                // `minted_under` was a text read as resting on nothing: the
+                // naming passed over it (§11.3 says it fails closed) and
+                // dispatch never read its chain (live, the reading F12 rules
+                // out). `null` is absent (§1.3), as at a policy entry.
+                Some("minted_under") => match v {
+                    ciborium::Value::Null => {}
+                    ciborium::Value::Bytes(b) => {
                         minted_under = Some(
                             Hash::from_bytes(b)
                                 .map_err(|e| CapabilityError::Invalid(e.to_string()))?,
                         );
                     }
-                }
+                    _ => {
+                        return Err(CapabilityError::Invalid(
+                            "minted_under must be a system/hash (or absent/null)".into(),
+                        ))
+                    }
+                },
                 Some("created_at") => {
                     created_at = decode_temporal_field(v, "created_at")?;
                 }
@@ -4103,6 +4155,120 @@ impl DelegationCaveats {
 pub fn decode_ttl_ms(v: &ciborium::Value) -> Option<u64> {
     let i = v.as_integer()?;
     u64::try_from(i).ok()
+}
+
+/// A stored `system/capability/policy-entry`'s fields, as every reader of a
+/// policy path takes them (§3.6). Liveness — its own `expires_at`, its
+/// `minted_under` chain — is the reader's next step, not this one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPolicyEntry {
+    /// `grants`, required; an empty array is the withdrawal form.
+    pub grants: Vec<GrantEntry>,
+    /// `ttl_ms`, the lifetime ceiling on a token minted under the entry.
+    pub ttl_ms: Option<u64>,
+    /// `expires_at`, the entry's own end (S-15).
+    pub expires_at: Option<u64>,
+    /// `minted_under`, the capability the entry was configured under (B C-10).
+    pub minted_under: Option<Hash>,
+}
+
+/// What is bound at a policy path, read (post-0.8.4 -F Amendment 3 F12).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PolicyEntryReading {
+    /// A policy entry, every field decoded.
+    Entry(StoredPolicyEntry),
+    /// ⛔ **Bound at a policy path and does NOT decode as a policy entry: it is
+    /// DEAD** — it matches, grants nothing and suppresses `default`, exactly as
+    /// an expired entry does. `ttl_ms` is the entry's when that one field
+    /// still reads, so a dead entry keeps the restriction it can be shown to
+    /// carry.
+    Undecodable {
+        /// The entry's `ttl_ms`, where its `data` is a map and that field reads.
+        ttl_ms: Option<u64>,
+    },
+}
+
+/// ⛔ **THE ONE READING OF A STORED POLICY ENTRY** (-F Amendment 3 F12, §6.2
+/// `configure`: *"an entry stored at a policy path that does not decode as a
+/// policy entry, its `minted_under` included"* still matches and grants
+/// nothing).
+///
+/// Both readers of a policy path — the handshake's (`authenticate`, `renew`)
+/// and `request`'s — call this, so one entry has one reading. Before F12 the
+/// two read three ways between them: a `minted_under` that is not a
+/// `system/hash` was **live** at the handshake (its grants applied with the
+/// authority it rests on unread) and dead at `request`; a wrong type, bad
+/// CBOR, a non-map or a missing `grants` were **absent** at both, so
+/// `default` — which may grant more — applied. Losing state never widens
+/// authority (§5.1, `-K`), and a grant the verifier cannot read grants nothing
+/// (§3.6): an entry the peer cannot read must not be weaker than one it reads
+/// as expired.
+///
+/// **Does not decode:** another type; `data` that is not CBOR or not a map;
+/// `grants` absent, `null` (a required field, §3.6) or not an array, or an
+/// element `decode_grant_entry` refuses; `ttl_ms`, `expires_at` or
+/// `minted_under` present, not `null`, and not a `uint` / `uint` /
+/// `system/hash`. ⚠ **A present `null` on an optional field is ABSENT** (§1.3)
+/// — `minted_under: null` is the peer's own entry, not an undecodable one.
+pub fn read_stored_policy_entry(entity: &entity_entity::Entity) -> PolicyEntryReading {
+    if entity.entity_type != entity_types::TYPE_CAP_POLICY_ENTRY {
+        return PolicyEntryReading::Undecodable { ttl_ms: None };
+    }
+    let Ok(ciborium::Value::Map(map)) =
+        ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice())
+    else {
+        return PolicyEntryReading::Undecodable { ttl_ms: None };
+    };
+    let field = |key: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .map(|(_, v)| v)
+            .filter(|v| !v.is_null())
+    };
+    // Absent (or `null`) is `Ok(None)`; present and not the field's type is
+    // `Err` — the entry does not decode.
+    fn optional<T>(
+        v: Option<&ciborium::Value>,
+        read: impl Fn(&ciborium::Value) -> Option<T>,
+    ) -> Result<Option<T>, ()> {
+        match v {
+            None => Ok(None),
+            Some(v) => read(v).map(Some).ok_or(()),
+        }
+    }
+    let ttl_ms = optional(field("ttl_ms"), decode_ttl_ms);
+    let dead = PolicyEntryReading::Undecodable {
+        ttl_ms: ttl_ms.ok().flatten(),
+    };
+    let Ok(ttl_ms) = ttl_ms else {
+        return dead;
+    };
+    let Ok(expires_at) = optional(field("expires_at"), |v| {
+        v.as_integer().and_then(|i| u64::try_from(i).ok())
+    }) else {
+        return dead;
+    };
+    let Ok(minted_under) = optional(field("minted_under"), |v| {
+        v.as_bytes().and_then(|b| Hash::from_bytes(b).ok())
+    }) else {
+        return dead;
+    };
+    let Some(arr) = field("grants").and_then(|v| v.as_array()) else {
+        return dead;
+    };
+    let mut grants = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Ok(g) = decode_grant_entry(entry) else {
+            return dead;
+        };
+        grants.push(g);
+    }
+    PolicyEntryReading::Entry(StoredPolicyEntry {
+        grants,
+        ttl_ms,
+        expires_at,
+        minted_under,
+    })
 }
 
 // ⛔ **`SEAMS_PREFIX`, `root_names_seams` and `without_seam_names` are DELETED
@@ -5364,6 +5530,94 @@ mod tests {
             &g.operations.include,
             &g.operations.exclude
         ));
+    }
+
+    /// ⛔ **core -G G-4: a path check matches `peers` against the local peer,
+    /// in the same grant.** -G §1's token: A covers `app/*` except
+    /// `app/secret` (`peers` absent); B covers `app/secret` alone, scoped to
+    /// another peer. Row 1 (the caller's token, through
+    /// [`check_caller_path`] under a wide ceiling) and row 2 (a handler grant
+    /// whose only grant covering the path is B, through
+    /// [`check_path_permission`]) both DENY `app/secret`. **Controls:** B's
+    /// `peers` absent, `*`, or naming this peer → ALLOW; and A's own paths
+    /// stay admitted throughout. Before G1 this loop read `peers`'
+    /// readability only, and every scoped-away case admitted.
+    #[test]
+    fn a_path_check_matches_peers_against_the_local_peer() {
+        let secret = format!("/{LOCAL_PEER}/app/secret");
+        let public = format!("/{LOCAL_PEER}/app/public");
+        let grant = |include: &str, exclude: Vec<String>, peers: Option<IdScope>| GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::with_exclude(vec![include.into()], exclude),
+            operations: IdScope::new(vec!["get".into(), "put".into()]),
+            peers,
+            constraints: None,
+            allowances: None,
+        };
+        let a = grant("app/*", vec!["app/secret".into()], None);
+        let b = |peers| grant("app/secret", vec![], peers);
+        let wide_ceiling = ServeBound::declared(vec![grant("/*/*", vec![], Some(IdScope::all()))]);
+        let row1 = |peers: Option<IdScope>, path: &str| {
+            check_caller_path(
+                "get",
+                path,
+                &make_token(vec![a.clone(), b(peers)]),
+                &wide_ceiling,
+                "system/tree",
+                LOCAL_PEER,
+                LOCAL_PEER,
+            )
+        };
+        let row2 = |peers: Option<IdScope>, op: &str| {
+            check_path_permission(
+                op,
+                &secret,
+                &make_token(vec![b(peers)]),
+                "system/tree",
+                LOCAL_PEER,
+                LOCAL_PEER,
+            )
+        };
+        let to_q = || Some(IdScope::new(vec![OTHER_PEER.into()]));
+        let all_but_here = || {
+            Some(IdScope::with_exclude(
+                vec!["*".into()],
+                vec![LOCAL_PEER.into()],
+            ))
+        };
+
+        assert!(
+            !row1(to_q(), &secret),
+            "row 1: B scoped to Q admitted this peer's path"
+        );
+        assert!(
+            !row1(all_but_here(), &secret),
+            "row 1: B excluding this peer admitted it"
+        );
+        assert!(
+            !row2(to_q(), "get"),
+            "row 2: a handler grant scoped to Q read here"
+        );
+        assert!(
+            !row2(to_q(), "put"),
+            "row 2: a handler grant scoped to Q wrote here"
+        );
+        assert!(row1(to_q(), &public), "CONTROL: A's own path is untouched");
+
+        assert!(
+            row1(None, &secret),
+            "CONTROL: B's `peers` absent → this peer"
+        );
+        assert!(
+            row1(Some(IdScope::all()), &secret),
+            "CONTROL: B's `peers` `*`"
+        );
+        assert!(
+            row1(Some(IdScope::new(vec![LOCAL_PEER.into()])), &secret),
+            "CONTROL: B's `peers` naming this peer"
+        );
+        assert!(row2(None, "get"), "CONTROL: row 2, `peers` absent → ALLOW");
     }
 
     fn make_token(grants: Vec<GrantEntry>) -> CapabilityToken {

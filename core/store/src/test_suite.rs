@@ -18,8 +18,6 @@
 use std::future::Future;
 
 use crate::{CasError, ContentStore, Header, LocationIndex};
-#[cfg(test)]
-use crate::{LoadFuture, LoadResult};
 use entity_entity::Entity;
 use entity_hash::Hash;
 
@@ -32,18 +30,6 @@ pub fn make_entity(type_str: &str, data_str: &str) -> Entity {
 /// the same of it as of a small one; it is here because some once did.
 pub fn make_large_entity() -> Entity {
     Entity::new("test/large", vec![7; 100 * 1024]).unwrap()
-}
-
-/// Drives a `load` whose future is ready on its first poll — a store that
-/// answers from memory or from a synchronous medium. Panics if it is not.
-#[cfg(test)]
-pub fn ready_now(f: LoadFuture<'_>) -> LoadResult {
-    let mut f = f;
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match f.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(r) => r,
-        std::task::Poll::Pending => panic!("this store's load was expected to be ready at once"),
-    }
 }
 
 // --- ContentStore tests ---
@@ -459,6 +445,21 @@ where
     ];
     for case in cases {
         case(&fresh().await);
+    }
+}
+
+#[cfg(test)]
+use crate::{LoadFuture, LoadResult};
+
+/// Drives a `load` whose future is ready on its first poll — a store that
+/// answers from memory or from a synchronous medium. Panics if it is not.
+#[cfg(test)]
+pub fn ready_now(f: LoadFuture<'_>) -> LoadResult {
+    let mut f = f;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => r,
+        std::task::Poll::Pending => panic!("this store's load was expected to be ready at once"),
     }
 }
 

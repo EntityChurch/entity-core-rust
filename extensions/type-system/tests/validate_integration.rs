@@ -703,3 +703,109 @@ fn every_type_handler_error_carries_its_code_in_the_code_field() {
         "invalid_request",
     );
 }
+
+// ── post-0.8.3.38 -D D1: `type_name`, optional; absent, the entity's own type ─
+
+fn user_type_handler() -> (TypeHandler, entity_handler::ExecuteFn) {
+    let cs = Arc::new(MemoryContentStore::new());
+    let li = Arc::new(MemoryLocationIndex::new());
+    store_type_def(
+        &cs,
+        &li,
+        "app/user",
+        cbor_map! {
+            "name" => text("app/user"),
+            "fields" => Value::Map(vec![(
+                text("name"),
+                cbor_map! { "type_ref" => text("primitive/string") },
+            )])
+        },
+    );
+    let exec = build_execute_fn(Arc::new(StandardConstraintHandler::new(
+        PEER_ID.to_string(),
+    )));
+    let handler = TypeHandler::new(
+        PEER_ID.to_string(),
+        cs as Arc<dyn ContentStore>,
+        li as Arc<dyn LocationIndex>,
+    );
+    (handler, exec)
+}
+
+fn valid_of(res: &HandlerResult) -> Option<bool> {
+    let v: Value = ciborium::from_reader(res.result.data.as_slice()).ok()?;
+    v.as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("valid"))
+        .and_then(|(_, v)| v.as_bool())
+}
+
+fn code_of(res: &HandlerResult) -> Option<String> {
+    let v: Value = ciborium::from_reader(res.result.data.as_slice()).ok()?;
+    v.as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("code"))
+        .and_then(|(_, v)| v.as_text().map(str::to_string))
+}
+
+/// ⭐ **-D D1: a present `type_name` is the type checked against, and it
+/// stands without `entity.type`** — the check against a type the entity does
+/// not claim.
+#[test]
+fn type_name_names_the_type_checked_against_without_an_entity_type() {
+    let (handler, exec) = user_type_handler();
+    let params = Entity::new(
+        "system/type/validate-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "entity" => cbor_map! { "data" => cbor_map! { "name" => text("bob") } },
+            "type_name" => text("app/user")
+        }),
+    )
+    .unwrap();
+    let res = run_validate(&handler, params, exec);
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(valid_of(&res), Some(true));
+}
+
+/// ⛔ **-D D-c: `type_name` and `entity.type` both absent is `400
+/// invalid_request`** — there is nothing to check against.
+#[test]
+fn type_name_and_entity_type_both_absent_is_400_invalid_request() {
+    let (handler, exec) = user_type_handler();
+    let params = Entity::new(
+        "system/type/validate-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "entity" => cbor_map! { "data" => cbor_map! { "name" => text("bob") } }
+        }),
+    )
+    .unwrap();
+    let res = run_validate(&handler, params, exec);
+    assert_eq!(
+        (res.status, code_of(&res).as_deref()),
+        (400, Some("invalid_request"))
+    );
+}
+
+/// ⛔ **-D D1 is a rename on the wire: `type_path` is no longer read.** A
+/// sender still writing it is validated against the entity's own type —
+/// here a resolvable one, so `valid: true`, where honouring `type_path` (which
+/// names nothing) would answer `valid: false`. Mutation: read `type_path` again
+/// → this goes red.
+#[test]
+fn a_legacy_type_path_is_not_read_and_the_entity_type_governs() {
+    let (handler, exec) = user_type_handler();
+    let params = Entity::new(
+        "system/type/validate-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "entity" => cbor_map! {
+                "type" => text("app/user"),
+                "data" => cbor_map! { "name" => text("bob") }
+            },
+            "type_path" => text("app/nothing-is-here")
+        }),
+    )
+    .unwrap();
+    let res = run_validate(&handler, params, exec);
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(valid_of(&res), Some(true));
+}

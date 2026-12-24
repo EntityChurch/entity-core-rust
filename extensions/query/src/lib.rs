@@ -882,7 +882,7 @@ mod tests {
             indexes.clone(),
             content_store.clone() as Arc<dyn ContentStore>,
             location_index.clone() as Arc<dyn LocationIndex>,
-            "test_peer".to_string(),
+            "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string(),
         );
         (indexes, content_store, location_index, handler)
     }
@@ -919,7 +919,7 @@ mod tests {
             peer_root: true,
             execute: params.clone(),
             params,
-            pattern: "test_peer/system/query".to_string(),
+            pattern: "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/system/query".to_string(),
             suffix: String::new(),
             resource_target: None,
             author: None,
@@ -972,7 +972,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/app/users/alice",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/app/users/alice",
             "app/user",
             "alice",
         );
@@ -980,7 +980,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/app/users/bob",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/app/users/bob",
             "app/user",
             "bob",
         );
@@ -988,7 +988,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/other/users/carol",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/other/users/carol",
             "app/user",
             "carol",
         );
@@ -1219,7 +1219,7 @@ mod tests {
             indexes.clone(),
             cold.clone() as Arc<dyn ContentStore>,
             li.clone() as Arc<dyn LocationIndex>,
-            "test_peer".to_string(),
+            "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string(),
         );
         let doc = Entity::new(
             "app/doc",
@@ -1227,8 +1227,14 @@ mod tests {
         )
         .unwrap();
         let hash = cold.put(doc.clone()).unwrap();
-        li.set("/test_peer/docs/bad", hash);
-        indexes.add_entries_for_entity("/test_peer/docs/bad", &doc);
+        li.set(
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/docs/bad",
+            hash,
+        );
+        indexes.add_entries_for_entity(
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/docs/bad",
+            &doc,
+        );
         cold.make_unreadable(hash);
 
         let ctx = make_find_ctx(entity_ecf::cbor_map! {
@@ -1262,7 +1268,7 @@ mod tests {
             indexes.clone(),
             cold.clone() as Arc<dyn ContentStore>,
             li.clone() as Arc<dyn LocationIndex>,
-            "test_peer".to_string(),
+            "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string(),
         );
         let large = Entity::new(
             "app/doc",
@@ -1271,8 +1277,14 @@ mod tests {
         .unwrap();
         let hash = cold.put(large.clone()).unwrap();
         cold.make_cold(hash);
-        li.set("/test_peer/docs/big", hash);
-        indexes.add_entries_for_entity("/test_peer/docs/big", &large);
+        li.set(
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/docs/big",
+            hash,
+        );
+        indexes.add_entries_for_entity(
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/docs/big",
+            &large,
+        );
         let loads = cold.loads();
 
         let ctx = make_find_ctx(entity_ecf::cbor_map! {
@@ -1522,7 +1534,9 @@ mod tests {
         let g1 = entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
-            resources: entity_capability::PathScope::new(vec!["/test_peer/users/*".into()]),
+            resources: entity_capability::PathScope::new(vec![
+                "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/users/*".into(),
+            ]),
             operations: entity_capability::IdScope::new(vec!["find".into(), "get".into()]),
             peers: None,
             constraints: None,
@@ -1531,7 +1545,9 @@ mod tests {
         let g2 = entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["system/inbox".into()]),
-            resources: entity_capability::PathScope::new(vec!["/test_peer/secret/*".into()]),
+            resources: entity_capability::PathScope::new(vec![
+                "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/secret/*".into(),
+            ]),
             operations: entity_capability::IdScope::new(vec!["receive".into()]),
             peers: None,
             constraints: None,
@@ -1597,7 +1613,7 @@ mod tests {
             readable: true,
             handlers: entity_capability::PathScope::new(vec!["*".into()]),
             resources: entity_capability::PathScope::with_exclude(
-                vec!["/test_peer/users/*".into()],
+                vec!["/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/users/*".into()],
                 exclude,
             ),
             operations: entity_capability::IdScope::new(vec!["find".into(), "get".into()]),
@@ -1609,7 +1625,7 @@ mod tests {
         let rows: Vec<(&str, Vec<String>, Vec<String>)> = vec![
             (
                 "a well-formed exclude omits its own child (CP-12a at find)",
-                vec!["/test_peer/users/secret".into()],
+                vec!["/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/users/secret".into()],
                 vec!["users/alice".into()],
             ),
             (
@@ -1619,7 +1635,7 @@ mod tests {
             ),
             (
                 "CONTROL: a well-formed exclude that matches nothing here still ALLOWS",
-                vec!["/test_peer/users/nobody".into()],
+                vec!["/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/users/nobody".into()],
                 vec!["users/alice".into(), "users/secret".into()],
             ),
         ];
@@ -1704,12 +1720,14 @@ mod tests {
         // The frame the running handler would supply, in the canonical form the
         // dispatcher resolves it to. Spelled absolutely so the two candidate
         // frames differ only in their last segment.
-        const RUNNING: &str = "/test_peer/system/query";
+        const RUNNING: &str = "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/system/query";
 
         let grant = |handlers: &str, ops: Vec<&str>| entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec![handlers.into()]),
-            resources: entity_capability::PathScope::new(vec!["/test_peer/users/*".into()]),
+            resources: entity_capability::PathScope::new(vec![
+                "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/users/*".into(),
+            ]),
             operations: entity_capability::IdScope::new(
                 ops.into_iter().map(String::from).collect(),
             ),
@@ -1913,7 +1931,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/team/eng/alice",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/team/eng/alice",
             "app/user",
             "alice",
         );
@@ -1921,7 +1939,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/team/sales/bob",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/team/sales/bob",
             "app/user",
             "bob",
         );
@@ -1929,7 +1947,7 @@ mod tests {
             &cs,
             &li,
             &indexes,
-            "/test_peer/team/eng/carol",
+            "/2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/team/eng/carol",
             "app/user",
             "carol",
         );
@@ -2036,7 +2054,7 @@ mod sqlite_handler_tests {
             indexes.clone(),
             content_store.clone(),
             location_index.clone(),
-            "test_peer".to_string(),
+            "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string(),
         );
         (indexes, content_store, location_index, handler)
     }
@@ -2072,7 +2090,7 @@ mod sqlite_handler_tests {
             peer_root: true,
             execute: params.clone(),
             params,
-            pattern: "test_peer/system/query".to_string(),
+            pattern: "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe/system/query".to_string(),
             suffix: String::new(),
             resource_target: None,
             author: None,

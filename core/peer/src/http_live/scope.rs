@@ -507,17 +507,24 @@ fn is_bare_top_level_segment(path: &str) -> bool {
 /// `handlers: {include: ["system/*"]}` does grant `system/tree` and was being
 /// skipped. `matches_scope` (path-scope, §5.4 — handlers) and `matches_id_scope`
 /// (id-scope, §5.2 — operations) are the one implementation of each rule.
+///
+/// ⛔ **core -G G1: and `peers` admits this peer** — a view that decides a path
+/// from a grant without calling `check_path_permission` takes the match too
+/// (-G §7), else a grant scoped to another peer made its includes' ancestors
+/// reachable here.
 fn grant_allows_tree_get(grant: &entity_capability::GrantEntry, local_peer_id: &str) -> bool {
-    entity_capability::matches_scope(
-        "system/tree",
-        &grant.handlers.include,
-        &grant.handlers.exclude,
-        local_peer_id,
-    ) && entity_capability::matches_id_scope(
-        "get",
-        &grant.operations.include,
-        &grant.operations.exclude,
-    )
+    entity_capability::grant_admits_local_peer(grant, local_peer_id)
+        && entity_capability::matches_scope(
+            "system/tree",
+            &grant.handlers.include,
+            &grant.handlers.exclude,
+            local_peer_id,
+        )
+        && entity_capability::matches_id_scope(
+            "get",
+            &grant.operations.include,
+            &grant.operations.exclude,
+        )
 }
 
 // ===========================================================================

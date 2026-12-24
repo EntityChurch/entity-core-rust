@@ -1392,13 +1392,14 @@ fn system_content_ingest_result() -> TypeDefinition {
 // Validation types
 // ============================================================================
 
-// EXTENSION-TYPE v1.1 §8.3: validate-request carries the entity to validate
-// and an optional explicit type path. When `type_path` is absent, the
-// validator uses `entity.type` (resolved via Strategy 1 path lookup).
+// Core §3.10 as post-0.8.3.38 -D D1 states it: the entity to validate, and
+// `type_name` — the type to check it against, optional; absent, the entity's
+// own `type`. It was `type_path` (`EXTENSION-TYPE` §8.3), which named a thing
+// the field does not hold.
 fn system_type_validate_request() -> TypeDefinition {
     TypeDefBuilder::new("system/type/validate-request")
         .field("entity", t("core/entity"))
-        .field("type_path", opt("system/type/name"))
+        .field("type_name", opt("system/type/name"))
         .build()
 }
 

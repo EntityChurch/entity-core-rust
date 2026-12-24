@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use entity_entity::{Entity, EntityError, Envelope, TYPE_DELETION_MARKER};
+use entity_entity::{Entity, EntityError, Envelope};
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_CONFLICT,
     STATUS_FORBIDDEN, STATUS_MULTI_STATUS, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
@@ -513,31 +513,16 @@ impl TreeHandler {
             }
         }
 
-        // V7 §1.2a + §6.3 / v7.72 §9.5a CORE-TREE-DELETE-1: a path whose direct
-        // binding is a `system/deletion-marker` is suppressed from listings.
-        // A marker-bound leaf with no nested children drops entirely; one that
-        // still has nested descendants stays as a directory-only entry (its
-        // leaf binding is hidden, its children remain visible). Resolving the
-        // bound entity and comparing its type is format-agnostic — it works
-        // regardless of the peer's home content_hash_format (v7.70).
-        for info in children.values_mut() {
-            if let Some(h) = info.hash {
-                // The header, not the body: a listing would otherwise clone
-                // every bound body to read one type string.
-                if self
-                    .content_store
-                    .header(&h)
-                    .is_some_and(|hd| hd.entity_type == TYPE_DELETION_MARKER)
-                {
-                    info.hash = None;
-                }
-            }
-        }
-        children.retain(|_name, info| info.hash.is_some() || info.has_children);
+        // ⛔ **The live tree is TYPE-BLIND** (post-0.8.4 -E E3; `ENTITY-NATIVE-
+        // TYPE-SYSTEM` §4.9: *"the tree layer does not interpret entity
+        // types"*). A `system/deletion-marker` put at a path is an ordinary
+        // binding — `get` returns it, so the listing shows it. This loop hid
+        // marker-bound leaves, which made `get` and a listing disagree about one
+        // path; live deletion is `put(path, null)` (§6.3), and markers belong to
+        // version tries, where a merge must tell *deleted* from *no opinion*.
 
-        // §6.3's per-entry filter. Applied AFTER the deletion-marker
-        // suppression and BEFORE `count`, so the count is the filtered count as
-        // the MUST requires.
+        // §6.3's per-entry filter. Applied BEFORE `count`, so the count is the
+        // filtered count as the MUST requires.
         children
             .retain(|name, _info| self.path_allowed(ctx, "get", &format!("{}{}", prefix, name)));
 
@@ -3915,6 +3900,74 @@ mod tests {
         assert_eq!(result.result.entity_type, entity_types::TYPE_TREE_LISTING);
     }
 
+    /// ⛔ **The live tree is TYPE-BLIND** (post-0.8.4 -E E3): a
+    /// `system/deletion-marker` put at a path is an ordinary binding — `get`
+    /// returns it and the listing shows it. This tree hid marker-bound leaves
+    /// from listings, so `get` and a listing disagreed about one path.
+    /// Mutation: restore the filter → the listing counts one entry.
+    #[tokio::test]
+    async fn a_deletion_marker_put_is_an_ordinary_binding_listed_and_got() {
+        let tree = make_tree();
+        tree.put_async(&qp("docs/a"), make_entity("test", "a"))
+            .await
+            .unwrap();
+        let marker = entity_entity::canonical_deletion_marker_entity();
+        tree.put_async(&qp("docs/gone"), marker.clone())
+            .await
+            .unwrap();
+
+        let got = tree
+            .handle(&make_handler_context(
+                "get",
+                None,
+                Some(vec![qp("docs/gone")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(got.status, STATUS_OK);
+        assert_eq!(got.result.content_hash, marker.content_hash);
+
+        let listing = tree
+            .handle(&make_handler_context("get", None, Some(vec![qp("docs/")])))
+            .await
+            .unwrap();
+        assert_eq!(listing.status, STATUS_OK);
+        let val = decode_cbor(&listing.result.data);
+        let count = cbor_map_get(val.as_map().unwrap(), "count")
+            .as_integer()
+            .unwrap();
+        assert_eq!(
+            i128::from(count),
+            2,
+            "-E E3: the marker-bound path is listed like any other binding"
+        );
+    }
+
+    /// ⛔ **A trailing `/` names a listing, never a binding** (post-0.8.4 -E
+    /// E7): `put` requires a resource, so `docs/dir/` is `400
+    /// malformed_resource` and nothing is bound — while `get` on the same
+    /// spelling is the listing (`test_handler_get_listing`).
+    #[tokio::test]
+    async fn a_put_at_a_trailing_slash_is_malformed_resource() {
+        let tree = make_tree();
+        let params =
+            entity_ecf::Value::Map(vec![(entity_ecf::text("entity"), entity_ecf::Value::Null)]);
+        let result = tree
+            .handle(&make_handler_context(
+                "put",
+                Some(params),
+                Some(vec![qp("docs/dir/")]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.status, 400);
+        let val = decode_cbor(&result.result.data);
+        assert_eq!(
+            cbor_map_get(val.as_map().unwrap(), "code").as_text(),
+            Some("malformed_resource")
+        );
+    }
+
     #[tokio::test]
     async fn test_handler_unknown_operation() {
         let tree = make_tree();
@@ -5764,6 +5817,83 @@ mod tests {
         // attributable to the exclude and not to a deny-everything peer.
         let allowed = external_ctx("get", None, Some(vec![qp("app/public")]), cap);
         assert_eq!(tree.handle(&allowed).await.unwrap().status, STATUS_OK);
+    }
+
+    /// ⛔ **§3.6 rule 2 reaches LISTINGS** (`0.8.4.3`; arch `-06-k` row 30: *"an
+    /// unreadable `peers` value satisfies no authority check, listings
+    /// included"*). Grant A covers `app/*` but excludes `app/secret`; grant B
+    /// covers `app/secret` and its `peers` holds a value that is not a peer-id,
+    /// in `include` or in `exclude`. B satisfies no dispatch — and it listed
+    /// `secret`, with its hash, and admitted the direct read here: the path loop
+    /// (`grants_admit_path`) never read `peers`. **Control:** with B's `peers`
+    /// readable (`*`), the same B lists and reads `secret`, so the omission is
+    /// the rule's.
+    #[tokio::test]
+    async fn a_listing_omits_a_child_only_an_unreadable_peers_grant_covers() {
+        let tree = make_tree();
+        let peer = test_peer_id();
+        tree.put_async(&qp("app/public"), make_entity("t", "public"))
+            .await
+            .unwrap();
+        tree.put_async(&qp("app/secret"), make_entity("t", "secret"))
+            .await
+            .unwrap();
+        let secret_only = |peers: entity_capability::IdScope| entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec![format!("/{}/system/tree", peer)]),
+            resources: entity_capability::PathScope::new(vec![format!("/{}/app/secret", peer)]),
+            operations: entity_capability::IdScope::new(vec!["get".into()]),
+            peers: Some(peers),
+            constraints: None,
+            allowances: None,
+        };
+        for (label, peers, listed) in [
+            (
+                "include holds a non-peer-id",
+                entity_capability::IdScope::new(vec!["not-a-peer".into()]),
+                false,
+            ),
+            (
+                "exclude holds a non-peer-id",
+                entity_capability::IdScope::with_exclude(
+                    vec!["*".into()],
+                    vec!["not-a-peer".into()],
+                ),
+                false,
+            ),
+            ("CONTROL: `*`", entity_capability::IdScope::all(), true),
+        ] {
+            let mut cap = prefix_cap_excluding_secret(&peer);
+            cap.grants.push(secret_only(peers));
+
+            let ctx = external_ctx("get", None, Some(vec![qp("app/")]), cap.clone());
+            let result = tree.handle(&ctx).await.unwrap();
+            assert_eq!(result.status, STATUS_OK, "{label}: the prefix read");
+            let val = decode_cbor(&result.result.data);
+            let entries = cbor_map_get(val.as_map().unwrap(), "entries")
+                .as_map()
+                .unwrap()
+                .clone();
+            let names: Vec<&str> = entries.iter().filter_map(|(k, _)| k.as_text()).collect();
+            assert!(names.contains(&"public"), "{label}: grant A's child");
+            assert_eq!(
+                names.contains(&"secret"),
+                listed,
+                "{label}: `secret` is covered by grant B alone"
+            );
+
+            let direct = external_ctx("get", None, Some(vec![qp("app/secret")]), cap);
+            let out = tree.handle(&direct).await.unwrap();
+            if listed {
+                assert_eq!(out.status, STATUS_OK, "{label}: the direct read");
+            } else {
+                assert_eq!(
+                    (out.status, error_code(&out).as_str()),
+                    (STATUS_FORBIDDEN, "capability_denied"),
+                    "{label}: the direct read, the pair"
+                );
+            }
+        }
     }
 
     /// ⛔ **§6.8 row 1's CEILING at this access site: a path the caller's

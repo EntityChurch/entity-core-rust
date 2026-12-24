@@ -153,8 +153,10 @@ impl ResolutionLog {
         };
         Some((seq, entry.to_entity().ok()?))
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl ResolutionLog {
     pub fn peek_next_seq(&self) -> u64 {
         self.next_seq.load(Ordering::SeqCst)
     }

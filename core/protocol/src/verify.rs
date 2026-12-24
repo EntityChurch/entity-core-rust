@@ -413,8 +413,15 @@ pub fn verify_request_judging(
     // `InvalidSignature` → the `401` mapping below). The predicate is
     // fail-closed either way; this keeps the two remedies apart, which is the
     // same rule F159 itself turns on.
-    KeyType::from_label(&author_identity.key_type)
+    let author_key_type = KeyType::from_label(&author_identity.key_type)
         .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+    // ⛔ **A key type this peer does not VERIFY is `400 unsupported_key_type`,
+    // here, where a signature under it must verify** (§7.3, §1.5; post-0.8.4
+    // -C row 4). The predicate below would answer `false` and the caller would
+    // read a forged signature (`401`) into a key this peer cannot check.
+    if !author_key_type.supports_signing() {
+        return Err(ProtocolError::UnsupportedKeyType(author_key_type.byte()));
+    }
 
     if !entity_handler::any_signature_verifies(
         envelope.included.values(),
@@ -482,11 +489,13 @@ pub fn verify_request_judging(
         .find_included(&capability_hash)
         .ok_or_else(|| normalize(ProtocolError::MissingCapabilityEntity))?;
 
-    if cap_entity.entity_type != TYPE_CAP_TOKEN {
-        return Err(ProtocolError::Invalid(
-            "capability is not system/capability/token".into(),
-        ));
-    }
+    // ⛔ **The leaf's TYPE is judged at the chain step, with every other
+    // link's** (core `-H` H1, in `chain_structure`): `403 capability_denied`,
+    // after the leaf's grantee tests (§5.2's order). It was refused here,
+    // ahead of the grantee, as `400 invalid` — the wrong code at the wrong
+    // step. A leaf of another type is not decoded as a token below; the chain
+    // step refuses it before the decode is needed.
+    let leaf_is_token = cap_entity.entity_type == TYPE_CAP_TOKEN;
 
     // ⛔ **`-41-C` G10/G11 and `-41-B` G4: the leaf's `grantee` is judged
     // first, from the leaf's own bytes, in one order** — absent or does not
@@ -515,7 +524,7 @@ pub fn verify_request_judging(
         CapabilityToken::from_entity(cap_entity)
             .map_err(|e| ProtocolError::Invalid(format!("capability decode: {}", e)))
     };
-    let cap_token = if leaf_unrun {
+    let cap_token = if leaf_unrun || !leaf_is_token {
         None
     } else {
         Some(decode_token()?)
@@ -1271,30 +1280,37 @@ pub async fn stored_authority_live_async(
 pub enum PersistedChain {
     /// Every fact the check re-reads holds.
     Live,
-    /// A link is not held here, does not decode, or the walk is past
+    /// A link is not held here, is not a `system/capability/token` (core
+    /// `-H`), does not decode, or the walk is past
     /// [`MAX_CHAIN_DEPTH`]: *"a chain that is no longer held is not valid"*.
     NotHeld,
     /// §5.1 `is_revoked` over any link.
     Revoked,
     /// A link is outside its validity interval (§5.5).
     OutsideInterval,
-    /// The root has no issuance record here (-K §5.5 root trust). Not
-    /// revocation: a peer MAY drop a record.
-    RootUnrecorded,
 }
 
 /// ⛔ **The ONE statement of what a check of a PERSISTED chain re-reads**
-/// (`-41-C` F9 DRAFT 5, core §6.2 rule 3 / §6.8 item 5): *"the facts about
-/// that chain that can change after the mint: that it is still held, every
-/// link's revocation (§5.1 `is_revoked`), every link's validity interval, and
-/// the root's issuance record"*, from `link` to its root, over durable state.
-/// Signatures and linkage were verified when it was persisted and cannot
-/// change (every link is named by its content hash), so they are not re-read.
+/// (`-41-C` F9 DRAFT 5, core §6.2 rule 3 / §6.7 item 5): that it is still
+/// held, every link's revocation (§5.1 `is_revoked`) and every link's validity
+/// interval, from `link` to its root, over durable state. Signatures and
+/// linkage were verified when it was persisted and cannot change (every link
+/// is named by its content hash), so they are not re-read.
+///
+/// ⛔ **And NOT the root's issuance record** — §5.1: *"A stored entry carrying
+/// `minted_under` (§6.2) does not read its root's record."* §6.7 item 5 lists
+/// the record among what the check re-reads; the two sentences contradict, and
+/// arch ruled §5.1 (`-07-a` §6; -K's review: requiring it *"would make every
+/// record eviction silently end stored authority"*). post-0.8.4 -F §5 rests on
+/// it: **a dropped record ends the token; a `revoke` ends both.** It matters
+/// since -F: records accumulate per fresh mint, a peer SHOULD drop handshake
+/// tokens' first, and each such drop ended what was registered or configured
+/// under it here until 2026-12-07.
 ///
 /// Two consumers: [`stored_authority_live_async`] (a policy entry, IDENTITY's
 /// `peer_config`) and the dispatcher's handler-grant check. Before this, the
 /// first read held-and-unrevoked and the second added only the first link's
-/// interval; neither re-read an ancestor's interval or the root's record.
+/// interval; neither re-read an ancestor's interval.
 ///
 /// ⛔ **`Err` when a read could not be done** — never a verdict.
 pub async fn persisted_chain_async(
@@ -1303,7 +1319,6 @@ pub async fn persisted_chain_async(
 ) -> Result<PersistedChain, entity_store::StoreError> {
     let mut links = Vec::new();
     let mut next = Some(*link);
-    let mut root = *link;
     while let Some(h) = next {
         if links.len() > MAX_CHAIN_DEPTH as usize {
             return Ok(PersistedChain::NotHeld);
@@ -1311,13 +1326,20 @@ pub async fn persisted_chain_async(
         let Some(entity) = view.content_store.load(&h).await? else {
             return Ok(PersistedChain::NotHeld);
         };
+        // ⛔ **core `-H` H1 at stored authority (§6.5): a persisted link of
+        // another type is not a capability**, so the chain does not hold one —
+        // the handler grant is `403 permission_denied` at dispatch-time grant
+        // validation, a policy entry or `peer_config` resting on it is dead.
+        // The fields below decode from any entity's data.
+        if entity.entity_type != TYPE_CAP_TOKEN {
+            return Ok(PersistedChain::NotHeld);
+        }
         let Ok(fields) = decode_capability_chain_fields(&entity.data) else {
             return Ok(PersistedChain::NotHeld);
         };
         if fields.unrun_address.is_some() {
             return Ok(PersistedChain::NotHeld);
         }
-        root = h;
         next = fields.parent;
         links.push(fields);
     }
@@ -1330,11 +1352,6 @@ pub async fn persisted_chain_async(
             .is_valid()
     }) {
         return Ok(PersistedChain::OutsideInterval);
-    }
-    if !entity_handler::holds_issuance_record_async(view.local_peer_id, &root, view.location_index)
-        .await?
-    {
-        return Ok(PersistedChain::RootUnrecorded);
     }
     Ok(PersistedChain::Live)
 }
@@ -1753,6 +1770,38 @@ fn chain_structure(
         }
     }
 
+    // ⛔ **2-H1. EVERY LINK IS A `system/capability/token`, OR IT IS REFUSED
+    //    `403 capability_denied` `[MUST]`** (core `-H` DRAFT 1, keystone F336):
+    //    *"Every entity a chain collects is a `system/capability/token`. One
+    //    that is not is refused at the chain step, `403 capability_denied`,
+    //    with M3's structural checks and before any signature, at every caller
+    //    of this function."*
+    //
+    //    §7.3 separates what one key signs **by type**, and the type is inside
+    //    the hashed bytes — which separates nothing unless the verifier reads
+    //    it. The collector decodes `granter`/`grantee`/`parent` from any
+    //    entity, so a document a holder signed for another purpose, of an open
+    //    type carrying a token's fields, verified here as that holder's
+    //    delegation. ⚠ **Every link, not the leaf:** a parent fetched by hash
+    //    is as attacker-chosen as the leaf (`-H` §2 item 4). This tree tested
+    //    the leaf at `verify_request` only, as a `400`, and reached a parent's
+    //    type only through attenuation's `CapabilityToken::from_entity`; the
+    //    `NEVER_MATCH` pass below SKIPS a link that does not decode, and a
+    //    caller verifying a one-link chain directly reached neither.
+    //
+    //    Here: after collection and `minted_under` (both `403` too), before
+    //    the `400` address-format test, as `-H` §4 puts it — the first test of
+    //    the per-link structural loop — and before every signature.
+    for (entity, _fields) in chain.iter() {
+        if entity.entity_type != TYPE_CAP_TOKEN {
+            return Err(ProtocolError::CapabilityInvalid(format!(
+                "chain link {} is a `{}`, not a `system/capability/token`: a signature \
+                 over an entity of another type is never a delegation (core -H; §7.3)",
+                entity.content_hash, entity.entity_type
+            )));
+        }
+    }
+
     // ⛔ **2-G4. EVERY ADDRESS INSIDE THE CHAIN UNDER A FORMAT THIS PEER DOES
     //    NOT RUN IS `400 unsupported_content_hash_format`, NAMED** (`-41-B` G4
     //    DRAFT 7, arms (f)–(h)): a single-sig `granter` (the leaf's included),
@@ -1946,8 +1995,15 @@ fn chain_structure(
                 // map is a **fifth** — a `code` that reaches the wire without
                 // ever appearing as an argument at a call site. The scan now
                 // reads it; see that file's `enum_codes` half.
-                KeyType::from_label(&granter_identity.key_type)
+                let granter_key_type = KeyType::from_label(&granter_identity.key_type)
                     .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+                // ⛔ **A link granted under a key type this peer does not
+                // verify is `400 unsupported_key_type`** (§7.3; post-0.8.4 -C
+                // row 4, go `-06-a` §2), never the `capability_denied` a
+                // non-verifying signature earns below: the remedy differs.
+                if !granter_key_type.supports_signing() {
+                    return Err(ProtocolError::UnsupportedKeyType(granter_key_type.byte()));
+                }
                 if !entity_handler::any_signature_verifies(
                     included.values(),
                     &current_hash,
@@ -2609,11 +2665,31 @@ pub(crate) fn decode_capability_chain_fields(
                 },
                 _ => return Err(ProtocolError::Invalid("parent is not a system/hash".into())),
             },
-            Some("minted_under") => {
-                if let Some(b) = v.as_bytes() {
-                    minted_under = Hash::from_bytes(b).ok();
+            // ⛔ **A `minted_under` the link carries and that does not decode
+            // is a link that does not decode** (the walker's `Unreachable`,
+            // `403 capability_denied`, the pair C-10 gives a well-formed one):
+            // this was `from_bytes(b).ok()` with any non-bytes value skipped,
+            // so a link that CARRIES the field read as one that does not and
+            // C-10's refusal never ran — and the token decoder, which refuses
+            // the same bytes, then answered the leaf `400`. One reading with
+            // `CapabilityToken::from_entity` (-F Am. 3 F11/F12). Null is
+            // absent (§1.3).
+            Some("minted_under") => match v {
+                ciborium::Value::Null => {}
+                ciborium::Value::Bytes(b) => match Hash::from_bytes(b) {
+                    Ok(h) => minted_under = Some(h),
+                    Err(e) => {
+                        return Err(ProtocolError::Invalid(format!(
+                            "minted_under does not decode: {e}"
+                        )))
+                    }
+                },
+                _ => {
+                    return Err(ProtocolError::Invalid(
+                        "minted_under is not a system/hash".into(),
+                    ))
                 }
-            }
+            },
             Some("created_at") => {
                 // A `created_at` that is not a `primitive/uint` reads as 0 —
                 // the epoch — which is the fail-closed direction here: it is

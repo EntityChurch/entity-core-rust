@@ -105,7 +105,7 @@ impl TypeHandler {
                 );
             }
         };
-        let (entity_value, type_path_override) = match parse_validate_request(&params_value) {
+        let (entity_value, type_name_override) = match parse_validate_request(&params_value) {
             Ok(t) => t,
             Err(e) => {
                 return HandlerResult::error(
@@ -115,13 +115,25 @@ impl TypeHandler {
             }
         };
 
-        // Extract the entity's type + data from the inline core/entity map.
-        let entity_type = match entity_value.get("type").and_then(|v| v.as_text()) {
-            Some(s) => s.to_string(),
+        // ⛔ **`type_name` absent means the entity's own type `[MUST]`; both
+        // absent is `400 invalid_request`** (post-0.8.3.38 -D D1). A present
+        // `type_name` stands without `entity.type`: it is the check against a
+        // type the entity does not claim.
+        let entity_type = entity_value
+            .get("type")
+            .and_then(|v| v.as_text())
+            .map(str::to_string);
+        let validating_a_type_definition = entity_type.as_deref() == Some("system/type");
+        let type_name = match type_name_override.or(entity_type) {
+            Some(name) => name,
             None => {
                 return HandlerResult::error(
                     STATUS_BAD_REQUEST,
-                    error_entity("invalid_request", "entity.type missing"),
+                    error_entity(
+                        "invalid_request",
+                        "validate needs a type to check against: type_name and entity.type are \
+                         both absent (§3.10)",
+                    ),
                 );
             }
         };
@@ -131,7 +143,6 @@ impl TypeHandler {
             .unwrap_or(Value::Map(vec![]));
 
         // Resolve type definition by Strategy 1.
-        let type_name = type_path_override.unwrap_or(entity_type.clone());
         let type_def_data = match self.resolve_type(&type_name).await {
             Ok(Some(v)) => v,
             Err(e) => {
@@ -245,7 +256,7 @@ impl TypeHandler {
         // §6.4 narrowing verification — when the entity being validated
         // IS a `system/type` definition with `extends`, walk the parent
         // chain and verify per-field per-constraint narrowing.
-        if entity_type == "system/type" {
+        if validating_a_type_definition {
             let narrowing_violations = match narrowing::verify_narrowing(
                 &entity_data,
                 &self.local_peer_id,
@@ -583,17 +594,19 @@ fn parse_validate_request(value: &Value) -> Result<(Value, Option<String>), Stri
         .as_map()
         .ok_or_else(|| "validate-request must be a map".to_string())?;
     let mut entity_v: Option<Value> = None;
-    let mut type_path: Option<String> = None;
+    let mut type_name: Option<String> = None;
     for (k, v) in map {
         match k.as_text() {
             Some("entity") => entity_v = Some(v.clone()),
-            Some("type_path") => type_path = v.as_text().map(String::from),
+            // -D D1: `type_name`. A sender still writing `type_path` is
+            // validated against the entity's own type — the field is unknown.
+            Some("type_name") => type_name = v.as_text().map(String::from),
             _ => {}
         }
     }
     Ok((
         entity_v.ok_or_else(|| "missing entity".to_string())?,
-        type_path,
+        type_name,
     ))
 }
 

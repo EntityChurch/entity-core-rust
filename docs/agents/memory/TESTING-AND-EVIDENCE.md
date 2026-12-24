@@ -29,6 +29,7 @@ lives here). Each is a gate that **passed** while the defect it exists for was l
 | a `CODE_*` constant **defined in more than one crate**, resolved tree-wide **by name, first match** | QUORUM's own `CODE_INVALID_REQUEST` respelled `"invalid_quorum"` and every gate stayed green, reading relay's `"invalid_request"` instead. Found only by mutating the new per-crate slot gate (companion DRAFT 14 item 47, 2026-11-04); a file's own constant now wins in `codes_at_sites` |
 | a **build lane** that names the crates it compiles, and a crate whose cross-target half no lane named | `entity-local-files`' vocabulary became wasm32-portable (K-12, 2026-11-05) and `make wasm` never built it: a native import planted in `types.rs` left the old lane green. The lane now names the crate; mutation-checked both ways |
 | the store contract suite **called by name**, case by case, in each backend's own test module | a case added to `test_suite.rs` ran on whichever backends someone remembered, and the browser stores ran **none** of it until step 5 (e) (2026-11-19). Now two closed lists every backend runs (`run_content_cases`, `run_index_cases`) and a gate over the file's own `test_*` names: `every_case_is_in_a_list_every_backend_runs`, mutation-checked |
+| a file's **production part** read as *"everything above its first `#[cfg(test)]`"*, and sixteen files with production code below one (a `mod tests;` line, a test-only `use` or method, an early inline test module) | **every** source-scan gate (thirteen) blind to those regions at once: 1,810 lines of COMPUTE, ATTESTATION's `verify_attestation_signature` calls, STORE's journal, ROLE/QUORUM/IDENTITY's re-exports, the policy entry's `minted_under` encoder. Found writing `stored_minted_under_homes.rs` (core `-G`/`-F` round, 2026-12-07; retired the same day by `-F` F11, when the naming came to read the field rather than a list of homes), whose count came up one short. Items moved to the files' ends; gate `the_production_part_ends_at_the_first_cfg_test.rs` |
 | a sibling's wire row that drives only a **literal** `deliver_to` | CONTINUATION §3.6a's pattern (`*` in path or operation) live at our seat while go's `deliver_token_names_one_handler_path_operation` PASSED on our parent; the pattern arms are in-process at go, so no wire row measured it at any seat (2026-11-09, G-09a-1; asked of go) |
 
 ⚠ **A widening can silently narrow.** Bounding `rsplit("::")` to the whole remainder rather than
@@ -1592,6 +1593,19 @@ peer weakly, bound in `start_engines`. **Enforcement:**
 `relay_forwarder::tests::g25r4_a_relay_hop_s_dial_carries_the_relay_s_grant` drives the real `forward`
 (red with `grant_from` forced to `None`), plus its unbound control.
 
+**The seventh shape, 2026-12-07 (arch `-06-k` row 11, relayed in go `-07-b`) — an EXCEPTION wired into one
+road.** §6.6 invariant 2's one exception (§6.8 item 1: a compiled handler that declares no scope, with its
+grant absent, is dispatched with no authority) stood inline in the wire dispatch alone. The local and
+sub-dispatch road (`make_execute_fn`'s child grant check) refused the same handler `403 permission_denied`.
+No row drove the exception at any seat (keystone), so neither road was measured. `build` seeds an empty grant
+for every registered pattern, so the arm is reached only when that binding is gone, which no fixture arranged.
+**Do:** a carve-out from a refusal is a step like any other; when a refusal exists on two roads, grep for
+its exception on both. **Fix:** one predicate, `dispatched_with_no_authority`, called by both roads.
+**Enforcement:** `the_absent_grant_exception_is_a_compiled_handler_declaring_no_scope.rs` (red with the
+local road's call removed, measured with `scripts/mutate.sh`), whose control is the same handler declaring a
+scope (`403 permission_denied`). Its body's sub-dispatch is `403 capability_denied`: from the tree's side the
+probe is the caller.
+
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 
 - ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one
@@ -1768,6 +1782,12 @@ green: a boot over an index it cannot read is exactly what the rule exists to st
 `cp f f.orig; <mutate f>; cargo test; mv f.orig f; cargo test`: the restored file carries `f.orig`'s mtime,
 OLDER than the mutated build's, so cargo judges the build fresh and the second run tests the mutated code: a false
 red (or a false green) on the restore. **Restore with `cp f.orig f`, or `touch f` after the `mv`.**
+
+⛔ **It bit again on 2026-12-06** (the `-E` round): a hand-rolled helper restored with `mv`, and a row read red
+against intact source. Prose did not stop it, so it is a tool now: **`scripts/mutate.sh <file> <old> <new> <cargo
+test args>`** restores and `touch`es on exit, and refuses (exit 2) a mutation whose text does not occur exactly once
+— the other way a mutation reports the wrong thing (*a mutation that does not apply reads as "the row is vacuous"*).
+Use it rather than writing another.
 
 ## A deletion takes its doc block with it, and the rationale lived there (2026-11-18, step 5 (d2))
 

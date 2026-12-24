@@ -27,9 +27,6 @@ pub mod registration;
 pub mod resolver;
 pub(crate) mod result;
 
-#[cfg(test)]
-mod tests;
-
 pub use data::{
     normalize_name, validate_name_safety, BindingData, DispatchRule, IssuerPolicyData,
     LocalNameConfigData, PinnedBinding, RegisterRequestData, ResolutionLogData, ResolutionResult,
@@ -269,3 +266,6 @@ pub enum RegistryError {
     #[error("invalid registry request: {0}")]
     Invalid(String),
 }
+
+#[cfg(test)]
+mod tests;

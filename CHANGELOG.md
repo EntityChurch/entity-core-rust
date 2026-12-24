@@ -13,6 +13,105 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+The round below implements protocol proposals that have not yet folded into a numbered protocol text:
+core `-F` DRAFT 1 with Amendments 1 to 3, core `-G` DRAFT 1 with Amendment 1, core `-H` DRAFT 1, core `-E` DRAFT 2 (its E1 withdrawn by
+Amendment 2), `-A` R4 and R8, and `-38-D` D1–D3.
+
+### Changed in ways that can break an existing caller
+
+**Breaking: yes.** The wire changed (`validate`'s request), a handshake no longer revokes, and several
+requests now answer with a refusal where they were served.
+
+- **Behaviour: a handshake mint revokes nothing.** A token minted at `authenticate` or `connect:renew`, at
+  either end of a connection, leaves every earlier token of that identity live; neither is revoked nor its
+  issuance record dropped because another was minted. Earlier releases revoked the token a fresh mint
+  replaced, which reached past its own connection: a `renew` on one connection ended the token another was
+  using, with what had been registered or configured under it. An identity can now hold several tokens,
+  each ending at its `ttl_ms`, its revocation, or the drop of its record. **A complete withdrawal is the
+  policy write, then `revoke` of every root issued to the identity**, which `Peer::issued_roots_for` (and
+  `entity_handler::issued_roots_for_async`) names: from the issuance records, and from the chain every
+  entry stored in this peer's namespace that carries `minted_under` rests on, whatever wrote it, whether
+  or not that root's record is still held and whatever the state of the chain's other links. It names
+  every unrevoked root, expired or not, and reads no clock: a root skipped as expired would be honored
+  again after the clock stepped back. The tokens `authenticate` and `renew` delivered and those `request`
+  minted are named alike. It fails with an error, naming nothing short, when a record or a stored entry
+  cannot be judged; `minted_under: null` is absent, not an entry that cannot be judged.
+- **Security: every link of a capability chain must be a `system/capability/token`.** A chain link of
+  any other type is refused at the chain step with `403 capability_denied`, before any signature, on a
+  request's chain, on stored authority and on a chain verified directly. A holder's signature over an
+  entity of another type whose fields read as a token (a signed document, a message) verified as that
+  holder's delegation: a one-link chain verified directly was accepted, and a stored handler grant whose
+  persisted chain held such a link was dispatched. A presented capability of another type, and such a
+  link inside a request's chain, were refused `400 verification_failed`; both now answer `403
+  capability_denied`, after the leaf's grantee tests.
+- **Security / behaviour: a policy entry that does not decode is dead, never absent and never live.**
+  What is bound at `system/capability/policy/{key}` and does not decode as a policy entry (another type,
+  data that is not a CBOR map, `grants` missing or malformed, or `ttl_ms`, `expires_at` or `minted_under`
+  present with the wrong type) now matches and grants nothing at the handshake, `renew` and `request`
+  alike: it suppresses `default`, and its `ttl_ms`, where that field still reads, sets the lifetime.
+  The handshake read an entry whose `minted_under` was not a hash as live, its grants applied; both
+  readers read the other cases as no entry, so `default`, which may grant more, applied. A
+  `minted_under: null` is absent: `request` read it as dead. New:
+  `entity_capability::read_stored_policy_entry`, `PolicyEntryReading`, `StoredPolicyEntry`.
+- **Security / behaviour: a capability token whose `minted_under` is not a hash does not decode.**
+  `CapabilityToken::from_entity` read a `minted_under` that was present, not `null` and not bytes as
+  absent. A stored handler grant carrying one was therefore dispatched as resting on nothing, and the
+  withdrawal naming passed over it rather than failing. Both decoders of a chain link now refuse it,
+  and `null` stays absent. A stored grant carrying one is refused at dispatch with `403
+  permission_denied`, and the naming fails, naming its path. A presented capability, or a link in its
+  chain, carrying one answers `403 capability_denied`: a text or integer value used to verify, and
+  bytes that are not a hash were refused `400 verification_failed`.
+- **Behaviour: a reactive compute re-evaluation's budget comes from the grant entry that authorized
+  the install.** It used the first entry of the installation grant that carried a `system/compute`
+  constraint, even one scoped to another peer or another handler. Such an entry, placed first with a
+  looser budget, outran the installer's budget for this peer. The entry is now the one an `install`
+  request at the root expression path matches. With none, the peer defaults apply.
+- **Security / behaviour: a path check matches a grant's `peers` against this peer.**
+  `check_path_permission`, `check_caller_path` and every listing filter built on them now require the
+  grant that admits a path to include this peer in its `peers` scope (absent means this peer), in the same
+  grant as its other dimensions. A capability holding one grant scoped to another peer beside a grant that
+  passes dispatch had that grant's paths listed, read through `extract` and written through `merge` here,
+  while a `get` naming the path was refused. The HTTP live surface's listing-descent applies the same match.
+- **API:** new `entity_capability::grant_admits_local_peer`, `Peer::issued_roots_for`,
+  `entity_handler::issued_roots_for_async`,
+  `entity_handler::require_single_listing_path` and `InboundReentryEndpoint::with_channel`.
+  `entity_protocol::PersistedChain::RootUnrecorded` is removed; an exhaustive `match` must drop it.
+- **Behaviour: a stored authority no longer reads its root's issuance record.** A policy entry, a
+  handler grant or an identity `peer_config` recorded under a capability (`minted_under`) ended when
+  that capability's root record was dropped. It now ends when the capability is revoked, expires, or is
+  no longer held. Dropping a record ends the token itself, as before.
+- **Behaviour:** a grant whose `peers` holds a value that is neither `*` nor a peer-id now admits no
+  path in a handler's path checks or listing filters, as at dispatch. A listing could show a child,
+  with its content hash, that only such a grant covered.
+- **Wire: `system/type:validate` names its type `type_name`**, optional (it was `type_path`); absent, the
+  entity's own `type` is used, and with both absent the answer is `400 invalid_request`. A sender still
+  writing `type_path` is validated against the entity's own type.
+- **Behaviour:** `system/capability:request` and `:delegate` refuse a mint whose interval would be empty
+  (`ttl_ms: 0`, or a parent or caller capability already past its end) with `403 capability_expired`,
+  storing nothing. They minted an already-expired token.
+- **Behaviour:** an operation that requires a resource answers a single target ending in `/` with
+  `400 malformed_resource` (a trailing `/` names a listing). `tree:get` and `local-files:list`, which ask
+  for listings, are unchanged.
+- **Behaviour:** the live tree no longer hides a path bound to a `system/deletion-marker` from listings;
+  the marker is an ordinary binding. Live deletion is `put` with a null entity.
+- **Behaviour:** a request whose author, or a chain link whose granter, uses a key type this peer cannot
+  verify is `400 unsupported_key_type` (it was `401 authentication_failed` and `403 capability_denied`).
+
+### Fixed
+
+- The `system/handler` handler's published interface names its operations' types: `register` its
+  request and result, `unregister` `primitive/any`.
+- An accepted connection reports the channel binding its session ran on — what §4.2a's `expires_at`
+  obligation reads — where it assumed `ecs`, so a request sent over an accepted `plain` session carries
+  `expires_at`.
+- `connect:renew` sends the empty-params shape the protocol defines, a `primitive/any` over the empty
+  map, under the session's active hash format. It sent a `core/entity` at the floor format.
+- The pre-establishment byte counter no longer leaves refused bytes in the caller's buffer.
+- A compiled handler that declares no scope and has no grant bound is dispatched with no authority of
+  its own on a local or sub-dispatch too, as over the wire; it was refused `403 permission_denied`.
+- The SDK's `role().unassign(context, peer, None)` names the all-roles assignment as EXTENSION-ROLE spells
+  it, `…/assignment/{peer}`; it sent `…/assignment/{peer}/`, which the trailing-`/` rule refuses.
+
 ## [0.11.0] — 2026-12-03
 
 This section is the net change from `0.10.0` to `0.11.0`. Each item is stated once, in its final

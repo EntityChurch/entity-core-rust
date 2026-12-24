@@ -687,6 +687,26 @@ impl Peer {
         self.attestation_store.lookup(peer_identity_hash).await
     }
 
+    /// ⭐ **Every unrevoked root this peer issued to `identity`**, expired or
+    /// not (-F F10) (its `system/peer` content hash) — the handshake's, `renew`'s and
+    /// `request`'s alike (post-0.8.4 -F F3, §6.2's SHOULD expose). A complete
+    /// withdrawal is the policy write, **then** `revoke` of each of these: a
+    /// mint revokes nothing (F1), so an identity can hold several.
+    /// ⛔ **`Err` when a record could not be judged**, never a short list —
+    /// see [`entity_handler::issued_roots_for_async`].
+    pub async fn issued_roots_for(
+        &self,
+        identity: &entity_hash::Hash,
+    ) -> Result<Vec<entity_hash::Hash>, entity_store::StoreError> {
+        entity_handler::issued_roots_for_async(
+            self.peer_id.as_str(),
+            identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .await
+    }
+
     /// Bind a TCP listener on the configured address.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn listen(&self) -> Result<transport::TcpTransportListener, PeerError> {
@@ -2450,13 +2470,25 @@ impl PeerBuilder {
                 .with_retentions(retentions.clone()),
             );
             handler_registry.register(handlers_handler);
-            bootstrap_handler(
+            // §6.2's Handlers Handler block, with -E E2b's `unregister` entry:
+            // *"unregister has no params content — the pattern is carried in
+            // EXECUTE.resource"* (§3.12), so its input is `primitive/any`. The
+            // `system/handler/unregister-request` the old entry named was
+            // defined nowhere.
+            bootstrap_handler_typed(
                 &content_store,
                 &pipeline,
                 &pid,
                 "handler",
                 "system/handler",
-                &["register", "unregister"],
+                &[
+                    (
+                        "register",
+                        Some(entity_types::TYPE_HANDLER_REGISTER_REQ),
+                        Some(entity_types::TYPE_HANDLER_REGISTER_RES),
+                    ),
+                    ("unregister", Some("primitive/any"), None),
+                ],
             )
             .await?;
         }
@@ -3894,10 +3926,37 @@ async fn bootstrap_handler(
     bare_pattern: &str,
     operations: &[&str],
 ) -> Result<(), PeerError> {
+    let typed: Vec<OperationSpec<'_>> = operations.iter().map(|op| (*op, None, None)).collect();
+    bootstrap_handler_typed(store, pipeline, peer_id, name, bare_pattern, &typed).await
+}
+
+/// One operation's entry in a handler interface: `(name, input_type,
+/// output_type)`, each type written only when declared.
+type OperationSpec<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+/// [`bootstrap_handler`] for a handler whose interface names its operations'
+/// types, as §6.2's block for it does.
+async fn bootstrap_handler_typed(
+    store: &Arc<dyn ContentStore>,
+    pipeline: &Arc<dyn entity_store::WritePipeline>,
+    peer_id: &str,
+    name: &str,
+    bare_pattern: &str,
+    operations: &[OperationSpec<'_>],
+) -> Result<(), PeerError> {
     let ops = entity_ecf::Value::Map(
         operations
             .iter()
-            .map(|op| (entity_ecf::text(*op), entity_ecf::Value::Map(vec![])))
+            .map(|(op, input, output)| {
+                let mut spec = Vec::new();
+                if let Some(t) = input {
+                    spec.push((entity_ecf::text("input_type"), entity_ecf::text(*t)));
+                }
+                if let Some(t) = output {
+                    spec.push((entity_ecf::text("output_type"), entity_ecf::text(*t)));
+                }
+                (entity_ecf::text(*op), entity_ecf::Value::Map(spec))
+            })
             .collect(),
     );
 
@@ -5245,6 +5304,56 @@ mod tests {
             type_entries.len() >= 60,
             "Expected at least 60 types in tree, got {}",
             type_entries.len()
+        );
+    }
+
+    /// ⛔ **The Handlers Handler's interface names its operations' types as
+    /// §6.2's block does, with -E E2b's `unregister` entry:
+    /// `primitive/any`** — its pattern rides in `EXECUTE.resource` (§3.12), and
+    /// the `system/handler/unregister-request` the old entry named was defined
+    /// nowhere. A descriptor nothing in this tree reads: only a cross-impl
+    /// census sees it, so the row is here.
+    #[tokio::test]
+    async fn the_handlers_handler_interface_types_unregister_as_primitive_any() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        let iface = peer
+            .tree()
+            .load(&qp("system/handler/system/handler"))
+            .await
+            .unwrap()
+            .expect("the handlers handler's interface is bound");
+        let v: ciborium::Value = ciborium::from_reader(iface.data.as_slice()).unwrap();
+        let op = |name: &str| -> Vec<(String, String)> {
+            v.as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("operations")))
+                .and_then(|(_, ops)| ops.as_map())
+                .and_then(|ops| ops.iter().find(|(k, _)| k.as_text() == Some(name)))
+                .and_then(|(_, spec)| spec.as_map())
+                .map(|spec| {
+                    spec.iter()
+                        .filter_map(|(k, v)| {
+                            Some((k.as_text()?.to_string(), v.as_text()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| panic!("operation {name} is declared"))
+        };
+        assert_eq!(
+            op("unregister"),
+            vec![("input_type".to_string(), "primitive/any".to_string())]
+        );
+        assert_eq!(
+            op("register"),
+            vec![
+                (
+                    "input_type".to_string(),
+                    entity_types::TYPE_HANDLER_REGISTER_REQ.to_string()
+                ),
+                (
+                    "output_type".to_string(),
+                    entity_types::TYPE_HANDLER_REGISTER_RES.to_string()
+                ),
+            ]
         );
     }
 
@@ -10636,17 +10745,17 @@ mod tests {
         s65_acceptor_originates(true).await;
     }
 
-    /// ⛔ **-P at the DIALING end** (post-`0.8.3.33` -P DRAFT 2 §4–§5: *"a token
-    /// the dialing peer delivers to the peer it dials is a handshake token that
-    /// peer holds"*). C dials S at a §3 rendezvous key, so C mints S the §6.5
-    /// (b) reciprocal grant. It used to mint one on EVERY dial, recorded and
-    /// named in no durable slot, each live forever without a `ttl_ms`. Now:
-    /// - a re-dial under the same policy REUSES the slot's token (nothing
-    ///   revoked: a reverse-direction session keeps its authority);
+    /// ⛔ **-F F1 at the DIALING end** (post-0.8.4 -F F-4: *"F-1 with the
+    /// target dialing a harness peer twice, the entry narrowed between: the
+    /// first token accepted"*). C dials S at a §3 rendezvous key, so C mints S
+    /// the §6.5 (b) reciprocal grant through the one handshake slot:
+    /// - a re-dial under the same policy REUSES the slot's token (§4.2);
     /// - a re-dial after C narrows its entry for S mints fresh, the slot names
-    ///   the new token, and the one it replaced is marked.
+    ///   the new token — **and the first carries no marker and keeps its
+    ///   record, and C names both for S** (F3). Until -F the first was revoked
+    ///   here (-P, `0.8.3.38`), and this row asserted the marker.
     #[tokio::test]
-    async fn p_the_dialers_reciprocal_grant_is_the_slots_one_live_token() {
+    async fn f_a_dialers_re_mint_leaves_its_earlier_reciprocal_grant_live() {
         use transport::{MemoryListener, MemoryTransportRegistry};
 
         let registry = MemoryTransportRegistry::new();
@@ -10758,10 +10867,24 @@ mod tests {
         let t2 = dial().await;
         assert_ne!(t1, t2, "a narrowed entry mints");
         assert!(
-            marked(&t1),
-            "-P: the dialer's replaced reciprocal token is revoked"
+            !marked(&t1),
+            "-F F1: the dialer's earlier reciprocal token is not revoked by the mint"
         );
-        assert!(!marked(&t2), "the replacing token is live");
+        assert!(
+            entity_handler::holds_issuance_record_async(
+                &client_pid,
+                &t1,
+                shared.location_index.as_ref()
+            )
+            .await
+            .unwrap(),
+            "-F F1: nor is its record dropped because another was minted"
+        );
+        let mut named = client.issued_roots_for(&server_identity).await.unwrap();
+        named.sort_by_key(|h| h.to_hex());
+        let mut both = vec![t1, t2];
+        both.sort_by_key(|h| h.to_hex());
+        assert_eq!(named, both, "-F F3: C names both roots it issued S");
         server_handle.abort();
     }
 

@@ -16,9 +16,6 @@ pub mod index;
 pub mod reads;
 pub mod verifiers;
 
-#[cfg(test)]
-mod tests;
-
 pub use data::{hex_segment, AttestationData};
 pub use handler::{persist_attestation_async, AttestationHandler, PersistFailure};
 pub use helpers::{
@@ -79,3 +76,6 @@ pub enum AttestationError {
     #[error("invalid attestation: {0}")]
     Invalid(String),
 }
+
+#[cfg(test)]
+mod tests;

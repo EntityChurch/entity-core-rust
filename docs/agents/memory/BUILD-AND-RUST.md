@@ -396,3 +396,17 @@ accumulates. Cleared with nothing running, a cold `make lint` took 91 s and left
 we create. When the disk is tight, check its size first (`du -sh`), and delete it if no `cargo`/`rustc` is
 running. Do not hand that to the operator. A cache per checkout multiplies the problem: another checkout passes
 its own `TARGET_CACHE` and deletes it after.
+
+## `make test` runs `--release`, so a dependency's `debug_assert!` never fires in the gate (2026-12-06)
+
+**Symptom:** a native `cargo test` (debug) panics *inside tokio* — `read_to_end.rs: assertion left == right` — on
+a row `make test` passes, and the panic is there with your change stashed.
+
+**Mechanism.** The gate is `cargo test --release`. tokio states `AsyncRead`'s contract — *an `Err` advances
+nothing in the buffer* — as a `debug_assert!`, so only a debug build checks it. `preauth::Counted::poll_read`
+returned its §4.10(g) refusal after the inner read had already filled the buffer; release builds never noticed.
+
+**Enforcement:** none in the gate by construction. **Run the crate you touched natively in debug at least once**
+(`cargo test -p <crate>`); a panic inside a dependency there is a contract we broke, not noise. Fixed by rolling
+the buffer back (`buf.set_filled(before)`) before the `Err`.
+

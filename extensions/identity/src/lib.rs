@@ -46,9 +46,6 @@ mod road;
 pub mod sync_keeper;
 pub mod validation;
 
-#[cfg(test)]
-mod tests;
-
 pub use attestation_store::IdentityAttestationStore;
 
 pub use data::{IdentityBindingData, PeerConfigData};
@@ -80,3 +77,6 @@ pub enum IdentityError {
     #[error("invalid params: {0}")]
     InvalidParam(String),
 }
+
+#[cfg(test)]
+mod tests;

@@ -256,7 +256,7 @@ impl<'a> RoleOps<'a> {
         let seg = peer_segment_from_hash(&peer_hash);
         let path = match role_name {
             Some(r) => path_role_assignment(&context.into(), &seg, r),
-            None => prefix_role_assignment_peer(&context.into(), &seg),
+            None => path_role_assignment_all_roles(&context.into(), &seg),
         };
         let opts = path_resource_opts(path);
         let fut = self
@@ -275,7 +275,7 @@ impl<'a> RoleOps<'a> {
         let seg = peer_segment_from_hash(&peer_hash);
         let path = match role_name {
             Some(r) => path_role_assignment(&context.into(), &seg, r),
-            None => prefix_role_assignment_peer(&context.into(), &seg),
+            None => path_role_assignment_all_roles(&context.into(), &seg),
         };
         let opts = path_resource_opts(path);
         let fut = self
@@ -468,8 +468,12 @@ fn path_role_assignment(context: &str, peer_id_hex: &str, role_name: &str) -> St
     )
 }
 
-fn prefix_role_assignment_peer(context: &str, peer_id_hex: &str) -> String {
-    format!("{}{}/assignment/{}/", ROLE_PREFIX, context, peer_id_hex)
+/// `unassign`'s all-roles resource: `system/role/{context}/assignment/{peer_id_hex}`,
+/// the role segment omitted (EXTENSION-ROLE §4.4). ⚠ **No trailing `/`**: that spells a
+/// listing, and a resource-requiring operation refuses it `400 malformed_resource`
+/// (post-0.8.4 -E E7). This sent the sweep prefix, `…/{peer_id_hex}/`, until E7.
+fn path_role_assignment_all_roles(context: &str, peer_id_hex: &str) -> String {
+    format!("{}{}/assignment/{}", ROLE_PREFIX, context, peer_id_hex)
 }
 
 fn path_role_exclusion(context: &str, peer_id_hex: &str) -> String {

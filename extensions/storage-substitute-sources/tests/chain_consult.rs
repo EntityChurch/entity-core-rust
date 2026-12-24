@@ -267,3 +267,60 @@ async fn an_unreadable_chain_entry_is_a_transient_failure_not_an_empty_chain() {
         "an unreadable entry was dropped and the chain read empty: {result:?}"
     );
 }
+
+/// ⛔ **core -G Amendment 1 G4 at the consult: a consult grant narrowed by
+/// `constraints` is never honored wide.** `EXTENSION-SUBSTITUTE` §8 lets the
+/// consult-cap narrow by `constraints.source_peer_id` and
+/// `constraints.substitute_types`; this substrate applies neither, and so
+/// declares neither (`check_permission`, `NO_DECLARED_CONSTRAINT_KEYS`). G4's
+/// rule — a further decision from the caller's grants is `check_permission`'s,
+/// never a re-match of grant fields — then reads S-13: an entry carrying a key
+/// the decider does not enforce contributes nothing. So the narrowed entry is
+/// refused, for its own source and any other (over-refusal, the fail-closed
+/// direction), and never consulted for a source it excludes.
+///
+/// **Control:** the same entry without `constraints` passes the cap step and
+/// reaches the empty chain (`Disabled`).
+#[tokio::test]
+async fn a_consult_grant_narrowed_by_constraints_is_never_honored_wide() {
+    let hook = build_hook();
+    let target = fake_hash(0x31);
+    let allowed_source = fake_hash(0x32);
+    let other_source = fake_hash(0x33);
+    for (key, value) in [
+        (
+            "source_peer_id",
+            ciborium::Value::Bytes(allowed_source.to_bytes().to_vec()),
+        ),
+        (
+            "substitute_types",
+            ciborium::Value::Array(vec![ciborium::Value::Text("http".into())]),
+        ),
+    ] {
+        let mut narrowed = properly_scoped_consult_grant();
+        narrowed.constraints = Some(std::collections::BTreeMap::from([(key.to_string(), value)]));
+        let cap = token_with_grant(narrowed);
+        for source in [&allowed_source, &other_source] {
+            assert_eq!(
+                hook.consult(&target, Some(source), Some(&cap), None, &nop_execute_fn())
+                    .await,
+                Err(ConsultMiss::CapDenied),
+                "G4 / S-13: a consult entry narrowed by `{key}`, which the consult does \
+                 not enforce, contributes nothing — never a consult of any source"
+            );
+        }
+    }
+    let cap = token_with_grant(properly_scoped_consult_grant());
+    assert_eq!(
+        hook.consult(
+            &target,
+            Some(&other_source),
+            Some(&cap),
+            None,
+            &nop_execute_fn()
+        )
+        .await,
+        Err(ConsultMiss::Disabled),
+        "CONTROL: unconstrained, the cap step passes"
+    );
+}

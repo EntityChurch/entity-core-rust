@@ -33,9 +33,9 @@ pub use revoke_marker::{load_earliest_chain_expiry, write_revocation_marker_asyn
 pub mod issuance_record;
 pub use issuance_record::{
     drop_issuance_record_async, holds_issuance_record_async, holds_issuance_record_via,
-    record_issuance_async, refused_as_store_error, store_refusal, store_refusal_result,
-    sweep_expired_issuance_records_async, write_refusal_result, IssuanceSweep,
-    STATUS_INSUFFICIENT_STORAGE,
+    issued_roots_for_async, record_issuance_async, refused_as_store_error, store_refusal,
+    store_refusal_result, sweep_expired_issuance_records_async, write_refusal_result,
+    IssuanceSweep, STATUS_INSUFFICIENT_STORAGE,
 };
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
@@ -1347,7 +1347,39 @@ pub fn require_single_resource_path(
     local_peer_id: &str,
     what: &str,
 ) -> Result<String, HandlerResult> {
-    match optional_single_resource_path(resource_target, local_peer_id, what)? {
+    require_single(resource_target, local_peer_id, what, Subject::Binding)
+}
+
+/// [`require_single_resource_path`] for an operation whose resource names a
+/// **LISTING** — a directory an extension lists (`local-files:list`). A
+/// trailing `/` is how a listing is asked for (§1.4), so it is the one arm of
+/// §3.3's concrete-path clause this does not apply (post-0.8.4 -E E7 binds
+/// *"an operation that requires a resource"* because it targets a binding).
+/// The pattern arm stands: a listing is of one prefix.
+#[allow(clippy::result_large_err)]
+pub fn require_single_listing_path(
+    resource_target: Option<&entity_capability::ResourceTarget>,
+    local_peer_id: &str,
+    what: &str,
+) -> Result<String, HandlerResult> {
+    require_single(resource_target, local_peer_id, what, Subject::Listing)
+}
+
+/// What a single resource target names: a binding, or a listing (§1.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Binding,
+    Listing,
+}
+
+#[allow(clippy::result_large_err)]
+fn require_single(
+    resource_target: Option<&entity_capability::ResourceTarget>,
+    local_peer_id: &str,
+    what: &str,
+    subject: Subject,
+) -> Result<String, HandlerResult> {
+    match single_concrete(resource_target, local_peer_id, what, subject)? {
         Some(path) => Ok(path),
         // Both empties, deliberately: §3.3's *"an empty effective list IS the
         // absent case ... for an operation that REQUIRES a resource"* is
@@ -1387,6 +1419,16 @@ pub fn optional_single_resource_path(
     local_peer_id: &str,
     what: &str,
 ) -> Result<Option<String>, HandlerResult> {
+    single_concrete(resource_target, local_peer_id, what, Subject::Binding)
+}
+
+#[allow(clippy::result_large_err)]
+fn single_concrete(
+    resource_target: Option<&entity_capability::ResourceTarget>,
+    local_peer_id: &str,
+    what: &str,
+    subject: Subject,
+) -> Result<Option<String>, HandlerResult> {
     match single_effective_target(resource_target, local_peer_id, what)? {
         ResourceSubject::Absent => Ok(None),
         ResourceSubject::SelfExcluded => Err(self_excluded_refusal(what)),
@@ -1402,6 +1444,22 @@ pub fn optional_single_resource_path(
                         "malformed_resource",
                         &format!(
                             "{what} requires a concrete resource path, not the pattern {path}"
+                        ),
+                    ),
+                ));
+            }
+            // ⛔ **A trailing `/` names a LISTING, never a binding** (§1.4;
+            // post-0.8.4 -E E7): §3.3's concrete-path clause covers it beside
+            // the pattern. `tree:get` does not come through here — absent, it
+            // lists the root, and a trailing `/` is how a listing is asked for.
+            if subject == Subject::Binding && path.ends_with('/') {
+                return Err(HandlerResult::error(
+                    STATUS_BAD_REQUEST,
+                    error_entity(
+                        "malformed_resource",
+                        &format!(
+                            "{what} requires a concrete resource path; {path} ends in `/`, \
+                             which names a listing, not a binding (§1.4, §3.3)"
                         ),
                     ),
                 ));

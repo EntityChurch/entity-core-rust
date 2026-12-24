@@ -29,9 +29,6 @@ pub(crate) mod result;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mdns;
 
-#[cfg(test)]
-mod tests;
-
 pub use backend::{AnnounceParams, BackendEvent, DiscoveryBackend, Observation};
 pub use data::{CandidateData, DecisionData, IdentityClaimData, ScanResult};
 pub use handler::DiscoveryHandler;
@@ -176,3 +173,6 @@ pub enum DiscoveryError {
     #[error("unknown profile_ref: {0}")]
     UnknownProfileRef(String),
 }
+
+#[cfg(test)]
+mod tests;

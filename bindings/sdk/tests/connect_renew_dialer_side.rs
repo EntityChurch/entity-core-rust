@@ -538,3 +538,37 @@ async fn a_dispatch_refused_before_sending_does_not_evict_the_accepted_connectio
         .expect("the connection is still up, so the renew is Ok");
     server.abort();
 }
+
+/// ⭐ **A second renew is served on either road** — over the dialed
+/// connection (A → B) and over the accepted one (B → A), whose endpoints hold
+/// their grant in different slots. `renew` is bare (§4.4: no `author`, no
+/// `capability`, §3.8's empty params — post-0.8.4 -F withdrew -E E1's signed
+/// renew), and with the policy unchanged the granter MAY hand back the token
+/// it already delivered (§4.2), so the row asserts service, not a fresh mint.
+#[tokio::test]
+async fn a_second_renew_is_served_on_either_road() {
+    let reg = MemoryTransportRegistry::new();
+    let a = peer(&reg);
+    let b = peer(&reg);
+    let a_pid = a.peer_id().to_string();
+    let b_pid = b.peer_id().to_string();
+    let _server = listen(&b, &reg);
+    within("dial", a.connect_to(&format!("memory://{b_pid}")))
+        .await
+        .expect("A dials B");
+    for _ in 0..100 {
+        if b.peer_shared().remote.get_inbound(&a_pid).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for (label, renewer, granter) in [("dialed", &a, &b_pid), ("accepted", &b, &a_pid)] {
+        within("renew 1", renewer.renew(granter))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: the first renew is served: {e:?}"));
+        within("renew 2", renewer.renew(granter))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: the second renew is served: {e:?}"));
+    }
+}

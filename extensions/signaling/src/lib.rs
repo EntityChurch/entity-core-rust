@@ -113,9 +113,6 @@ pub mod webrtc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client;
 
-#[cfg(test)]
-mod tests;
-
 pub use coordination::{
     punch_delay, Candidate, CollectedMessage, ConnectRequest, ConnectResponse, Nonce, PunchSync,
     PUNCH_DELAY_FLOOR_MS,
@@ -312,3 +309,6 @@ pub enum SignalingError {
     #[error("refusing to release SDP from an unverified entity (§6.5)")]
     UnverifiedSdp,
 }
+
+#[cfg(test)]
+mod tests;

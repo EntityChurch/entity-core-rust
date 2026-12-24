@@ -220,46 +220,6 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    /// [`Self::new`] for a row: bodies read from `content_store` through
-    /// `load`, polled once — a fixture store answers at once, and a read
-    /// that would wait or fails is a fixture error. Rows only: a road that
-    /// evaluates supplies its read-ahead resolver ([`Self::with_bodies`]).
-    #[cfg(test)]
-    pub(crate) fn for_rows(
-        content_store: &'a dyn ContentStore,
-        location_index: &'a dyn LocationIndex,
-        included: &'a HashMap<Hash, Entity>,
-        local_peer_id: &'a str,
-    ) -> Self {
-        let read = move |h: &Hash| {
-            let mut f = content_store.load(h);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match f.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(r) => r.expect("a fixture store's read failed"),
-                std::task::Poll::Pending => panic!("a fixture store would wait"),
-            }
-        };
-        let bodies: BodyResolver<'a> = Box::leak(Box::new(read));
-        let tree: &'a dyn TreeAccess = Box::leak(Box::new(RowTree(location_index)));
-        let list = move |prefix: &str| {
-            let mut f = Box::pin(entity_store::scan_all(location_index, prefix));
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::future::Future::poll(f.as_mut(), &mut cx) {
-                std::task::Poll::Ready(r) => r.expect("a fixture index's listing failed"),
-                std::task::Poll::Pending => panic!("a fixture index would wait"),
-            }
-        };
-        let listing: ListingResolver<'a> = Box::leak(Box::new(list));
-        // A row is the peer's own act — the meaning every row was written
-        // under. A row about A-67 §15.4 says otherwise
-        // ([`Self::with_peer_own_act`]).
-        Self::new(content_store, location_index, included, local_peer_id)
-            .with_bodies(Some(bodies))
-            .with_tree(Some(tree))
-            .with_listing(Some(listing))
-            .with_peer_own_act(true)
-    }
-
     pub fn with_capability(mut self, cap: Option<&'a entity_capability::CapabilityToken>) -> Self {
         self.capability = cap;
         self
@@ -424,28 +384,6 @@ impl<'a> EvalContext<'a> {
             &|h| self.held_admitted(h),
             label,
         )
-    }
-}
-
-/// A row's tree: the index read and bound directly — a fixture index never
-/// waits, and a row runs once.
-#[cfg(test)]
-struct RowTree<'a>(&'a dyn LocationIndex);
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods)]
-impl TreeAccess for RowTree<'_> {
-    fn get(&self, path: &str, _recordable: bool) -> Option<Hash> {
-        self.0.get(path)
-    }
-
-    fn bind(&self, path: &str, hash: Hash) -> ComputeValue {
-        self.0.set(path, hash);
-        ComputeValue::Primitive(Value::Bool(true))
-    }
-
-    fn waiting(&self) -> bool {
-        false
     }
 }
 
@@ -698,6 +636,72 @@ pub fn qualify_path(path: &str, local_peer_id: &str) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Row-only constructors, at the file's end so a source scan's production part
+/// (everything above the first `#[cfg(test)]`) is the whole of production.
+#[cfg(test)]
+impl<'a> EvalContext<'a> {
+    /// [`Self::new`] for a row: bodies read from `content_store` through
+    /// `load`, polled once — a fixture store answers at once, and a read
+    /// that would wait or fails is a fixture error. Rows only: a road that
+    /// evaluates supplies its read-ahead resolver ([`Self::with_bodies`]).
+    pub(crate) fn for_rows(
+        content_store: &'a dyn ContentStore,
+        location_index: &'a dyn LocationIndex,
+        included: &'a HashMap<Hash, Entity>,
+        local_peer_id: &'a str,
+    ) -> Self {
+        let read = move |h: &Hash| {
+            let mut f = content_store.load(h);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match f.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => r.expect("a fixture store's read failed"),
+                std::task::Poll::Pending => panic!("a fixture store would wait"),
+            }
+        };
+        let bodies: BodyResolver<'a> = Box::leak(Box::new(read));
+        let tree: &'a dyn TreeAccess = Box::leak(Box::new(RowTree(location_index)));
+        let list = move |prefix: &str| {
+            let mut f = Box::pin(entity_store::scan_all(location_index, prefix));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(f.as_mut(), &mut cx) {
+                std::task::Poll::Ready(r) => r.expect("a fixture index's listing failed"),
+                std::task::Poll::Pending => panic!("a fixture index would wait"),
+            }
+        };
+        let listing: ListingResolver<'a> = Box::leak(Box::new(list));
+        // A row is the peer's own act — the meaning every row was written
+        // under. A row about A-67 §15.4 says otherwise
+        // ([`Self::with_peer_own_act`]).
+        Self::new(content_store, location_index, included, local_peer_id)
+            .with_bodies(Some(bodies))
+            .with_tree(Some(tree))
+            .with_listing(Some(listing))
+            .with_peer_own_act(true)
+    }
+}
+
+/// A row's tree: the index read and bound directly — a fixture index never
+/// waits, and a row runs once.
+#[cfg(test)]
+struct RowTree<'a>(&'a dyn LocationIndex);
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+impl TreeAccess for RowTree<'_> {
+    fn get(&self, path: &str, _recordable: bool) -> Option<Hash> {
+        self.0.get(path)
+    }
+
+    fn bind(&self, path: &str, hash: Hash) -> ComputeValue {
+        self.0.set(path, hash);
+        ComputeValue::Primitive(Value::Bool(true))
+    }
+
+    fn waiting(&self) -> bool {
+        false
+    }
+}
 
 #[cfg(test)]
 mod tests;

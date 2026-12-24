@@ -61,14 +61,14 @@ for the operator**. A spec reading we can argue goes up as a **recommendation wi
 **This repo's addressable name is `entity-core-rust`** — its directory name, what other seats
 write in a `To:`/`cc:` line and what we answer to.
 
-**`METHODOLOGY.md` §13 carries the rest of the routing rules** — `docs/outbox/` and its
-archive, the addressee block, `To:` naming repositories, the per-counterpart tracker, the
-watermark and its honesty rules (fetch first, scan by tip, not filename date, **record the letter**,
-write down *could not look*), and the row owed for packets we decline. **Read them there.**
+⛔ **At session start and before close, run `../meta-tools/inbox`** and record each packet it
+lists (`inbox ack`): it reads every seat's outbox against our trackers (meta `-06-h`). A hand
+scan is blind to seats it does not name (2026-12-06: four packets, an untracked seat).
+`METHODOLOGY.md` §13 has the rest: outbox, addressee block, trackers, the watermark. **Read it.**
 ⭐ **The watermark is a control that fires** (F117). ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
 reading, not a lossy copy, and has been the better source** (F122). **Read both**, and ⛔ **re-scan
-before the BUILD and again before the REPORT**: once per session is structurally one behind a
-counterpart cutting several packets a day. What is ours:
+before the BUILD and again before the REPORT**: once per session runs one behind a seat cutting
+several a day. What is ours:
 
 - ⛔ **Naming recipients in the TITLE LINE parses as `unaddressed`**, and arch's `spec inbound`
   then files the packet as **UNKNOWN rather than "not ours"** — our four `.26` asks reached the
@@ -312,9 +312,8 @@ an explicit `*`. `AUTHORIZATION-AND-CAPABILITY.md`.
   an authorization path, where §3.3 forbids it — null, absent or empty `grants` authorizes
   nothing and is `403`, never a `400`. `AUTHORIZATION-AND-CAPABILITY.md`.
 ⛔ **A GATE IS ONLY AS WIDE AS THE SHAPES IN IT, AND A NEW CARRIER IS INVISIBLE RATHER THAN
-NOISY.** *(Ratified five times over; the instance table is in `TESTING-AND-EVIDENCE.md`, and the
-newest is an F160 sweep written over identities that could not see a selected **capability
-token**.)* **A new carrier or emission shape owes its shape to the scanner in the same edit** —
+NOISY.** *(Ratified six times; instances in `TESTING-AND-EVIDENCE.md`, the newest a cut at a file's
+first `#[cfg(test)]` that hid sixteen files' production from every scanner.)* **A new carrier or emission shape owes its shape to the scanner in the same edit** —
 the symptom otherwise is the gate *passing*, or a **false GONE** — and the matcher must survive
 `rustfmt`. ⚠ **A widening can silently narrow.** ⚠ **Same blindness by AXIS: a row asserting only
 the `status` cannot see a wrong `code`.** Assert the pair.
@@ -380,10 +379,10 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler (`once` gone, `0.8.3.40`). Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, five shapes, all rows on the
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, seven shapes, all rows on the
 wired road.)* Member types: dispatch, not `authenticate` (D-1). §6.3: invoke, not merge or local
-create (G-R09k-2). Ingestion: lazy, not `connect_to` (K-27). `-L`: `write`, not the reverse write
-(A-23a-4). **Name every road in — invoked, local, merge, handshake, each dial, boot, a later
+create. Ingestion: lazy, not `connect_to` (K-27). `-L`: `write`, not the reverse write. §6.8's
+absent-grant exception: wire, not local. **Name every road in — invoked, local, merge, handshake, each dial, boot, a later
 consumer — and row each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else

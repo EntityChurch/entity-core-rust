@@ -193,14 +193,6 @@ pub(crate) fn encode_entity_record_head(
     Ok(out)
 }
 
-/// A whole `entities.log` put record: [`encode_entity_record_head`] and the body.
-#[cfg(test)]
-pub(crate) fn encode_entity_record(hash: &Hash, entity: &Entity) -> Result<Vec<u8>, JournalError> {
-    let mut out = encode_entity_record_head(hash, entity)?;
-    out.extend_from_slice(&entity.data);
-    Ok(out)
-}
-
 pub(crate) fn encode_entity_remove(hash: &Hash) -> Vec<u8> {
     frame_record(RECORD_VERSION_ENTITY_REMOVE, &hash.to_bytes())
         .expect("a hash is far under the record limit")
@@ -878,6 +870,14 @@ pub(crate) fn replay_locations<S: JournalSource + ?Sized>(
     memory: &MemoryLocationIndex,
 ) -> Result<ReplayEnd, JournalError> {
     replay(source, &mut LocationMirror { memory })
+}
+
+/// A whole `entities.log` put record: [`encode_entity_record_head`] and the body.
+#[cfg(test)]
+pub(crate) fn encode_entity_record(hash: &Hash, entity: &Entity) -> Result<Vec<u8>, JournalError> {
+    let mut out = encode_entity_record_head(hash, entity)?;
+    out.extend_from_slice(&entity.data);
+    Ok(out)
 }
 
 #[cfg(test)]

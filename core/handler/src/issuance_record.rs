@@ -175,6 +175,232 @@ pub async fn sweep_expired_issuance_records_async(
     Ok(out)
 }
 
+/// ⛔ **Every root this peer issued to `grantee` that a withdrawal must end**
+/// (post-0.8.4 -F F3, §6.2 *Withdrawal reaches live connections*): *"an
+/// implementation MUST be able to name every unrevoked root whose grantee is a
+/// given remote identity and which it holds, the tokens `authenticate` and
+/// `renew` delivered and those `request` minted alike."* A mint revokes
+/// nothing (F1), so an identity can hold several, and no per-identity slot
+/// names them: the records are the index.
+///
+/// `grantee` is the identity's content hash — a token's `grantee`, compared by
+/// hash (§1.5: same identity entity). Revocation is the root's marker.
+///
+/// ⛔ **The naming reads NO CLOCK** (-F Amendment 3 F10: *"every unrevoked
+/// root"*, not *"every unexpired, unrevoked root"*). Expiry is one reading
+/// against one clock: a root expired at the naming reads valid again after the
+/// clock steps back, and one the naming skipped is then honored after a
+/// complete withdrawal. A marker no clock changes, so revocation is the one
+/// filter. The function takes no `Clocks` so that no later edit can filter on
+/// one without changing its signature. A peer that wants fewer markers drops an
+/// expired root's record (§5.1).
+///
+/// ⛔ **And the records are not the whole index** (-F Amendment 1 §10.2, F3
+/// widened): *"…and which it holds, through its issuance record or as a link of
+/// a chain a stored entry carrying `minted_under` persisted, whatever the state
+/// of that chain's other links"* (Amendment 2 F9). A record MAY be dropped at
+/// any time and a stored entry does not read it (§5.1, F6), so a handler grant
+/// or policy entry built under a token outlives the token's record. Named from
+/// the records alone, a complete withdrawal missed that root and left what was
+/// built under it live. [`stored_authority_roots_async`] walks those entries;
+/// the root filter below (grantee, unrevoked) is the only verdict either source
+/// gets.
+///
+/// ⛔ **Fails closed.** A listing that cannot be read is `Err`; so is a record
+/// whose root cannot be judged — its body not stored or not a token, or its
+/// marker unreadable — because it may name this grantee, and a withdrawal that
+/// skipped it would leave a token live while reporting complete. A binding
+/// under the prefix that is not bound to its own root is no record held
+/// (`holds_issuance_record_via`), and is passed over. The same for a stored
+/// entry that does not decode or whose chain does not resolve to a root.
+pub async fn issued_roots_for_async(
+    local_peer_id: &str,
+    grantee: &Hash,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+) -> Result<Vec<Hash>, StoreError> {
+    let prefix = format!("/{local_peer_id}/{}", entity_hash::ISSUED_PREFIX);
+    let mut candidates = Vec::new();
+    for entry in entity_store::scan_all(location_index, &prefix).await? {
+        let root = entry.hash;
+        if holds_issuance_record_via(local_peer_id, &root, |path| {
+            (path == entry.path).then_some(root)
+        }) {
+            candidates.push(root);
+        }
+    }
+    let (stored, mut unjudged) =
+        stored_authority_roots_async(local_peer_id, content_store, location_index).await?;
+    candidates.extend(stored);
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|h| seen.insert(*h));
+
+    let mut roots = Vec::new();
+    for root in candidates {
+        let token = match content_store.load(&root).await {
+            Ok(Some(body)) => entity_capability::CapabilityToken::from_entity(&body).ok(),
+            Ok(None) | Err(_) => None,
+        };
+        let Some(token) = token else {
+            unjudged.push(root.to_string());
+            continue;
+        };
+        if token.grantee != *grantee {
+            continue;
+        }
+        // No expiry test (F10): see the doc comment.
+        match location_index
+            .probe(&entity_hash::revocation_marker_path(local_peer_id, &root))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => roots.push(root),
+            Err(_) => unjudged.push(root.to_string()),
+        }
+    }
+    if !unjudged.is_empty() {
+        return Err(StoreError::Internal(format!(
+            "issued roots: {} issuance record(s) or stored entries could not be judged (root \
+             not stored or not a token, its marker unreadable, or an entry undecodable or its \
+             chain unresolved) and may name this grantee: {}",
+            unjudged.len(),
+            unjudged.join(", ")
+        )));
+    }
+    Ok(roots)
+}
+
+/// ⛔ **The root of every chain a stored entry carrying `minted_under` rests
+/// on** (-F F3 widened, Amendment 2 F9), and the entries it could not judge.
+///
+/// ⛔ **The subject is the FIELD, not a list of homes** (-F Amendment 3 F11:
+/// *"any entry this peer stores that carries `minted_under`, whichever
+/// operation or extension stored it"*). So the walk reads **every binding in
+/// this peer's own namespace** (`/{local}/`), and asks each entry whether it
+/// carries the field, rather than walking the three homes this tree's writers
+/// use today (`register`'s handler grants, `configure`'s policy entries,
+/// IDENTITY's `peer_config`). A list of homes was a census that a fourth writer
+/// would have been invisible to, with every row of the three green. A foreign
+/// namespace held here (`/{other}/…`, a mirror) is another peer's, and nothing
+/// stored there is authority at this peer.
+///
+/// ⛔ **No verdict on the walk.** A link that is revoked, expired or not yet
+/// valid is walked through all the same: a refusal is one reading against one
+/// clock, and the naming's only filter is the root's own state (F9). The walk
+/// is `parent` to `parent` until `parent` is absent, over durable state.
+///
+/// Unjudged, never skipped: a bound entity not stored, an entry that carries
+/// the field and does not decode (a `minted_under` that is not a `system/hash`
+/// included, and any token, policy entry or `peer_config`, whose definitions
+/// declare it), a link that is not stored or not a token, and a cycle.
+/// `minted_under: null` is absent (§1.3), not undecodable (F12). A listing that
+/// fails is `Err`.
+async fn stored_authority_roots_async(
+    local_peer_id: &str,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+) -> Result<(Vec<Hash>, Vec<String>), StoreError> {
+    let own = format!("/{local_peer_id}/");
+    let bound = entity_store::scan_all(location_index, &own).await?;
+
+    let mut roots = Vec::new();
+    let mut unjudged = Vec::new();
+    for entry in bound {
+        let path = entry.path;
+        let entity = match content_store.load(&entry.hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) | Err(_) => {
+                unjudged.push(format!("{path} (entry not stored)"));
+                continue;
+            }
+        };
+        let link = match stored_minted_under(&entity) {
+            Ok(Some(link)) => link,
+            Ok(None) => continue,
+            Err(()) => {
+                unjudged.push(format!("{path} (entry does not decode)"));
+                continue;
+            }
+        };
+        match chain_root_async(&link, content_store).await {
+            Some(root) => roots.push(root),
+            None => unjudged.push(format!("{path} (chain does not resolve to a root)")),
+        }
+    }
+    Ok((roots, unjudged))
+}
+
+/// The `minted_under` a stored entry carries: `Ok(None)` for one that carries
+/// none (absent or `null`, §1.3); `Err` for one that carries it and does not
+/// decode.
+///
+/// A type whose definition declares the field (a token, a policy entry,
+/// IDENTITY's `peer_config`) is decoded whatever its bytes, so a body of that
+/// type that does not decode is unjudged. Any other entity carries the field
+/// when its `data` is a map with a top-level `minted_under` key; the key's
+/// bytes are searched first, so an entity that cannot hold it is not decoded.
+fn stored_minted_under(entity: &Entity) -> Result<Option<Hash>, ()> {
+    match entity.entity_type.as_str() {
+        entity_types::TYPE_CAP_TOKEN => entity_capability::CapabilityToken::from_entity(entity)
+            .map(|t| t.minted_under)
+            .map_err(|_| ()),
+        entity_types::TYPE_CAP_POLICY_ENTRY | entity_types::TYPE_IDENTITY_PEER_CONFIG => {
+            let value: ciborium::Value =
+                ciborium::from_reader(entity.data.as_slice()).map_err(|_| ())?;
+            let map = value.into_map().map_err(|_| ())?;
+            minted_under_field(map)
+        }
+        _ => {
+            const KEY: &[u8] = b"minted_under";
+            if !entity.data.windows(KEY.len()).any(|w| w == KEY) {
+                return Ok(None);
+            }
+            let Ok(ciborium::Value::Map(map)) =
+                ciborium::from_reader::<ciborium::Value, _>(entity.data.as_slice())
+            else {
+                return Ok(None);
+            };
+            minted_under_field(map)
+        }
+    }
+}
+
+/// A map's top-level `minted_under`: absent or `null` is none (§1.3), a
+/// `system/hash` is the link, anything else does not decode.
+fn minted_under_field(map: Vec<(ciborium::Value, ciborium::Value)>) -> Result<Option<Hash>, ()> {
+    match map
+        .into_iter()
+        .find(|(k, _)| k.as_text() == Some("minted_under"))
+    {
+        None => Ok(None),
+        Some((_, ciborium::Value::Null)) => Ok(None),
+        Some((_, v)) => v
+            .as_bytes()
+            .and_then(|b| Hash::from_bytes(b).ok())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// The root of the chain through `link`, walked by `parent` over durable
+/// state with no verdict on any link; `None` when a link is not stored, not a
+/// token, or the walk cycles.
+async fn chain_root_async(link: &Hash, content_store: &dyn ContentStore) -> Option<Hash> {
+    let mut visited = std::collections::HashSet::new();
+    let mut current = *link;
+    loop {
+        if !visited.insert(current) {
+            return None;
+        }
+        let entity = content_store.load(&current).await.ok()??;
+        let token = entity_capability::CapabilityToken::from_entity(&entity).ok()?;
+        match token.parent {
+            None => return Some(current),
+            Some(p) => current = p,
+        }
+    }
+}
+
 /// Does this peer hold its issuance record of `root`? -K §5.5's
 /// `holds_issuance_record`: bound, and bound to `root` itself, through a read
 /// that waits and fails: `Err` is *could not say*, never *not held*.

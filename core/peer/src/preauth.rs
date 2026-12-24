@@ -163,6 +163,11 @@ impl AsyncRead for Counted {
             let total = me.gauge.read.fetch_add(n, Ordering::AcqRel) + n;
             if me.gauge.is_armed() && total > PRE_ESTABLISHMENT_BYTE_BOUND + LARGEST_UNIT_READ_WHOLE
             {
+                // ⚠ **An `Err` advances nothing** (`AsyncRead`'s contract;
+                // tokio's `read_to_end` asserts it in debug builds). The inner
+                // read has filled `buf`, so the refused bytes are taken back.
+                // `make test` runs `--release` and never saw the assertion.
+                buf.set_filled(before);
                 return Poll::Ready(Err(io::Error::other(
                     "§4.10(g): the input before establishment ran past the bound by more than \
                      one unit, so the authenticate ends past it",

@@ -655,8 +655,8 @@ fn own_ctx(
 /// a caller's request records the hash as `peer_config.minted_under` (§7.6).
 /// Arm the dispatcher's two capability slots with `token`, and — as the mint
 /// that issued it did — hold its issuance record here when it is a root this
-/// peer granted (-K §5.5): a stored record minted under it is live only while
-/// that record is held (`-41-C` F9, `entity_protocol::persisted_chain_async`).
+/// peer granted (-K §5.5), as a presented root needs it. A stored record
+/// minted under it does not read that record (§5.1; arch `-07-a` §6).
 fn arm_principal(
     h: &Harness,
     ctx: &mut HandlerContext,

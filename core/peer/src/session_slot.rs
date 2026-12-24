@@ -1,17 +1,17 @@
 //! ⛔ **ONE SESSION ROW, ONE WRITER, FROM ITS READ TO ITS COMMIT** (post-`0.8.3.39`
-//! -B DRAFT 2 B1, §4.2: a granter recording a fresh handshake token for an
-//! identity revokes *"in the same step"* every live handshake token it has
-//! recorded for that identity).
+//! -B DRAFT 2 B1).
 //!
-//! The row at `/{local}/system/peer/session/{hex}` is the slot that names the
-//! one live token, and three roads read-modify-write the whole of it:
-//! [`crate::connection::mint_or_reuse_handshake_token`] (`minted_capability`),
-//! the dialer's `held_capability` write, and `connect:renew`'s rewrite of it.
-//! Each spans several `.await`s. Unserialized, two authenticates for one
-//! identity read the same prior, each revoked only it, and **both fresh tokens
-//! stayed live** — go's `B1-a` measured 2 honored of 6 here, 3 runs of 3. A
-//! held-side write racing a mint restored a stale `minted_capability`, which
-//! leaves the new token live and named by nothing, so no later mint revokes it.
+//! The row at `/{local}/system/peer/session/{hex}` holds two halves, and three
+//! roads read-modify-write the whole of it:
+//! [`crate::connection::mint_or_reuse_handshake_token`] (`minted_capability`,
+//! the reuse index), the dialer's `held_capability` write, and
+//! `connect:renew`'s rewrite of it. Each spans several `.await`s. A held-side
+//! write racing a mint restored a stale `minted_capability`.
+//!
+//! B1 was written for the one-live-handshake-token rule (`0.8.3.38`): two
+//! authenticates read the same prior, each revoked only it, and both fresh
+//! tokens stayed live (go's `B1-a`). Post-0.8.4 -F withdrew that rule — a
+//! mint revokes nothing — and the lock stays for the two halves.
 //!
 //! ⚠ **The guard is held until the write is COMMITTED, not merely issued**: a
 //! deferred store (SQLite, IndexedDB, OPFS) keeps a scope's writes pending and

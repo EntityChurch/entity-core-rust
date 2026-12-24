@@ -155,12 +155,6 @@ impl StatCache {
     pub fn forget(&self, path: &Path) {
         self.entries.lock().unwrap().remove(path);
     }
-
-    #[cfg(test)]
-    #[allow(clippy::len_without_is_empty)] // test-only introspection; no emptiness semantics
-    pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
-    }
 }
 
 #[cfg(unix)]
@@ -190,6 +184,14 @@ fn now_nanos() -> i128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+impl StatCache {
+    #[allow(clippy::len_without_is_empty)] // test-only introspection; no emptiness semantics
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
 }
 
 #[cfg(test)]

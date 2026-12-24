@@ -233,6 +233,31 @@ impl ComputeEngine {
                 )
                 .await;
         };
+        // ⛔ -G Am. 1 G4: the entry whose constraints bound this evaluation's
+        // budget is the one dispatch matched at install, asked of
+        // `check_permission_with_grant`, never chosen by matching grant fields.
+        let budget_entry = match grant_token.as_ref() {
+            None => None,
+            Some(token) => {
+                let granter = match token.granter.as_single() {
+                    Some(h) => self.read_body(h).await?,
+                    None => None,
+                };
+                entity_capability::resolve_granter_peer_id(
+                    &token.granter,
+                    &self.local_peer_id,
+                    |_| granter.as_ref(),
+                )
+                .and_then(|granter_peer_id| {
+                    installation_entry(
+                        token,
+                        &installed.root_path,
+                        &self.local_peer_id,
+                        &granter_peer_id,
+                    )
+                })
+            }
+        };
         let qualified_root = qualify_path(&installed.root_path, &self.local_peer_id);
         let Some(expr_hash) = self.read_index(&qualified_root).await? else {
             self.dependency_index.remove_subgraph(&entry.subgraph_path);
@@ -261,6 +286,7 @@ impl ComputeEngine {
                         &expression,
                         &installed,
                         grant_token.as_ref(),
+                        budget_entry.as_ref(),
                         (&bodies, &incomplete, &tree, &listing),
                     )
                 },
@@ -298,6 +324,7 @@ impl ComputeEngine {
         expression: &Entity,
         installed: &Installed,
         grant_token: Option<&entity_capability::CapabilityToken>,
+        budget_entry: Option<&entity_capability::GrantEntry>,
         read_ahead: (
             eval::BodyResolver<'_>,
             &dyn Fn() -> bool,
@@ -306,7 +333,7 @@ impl ComputeEngine {
         ),
     ) -> Evaluated {
         // §7.4: Reactive budget bounded by installation grant constraints
-        let mut budget = reactive_budget(grant_token);
+        let mut budget = reactive_budget(budget_entry);
 
         // v3.7 D5: Load authorized data hashes from subgraph metadata
         let authorized_hashes = load_authorized_hashes(&installed.data);
@@ -548,31 +575,62 @@ fn load_authorized_hashes(subgraph_data: &ciborium::Value) -> HashSet<Hash> {
     set
 }
 
-/// Build reactive budget bounded by installation grant constraints (§7.4).
-fn reactive_budget(grant_token: Option<&entity_capability::CapabilityToken>) -> Budget {
-    let token = match grant_token {
-        Some(t) => t,
-        None => return Budget::default_budget(),
+/// ⛔ **-G Am. 1 G4: the installation grant's entry that dispatch matched at
+/// install** — the first entry of `grants`, in order, that passes
+/// `check_permission_with_grant` for what the install request was: handler
+/// `system/compute`, operation `install`, this peer, the qualified root
+/// expression path as its resource, under this handler's own constraint
+/// declaration. `grants` is signed and every input is fixed by the subgraph,
+/// so it is the entry dispatch handed install as `matching_grant`.
+///
+/// A reactive re-evaluation has no dispatch of its own. Its budget is bound by
+/// the authority install recorded. This replaced a walk that took the FIRST
+/// entry carrying `system/compute` constraints, whatever its `handlers`,
+/// `operations`, `peers` or `resources`. With -G §1's split (an entry scoped
+/// to another peer first in `grants`, its budget looser), that walk applied
+/// the entry dispatch never matched: the escalation §7.4 names, *"honored on
+/// explicit eval but silently bypassed on reactive re-evaluation"*.
+///
+/// `None` when no entry passes, or the granter's frame does not resolve: the
+/// budget then falls back to the peer defaults, as `init_budget` does with no
+/// matching grant on the explicit road (§5.2, §9.3). That is never wider than
+/// what an explicit evaluation under this peer's defaults may spend.
+fn installation_entry(
+    token: &entity_capability::CapabilityToken,
+    root_path: &str,
+    local_peer_id: &str,
+    granter_peer_id: &str,
+) -> Option<entity_capability::GrantEntry> {
+    let resource = entity_capability::ResourceTarget {
+        targets: vec![qualify_path(root_path, local_peer_id)],
+        exclude: vec![],
     };
+    let keys: Vec<String> = crate::COMPUTE_CONSTRAINT_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    let understood = |key: &str, value: &ciborium::Value| -> bool {
+        crate::compute_constraint_understood(key, value)
+    };
+    entity_capability::check_permission_with_grant(
+        "install",
+        &format!("/{local_peer_id}/system/compute"),
+        local_peer_id,
+        Some(&resource),
+        token,
+        local_peer_id,
+        granter_peer_id,
+        entity_capability::ConstraintDeclaration::new(&keys, &understood),
+    )
+}
 
-    // Look through grants for system/compute constraints
-    for grant in &token.grants {
-        if let Some(ref constraints) = grant.constraints {
-            if let Some(compute) = constraints.get("system/compute") {
-                let ops = compute
-                    .get("max_compute_operations")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(PEER_DEFAULT_MAX_OPS);
-                let depth = compute
-                    .get("max_compute_depth")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(PEER_DEFAULT_MAX_DEPTH);
-                return Budget::new(ops, depth);
-            }
-        }
-    }
-
-    Budget::default_budget()
+/// The reactive budget (§7.4): the constraints of the entry install matched
+/// ([`installation_entry`]), read by `init_budget`'s own reader, *"same rule as
+/// init_budget (§5.2)"*. §7.4's pseudocode takes no `min` with the peer
+/// default, and neither does this.
+fn reactive_budget(entry: Option<&entity_capability::GrantEntry>) -> Budget {
+    let (ops, depth) = crate::extract_compute_constraints(entry);
+    Budget::new(ops, depth)
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,7 +1591,23 @@ mod tests {
     /// `app/program/{1,2}`, re-evaluated under an installation grant reading
     /// `resources`; the entity written at the result path.
     async fn reevaluate_add_under(resources: entity_capability::PathScope) -> Entity {
+        let mut grants = entity_capability::wildcard_handler_grant();
+        grants[0].resources = resources;
+        reevaluate_add(grants, None).await
+    }
+
+    /// [`reevaluate_add_under`]'s fixture under an installation grant of
+    /// `grants`, its granter `granter` when given (held, so the grant's frame
+    /// resolves) or an identity this peer does not hold.
+    async fn reevaluate_add(
+        grants: Vec<entity_capability::GrantEntry>,
+        granter: Option<Entity>,
+    ) -> Entity {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let granter = match granter {
+            Some(identity) => cs.put(identity).unwrap(),
+            None => Hash::compute("t", b"granter"),
+        };
         let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
             Arc::new(MemoryLocationIndex::new()),
         ));
@@ -1555,12 +1629,10 @@ mod tests {
             )
             .unwrap();
         li.set(&format!("/{}/app/expr/1", TEST_PID), add);
-        let mut grants = entity_capability::wildcard_handler_grant();
-        grants[0].resources = resources;
         let token = entity_capability::CapabilityToken {
             minted_under: None,
             grants,
-            granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+            granter: entity_capability::Granter::Single(granter),
             grantee: Hash::compute("t", b"grantee"),
             parent: None,
             created_at: 0,
@@ -1621,6 +1693,90 @@ mod tests {
             .get(&format!("/{}/app/results/1", TEST_PID))
             .expect("a result was written");
         cs.load(&written).await.unwrap().expect("held")
+    }
+
+    /// ⛔ **-G Am. 1 G4 on the reactive road: the budget is the constraint of
+    /// the entry install matched, never the first entry that carries one.**
+    /// -G §1's split, on `system/compute`: B first in `grants`, scoped to
+    /// another peer, carries a loose `max_compute_operations`; A covers this
+    /// peer and carries `1`. Dispatch matched A at install, so the
+    /// re-evaluation of `add(1, 2)` exhausts its budget. The old walk took B's
+    /// budget, the first `system/compute` constraint in `grants`, and
+    /// evaluated: an installer's narrow budget bypassed reactively, §7.4's
+    /// *constraint escalation*.
+    ///
+    /// **Premise:** A alone exhausts. **Control:** B's `peers` absent (this
+    /// peer) and B first: B is the entry install matched, and its budget
+    /// evaluates. **Mutation, measured:** restore the first-constraint walk;
+    /// the split goes red (a `compute/result`).
+    #[tokio::test]
+    async fn a_reactive_budget_is_the_entry_install_matched_not_the_first_compute_constraint() {
+        let granter =
+            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
+        let budget = |ops: u64| {
+            Some(std::collections::BTreeMap::from([(
+                "system/compute".to_string(),
+                Value::Map(vec![(
+                    entity_ecf::text("max_compute_operations"),
+                    Value::Integer(ops.into()),
+                )]),
+            )]))
+        };
+        let wide = entity_capability::wildcard_handler_grant().remove(0);
+        let other_peer = entity_crypto::Keypair::from_seed([0x22; 32])
+            .peer_id()
+            .to_string();
+        let a = entity_capability::GrantEntry {
+            constraints: budget(1),
+            ..wide.clone()
+        };
+        let b_away = entity_capability::GrantEntry {
+            peers: Some(entity_capability::IdScope::new(vec![other_peer])),
+            constraints: budget(1_000_000),
+            ..wide.clone()
+        };
+        let b_here = entity_capability::GrantEntry {
+            peers: None,
+            ..b_away.clone()
+        };
+        // The operand reads: an entry carrying `system/compute` is unreadable
+        // to `system/tree` (S-13), so the reads need one of their own. Scoped
+        // to `system/tree`, so install can match none of it.
+        let reads = entity_capability::GrantEntry {
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            ..wide.clone()
+        };
+        let code_of = |e: &Entity| {
+            (
+                e.entity_type.clone(),
+                decode_data(e).and_then(|d| data_str(&d, "code")),
+            )
+        };
+        let exhausted = (TYPE_ERROR.to_string(), Some("budget_exhausted".to_string()));
+
+        let premise = reevaluate_add(vec![a.clone(), reads.clone()], Some(granter.clone())).await;
+        assert_eq!(
+            code_of(&premise),
+            exhausted,
+            "PREMISE: A's budget of 1 exhausts"
+        );
+
+        let split = reevaluate_add(
+            vec![b_away, a.clone(), reads.clone()],
+            Some(granter.clone()),
+        )
+        .await;
+        assert_eq!(
+            code_of(&split),
+            exhausted,
+            "G4: dispatch matched A at install, so A's budget binds, not B's"
+        );
+
+        let control = reevaluate_add(vec![b_here, a, reads], Some(granter)).await;
+        assert_eq!(
+            control.entity_type, TYPE_RESULT,
+            "CONTROL: B matches this peer and is first, so its budget binds: {control:?}"
+        );
     }
 
     /// ⛔ **A-67 §15.4 on the reactive road: a re-evaluation reads a held

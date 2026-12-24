@@ -288,13 +288,13 @@ pub trait RemoteEndpoint: Send + Sync {
     /// one outbound authoring path in this crate; it needs the answer, and an
     /// inherent method on one implementor is invisible there.
     ///
-    /// ⚠ **The default is `ecs` for the endpoints that run no §4.0 session at
-    /// all** — the §6.11(b) inbound-reentry endpoint answers over a session
-    /// the *other* side established and the HTTP endpoint has none. Both are
-    /// secure-or-absent rather than `plain`: no registered non-secure binding
-    /// reaches either, and defaulting to the floor keeps the obligation off
-    /// paths that cannot be `plain`. An endpoint that ever CAN be `plain`
-    /// overrides this, and `RemoteConnection` does.
+    /// ⚠ **The default is `ecs` for an endpoint that runs no §4.0 session at
+    /// all** — the HTTP endpoint has none. An endpoint that ever CAN be
+    /// `plain` overrides this: `RemoteConnection` does, and so does the
+    /// §6.11(b) inbound-reentry endpoint, which answers over the session the
+    /// *other* side established — `plain` too, since this peer serves it
+    /// (§4.0a). It took this default until the `-E` round, so every request
+    /// it authored over an accepted `plain` session went without `expires_at`.
     fn channel(&self) -> &str {
         entity_protocol::channel::CHANNEL_ECS
     }
@@ -813,9 +813,22 @@ pub struct InboundReentryEndpoint {
     last_activity_ms: AtomicU64,
     /// §4.5a item 1: the active format the accepted session negotiated.
     active_hash_format: u8,
+    /// The binding the accepted session ran on (§4.0, §4.3), set by
+    /// [`Self::with_channel`] — what §4.2a reads for a request's `expires_at`
+    /// obligation. `None` answers the trait's default.
+    channel: Option<String>,
 }
 
 impl InboundReentryEndpoint {
+    /// ⭐ **The binding the accepted session ran on** — taken from the session
+    /// that ran, never assumed: since this peer serves `plain` (§4.0a), an
+    /// accepted session can be one, and the trait's `ecs` default would then
+    /// lift §4.2a's `expires_at` obligation from every request sent over it.
+    pub fn with_channel(mut self, channel: String) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
     /// `active_hash_format` is the accepted session's negotiated format
     /// (§4.5a item 1), what every EXECUTE this endpoint sends is authored under.
     pub fn new(
@@ -838,6 +851,7 @@ impl InboundReentryEndpoint {
             initiator_serves_inbound: std::sync::atomic::AtomicBool::new(false),
             renewed_included: Mutex::new(None),
             last_activity_ms: AtomicU64::new(0),
+            channel: None,
         }
     }
 
@@ -897,6 +911,11 @@ impl InboundReentryEndpoint {
 impl RemoteEndpoint for InboundReentryEndpoint {
     fn active_hash_format(&self) -> u8 {
         self.active_hash_format
+    }
+    fn channel(&self) -> &str {
+        self.channel
+            .as_deref()
+            .unwrap_or(entity_protocol::channel::CHANNEL_ECS)
     }
     /// 1.15 ① at the accepting end: gated until the initiator has pinged us.
     /// See [`InboundReentryEndpoint::note_initiator_serves_inbound`].
@@ -2481,20 +2500,22 @@ async fn renew_held_grant_unscoped(
             PeerError::ConnectionError(format!("connect:renew: no connection to {peer_id}"))
         })?;
     let request_id = endpoint.next_request_id();
-    // §4.4 / §3.8: no `author`, no `capability`, empty params.
+    // §4.4 / §3.8: no `author`, no `capability`, empty params — §3.8's
+    // empty-params shape, a `primitive/any` over the empty map, authored like
+    // the frame under the session's ACTIVE format (§4.5a item 1). It was a
+    // `core/entity` at the floor: a type §3.8 SHOULD refuse as
+    // `unexpected_params`, on a cross-format session a second format in one
+    // frame. Post-0.8.4 -F (with -E Amendment 2) puts `renew` back to this.
+    let active_format = endpoint.active_hash_format();
     let params = Entity::new_with_format(
-        "core/entity",
+        "primitive/any",
         entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
-        entity_hash::HASH_ALGORITHM_SHA256,
+        active_format,
     )
     .map_err(|e| PeerError::ConnectionError(format!("connect:renew params: {e}")))?;
-    let execute = entity_protocol::build_connect_execute(
-        &request_id,
-        "renew",
-        &params,
-        endpoint.active_hash_format(),
-    )
-    .map_err(|e| PeerError::ConnectionError(format!("connect:renew frame: {e}")))?;
+    let execute =
+        entity_protocol::build_connect_execute(&request_id, "renew", &params, active_format)
+            .map_err(|e| PeerError::ConnectionError(format!("connect:renew frame: {e}")))?;
     let resp = endpoint
         .dispatch_envelope(request_id, Envelope::new(execute))
         .await?;
@@ -3507,14 +3528,13 @@ async fn perform_connect_granting_unbounded(
         // re-derived here, where the policy entry is not in hand.
         // A policy entry that cannot be READ is the storage pair, never the
         // floor alone: the Err arm below sends nothing.
-        // ⛔ **-P at the DIALING end** (post-`0.8.3.33` -P DRAFT 2 §4: *"a
-        // token the dialing peer delivers to the peer it dials is a handshake
-        // token that peer holds"*). This minted a fresh reciprocal token on
-        // every rendezvous dial, recorded it, and named it in no durable slot,
-        // so CAP-4's withdrawal could find none of them and each stayed live.
-        // It now takes the slot's token when §4.2 allows — the same slot the
-        // dialed end's `authenticate` uses, so the two ends reuse each other's
-        // token — and otherwise mints, records, and revokes what it replaces.
+        // ⛔ **The dialing end's handshake token** (-P DRAFT 2 §4: *"a token
+        // the dialing peer delivers to the peer it dials is a handshake token
+        // that peer holds"*). It takes the slot's token when §4.2 allows — the
+        // same slot the dialed end's `authenticate` uses, so the two ends reuse
+        // each other's token — and otherwise mints and records, **revoking
+        // nothing** (post-0.8.4 -F F1, at both ends). A withdrawal finds it
+        // through its issuance record (-F F3).
         let remote_public_key = auth_included
             .get(&remote_identity_hash)
             .and_then(extract_pubkey_from_peer_entity);

@@ -7892,3 +7892,87 @@ answer three ways: go a `system/hash` entity whose `data` is `{content_hash: <by
 
 **Interim choice.** A `system/hash` entity whose `data` is the 33-byte bstr: the type's own encoding, as every other
 `system/hash` is, and neither map is that type. No row drives the shape.
+
+## `A-MU-1` — whether a stored entry carrying `minted_under` reads its root's issuance record
+
+**Spec:** core `0.8.4.9` §5.1 *Issuance records* (*"A stored entry carrying `minted_under` (§6.2) does not read its
+root's record"*, from -K) against §6.7 item 5 *Provenance* (`0.8.3.42`, `-41-C` F9: what the check re-reads includes
+*"the root's issuance record (§5.5 Root trust)"*). post-0.8.4 -F §5 rests on the first: *"a drop ends the token; a
+`revoke` ends both."*
+**Status:** found 2026-12-07 (go `-07-b` §5, R-07b-5); ruled by arch `-07-a` §6 (to keystone: *"decided by landed
+text. §5.1 …"*); built here at the -F round's commit; reported through go with the clause to strike.
+
+**Ambiguity.** The two sentences contradict each other. We had built §6.7's (`persisted_chain_async` answered
+`RootUnrecorded`, so a dropped record ended every policy entry, `peer_config` and handler grant minted under the
+root). go built §5.1's. No row drives either, so the cohort split without any check seeing it. It matters more after
+-F: records accumulate per fresh mint, and §5.1 says a peer SHOULD drop handshake tokens' records first.
+
+**Interim choice.** §5.1's reading, as arch ruled: `persisted_chain_async` re-reads held, revocation and every link's
+interval, and not the root's record. The root's own presentation still needs its record (§5.5 root trust). Rows
+re-taken, inverted: `a_policy_entry_outlives_its_roots_dropped_record_and_not_its_revoke`
+(`extensions/capability`) and the third arm of `a_minted_under_grant_re_reads_every_link_and_not_the_root_record`
+(`core/peer`). The recommendation to arch is go's: strike *"and the root's issuance record (§5.5 Root trust)"* from
+§6.7 item 5.
+
+## `A-MU-2` — where "a stored entry carrying `minted_under`" lives, for the withdrawal naming
+
+**Spec:** post-0.8.4 `-F` Amendment 1 §10.2 (F3 widened): a peer names every root *"which it holds, through its
+issuance record or as a link of a chain a stored entry carrying `minted_under` persisted"*; Amendment 2 §11.3 (F9):
+*"whatever the state of that chain's other links"*.
+**Status:** found 2026-12-07 building `-F` Am. 1 and 2 at rust; routed through go as a recommendation for the fold.
+
+**Ambiguity.** The sentence names the entries by what they carry, not where they live, and no text lists the
+homes. A naming has to enumerate stored entries to walk them, so each kernel hard-codes the homes it writes: go's
+`storedAuthorityRoots` and our `issued_roots_for_async` both walk `system/capability/grants/`,
+`system/capability/policy/` and IDENTITY's `system/identity/peer-config`. A carrier the next extension adds would be
+invisible to the naming rather than noisy. What it stores under a token would outlive both the token's record and a
+complete withdrawal of its grantee, while every row over the three homes stays green.
+
+**Interim choice.** The three homes, matching go. The carriers are a closed set in a build-failing gate
+(`core/handler/tests/stored_minted_under_homes.rs`: every type definition with the field and every encoder of the
+key, each pinned to a walked home). **Asked of arch:** name the homes in `-F` §10.2 (§6.2 rule 3's `register` and
+`configure`, IDENTITY §7.6 rule 1), or state the carrier's obligation (*an operation that stores an entry carrying
+`minted_under` stores it where the peer's naming reads it*).
+
+**Resolved 2026-12-07 by `-F` Amendment 3 F11** (arch `-07-f` §2, G-07h-A2): neither of our two options. *"The
+subject is the field, not a list of homes"*: the naming reads *"any entry this peer stores that carries
+`minted_under`, whichever operation or extension stored it"*. Built: `stored_authority_roots_async` walks every binding
+under `/{local}/` and asks each entry whether it carries the field (a type whose definition declares it is decoded
+whatever its bytes; any other entity, when its `data` is a map with a top-level `minted_under` key). The closed-set
+gate `stored_minted_under_homes.rs` is retired with the list it guarded; the row that replaces it is
+`f11_the_naming_reads_minted_under_wherever_it_is_stored` (`core/peer/src/connection.rs`).
+
+## `A-G4-1` — which entry bounds a reactive re-evaluation's budget, which has no dispatch of its own
+
+**Spec:** post-0.8.4 `-G` Amendment 1 §10.2 G4: *"A handler that applies a grant's `allowances` or `constraints` to
+the request applies that entry's [the first in `grants` order that passes `check_permission`'s loop] … never by
+matching grant fields itself."* `EXTENSION-COMPUTE` §7.4: the reactive budget honors *"the installation grant's
+`constraints["system/compute"]` entry … same rule as `init_budget` (§5.2)"*, and `init_budget` reads the entry
+dispatch matched.
+**Status:** found 2026-12-07 by the review of the `-07-f` pass; built, and routed through go as a recommendation for
+the fold.
+
+**Ambiguity.** G4 names the entry *dispatch* matched. A reactive re-evaluation is not dispatched: it runs on the
+installation grant, which is the installer's whole presented token, and §7.4's pseudocode reads
+`installation_grant.data.constraints` as if a token had one. Our `reactive_budget` (`extensions/compute/src/engine.rs`)
+took the first entry carrying a `system/compute` constraint, whatever its `handlers`, `operations`, `peers` or
+`resources`. Under -G §1's split (an entry scoped to another peer first in `grants`, its budget looser) that applied
+an entry dispatch never matched, which is §7.4's own *"constraint escalation"*.
+
+**Interim choice.** The entry dispatch matched **at install**, asked again of `check_permission_with_grant` with what
+the install request was: handler `system/compute`, operation `install`, this peer, the qualified root expression path,
+this handler's own constraint declaration, the granter's frame (`installation_entry`). The token is signed and every
+input is fixed by the subgraph, so this is the same entry, and nothing new is stored. If no entry passes, or the
+granter's frame does not resolve, the budget falls back to the peer defaults, as `init_budget` does with no matching
+grant. Row: `a_reactive_budget_is_the_entry_install_matched_not_the_first_compute_constraint`. **Recommended to arch:**
+§7.4's `reactive_budget` should read *"the entry of the installation grant that dispatch matched at install (§5.2's
+G4)"*. Alternatively, install should record that entry on the subgraph, which adds a field.
+
+**The cohort splits here (read 2026-12-07, not measured).** py (`entity-core-py`
+`ROUTING-2026-12-07-c-entity-core-go-F-AMENDMENT-3-G4-AND-H-ARE-BUILT-AT-PY-EXIT-0-AND-G4-WAS-ALSO-OPEN-AT-COMPUTE-AND-THE-CONSULT`
+§2, `_narrowest_compute_entry`) takes the **tightest** `system/compute` limit across all readable entries. py cites
+go's `computeConstraintsOfToken` as doing the same. Both readings refuse -G §1's split. They differ when the entry
+install matched is looser than a constraint some other entry carries: py and go apply the other entry's tighter
+limit, and rust applies the matched entry's. The tightest reading never widens, but it decides by reading every
+entry's fields, which G4's second sentence rules out. Rust's reading decides through `check_permission_with_grant`.
+**For arch to rule.** Rust converges on whichever reading the fold states.

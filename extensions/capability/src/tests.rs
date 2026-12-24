@@ -2263,19 +2263,22 @@ fn request_grants(pid: &str) -> Vec<GrantEntry> {
     }]
 }
 
-/// CAP-6 rule 1: `ttl_ms: 0` is a DEFINED ceiling meaning *expire immediately*
-/// (`created_at`), not the "no bound" spelling. With a caller cap an hour out,
-/// the pre-CAP-6 reading (0 == undefined) would clamp to the caller cap — so
-/// `minted < caller_exp` is what separates the two readings. core-go's clamp
-/// reads `0` as undefined today; this is the assertion that will catch it.
+/// ⛔ **`ttl_ms: 0` is a DEFINED ceiling — and the interval it defines is
+/// EMPTY, so nothing is minted** (CAP-6 rule 1; §6.2 *Mints at a caller's
+/// request* rule 2, which binds `request` too: post-0.8.4 -A R8). `403
+/// capability_expired`, and the store is untouched.
+///
+/// ⚠ **Re-taken, not ported.** This row asserted a `200` whose token expired
+/// at `created_at` — the empty grant R8 refuses. What it measured then still
+/// holds: `0` is not the *no bound* spelling, or the caller cap an hour out
+/// would bind and the request would be served.
 #[tokio::test]
-async fn request_ttl_zero_expires_immediately_not_at_the_caller_cap() {
-    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+async fn request_ttl_zero_is_an_empty_interval_and_nothing_is_minted() {
+    let (handler, _kp, identity_hash, pid, store) = make_handler();
     let mut caller = caller_cap_tree_get_all(&pid, identity_hash);
-    let caller_exp = now_ms() + 3_600_000;
-    caller.expires_at = Some(caller_exp);
+    caller.expires_at = Some(now_ms() + 3_600_000);
 
-    let before = now_ms();
+    let held_before = store.len();
     let ctx = make_ctx(
         "request",
         request_params_ttl(&request_grants(&pid), 0),
@@ -2284,19 +2287,69 @@ async fn request_ttl_zero_expires_immediately_not_at_the_caller_cap() {
         None,
     );
     let res = handler.handle(&ctx).await.unwrap();
-    let after = now_ms();
-    assert_eq!(res.status, STATUS_OK);
-    let exp = minted_token(&res)
-        .expires_at
-        .expect("ttl_ms: 0 is a defined ceiling, not the absent spelling");
-    assert!(
-        exp < caller_exp,
-        "ttl_ms: 0 minted expires_at={exp}, not before the caller cap {caller_exp} — 0 was read as 'no bound'"
+    assert_eq!(res.status, 403, "-A R8: an empty interval is refused");
+    assert_eq!(
+        result_code(&res),
+        "capability_expired",
+        "-A R8: the code for a token valid at no instant"
     );
-    assert!(
-        (before..=after).contains(&exp),
-        "ttl_ms: 0 must mint at created_at (≈ now), got {exp}"
-    );
+    assert_eq!(store.len(), held_before, "-A R8: nothing is stored");
+}
+
+/// ⛔ **`delegate` is a mint at the caller's request, so an empty child is
+/// refused too** (§6.2 rule 2: *"of every other mint"*; arch `-06-q`). The
+/// parent is live; only the child's `ttl_ms: 0` empties it.
+#[tokio::test]
+async fn delegate_with_an_empty_interval_is_refused_and_nothing_is_minted() {
+    let (handler, _kp, identity_hash, pid, store) = make_handler();
+    let caller = caller_cap_tree_self(&pid, identity_hash);
+    let grants = request_grants(&pid);
+    let parent = handler
+        .handle(&make_ctx(
+            "request",
+            request_params(&grants),
+            Some(caller),
+            identity_hash,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(parent.status, STATUS_OK);
+    let parent_hash = parent
+        .included
+        .values()
+        .find(|e| e.entity_type == "system/capability/token")
+        .unwrap()
+        .content_hash;
+
+    let arr: Vec<entity_ecf::Value> = grants
+        .iter()
+        .map(entity_capability::encode_grant_entry)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let params = Entity::new(
+        "system/capability/delegate-request",
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("grants"), entity_ecf::Value::Array(arr)),
+            (
+                entity_ecf::text("parent"),
+                entity_ecf::Value::Bytes(parent_hash.to_bytes().to_vec()),
+            ),
+            (
+                entity_ecf::text("ttl_ms"),
+                entity_ecf::Value::Integer(ciborium::value::Integer::from(0u64)),
+            ),
+        ])),
+    )
+    .unwrap();
+    let held_before = store.len();
+    let res = handler
+        .handle(&make_ctx("delegate", params, None, identity_hash, None))
+        .await
+        .unwrap();
+    assert_eq!(res.status, 403);
+    assert_eq!(result_code(&res), "capability_expired");
+    assert_eq!(store.len(), held_before, "-A R8: nothing is stored");
 }
 
 /// CAP-6 rule 2: an overflowing `created_at + ttl_ms` contributes NO ceiling —
@@ -2928,6 +2981,95 @@ async fn f2_configure_is_authorized_on_the_entry_it_writes() {
     let res = handler.handle(&configure(&x)).await.unwrap();
     assert_eq!(res.status, STATUS_OK, "CONTROL: policy/X is written");
     assert!(handler.location_index.get(&at(&x)).is_some());
+}
+
+/// ⛔ **-F Amendment 3 F13 (keystone F335): a NULL caller capability is no
+/// authority at `revoke` or `configure`.** §6.2 authorizes both by
+/// `check_grant_covers` on the caller's capability, which answers DENY for a
+/// null one (§5.2's three-valued authority: *absent* MUST deny). The peer's own
+/// withdrawal is a peer-level write (`write_revocation_marker_async`) or a
+/// dispatch presenting an authority — or, at `configure`, the explicit
+/// own-act state `ctx.peer_root`, which only `make_execute_fn` sets, from
+/// `DispatchCeiling::PeerRoot`, and which neither the wire seam nor a
+/// handler's sub-dispatch (`DispatchCeiling::Handler`) carries.
+///
+/// Rows: a dispatch with no principal that is not the peer's own act is `403
+/// capability_denied` at both, and writes nothing. `revoke` reads no own-act
+/// state at all, so it denies a null even then. **Control:** `configure` as
+/// the peer's own act (`peer_root`) writes its entry.
+#[tokio::test]
+async fn f13_a_null_capability_is_no_authority_at_revoke_or_configure() {
+    let (handler, kp, _identity_hash, pid, _store) = make_handler();
+    let no_principal = |op: &str, params: Entity, own_act: bool| {
+        let exec = Entity::new(
+            "system/protocol/execute",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("operation"),
+                entity_ecf::text(op),
+            )])),
+        )
+        .unwrap();
+        let me = kp.peer_entity().unwrap();
+        HandlerContext::builder(exec, params)
+            .pattern("system/capability".to_string())
+            .operation(op.to_string())
+            .author(caller_author_hash())
+            .serve_bound(capability_serve_bound(&pid))
+            .included(std::collections::HashMap::from([(me.content_hash, me)]))
+            .peer_root(own_act)
+            .build()
+    };
+    let target = Hash::compute("system/capability/token", b"F335");
+    let marker = format!("/{pid}/system/capability/revocations/{}", hex_of(&target));
+    for own_act in [false, true] {
+        let res = handler
+            .handle(&no_principal("revoke", revocation_params(target), own_act))
+            .await
+            .unwrap();
+        assert_eq!(
+            (res.status, result_code(&res).as_str()),
+            (403, "capability_denied"),
+            "F13: `revoke` with a null capability is denied (own-act state {own_act})"
+        );
+        assert!(
+            handler.location_index.get(&marker).is_none(),
+            "and no marker is written"
+        );
+    }
+
+    let x = "00".to_string() + &"ef".repeat(32);
+    let at = format!("/{pid}/system/capability/policy/{x}");
+    let res = handler
+        .handle(&no_principal(
+            "configure",
+            policy_entry_params(&x, &[]),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        (res.status, result_code(&res).as_str()),
+        (403, "capability_denied"),
+        "F13: `configure` with a null capability, not the peer's own act, is denied"
+    );
+    assert!(
+        handler.location_index.get(&at).is_none(),
+        "and nothing is written"
+    );
+
+    let res = handler
+        .handle(&no_principal(
+            "configure",
+            policy_entry_params(&x, &[]),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status, STATUS_OK,
+        "CONTROL: the peer's own act (`peer_root`, set only from DispatchCeiling::PeerRoot) writes"
+    );
+    assert!(handler.location_index.get(&at).is_some());
 }
 
 /// ⛔ **S-15 RULE 1 AT `configure` — AN ENTRY BEYOND THE CONFIGURER'S TOKEN IS
@@ -3736,16 +3878,30 @@ async fn a_policy_entry_whose_minted_under_cannot_be_read_is_a_storage_error_not
     );
 }
 
-/// ⛔ **`-41-C` F9 on the policy-entry road: an entry minted under a token is
-/// live only while that token's persisted chain is — its root's issuance
-/// record included** (`entity_protocol::persisted_chain_async`, the one
-/// statement `stored_authority_live_async` and the handler-grant check share).
-/// It read held-and-unrevoked only, so an entry outlived a dropped record.
-/// Dead, it still matches and grants nothing: `request` mints nothing.
-/// **Control:** the record held, the same entry mints.
+/// ⛔ **A dropped record ends the token; a `revoke` ends both** (post-0.8.4
+/// -F §5; §5.1 *"A stored entry carrying `minted_under` does not read its
+/// root's record"*, which arch ruled over §6.7 item 5 in `-07-a` §6). An entry
+/// configured under a token whose issuance record is dropped still MINTS; the
+/// same entry under a REVOKED token matches and grants nothing. Through
+/// `entity_protocol::persisted_chain_async`, the one statement
+/// `stored_authority_live_async` and the handler-grant check share.
+///
+/// ⚠ **RE-TAKEN, inverted**: until 2026-12-07 this row was
+/// `a_policy_entry_whose_root_record_was_dropped_grants_nothing` (`-41-C` F9
+/// read the record), and a peer that bounded its records ended every entry
+/// configured under a dropped handshake token.
 #[tokio::test]
-async fn a_policy_entry_whose_root_record_was_dropped_grants_nothing() {
-    for recorded in [true, false] {
+async fn a_policy_entry_outlives_its_roots_dropped_record_and_not_its_revoke() {
+    // `withdrawn`: -F F-8 (Amendment 1 §10.3) — the record dropped, then R
+    // withdrawn through the peer's OWN naming (`issued_roots_for_async`) and
+    // every root it names revoked. Before F3 widened, the naming read the
+    // records alone, named nothing here, and the entry went on minting.
+    for (recorded, revoked, withdrawn) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let kp = Keypair::generate();
@@ -3779,12 +3935,123 @@ async fn a_policy_entry_whose_root_record_was_dropped_grants_nothing() {
                 minted_under,
             );
         }
+        if revoked {
+            li.set(
+                &entity_hash::revocation_marker_path(&pid, &minted_under),
+                minted_under,
+            );
+        }
         let entry = stamp_policy_entry(
             &policy_entry_params(&author_hex, std::slice::from_ref(&get)),
             None,
             Some(minted_under),
         )
         .unwrap();
+        let entry_hash = store.put(entry).unwrap();
+        li.set(
+            &format!("/{pid}/system/capability/policy/{author_hex}"),
+            entry_hash,
+        );
+        if withdrawn {
+            let named = entity_handler::issued_roots_for_async(
+                &pid,
+                &caller_author_hash(),
+                store.as_ref(),
+                li.as_ref(),
+            )
+            .await
+            .expect("every entry judged");
+            assert_eq!(
+                named,
+                vec![minted_under],
+                "-F F3 widened: the entry's root is named with its record gone"
+            );
+            for root in named {
+                li.set(&entity_hash::revocation_marker_path(&pid, &root), root);
+            }
+        }
+        let res = handler
+            .handle(&make_ctx(
+                "request",
+                request_params(std::slice::from_ref(&get)),
+                Some(wide_caller_cap(identity_hash)),
+                author,
+                None,
+            ))
+            .await
+            .unwrap();
+        if revoked || withdrawn {
+            assert_eq!(
+                res.status, 403,
+                "withdrawn={withdrawn}: a revoked `minted_under` left the entry live"
+            );
+            assert!(res.included.is_empty(), "a dead entry mints nothing");
+        } else {
+            assert_eq!(
+                res.status, STATUS_OK,
+                "recorded={recorded}: a dropped record does not end the entry (§5.1)"
+            );
+        }
+    }
+}
+
+/// ⛔ **A policy entry whose `minted_under` is present and not a `system/hash`
+/// is DEAD — it matches and grants nothing — never an entry with no link.**
+/// The reader decoded it with `.ok()`, so it read as the peer's own act, live
+/// with no end, while the withdrawal naming counted it unjudged. **Control:**
+/// the same entry with no `minted_under` mints.
+#[tokio::test]
+async fn a_policy_entry_whose_minted_under_does_not_decode_grants_nothing() {
+    for malformed in [false, true] {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let kp = Keypair::generate();
+        let identity_entity = kp.peer_entity().unwrap();
+        let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+        let pid = kp.peer_id().as_str().to_string();
+        let handler = CapabilityHandler::new(
+            store.clone(),
+            li.clone(),
+            pid.clone(),
+            identity_hash,
+            identity_entity,
+            entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+        );
+        let author = caller_author_hash();
+        let author_hex = hex_of(&author);
+        let get = GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let stamped = stamp_policy_entry(
+            &policy_entry_params(&author_hex, std::slice::from_ref(&get)),
+            None,
+            None,
+        )
+        .unwrap();
+        let entry = if malformed {
+            let ciborium::Value::Map(mut fields) =
+                ciborium::de::from_reader::<ciborium::Value, _>(stamped.data.as_slice()).unwrap()
+            else {
+                panic!("a policy entry is a map");
+            };
+            fields.push((
+                entity_ecf::text("minted_under"),
+                entity_ecf::text("not a hash"),
+            ));
+            Entity::new(
+                TYPE_CAP_POLICY_ENTRY,
+                entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+            )
+            .unwrap()
+        } else {
+            stamped
+        };
         let entry_hash = store.put(entry).unwrap();
         li.set(
             &format!("/{pid}/system/capability/policy/{author_hex}"),
@@ -3800,11 +4067,131 @@ async fn a_policy_entry_whose_root_record_was_dropped_grants_nothing() {
             ))
             .await
             .unwrap();
-        if recorded {
-            assert_eq!(res.status, STATUS_OK, "control: a live entry mints");
-        } else {
-            assert_eq!(res.status, 403, "a dropped root record left the entry live");
+        if malformed {
+            assert_eq!(
+                res.status, 403,
+                "an undecodable `minted_under` read as none"
+            );
             assert!(res.included.is_empty(), "a dead entry mints nothing");
+        } else {
+            assert_eq!(
+                res.status, STATUS_OK,
+                "CONTROL: no `minted_under`, it mints"
+            );
+        }
+    }
+}
+
+/// ⛔ **-F Amendment 3 F12 at `request`'s reader: an entry at a policy path
+/// that does not decode is DEAD, never ABSENT — and `minted_under: null` is
+/// absent, never undecodable.** `default` grants the requested `get`, so an
+/// entry read as absent mints under it (`200`) and a dead one refuses (`403
+/// scope_exceeds_authority`, its ceiling zero). Before F12 a wrong type, bad
+/// CBOR and a missing `grants` all read as no entry and minted under
+/// `default`; and a valid entry carrying `minted_under: null` read as dead
+/// (keystone's drift 2). **Control:** no entry for R → `default` mints.
+#[tokio::test]
+async fn f12_an_entry_that_does_not_decode_is_dead_and_a_null_minted_under_is_absent() {
+    let get = GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec!["/*/*".into()]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    };
+    let valid = |pattern: &str| {
+        stamp_policy_entry(
+            &policy_entry_params(pattern, std::slice::from_ref(&get)),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let with_null_minted_under = |pattern: &str| {
+        let ciborium::Value::Map(mut fields) =
+            ciborium::de::from_reader::<ciborium::Value, _>(valid(pattern).data.as_slice())
+                .unwrap()
+        else {
+            panic!("a policy entry is a map");
+        };
+        fields.push((entity_ecf::text("minted_under"), ciborium::Value::Null));
+        Entity::new(
+            TYPE_CAP_POLICY_ENTRY,
+            entity_ecf::to_ecf(&ciborium::Value::Map(fields)),
+        )
+        .unwrap()
+    };
+    let no_grants = Entity::new(
+        TYPE_CAP_POLICY_ENTRY,
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+            entity_ecf::text("peer_pattern"),
+            entity_ecf::text("x"),
+        )])),
+    )
+    .unwrap();
+    let author_hex = hex_of(&caller_author_hash());
+    for (what, entry, want) in [
+        ("CONTROL: no entry for R", None, STATUS_OK),
+        (
+            "`minted_under: null` (absent, §1.3)",
+            Some(with_null_minted_under(&author_hex)),
+            STATUS_OK,
+        ),
+        (
+            "another type at the policy path",
+            Some(Entity::new("app/not-a-policy-entry", valid(&author_hex).data).unwrap()),
+            STATUS_FORBIDDEN,
+        ),
+        (
+            "data that is not CBOR",
+            Some(Entity::new(TYPE_CAP_POLICY_ENTRY, vec![0xff, 0x00]).unwrap()),
+            STATUS_FORBIDDEN,
+        ),
+        ("no `grants`", Some(no_grants.clone()), STATUS_FORBIDDEN),
+    ] {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let kp = Keypair::generate();
+        let identity_entity = kp.peer_entity().unwrap();
+        let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+        let pid = kp.peer_id().as_str().to_string();
+        let handler = CapabilityHandler::new(
+            store.clone(),
+            li.clone(),
+            pid.clone(),
+            identity_hash,
+            identity_entity,
+            entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+        );
+        let default_hash = store.put(valid("default")).unwrap();
+        li.set(
+            &format!("/{pid}/system/capability/policy/default"),
+            default_hash,
+        );
+        if let Some(entry) = entry {
+            let h = store.put(entry).unwrap();
+            li.set(&format!("/{pid}/system/capability/policy/{author_hex}"), h);
+        }
+        let res = handler
+            .handle(&make_ctx(
+                "request",
+                request_params(std::slice::from_ref(&get)),
+                Some(wide_caller_cap(identity_hash)),
+                caller_author_hash(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status, want, "{what}");
+        if want == STATUS_FORBIDDEN {
+            assert!(
+                res.included.is_empty(),
+                "{what}: a dead entry mints nothing"
+            );
+            let (code, _) = entity_handler::decode_error_entity(&res.result).unwrap();
+            assert_eq!(code.as_deref(), Some("scope_exceeds_authority"), "{what}");
         }
     }
 }

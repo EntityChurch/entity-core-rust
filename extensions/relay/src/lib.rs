@@ -36,9 +36,6 @@ pub mod resolver;
 pub(crate) mod result;
 pub mod store;
 
-#[cfg(test)]
-mod tests;
-
 pub use data::{
     AdvertiseData, ForwardRequest, ForwardResult, InboxRelayData, InboxRelayEntry, PollRequest,
     PollResult, PutResult, StoreEntry,
@@ -219,3 +216,6 @@ pub enum RelayError {
     #[error("invalid relay request: {0}")]
     Invalid(String),
 }
+
+#[cfg(test)]
+mod tests;

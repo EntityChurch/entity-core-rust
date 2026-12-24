@@ -311,6 +311,14 @@ impl CapabilityHandler {
                 .filter(|(e, _)| e.live)
                 .and_then(|(e, _)| e.expires_at),
         );
+        // ⛔ **An EMPTY interval is refused and nothing is stored** (§6.2
+        // *Mints at a caller's request* rule 2, which binds `request` too;
+        // post-0.8.4 -A R8): `ttl_ms: 0`, or a caller capability already past
+        // its end, would mint a token valid at no instant. `403
+        // capability_expired`, the code for a token whose remedy is a new one.
+        if let Some(refusal) = empty_interval_refusal(created_at, expires_at, "request") {
+            return Ok(refusal);
+        }
 
         // ⛔ **The seam strip on this mint is DELETED — revision 11 withdrew
         // the seam rule** (`entity-core-protocol` `42ee763`). `request` mints
@@ -578,8 +586,9 @@ impl CapabilityHandler {
         );
     }
 
-    /// The policy entry at `path`: `Ok(None)` when none is bound or held, or
-    /// what is there is not an entry; `Err` when a read failed.
+    /// The policy entry at `path`: `Ok(None)` when none is bound or held; a
+    /// DEAD entry when what is bound does not decode as one (-F F12); `Err`
+    /// when a read failed.
     async fn read_policy_entry(&self, path: &str) -> Result<Option<PolicyEntry>, StoreError> {
         let Some(h) = self.location_index.lookup(path).await? else {
             return Ok(None);
@@ -600,52 +609,35 @@ impl CapabilityHandler {
         path: &str,
         entity: &Entity,
     ) -> Result<Option<PolicyEntry>, StoreError> {
-        if entity.entity_type != TYPE_CAP_POLICY_ENTRY {
-            return Ok(None);
-        }
-        let Ok(val) = ciborium::de::from_reader::<ciborium::Value, _>(entity.data.as_slice())
-        else {
-            return Ok(None);
-        };
-        let Some(map) = val.as_map() else {
-            return Ok(None);
-        };
-        let mut grants: Option<Vec<GrantEntry>> = None;
-        let mut ttl_ms: Option<u64> = None;
-        let mut expires_at: Option<u64> = None;
-        let mut minted_under: Option<entity_hash::Hash> = None;
-        for (k, v) in map {
-            match k.as_text() {
-                Some("grants") => {
-                    let Some(arr) = v.as_array() else {
-                        return Ok(None);
-                    };
-                    let mut out = Vec::with_capacity(arr.len());
-                    for entry in arr {
-                        let Ok(g) = decode_grant_entry(entry) else {
-                            return Ok(None);
-                        };
-                        out.push(g);
-                    }
-                    grants = Some(out);
-                }
-                Some("ttl_ms") => {
-                    ttl_ms = entity_capability::decode_ttl_ms(v);
-                }
-                Some("expires_at") => {
-                    expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
-                }
-                // ⛔ **B C-10: the entry's rule-3 link is `minted_under`.**
-                // `parent` is §5.5's chain link and a policy entry is never
-                // one, so the old spelling made one word mean two things.
-                Some("minted_under") => {
-                    minted_under = v
-                        .as_bytes()
-                        .and_then(|b| entity_hash::Hash::from_bytes(b).ok());
-                }
-                _ => {}
+        // ⛔ **-F Amendment 3 F12: AN ENTRY THAT DOES NOT DECODE IS DEAD**,
+        // through the one reading the handshake uses too
+        // (`entity_capability::read_stored_policy_entry`). A `minted_under`
+        // that is not a `system/hash` was already dead here; a wrong type, bad
+        // CBOR, a non-map or a missing `grants` read as NO entry, so `default`
+        // applied — a corrupted entry that restricted a peer lapsed into the
+        // fallback. ⚠ **`minted_under: null` is absent (§1.3)**, and this
+        // reader read it as undecodable, dead: keystone's drift 2.
+        let entity_capability::StoredPolicyEntry {
+            grants,
+            ttl_ms,
+            expires_at,
+            minted_under,
+        } = match entity_capability::read_stored_policy_entry(entity) {
+            entity_capability::PolicyEntryReading::Entry(e) => e,
+            entity_capability::PolicyEntryReading::Undecodable { ttl_ms } => {
+                tracing::debug!(
+                    path = %path,
+                    "the entry at a policy path does not decode as a policy entry — it still \
+                     MATCHES and grants nothing (-F F12)"
+                );
+                return Ok(Some(PolicyEntry {
+                    grants: Vec::new(),
+                    ttl_ms,
+                    expires_at: None,
+                    live: false,
+                }));
             }
-        }
+        };
         // ⛔ **AN EXPIRED ENTRY, OR ONE WHOSE `parent` FAILS, STILL MATCHES AND
         // GRANTS NOTHING `[MUST]`** — revision 15 ruling 1, arch's answer to
         // keystone's **F98**, which all five M1 builders hit independently and
@@ -688,13 +680,9 @@ impl CapabilityHandler {
                  / F98; S-15 rule 3, B C-10)"
             );
         }
-        // No `grants` key at all is not a policy entry we can consult — an
-        // entry that carries `grants: []` IS one (the withdrawal form).
-        let grants = match (live, grants) {
-            (true, Some(grants)) => grants,
-            (true, None) => return Ok(None),
-            (false, _) => Vec::new(),
-        };
+        // An entry that carries `grants: []` is one (the withdrawal form); no
+        // `grants` key at all does not decode, and is dead above.
+        let grants = if live { grants } else { Vec::new() };
         Ok(Some(PolicyEntry {
             grants,
             ttl_ms,
@@ -876,6 +864,12 @@ impl CapabilityHandler {
                 Some(e) => e.min(parent_exp),
                 None => parent_exp,
             });
+        }
+        // §6.2 rule 2 says it *"of every other mint"*: `delegate` is a mint at
+        // the caller's request, so an empty child is refused, nothing stored
+        // (post-0.8.4 -A R8, as arch `-06-q` confirms).
+        if let Some(refusal) = empty_interval_refusal(created_at, expires_at, "delegate") {
+            return Ok(refusal);
         }
 
         self.mint_and_return(
@@ -2426,6 +2420,9 @@ fn revoke_answers_the_marker(record: &Hash, entity: Entity) -> HandlerResult {
 /// huge caller-supplied `ttl_ms`. The spec's MIN formula is silent here and
 /// the cohort had diverged (rust drops, py cannot wrap, go wrapped until
 /// `b5cecbf`); dropping leaves the other, real ceilings to bind.
+///
+/// ⚠ **A defined bound that lands at or before `created_at` is not minted** —
+/// [`empty_interval_refusal`] refuses it at both callers.
 fn clamp_mint_expiry(
     created_at: u64,
     caller_exp: Option<u64>,
@@ -2454,6 +2451,31 @@ fn clamp_mint_expiry(
     .min()
 }
 
+/// ⛔ **§6.2 *Mints at a caller's request* rule 2 — a mint whose `expires_at`
+/// would not be later than its `created_at` is refused, and nothing is stored**
+/// (post-0.8.4 -A R8). `403 capability_expired`: the token would be valid at no
+/// instant, and the remedy is a new request, as for an expired one.
+fn empty_interval_refusal(
+    created_at: u64,
+    expires_at: Option<u64>,
+    op: &str,
+) -> Option<HandlerResult> {
+    match expires_at {
+        Some(end) if end <= created_at => Some(HandlerResult::error(
+            STATUS_FORBIDDEN,
+            error_entity(
+                "capability_expired",
+                &format!(
+                    "{op} would mint a token whose expires_at ({end}) is not later than its \
+                     created_at ({created_at}): an empty validity interval is never minted \
+                     (§6.2 rule 2)"
+                ),
+            ),
+        )),
+        _ => None,
+    }
+}
+
 fn hex_of(h: &Hash) -> String {
     let bytes = h.to_bytes();
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -2478,9 +2500,6 @@ fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-
-#[cfg(test)]
-mod tests;
 
 /// ⛔ **Re-author a policy entry with the PEER's `expires_at` and `parent`,
 /// dropping whatever the caller supplied `[MUST]`** (revision 14's S-15 rule
@@ -2560,3 +2579,6 @@ fn from_cbor_value(v: &ciborium::Value) -> entity_ecf::Value {
         _ => entity_ecf::Value::Null,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1955,6 +1955,55 @@ pub fn build_authenticate_envelope_with_grant(
 // §4.6 / §4.7 connect-error contract tests
 // ---------------------------------------------------------------------------
 
+/// ⛔ **§4.7 STEP 4 ON A CONNECT EXECUTE: IT CARRIES NONE OF `author`,
+/// `capability`, `audience`, `expires_at`, AND NO `once: true` `[MUST]`**
+/// (`0.8.3.29`; D-6, D-7, D-13; §4.2a is the sender's half).
+///
+/// > *"Each binds a request to an author, and a connect operation has no author
+/// > and no signature, so on one they are claims nobody signed; honouring one
+/// > and ignoring it answer one input two ways."*
+///
+/// ⛔ **IT RUNS AFTER STEP 2's `501` AND STEP 3's `409`, AND THAT ORDERING IS
+/// THE RULE'S OWN SENTENCE:** *"Because this step follows steps 2 and 3, an
+/// unimplemented operation is still `501` and a second `authenticate` still
+/// `409`, whatever these members hold."* So this is called **below** the
+/// unimplemented-operation refusal and below the state arms, never above them.
+///
+/// ⚠ **`once` is not in the list** (`0.8.3.40`): it left the core, so on a
+/// connect EXECUTE as anywhere it is an unknown member, ignored (§2.10) — a
+/// connect carrying `once: true` is answered as one without it.
+///
+/// ⚠ **`audience` is in the list, which is the part that does not follow from
+/// the others.** §4.2a requires `audience` *with `author`*, so a reader could
+/// conclude an `audience` alone is harmless. It is not: it is a claim about the
+/// receiver on a frame nobody signed, and go served one as the session's own
+/// until D-6 was built.
+pub fn connect_execute_member_refusal(
+    fields: &crate::ExecuteFields,
+) -> Option<crate::carried::StepRefusal> {
+    let offending = if fields.author.is_some() {
+        "author"
+    } else if fields.capability.is_some() {
+        "capability"
+    } else if fields.audience.is_some() {
+        "audience"
+    } else if fields.expires_at.is_some() {
+        "expires_at"
+    } else {
+        return None;
+    };
+    Some((
+        400,
+        "invalid_request",
+        format!(
+            "a connect EXECUTE carries none of `author`, `capability`, `audience` and \
+             `expires_at`, and this one carries `{offending}` — it is \
+             the session's own operation, with no author and no signature, so each of \
+             those is a claim nobody signed (§4.2a, §4.7 step 4; 0.8.3.29)"
+        ),
+    ))
+}
+
 /// The §4.7 MUST-emit `(status, code)` contract for the §4.6 failures, one test
 /// per numbered step, **re-pointed at `authenticate` by `0.8.3.26`**.
 ///
@@ -3838,53 +3887,4 @@ mod connect_refusal_order_tests {
             );
         }
     }
-}
-
-/// ⛔ **§4.7 STEP 4 ON A CONNECT EXECUTE: IT CARRIES NONE OF `author`,
-/// `capability`, `audience`, `expires_at`, AND NO `once: true` `[MUST]`**
-/// (`0.8.3.29`; D-6, D-7, D-13; §4.2a is the sender's half).
-///
-/// > *"Each binds a request to an author, and a connect operation has no author
-/// > and no signature, so on one they are claims nobody signed; honouring one
-/// > and ignoring it answer one input two ways."*
-///
-/// ⛔ **IT RUNS AFTER STEP 2's `501` AND STEP 3's `409`, AND THAT ORDERING IS
-/// THE RULE'S OWN SENTENCE:** *"Because this step follows steps 2 and 3, an
-/// unimplemented operation is still `501` and a second `authenticate` still
-/// `409`, whatever these members hold."* So this is called **below** the
-/// unimplemented-operation refusal and below the state arms, never above them.
-///
-/// ⚠ **`once` is not in the list** (`0.8.3.40`): it left the core, so on a
-/// connect EXECUTE as anywhere it is an unknown member, ignored (§2.10) — a
-/// connect carrying `once: true` is answered as one without it.
-///
-/// ⚠ **`audience` is in the list, which is the part that does not follow from
-/// the others.** §4.2a requires `audience` *with `author`*, so a reader could
-/// conclude an `audience` alone is harmless. It is not: it is a claim about the
-/// receiver on a frame nobody signed, and go served one as the session's own
-/// until D-6 was built.
-pub fn connect_execute_member_refusal(
-    fields: &crate::ExecuteFields,
-) -> Option<crate::carried::StepRefusal> {
-    let offending = if fields.author.is_some() {
-        "author"
-    } else if fields.capability.is_some() {
-        "capability"
-    } else if fields.audience.is_some() {
-        "audience"
-    } else if fields.expires_at.is_some() {
-        "expires_at"
-    } else {
-        return None;
-    };
-    Some((
-        400,
-        "invalid_request",
-        format!(
-            "a connect EXECUTE carries none of `author`, `capability`, `audience` and \
-             `expires_at`, and this one carries `{offending}` — it is \
-             the session's own operation, with no author and no signature, so each of \
-             those is a claim nobody signed (§4.2a, §4.7 step 4; 0.8.3.29)"
-        ),
-    ))
 }
