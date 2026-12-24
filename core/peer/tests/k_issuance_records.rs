@@ -249,8 +249,6 @@ async fn k_a_restart_under_the_same_key_honors_nothing_issued_before_it() {
     entity_handler::write_revocation_marker_async(
         &before.pid,
         &a.content_hash,
-        before.shared.identity_hash,
-        None,
         entity_capability::wall_clock_ms(),
         before.shared.content_store.as_ref(),
         before.shared.pipeline.as_ref(),
@@ -310,8 +308,6 @@ async fn k_a_record_cannot_unrevoke() {
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &cap.content_hash,
-        server.shared.identity_hash,
-        None,
         entity_capability::wall_clock_ms(),
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),
@@ -354,8 +350,6 @@ async fn k_a_marked_root_with_its_record_dropped_answers_revoked() {
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &marked.content_hash,
-        server.shared.identity_hash,
-        None,
         entity_capability::wall_clock_ms(),
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),
@@ -575,8 +569,6 @@ async fn revoke(server: &Server, root: &Entity) {
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &root.content_hash,
-        server.shared.identity_hash,
-        None,
         entity_capability::wall_clock_ms(),
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),

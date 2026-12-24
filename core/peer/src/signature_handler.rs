@@ -25,8 +25,11 @@
 //! reads the request before the one that reads the peer's state — protected
 //! nothing: `200` against `404 target_not_held` was an oracle over every
 //! computable hash, and a kept signature, being bound, was itself a held
-//! target (sign it, keep it, repeat). The peer's own `keep` is unchanged; a
-//! remote caller's is [`SignatureHandler::keep_remote`].
+//! target (sign it, keep it, repeat). The peer's own `keep` is unchanged; any
+//! other — a remote caller's, a handler's sub-dispatched one, one this peer's
+//! own identity authored under a presented capability — is
+//! [`SignatureHandler::keep_remote`] (B-466: whose act it is is the dispatch's
+//! explicit state, never the author).
 
 use std::sync::Arc;
 
@@ -64,9 +67,9 @@ pub struct SignatureHandler {
     retentions: Arc<Retentions>,
     qualified_pattern: String,
     local_peer_id: String,
-    /// This peer's identity hash: an EXECUTE authored by anyone else is a
-    /// remote caller's. `None` (the plain constructor) treats every authored
-    /// or external request as remote — which then fails closed below.
+    /// This peer's identity hash, for the reach check's frame: a capability
+    /// this peer granted reads in this peer's namespace. ⚠ It never decides
+    /// whose act a `keep` is (B-466): that is the dispatch's explicit state.
     local_identity: Option<entity_hash::Hash>,
     tree_serve_bound: Option<TreeServeBound>,
 }
@@ -109,15 +112,18 @@ impl SignatureHandler {
         }
     }
 
-    /// DRAFT 2 §2.3: *"A remote caller's request — an EXECUTE whose `author`
-    /// is not the peer."* An inbound wire dispatch always is.
-    fn is_remote(&self, ctx: &HandlerContext) -> bool {
-        ctx.is_external
-            || match (ctx.author, self.local_identity) {
-                (None, _) => false,
-                (Some(author), Some(local)) => author != local,
-                (Some(_), None) => true,
-            }
+    /// ⛔ **The peer's own `keep` is the dispatch's EXPLICIT state, never the
+    /// author** (B-466; core §5.2 *"supplied explicitly, never inferred"*,
+    /// §6.2). This read DRAFT 2 §2.3's *"an EXECUTE whose `author` is not the
+    /// peer"* off `ctx.author`, and an in-process sub-dispatch carries the
+    /// chain's author — the local peer's, for anything the peer started — so
+    /// a handler's sub-dispatched `keep`, and a request this peer's own
+    /// identity authored presenting a capability, took the unbounded road:
+    /// no signer rule, no reach check, a retention counted as held. Every
+    /// other act is a caller's, bounded by the authority it runs under
+    /// ([`HandlerContext::act_authority`]).
+    fn is_peer_own_act(ctx: &HandlerContext) -> bool {
+        ctx.act_authority().is_peer_own_act()
     }
 
     async fn keep(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
@@ -144,7 +150,7 @@ impl SignatureHandler {
                 ))
             }
         };
-        if self.is_remote(ctx) {
+        if !Self::is_peer_own_act(ctx) {
             return self.keep_remote(ctx, &signature, identity).await;
         }
         match entity_handler::keep_signature_async(
@@ -289,7 +295,11 @@ impl SignatureHandler {
         ctx: &HandlerContext,
         path: &str,
     ) -> Result<bool, entity_store::StoreError> {
-        let Some(principal) = ctx.principal_capability.as_ref() else {
+        // B-466: the authority this keep runs under — the caller's capability,
+        // or a sub-dispatching handler's own grant. No authority reaches
+        // nothing (`403 capability_denied` at step 5, after the request's own
+        // `400`s).
+        let Some((principal, _)) = ctx.act_authority().bounding() else {
             return Ok(false);
         };
         let Some(resolve) = self.tree_serve_bound.as_ref() else {

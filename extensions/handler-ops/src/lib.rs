@@ -375,28 +375,30 @@ impl HandlersHandler {
         // grant (rule 1) and minted under it (rule 3), so authority to install
         // a handler at a pattern is not authority to grant it anything. Here
         // it was refused outright, `403 capability_denied`.
-        let own_behalf = ctx.principal_capability.is_none() && !ctx.peer_root;
-        let (presented, presented_hash) = match ctx.principal_capability.as_ref() {
-            Some(p) => (Some(p), ctx.capability_hash),
+        //
+        // ⛔ B-466: the three states are `HandlerContext::act_authority`'s,
+        // the one reading every site shares.
+        let authority = ctx.act_authority();
+        let own_behalf = matches!(authority, entity_handler::ActAuthority::OwnBehalf { .. });
+        let (presented, presented_hash) = match authority {
+            entity_handler::ActAuthority::Caller { capability, hash } => (Some(capability), hash),
             // The peer registering its own handler: the grant is what the
             // handler declares, with no `parent` and no inherited expiry.
-            None if ctx.peer_root => (None, None),
-            None => match ctx.dispatching_grant.as_ref() {
-                Some((grant, hash)) => (Some(grant), Some(*hash)),
-                None => {
-                    return Ok(HandlerResult::error(
-                        STATUS_FORBIDDEN,
-                        error_entity(
-                            "capability_denied",
-                            "S-15: a `register` at a caller's request mints a grant bounded \
-                             by the authority its access runs under, and this dispatch \
-                             carries no principal, names no dispatching handler's grant and \
-                             is not the peer's own act — an absent authority has no grants \
-                             (§6.3, 0.8.3.17; -F F17)",
-                        ),
-                    ));
-                }
-            },
+            entity_handler::ActAuthority::PeerOwnAct => (None, None),
+            entity_handler::ActAuthority::OwnBehalf { grant, hash } => (Some(grant), Some(hash)),
+            entity_handler::ActAuthority::Absent => {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        "S-15: a `register` at a caller's request mints a grant bounded \
+                         by the authority its access runs under, and this dispatch \
+                         carries no principal, names no dispatching handler's grant and \
+                         is not the peer's own act — an absent authority has no grants \
+                         (§6.3, 0.8.3.17; -F F17)",
+                    ),
+                ));
+            }
         };
         // ⛔ A mint at anyone's request rests on the authority that requested
         // it (rule 3), and only the peer's own act carries no `minted_under`.
@@ -613,6 +615,29 @@ impl HandlersHandler {
                 Value::Text("expression_path".into()),
                 clone_value(expression_path),
             ));
+            // ⛔ **Core `-J` J1: `register` records the expression bound at
+            // `expression_path`** (§6.2 write 2, `expression`), and dispatch
+            // runs only that one (§6.1). Without it the body under the
+            // handler's grant was whatever the path held when a request
+            // arrived, so tree write at `expression_path` was the handler's
+            // grant. Absent when nothing is bound there. The hash is read
+            // here, never taken from the request. A binding this peer cannot
+            // READ is `500`, never an absent one (K-41).
+            if let Some(path) = expression_path.as_text() {
+                match self.location_index.lookup(&self.qualify(path)).await {
+                    Ok(Some(bound)) => handler_fields.push((
+                        Value::Text("expression".into()),
+                        Value::Bytes(bound.to_bytes().to_vec()),
+                    )),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/handler:register: the expression at expression_path",
+                        ))
+                    }
+                }
+            }
         }
         // ECF canonical key ordering (length, then byte order).
         handler_fields.sort_by(|(a, _), (b, _)| {

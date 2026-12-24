@@ -222,8 +222,6 @@ async fn a_cap_revoked_after_install_is_not_spent() {
     entity_handler::write_revocation_marker_async(
         f.peer.peer_id().as_str(),
         &cap.content_hash,
-        f.identity(),
-        None,
         1,
         shared.content_store.as_ref(),
         shared.pipeline.as_ref(),
@@ -291,8 +289,6 @@ async fn k_draft_3_a_standing_capability_owes_its_record_after_validity_and_revo
     entity_handler::write_revocation_marker_async(
         &pid,
         &revoked.content_hash,
-        f.identity(),
-        None,
         1,
         shared.content_store.as_ref(),
         shared.pipeline.as_ref(),

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_handler::{
-    HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
-    STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
+    ActAuthority, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
+    STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
 };
 use entity_hash::Hash;
 use entity_quorum::path_quorum;
@@ -163,7 +163,14 @@ impl IdentityHandler {
         // record checks its link (`apply_cap_effects`). The bound sits here, at
         // §6.0a phase 3 — after phase 1's `404 quorum_not_found`, which is the
         // text's order.
-        if let Some(presented) = ctx.principal_capability.as_ref() {
+        //
+        // ⛔ **B-466: the authority is the dispatch's explicit state**
+        // (`act_authority`): a caller's capability, or — a handler configuring
+        // on its own behalf — its own grant, *"bounded by and minted under"* it
+        // (core §6.2). That case was refused `403 capability_denied` here, as
+        // `register` refused it before -F F17.
+        let authority = ctx.act_authority();
+        if let Some((presented, _)) = authority.bounding() {
             let probe = entity_capability::CapabilityToken {
                 minted_under: None,
                 grants: controller_grants.clone(),
@@ -203,27 +210,29 @@ impl IdentityHandler {
         // principal nor the peer's own authority is refused, never silently
         // treated as the peer's (S-15's last paragraph, as at capability
         // `configure`).
-        let (record_expires_at, record_minted_under) = match ctx.principal_capability.as_ref() {
-            Some(presented) => match ctx.capability_hash {
-                Some(h) => (presented.expires_at, Some(h)),
-                None => {
-                    return Ok(error(
-                        STATUS_FORBIDDEN,
-                        "capability_denied",
-                        "IDENTITY repair set §7.6 rule 1: a `configure` at a caller's request \
-                         records the presented capability as `peer_config.minted_under`, and \
-                         this dispatch names none",
-                    ))
-                }
-            },
-            None if ctx.peer_root => (None, None),
-            None => {
+        let (record_expires_at, record_minted_under) = match authority {
+            ActAuthority::Caller {
+                capability: presented,
+                hash: Some(h),
+            } => (presented.expires_at, Some(h)),
+            ActAuthority::OwnBehalf { grant, hash } => (grant.expires_at, Some(hash)),
+            ActAuthority::Caller { hash: None, .. } => {
+                return Ok(error(
+                    STATUS_FORBIDDEN,
+                    "capability_denied",
+                    "IDENTITY repair set §7.6 rule 1: a `configure` at a caller's request \
+                     records the presented capability as `peer_config.minted_under`, and \
+                     this dispatch names none",
+                ))
+            }
+            ActAuthority::PeerOwnAct => (None, None),
+            ActAuthority::Absent => {
                 return Ok(error(
                     STATUS_FORBIDDEN,
                     "capability_denied",
                     "S-15: a `configure` at a caller's request is bounded by the caller's \
-                     presented capability, and this dispatch carries no principal and is not \
-                     the peer's own act (§6.0f)",
+                     presented capability, and this dispatch carries no principal, names no \
+                     dispatching handler's grant and is not the peer's own act (§6.0f; B-466)",
                 ))
             }
         };

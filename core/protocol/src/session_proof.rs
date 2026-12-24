@@ -169,23 +169,37 @@ pub struct VerifiedProof {
 impl SessionProofData {
     /// Parse a proof entity.
     ///
-    /// ⛔ **Every failure here is §4.7 step 4 structure, `400
-    /// invalid_request`** — a declared member absent or not of its declared
-    /// type. A proof whose *values* are wrong is step 1's `401
-    /// authentication_failed`, and the two must not be collapsed: one says
-    /// *your frame is malformed*, the other says *your proof does not hold*.
+    /// ⛔ **Every failure here is §4.6 step 1, `401 authentication_failed`**
+    /// (arch `-08-r` §3; go `-08-j` §3). Step 1 reads the proof's members —
+    /// *"its `role` is `"initiator"`, its `peer_id` is `authenticate.peer_id`,
+    /// its `binding` is the responder's own binding value … else **401
+    /// `authentication_failed`**. A proof with no `channel` or no
+    /// `declarations` fails this step"* — and §4.7 step 4's `400
+    /// invalid_request` is *"a field the operation's **params** type
+    /// declares"*: the `authenticate` entity, never a proof carried in
+    /// `included`. So a proof whose member is absent, of the wrong type, or
+    /// spelled outside §3.8's two roles (`"Initiator"`) is a proof that does
+    /// not hold. This parser said *structure* (`400`) for `role`, `peer_id` and
+    /// `binding` while `channel` and `declarations`, one line apart, were
+    /// already step 1's: one proof, two steps.
+    ///
+    /// ⚠ The role is still decoded to exactly two states here, so the
+    /// reflection check (`proof.role != expected_role`) never sees a third.
     pub fn from_entity(entity: &Entity) -> Result<Self, ProtocolError> {
         if entity.entity_type != TYPE_SESSION_PROOF {
-            return Err(ProtocolError::Invalid(format!(
-                "expected {}, got {}",
-                TYPE_SESSION_PROOF, entity.entity_type
-            )));
+            return Err(ProtocolError::AuthenticationFailed(
+                "the session proof is not a system/protocol/connect/session-proof (§4.6 step 1)",
+            ));
         }
-        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice())
-            .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
-        let map = value
-            .as_map()
-            .ok_or_else(|| ProtocolError::Invalid("session-proof data must be a map".into()))?;
+        let value: ciborium::Value =
+            ciborium::from_reader(entity.data.as_slice()).map_err(|_| {
+                ProtocolError::AuthenticationFailed(
+                    "the session proof's data does not decode (§4.6 step 1)",
+                )
+            })?;
+        let map = value.as_map().ok_or(ProtocolError::AuthenticationFailed(
+            "the session proof's data is not a map (§4.6 step 1)",
+        ))?;
 
         let mut role = None;
         let mut peer_id = None;
@@ -197,13 +211,9 @@ impl SessionProofData {
                 Some("role") => role = v.as_text().map(|s| s.to_string()),
                 Some("peer_id") => peer_id = v.as_text().map(|s| s.to_string()),
                 Some("binding") => binding = v.as_bytes().map(|b| b.to_vec()),
-                // K-1 / K-2. ⚠ **A member PRESENT but of the wrong type stays
-                // `None` here and is then refused as ABSENT, not as a
-                // mismatch** — fail-closed on every binding since the switch,
-                // because absence is now refused everywhere. The alternative,
-                // treating a malformed member as structure (`400`), would give
-                // a party on the path a way to turn a conformant peer's proof
-                // into a *structural* refusal, which is a different step.
+                // K-1 / K-2. A member PRESENT but of the wrong type stays
+                // `None` here and is refused as ABSENT — step 1 either way, as
+                // every member of the proof now is.
                 Some("channel") => channel = v.as_text().map(|s| s.to_string()),
                 Some("declarations") => {
                     declarations = v.as_bytes().and_then(|b| Hash::from_bytes(b).ok())
@@ -212,24 +222,20 @@ impl SessionProofData {
             }
         }
 
-        let role = role.ok_or(ProtocolError::InvalidRequest(
-            "session-proof.role is required and MUST be a text string (§3.8, §4.7 step 4)",
+        let role = role.ok_or(ProtocolError::AuthenticationFailed(
+            "session-proof.role is absent or not a text string (§4.6 step 1)",
         ))?;
-        // ⚠ An unknown role is **structure**, not an authentication failure: a
-        // value outside §3.8's two spellings is "not of its declared type" in
-        // every sense that matters, and refusing it here is what keeps the
-        // reflection check from ever seeing a third state.
-        let role = SessionRole::from_label(&role).ok_or(ProtocolError::InvalidRequest(
-            "session-proof.role MUST be \"initiator\" or \"responder\" (§3.8, §4.7 step 4)",
+        let role = SessionRole::from_label(&role).ok_or(ProtocolError::AuthenticationFailed(
+            "session-proof.role is neither \"initiator\" nor \"responder\", spelled exactly \
+             (§3.8, §4.6 step 1)",
         ))?;
         Ok(SessionProofData {
             role,
-            peer_id: peer_id.ok_or(ProtocolError::InvalidRequest(
-                "session-proof.peer_id is required (§3.8, §4.7 step 4)",
+            peer_id: peer_id.ok_or(ProtocolError::AuthenticationFailed(
+                "session-proof.peer_id is absent or not a text string (§4.6 step 1)",
             ))?,
-            binding: binding.ok_or(ProtocolError::InvalidRequest(
-                "session-proof.binding is required and MUST be a byte string \
-                 (§3.8, §4.7 step 4)",
+            binding: binding.ok_or(ProtocolError::AuthenticationFailed(
+                "session-proof.binding is absent or not a byte string (§4.6 step 1)",
             ))?,
             channel,
             declarations,
@@ -893,11 +899,19 @@ mod tests {
         assert!(matches!(e, ProtocolError::AuthenticationFailed(_)), "{e:?}");
     }
 
-    /// Structure failures are `400 invalid_request`, never `401` — the two say
-    /// different things to a caller (§4.7 step 4 against §4.6 step 1).
+    /// ⛔ **RE-TAKEN (arch `-08-r` §3, go `-08-j` §3): a malformed proof is
+    /// §4.6 step 1, `401 authentication_failed` — not §4.7 step 4's `400
+    /// invalid_request`.** This row was
+    /// `a_malformed_proof_is_structure_and_not_an_authentication_failure` and
+    /// asserted the `400`, on the reading that a session-proof member is
+    /// *"structure"*. §4.7 step 4 is *"a field the operation's **params** type
+    /// declares"* — the `authenticate` entity — and the proof rides in
+    /// `included`; §4.6 step 1 names the proof's members and answers `401`,
+    /// and already did for `channel` and `declarations`. The row asserts the
+    /// wire PAIR, so a variant that kept its name and changed its code is seen.
     #[test]
-    fn a_malformed_proof_is_structure_and_not_an_authentication_failure() {
-        let missing = |entries: Vec<(entity_ecf::Value, entity_ecf::Value)>| {
+    fn a_malformed_proof_is_a_failed_proof_and_never_structure() {
+        let refused = |entries: Vec<(entity_ecf::Value, entity_ecf::Value)>| {
             let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
             let e = Entity::new_with_format(
                 TYPE_SESSION_PROOF,
@@ -905,63 +919,73 @@ mod tests {
                 entity_hash::HASH_ALGORITHM_SHA256,
             )
             .unwrap();
-            SessionProofData::from_entity(&e).expect_err("a member is missing")
+            let err = SessionProofData::from_entity(&e).expect_err("the proof does not hold");
+            (err.wire_status_code(), err.wire_error_code())
         };
+        let failed = (401, Some("authentication_failed"));
 
         // Each member absent in turn.
-        for e in [
-            missing(vec![
-                (
-                    entity_ecf::text("binding"),
-                    entity_ecf::Value::Bytes(vec![0; 32]),
-                ),
-                (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
-            ]),
-            missing(vec![
-                (
-                    entity_ecf::text("binding"),
-                    entity_ecf::Value::Bytes(vec![0; 32]),
-                ),
-                (entity_ecf::text("role"), entity_ecf::text("initiator")),
-            ]),
-            missing(vec![
-                (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
-                (entity_ecf::text("role"), entity_ecf::text("initiator")),
-            ]),
+        for (pair, which) in [
+            (
+                refused(vec![
+                    (
+                        entity_ecf::text("binding"),
+                        entity_ecf::Value::Bytes(vec![0; 32]),
+                    ),
+                    (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
+                ]),
+                "role",
+            ),
+            (
+                refused(vec![
+                    (
+                        entity_ecf::text("binding"),
+                        entity_ecf::Value::Bytes(vec![0; 32]),
+                    ),
+                    (entity_ecf::text("role"), entity_ecf::text("initiator")),
+                ]),
+                "peer_id",
+            ),
+            (
+                refused(vec![
+                    (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
+                    (entity_ecf::text("role"), entity_ecf::text("initiator")),
+                ]),
+                "binding",
+            ),
         ] {
-            assert!(
-                matches!(e, ProtocolError::InvalidRequest(_)),
-                "an absent declared member is §4.7 step 4: {e:?}"
-            );
+            assert_eq!(pair, failed, "an absent `{which}` is §4.6 step 1");
         }
 
-        // ⛔ **An unknown `role` is structure, and that is what keeps the
-        // reflection check binary.** A third state reaching step 1 would be a
-        // value neither `==` nor `!=` the expected role usefully.
-        let e = missing(vec![
-            (
-                entity_ecf::text("binding"),
-                entity_ecf::Value::Bytes(vec![0; 32]),
-            ),
-            (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
-            (entity_ecf::text("role"), entity_ecf::text("Initiator")),
-        ]);
-        assert!(
-            matches!(e, ProtocolError::InvalidRequest(_)),
-            "the role spelling is exact — \"Initiator\" is not \"initiator\": {e:?}"
+        // ⛔ **The role is spelled exactly, and a mis-spelled one is step 1**
+        // (§4.6 step 1: *"its `role` is `"initiator"`"*). It still decodes to
+        // two states only, so the reflection check never sees a third.
+        assert_eq!(
+            refused(vec![
+                (
+                    entity_ecf::text("binding"),
+                    entity_ecf::Value::Bytes(vec![0; 32]),
+                ),
+                (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
+                (entity_ecf::text("role"), entity_ecf::text("Initiator")),
+            ]),
+            failed,
+            "\"Initiator\" is not \"initiator\""
         );
         assert_eq!(SessionRole::from_label("INITIATOR"), None);
         assert_eq!(SessionRole::from_label("init"), None);
         assert_eq!(SessionRole::from_label(""), None);
 
-        // And a member of the wrong declared type.
-        let e = missing(vec![
-            // binding as text rather than bytes
-            (entity_ecf::text("binding"), entity_ecf::text("not bytes")),
-            (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
-            (entity_ecf::text("role"), entity_ecf::text("initiator")),
-        ]);
-        assert!(matches!(e, ProtocolError::InvalidRequest(_)), "{e:?}");
+        // And a member of the wrong type.
+        assert_eq!(
+            refused(vec![
+                (entity_ecf::text("binding"), entity_ecf::text("not bytes")),
+                (entity_ecf::text("peer_id"), entity_ecf::text("2KZFx")),
+                (entity_ecf::text("role"), entity_ecf::text("initiator")),
+            ]),
+            failed,
+            "a `binding` that is not a byte string"
+        );
     }
 
     #[test]

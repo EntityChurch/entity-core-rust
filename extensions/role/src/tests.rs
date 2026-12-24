@@ -142,11 +142,15 @@ fn build_ctx(
     HandlerContext {
         open_connection_only: false,
         handler_grant: None,
-        caller_capability: caller,
-        // Row-1 defaults for a hand-built context: no principal and no
-        // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
-        // needs row 1 to pass arms both, the way the dispatcher does.
-        principal_capability: None,
+        // ⛔ B-466: `caller` is armed as the wire seam arms it — the
+        // principal AND the attribution slot, one value. RL2 reads the
+        // principal (`rl2_authority`); arming only the attribution slot
+        // was a context no dispatcher builds at a caller's request.
+        caller_capability: caller.clone(),
+        // No ceiling: DENIES at every §6.8 row-1 site, which ROLE does not
+        // run; a fixture that needs row 1 arms it, the way the dispatcher
+        // does.
+        principal_capability: caller,
         serve_bound: None,
         peer_root: false,
         execute: execute_entity_stub(),
@@ -3795,4 +3799,82 @@ async fn step4_the_exclusion_hook_that_cannot_list_halts_the_write_naming_it() {
             assert!(marked, "control: the token is marked");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// B-466: RL2's floor is the authority the act runs under, never the
+// propagated attribution capability
+// ---------------------------------------------------------------------------
+
+/// ⛔ **B-466 at ROLE `assign`: RL2 attenuates from the authority the act
+/// runs under** (core §5.2 *"supplied explicitly, never inferred"*; §6.2; §6.8
+/// *"Propagated caller capability is not a dispatch gate"*). The context is the
+/// one the dispatcher builds below the first hop: `caller_capability` carries
+/// the chain initiator's WIDE capability for attribution, and the act's own
+/// authority is narrow — (a) a principal armed for this dispatch, (b) the
+/// dispatching handler's own grant with no principal. Each covers no role
+/// grant → `403 scope_exceeds_authority`, nothing assigned. Before the fix RL2
+/// read `caller_capability` and both assigned: `200`. CONTROL (c): a
+/// dispatching grant that covers the role's grants assigns.
+#[tokio::test]
+async fn b466_assign_attenuates_from_the_acts_authority_not_the_propagated_capability() {
+    let (handler, cs, li, pid, identity_hash) = fixture();
+    put_role_definition(&cs, &li, &pid, "g", "member", vec![shared_template_grant()]);
+    let narrow = make_caller_cap(
+        vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/role".into()]),
+            resources: PathScope::new(vec!["/*/*".into()]),
+            operations: IdScope::new(vec!["assign".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        identity_hash,
+    );
+    let hash_of = |c: &CapabilityToken| c.to_entity().unwrap().content_hash;
+    let assign = |seed: u8, arm: &dyn Fn(&mut HandlerContext)| {
+        let (_, who) = make_assignee(&cs, seed);
+        let path = format!("/{}/{}", pid, path_role_assignment("g", &who, "member"));
+        let mut ctx = build_ctx(
+            "assign",
+            &path,
+            assign_params("member"),
+            None,
+            &pid,
+            identity_hash,
+        );
+        // The chain initiator's capability, propagated for attribution.
+        ctx.caller_capability = Some(wildcard_cap(identity_hash));
+        arm(&mut ctx);
+        (ctx, path)
+    };
+
+    let (ctx, path) = assign(0xC1, &|ctx| ctx.principal_capability = Some(narrow.clone()));
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (STATUS_FORBIDDEN, "scope_exceeds_authority"),
+        "(a) the armed principal is the floor, not the propagated capability"
+    );
+    assert!(li.get(&path).is_none());
+
+    let (ctx, path) = assign(0xC2, &|ctx| {
+        ctx.dispatching_grant = Some((narrow.clone(), hash_of(&narrow)))
+    });
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(
+        (r.status, code_of(&r).as_str()),
+        (STATUS_FORBIDDEN, "scope_exceeds_authority"),
+        "(b) a handler's own assign is bounded by its own grant"
+    );
+    assert!(li.get(&path).is_none());
+
+    let wide = wildcard_cap(identity_hash);
+    let (ctx, path) = assign(0xC3, &|ctx| {
+        ctx.dispatching_grant = Some((wide.clone(), hash_of(&wide)))
+    });
+    let r = handler.handle(&ctx).await.unwrap();
+    assert_eq!(r.status, STATUS_OK, "(c) control: {}", code_of(&r));
+    assert!(li.get(&path).is_some());
 }

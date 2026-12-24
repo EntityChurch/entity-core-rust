@@ -12,7 +12,7 @@ deliberately (the next publish reconciles).
 
 ## Overview
 
-Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.10, replacing `entity-core-rs`. It
+Rust implementation of `ENTITY-CORE-PROTOCOL` 0.8.4.12, replacing `entity-core-rs`. It
 **implements** the spec. Three deployment roles from one codebase:
 data toolkit, embedded peer, standalone server. Crate DAG and rationale: `docs/ARCHITECTURE.md`;
 WASM and the worker stack: `docs/ARCHITECTURE-WASM-AND-TRANSPORT.md`.
@@ -236,7 +236,7 @@ Gates `hello_floor_authoring.rs`, `floor_constructor_sites.rs`,
 - **A routed pointer is a starting point, not the boundary — derive the boundary from the
   normative sentence, then sweep it.** *(Ratified; three seats counted F159's sites at 4 / 7 / 9
   and all three were right about their own tree.)* Worked instances and our filed §4.1 departure:
-  `SPEC-RULINGS-AND-ROUTING.md`. **Read it before implementing a routed item.**
+  `SPEC-RULINGS-AND-ROUTING.md`.
 ⛔ **A SUPERSEDED PACKET IS A WRONG PACKET, AND ONLY ITS SUCCESSOR'S `Re:` LINE SAYS SO.**
 *(Ratified 3-for-3; building a void item leaves every row green.)* **Before building a relayed
 worklist, re-scan for a successor**: the value is not finding a packet you missed but finding the
@@ -379,12 +379,13 @@ the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → the handler (`once` gone, `0.8.3.40`). Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, ten shapes, rows all on the
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, 11 shapes, rows all on the
 wired road.)* Member types: dispatch, not `authenticate`. §6.3: invoke, not merge or local create.
 Ingestion: lazy, not `connect_to`. `-L`: `write`, not the reverse write. §6.8's absent-grant
 exception: wire, not local. H1: the chain verifier, not the creator check. Revocation: dispatch,
-not compute's reactive road. §4.4's grant: held dialing, not accepting. **Name every road in — invoked, local, merge, handshake, each dial,
-boot, a later consumer, a reactive re-run — and row each.** `TESTING-AND-EVIDENCE.md`.
+not compute's reactive road. §4.4's grant: held dialing, not accepting. a2-end: `ecs`'s `Ok(0)`, not
+`tls13`'s EOF error. **Name every road in (invoked, local, merge, handshake, each dial, each binding,
+boot, a later consumer, a reactive re-run) and row each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.

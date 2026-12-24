@@ -354,6 +354,9 @@ impl ComputeHandler {
                         &self.local_peer_id,
                     )
                     .with_capability(ctx.caller_capability.as_ref())
+                    // §4.2 Tier 0: the allowance is a term of the entry that
+                    // authorized this `eval`, dispatch's matched entry (C1).
+                    .with_content_store_access(ctx.matching_grant.as_ref())
                     .with_subgraph_root(Some(expression_uri.clone()))
                     .with_dispatch_execute(dispatch_execute)
                     .with_bodies(Some(&bodies))
@@ -461,10 +464,22 @@ impl ComputeHandler {
                     return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                 }
             },
-            (None, Some(c)) => {
-                let entity = c.to_entity().expect("serialize capability");
-                (c.clone(), Some(entity))
-            }
+            (None, Some(c)) => match c.to_entity() {
+                Ok(entity) => (c.clone(), Some(entity)),
+                // ⛔ **A token that will not re-encode is not stored as one that
+                // does** (core `-K` K1): its caveats hold a restriction this peer
+                // did not read, and the encoder refuses rather than drop it. The
+                // grant this install would persist is then not the caller's, so
+                // the install is refused — it was a panic before.
+                Err(_) => {
+                    let err = make_error_entity(
+                        "capability_denied",
+                        "Install requires a caller capability this peer can store as \
+                         granted (installation grant)",
+                    );
+                    return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
+                }
+            },
             (None, None) => {
                 // Neither a presented entity nor a decoded capability.
                 let err = make_error_entity(
@@ -599,8 +614,9 @@ impl ComputeHandler {
             for cap_hash in &auditor.static_literal_capabilities {
                 // ⛔ G7 / E3: the literal capability and its chain are read
                 // from this request's `included` only. E3's gated store arm
-                // opens only under `content_store_access`, which this peer
-                // does not honour, so it is never open here.
+                // opens only under `content_store_access`, and this audit
+                // does not open it (the allowance reaches §4.2's Tier 0 and
+                // Phase 2b, nothing else), so it is never open here.
                 let walked =
                     entity_protocol::check_creator_authority(cap_hash, &author, included_ref);
                 let auth_result = match walked {
@@ -811,6 +827,16 @@ impl ComputeHandler {
                         return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                     }
                     authorized_data_hashes.push(hash.to_bytes().to_vec());
+                } else if eval::carries_content_store_access(ctx.matching_grant.as_ref()) {
+                    // ⛔ C2 (compute proposal *install admits what it allows*):
+                    // no path hint, but install's AUTHORIZING entry — the one
+                    // dispatch matched, which every re-evaluation re-derives
+                    // (`engine::installation_entry`) — carries the allowance,
+                    // so every evaluation of this installation resolves the
+                    // hash at Tier 0 (§4.2). Nothing to authorize here. An
+                    // allowance on any OTHER entry of the token carries
+                    // nothing (CR-4).
+                    continue;
                 } else {
                     let err = make_error_entity(
                         "no_authorization_path",
@@ -1264,9 +1290,21 @@ pub(crate) fn compute_constraint_understood(key: &str, value: &ciborium::Value) 
 ///
 /// With the expression read through `load`: an
 /// expression this peer holds and cannot READ is `500 storage_error`, never
-/// `404 handler_expression_missing` (K-41).
+/// a missing body (K-41).
+///
+/// ⛔ **Core `-J` J1: dispatch runs only the expression `register` recorded**
+/// (`recorded_expression`, the `system/handler`'s `expression`,
+/// [`extract_recorded_expression`]). A binding at `expression_path` with
+/// another hash, or a binding where `register` recorded none, is `403
+/// permission_denied` and the evaluator is never invoked: the handler grant
+/// is evidence only for code that came through `register` (§6.8 item 1). An
+/// unbound `expression_path`, or a recorded body not held, is §6.1's *No
+/// runnable body*, `501 unsupported_operation` (it was `404
+/// handler_expression_missing`, a code no specification defines).
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_entity_native_async(
     expression_path: &str,
+    recorded_expression: Option<entity_hash::Hash>,
     handler_grant: &entity_capability::CapabilityToken,
     content_store: Arc<dyn ContentStore>,
     pipeline: Arc<dyn entity_store::WritePipeline>,
@@ -1278,7 +1316,7 @@ pub async fn dispatch_entity_native_async(
     let qualified_expr = eval::qualify_path(expression_path, local_peer_id);
     let expr_hash = match location_index.lookup(&qualified_expr).await {
         Ok(Some(h)) => h,
-        Ok(None) => return Ok(handler_expression_missing(expression_path)),
+        Ok(None) => return Ok(no_runnable_body(expression_path)),
         Err(e) => {
             return Ok(entity_handler::store_refusal_result(
                 &e,
@@ -1286,9 +1324,20 @@ pub async fn dispatch_entity_native_async(
             ))
         }
     };
+    if recorded_expression != Some(expr_hash) {
+        let err = make_error_entity(
+            "permission_denied",
+            &format!(
+                "the expression bound at {} is not the one register recorded; \
+                 re-register to run it (core -J J1)",
+                expression_path
+            ),
+        );
+        return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
+    }
     let expression = match content_store.load(&expr_hash).await {
         Ok(Some(e)) => e,
-        Ok(None) => return Ok(handler_expression_not_held(expression_path)),
+        Ok(None) => return Ok(no_runnable_body(expression_path)),
         Err(e) => {
             return Ok(entity_handler::store_refusal_result(
                 &e,
@@ -1350,23 +1399,18 @@ pub async fn dispatch_entity_native_async(
     }
 }
 
-fn handler_expression_missing(expression_path: &str) -> HandlerResult {
+/// §6.1 *No runnable body*: a resolved handler whose `expression_path` names
+/// no entity this peer holds is `501 unsupported_operation`, after the
+/// permission and handler-grant checks — never `404`.
+fn no_runnable_body(expression_path: &str) -> HandlerResult {
     let err = make_error_entity(
-        "handler_expression_missing",
-        &format!("No expression at expression_path: {}", expression_path),
-    );
-    HandlerResult::error(STATUS_NOT_FOUND, err)
-}
-
-fn handler_expression_not_held(expression_path: &str) -> HandlerResult {
-    let err = make_error_entity(
-        "handler_expression_missing",
+        "unsupported_operation",
         &format!(
-            "Expression entity missing in content store: {}",
+            "No runnable body: nothing is held at expression path {}",
             expression_path
         ),
     );
-    HandlerResult::error(STATUS_NOT_FOUND, err)
+    HandlerResult::error(STATUS_NOT_SUPPORTED, err)
 }
 
 /// The body of [`dispatch_entity_native`] once the expression is read: under a
@@ -1551,6 +1595,18 @@ pub fn extract_expression_path(handler_entity: &Entity) -> Option<String> {
     }
     let data = decode_data(handler_entity)?;
     data_str(&data, "expression_path")
+}
+
+/// The expression `register` recorded on a `system/handler` (core `-J` J1):
+/// the content hash bound at `expression_path` when `register` ran. `None`
+/// when none was recorded (or the member is not a `system/hash`), which no
+/// binding then matches.
+pub fn extract_recorded_expression(handler_entity: &Entity) -> Option<entity_hash::Hash> {
+    if handler_entity.entity_type != "system/handler" {
+        return None;
+    }
+    let data = decode_data(handler_entity)?;
+    data_hash(&data, "expression")
 }
 
 // ---------------------------------------------------------------------------
@@ -2026,6 +2082,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(construct_h),
             &grant,
             cs.clone(),
             entity_store::Unhooked::over(li.clone()),
@@ -2048,8 +2105,12 @@ mod entity_native_tests {
         assert_eq!(echoed, "run");
     }
 
+    /// Re-taken for core §6.1 *No runnable body* (`-J`; go -08-o §4 item 3):
+    /// an `expression_path` naming no entity is `501 unsupported_operation`,
+    /// after the permission and handler-grant checks. It was `404
+    /// handler_expression_missing`, a code no specification defines.
     #[test]
-    fn test_dispatch_entity_native_missing_expression_returns_404() {
+    fn test_dispatch_entity_native_missing_expression_is_no_runnable_body_501() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let grant = wildcard_grant();
@@ -2057,6 +2118,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/missing",
+            None,
             &grant,
             cs,
             entity_store::Unhooked::over(li),
@@ -2065,17 +2127,17 @@ mod entity_native_tests {
             None,
         ))
         .expect("dispatch ok");
-        assert_eq!(result.status, STATUS_NOT_FOUND);
+        assert_eq!(result.status, STATUS_NOT_SUPPORTED);
         // Transport failure → substrate `system/protocol/error` (not the
         // `compute/error` value type), so callers extract `code` uniformly.
         let (code, _) = entity_handler::decode_error_entity(&result.result)
             .expect("transport error decodes as system/protocol/error");
-        assert_eq!(code.as_deref(), Some("handler_expression_missing"));
+        assert_eq!(code.as_deref(), Some("unsupported_operation"));
     }
 
     /// ⛔ The waiting form: a handler expression this peer holds and cannot
-    /// read is `(500, storage_error)`, never `404 handler_expression_missing`;
-    /// an unbound one is still the `404` (the control).
+    /// read is `(500, storage_error)`, never a missing body; an unbound one is
+    /// §6.1's `501 unsupported_operation` (the control).
     #[test]
     fn dispatch_entity_native_async_answers_an_unreadable_expression_storage_error() {
         let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
@@ -2094,6 +2156,7 @@ mod entity_native_tests {
         let run = |path: &'static str| {
             block_on(dispatch_entity_native_async(
                 path,
+                Some(h),
                 &grant,
                 cs.clone(),
                 entity_store::Unhooked::over(li.clone()),
@@ -2113,7 +2176,7 @@ mod entity_native_tests {
         let r = run("app/echo/missing");
         assert_eq!(
             (r.status, code(&r).as_deref()),
-            (STATUS_NOT_FOUND, Some("handler_expression_missing"))
+            (STATUS_NOT_SUPPORTED, Some("unsupported_operation"))
         );
     }
 
@@ -2135,6 +2198,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(h),
             &grant,
             cs,
             entity_store::Unhooked::over(li),
@@ -2168,6 +2232,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(h),
             &grant,
             cs,
             entity_store::Unhooked::over(li),
@@ -2199,6 +2264,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(h),
             &grant,
             cs,
             entity_store::Unhooked::over(li),
@@ -2365,6 +2431,7 @@ mod entity_native_tests {
 
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(index_h),
             &grant,
             cs,
             entity_store::Unhooked::over(li),
@@ -3802,8 +3869,10 @@ mod entity_native_tests {
         let (exec_fn, sent) = counting_dispatch();
         let mut ctx = make_handler_context("run");
         ctx.execute_fn = Some(exec_fn);
+        let recorded = li.get(&format!("/{TEST_PID}/app/echo/expr"));
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            recorded,
             &wildcard_grant(),
             cs.clone(),
             entity_store::Unhooked::over(li),
@@ -3855,8 +3924,10 @@ mod entity_native_tests {
         let (exec_fn, _) = counting_dispatch();
         let mut ctx = make_handler_context("run");
         ctx.execute_fn = Some(exec_fn);
+        let recorded = li.get(&format!("/{TEST_PID}/app/echo/expr"));
         let result = block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            recorded,
             &wildcard_grant(),
             cs.clone(),
             entity_store::Unhooked::over(li),
@@ -4736,6 +4807,7 @@ mod entity_native_tests {
         let ctx = make_handler_context("run");
         block_on(dispatch_entity_native_async(
             "app/echo/expr",
+            Some(add),
             grant,
             cs,
             entity_store::Unhooked::over(li),

@@ -7071,8 +7071,6 @@ mod tests {
             entity_handler::write_revocation_marker_async(
                 &pid,
                 &ctx.owner_capability_hash,
-                shared.identity_hash,
-                None,
                 1,
                 shared.content_store.as_ref(),
                 shared.pipeline.as_ref(),

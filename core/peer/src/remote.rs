@@ -707,7 +707,7 @@ impl RemoteEndpoint for RemoteConnection {
                 }
                 Err(_) => {
                     self.pending.lock().unwrap().remove(&request_id);
-                    Err(PeerError::ConnectionError(format!(
+                    Err(PeerError::RecvTimeout(format!(
                         "request {} timed out after {:?}",
                         request_id, DEFAULT_REQUEST_TIMEOUT
                     )))
@@ -1047,7 +1047,7 @@ impl RemoteEndpoint for InboundReentryEndpoint {
                 }
                 Err(_) => {
                     self.pending.lock().unwrap().remove(&request_id);
-                    Err(PeerError::ConnectionError(format!(
+                    Err(PeerError::RecvTimeout(format!(
                         "reentry request {} timed out after {:?}",
                         request_id, DEFAULT_REQUEST_TIMEOUT
                     )))

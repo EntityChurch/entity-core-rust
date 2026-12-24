@@ -2652,7 +2652,8 @@ impl ContinuationHandler {
         // presented capability in its granter's. This install checked nothing
         // about `deliver_to`: an installer holding `receive` on its own inbox
         // could name another inbox and have this peer mint a token for it.
-        // No presented capability is the peer's own install (§6.8 row 3).
+        // The peer's own install (§6.8 row 3) is its explicit state, never the
+        // absence of a principal (B-466: `bound_deliver_to`).
         let deliver_to = match kind {
             "forward" => decode_continuation(&ctx.params)?.deliver_to,
             _ => decode_join(&ctx.params)?.deliver_to,
@@ -2672,59 +2673,12 @@ impl ContinuationHandler {
                 ));
             }
         }
-        if let (Some(dt), Some(presented)) =
-            (deliver_to.as_ref(), ctx.principal_capability.as_ref())
-        {
-            let probe = entity_capability::CapabilityToken {
-                minted_under: None,
-                grants: vec![entity_capability::deliver_token_grant_for(
-                    &dt.uri,
-                    &dt.operation,
-                )],
-                granter: entity_capability::Granter::Single(Hash::zero()),
-                grantee: Hash::zero(),
-                parent: None,
-                created_at: 0,
-                // Scope only: the token's own expiry is the dispatch window's.
-                expires_at: presented.expires_at,
-                not_before: None,
-                delegation_caveats: None,
-                nonce: None,
-            };
-            // The presented capability's granter, from the request or the
-            // store — the local `system/peer` is there, so a capability this
-            // peer granted frames locally; anything unresolvable refuses.
-            //
-            // ⛔ A granter this peer cannot READ is `500`, never
-            // `scope_exceeds_authority` about a capability it could not frame.
-            let granter_entity =
-                match presented.granter.as_single() {
-                    None => None,
-                    Some(h) => match ctx.included.get(h) {
-                        Some(e) => Some(e.clone()),
-                        None => match self.content_store.load(h).await {
-                            Ok(found) => found,
-                            Err(e) => return Ok(entity_handler::store_refusal_result(
-                                &e,
-                                "system/continuation:install: the presented capability's granter",
-                            )),
-                        },
-                    },
-                };
-            if !entity_capability::mint_within_presented(
-                &probe,
-                presented,
-                &self.local_peer_id,
-                &Hash::zero(),
-                |_| granter_entity.as_ref(),
-            ) {
-                return Ok(error_result(
-                    STATUS_FORBIDDEN,
-                    "scope_exceeds_authority",
-                    "deliver_to is beyond the installer's presented capability: the result \
-                     deliver_token is minted at the installer's request, so it is bounded by \
-                     it (EXTENSION-CONTINUATION §3.6a v1.27)",
-                ));
+        if let Some(dt) = deliver_to.as_ref() {
+            if let Some(refused) = self
+                .bound_deliver_to(ctx, dt, "system/continuation:install")
+                .await
+            {
+                return Ok(refused);
             }
         }
 
@@ -2890,6 +2844,99 @@ impl ContinuationHandler {
     }
 }
 
+impl ContinuationHandler {
+    /// ⛔ **A `deliver_to`'s deliver_token is bounded by the authority the
+    /// act runs under** (§3.6a v1.27; core §6.2 *Mints at a caller's request*,
+    /// rule 1; `POST-0.8.3.31-A` §5.5a surface 4, X-12) — at `install` and at
+    /// `resume` alike, before anything is written or consumed. What this peer
+    /// will mint for it — `deliver_token_grant_for`, the one shape the
+    /// dispatch mints — is read in this peer's frame, and the authority in its
+    /// granter's.
+    ///
+    /// ⛔ **The authority is the dispatch's explicit state, never "no
+    /// principal"** (B-466; core §5.2 *"supplied explicitly, never
+    /// inferred"*). This bound ran only when a principal was present, so a
+    /// handler's sub-dispatched `install` skipped it and had this peer mint a
+    /// token for any inbox: a caller's request is bounded by its capability, a
+    /// handler acting on its own behalf by its own grant
+    /// ([`entity_handler::ActAuthority`]), the peer's own act by nothing, and
+    /// no authority is `403 capability_denied`.
+    ///
+    /// `None` admits; `Some` is the refusal to answer.
+    async fn bound_deliver_to(
+        &self,
+        ctx: &HandlerContext,
+        dt: &DeliverySpec,
+        what: &str,
+    ) -> Option<HandlerResult> {
+        let authority = ctx.act_authority();
+        if authority.is_absent() {
+            return Some(error_result(
+                STATUS_FORBIDDEN,
+                "capability_denied",
+                "deliver_to: no authority to bound its deliver_token under — not a \
+                 caller's request, not a handler's own sub-dispatch, and not the \
+                 peer's own act (B-466)",
+            ));
+        }
+        let (presented, _) = authority.bounding()?;
+        let probe = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::deliver_token_grant_for(
+                &dt.uri,
+                &dt.operation,
+            )],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            // Scope only: the token's own expiry is the dispatch window's.
+            expires_at: presented.expires_at,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        // The authority's granter, from the request or the store — the local
+        // `system/peer` is there, so a capability this peer granted (a
+        // handler's own grant among them) frames locally; anything
+        // unresolvable refuses.
+        //
+        // ⛔ A granter this peer cannot READ is `500`, never
+        // `scope_exceeds_authority` about a capability it could not frame.
+        let granter_entity = match presented.granter.as_single() {
+            None => None,
+            Some(h) => match ctx.included.get(h) {
+                Some(e) => Some(e.clone()),
+                None => match self.content_store.load(h).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        return Some(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("{what}: the authority's granter"),
+                        ))
+                    }
+                },
+            },
+        };
+        if !entity_capability::mint_within_presented(
+            &probe,
+            presented,
+            &self.local_peer_id,
+            &Hash::zero(),
+            |_| granter_entity.as_ref(),
+        ) {
+            return Some(error_result(
+                STATUS_FORBIDDEN,
+                "scope_exceeds_authority",
+                "deliver_to is beyond the authority this act runs under: the result \
+                 deliver_token is minted at its request, so it is bounded by it \
+                 (EXTENSION-CONTINUATION §3.6a v1.27; core §6.2)",
+            ));
+        }
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Resume operation
 // ---------------------------------------------------------------------------
@@ -2944,6 +2991,31 @@ impl ContinuationHandler {
         // Decode resolution from request
         let resolution = decode_resume_request(&ctx.params.data)?;
 
+        // ⛔ **`deliver_to` (§2.6, §3.7: `execute.deliver_to =
+        // params.deliver_to`) is honoured, and bounded as `install` bounds it**
+        // — a token this peer mints at the resumer's request (§3.6a; core §6.2
+        // rule 1), by the authority the resume runs under (B-466:
+        // `bound_deliver_to`). Before the suspended entity is consumed, so a
+        // refused resume leaves it resumable. This dropped the field, so a
+        // resume delivered nothing — and bounded nothing.
+        let deliver_to = decode_resume_deliver_to(&ctx.params.data)?;
+        if let Some(dt) = deliver_to.as_ref() {
+            if entity_capability::deliver_to_names_a_pattern(&dt.uri, &dt.operation) {
+                return Ok(error_result(
+                    STATUS_FORBIDDEN,
+                    "scope_exceeds_authority",
+                    "deliver_to names a pattern: its deliver_token must name one path and one \
+                     operation (EXTENSION-CONTINUATION §3.6a)",
+                ));
+            }
+            if let Some(refused) = self
+                .bound_deliver_to(ctx, dt, "system/continuation:resume")
+                .await
+            {
+                return Ok(refused);
+            }
+        }
+
         // Merge resolution into params
         let merged_params = merge_resolution(&suspended.params, &resolution)?;
 
@@ -2972,6 +3044,7 @@ impl ContinuationHandler {
                 chain_depth: Some(0),
                 ..Default::default()
             }),
+            deliver_to,
             ..Default::default()
         };
 
@@ -3485,6 +3558,19 @@ fn decode_suspended(entity: &Entity) -> Result<SuspendedData, HandlerError> {
         resource,
         params,
     })
+}
+
+/// A resume-request's `deliver_to` (§2.6), absent when the request names none.
+fn decode_resume_deliver_to(params_data: &[u8]) -> Result<Option<DeliverySpec>, HandlerError> {
+    let val: ciborium::Value = ciborium::from_reader(params_data)
+        .map_err(|e| HandlerError::InvalidParams(format!("decode params: {}", e)))?;
+    let map = val
+        .as_map()
+        .ok_or_else(|| HandlerError::InvalidParams("params not a map".into()))?;
+    Ok(map
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("deliver_to"))
+        .and_then(|(_, v)| decode_deliver_to(v)))
 }
 
 fn decode_resume_request(params_data: &[u8]) -> Result<Option<Vec<u8>>, HandlerError> {
@@ -6914,6 +7000,231 @@ mod tests {
             (status, installed),
             (200, true),
             "control: one literal path"
+        );
+    }
+
+    /// The authority states B-466 distinguishes, armed on a hand-built
+    /// context exactly as the dispatcher arms one (`make_execute_fn_marked`):
+    /// a sub-dispatch carries the dispatching handler's grant and no principal;
+    /// a peer-root dispatch carries `peer_root`; nothing armed is no authority.
+    #[derive(Clone, Copy)]
+    enum B466Arm {
+        /// A handler's own sub-dispatch: `dispatching_grant` over `{mine}/*`.
+        OwnBehalf,
+        /// The peer's own act.
+        PeerRoot,
+        /// No principal, no dispatching grant, not the peer's.
+        Nothing,
+    }
+
+    /// The local peer's identity (`test_peer_id`'s) and a grant it issued
+    /// over `resources` — a handler grant, as `register` mints one.
+    fn b466_local_grant(resources: &str) -> (Entity, entity_capability::CapabilityToken, Hash) {
+        let local = entity_crypto::Keypair::from_seed([42u8; 32])
+            .peer_entity()
+            .unwrap();
+        let grant = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec![resources.into()]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(local.content_hash),
+            grantee: local.content_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let hash = grant.to_entity().unwrap().content_hash;
+        (local, grant, hash)
+    }
+
+    fn b466_arm(ctx: &mut HandlerContext, arm: B466Arm, mine: &str) {
+        match arm {
+            B466Arm::OwnBehalf => {
+                let (local, grant, hash) = b466_local_grant(&format!("{mine}/*"));
+                ctx.included.insert(local.content_hash, local);
+                ctx.dispatching_grant = Some((grant, hash));
+            }
+            B466Arm::PeerRoot => ctx.peer_root = true,
+            B466Arm::Nothing => {}
+        }
+    }
+
+    /// One install with a `deliver_to` at `deliver_uri`, under `arm`:
+    /// `(status, code, installed)`.
+    async fn b466_install(arm: B466Arm, deliver_uri: String) -> (u32, String, bool) {
+        let pid = test_peer_id();
+        let mine = format!("/{pid}/system/inbox/mine");
+        let h = make_handler();
+        let author = Hash::compute("test", b"author-self");
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cap_hash = cap.content_hash;
+        let included: HashMap<Hash, Entity> = [(cap_hash, cap)].into();
+        let base = make_install_params("app/handler", "process", cap_hash, None, None);
+        let ciborium::Value::Map(mut fields) =
+            ciborium::from_reader::<ciborium::Value, _>(base.data.as_slice()).unwrap()
+        else {
+            panic!("params decode")
+        };
+        fields.push((
+            entity_ecf::text("deliver_to"),
+            entity_ecf::Value::Map(vec![
+                (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
+            ]),
+        ));
+        let params = Entity::new(
+            entity_types::TYPE_CONTINUATION,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(fields)),
+        )
+        .unwrap();
+        let path = format!("/{pid}/system/continuation/suspended/b466");
+        let mut ctx = make_install_ctx(author, &path, params, included);
+        b466_arm(&mut ctx, arm, &mine);
+        let r = h.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        (r.status, code, h.location_index.get(&path).is_some())
+    }
+
+    /// ⛔ **B-466 at `install`: the `deliver_to` bound runs on every act but
+    /// the peer's own, under the authority the act runs under** (core §5.2
+    /// *"supplied explicitly, never inferred"*; §6.2 *Mints at a caller's
+    /// request* and its *on its own behalf* sentence; CONTINUATION §3.6a).
+    /// The bound ran only when a principal was present, so a handler's own
+    /// sub-dispatch — no principal, its grant as `dispatching_grant` — and a
+    /// dispatch with no authority at all had this peer mint a token for any
+    /// inbox. Before the fix rows (a) and (c) answered `(200, "", true)`.
+    #[tokio::test]
+    async fn b466_a_sub_dispatched_install_bounds_deliver_to_by_the_dispatching_grant() {
+        let pid = test_peer_id();
+        let mine = format!("/{pid}/system/inbox/mine");
+        let theirs = format!("/{pid}/system/inbox/theirs/a");
+        assert_eq!(
+            b466_install(B466Arm::OwnBehalf, theirs.clone()).await,
+            (403, "scope_exceeds_authority".to_string(), false),
+            "(a) beyond the dispatching handler's grant: refused, nothing installed"
+        );
+        let (status, _, installed) = b466_install(B466Arm::OwnBehalf, format!("{mine}/a")).await;
+        assert_eq!(
+            (status, installed),
+            (200, true),
+            "(b) control: within its grant"
+        );
+        assert_eq!(
+            b466_install(B466Arm::Nothing, format!("{mine}/a")).await,
+            (403, "capability_denied".to_string(), false),
+            "(c) no authority at all: refused, nothing installed"
+        );
+        let (status, _, installed) = b466_install(B466Arm::PeerRoot, theirs).await;
+        assert_eq!(
+            (status, installed),
+            (200, true),
+            "(d) control: the peer's own install is bounded by nothing"
+        );
+    }
+
+    /// One resume of a planted suspended continuation, its request naming
+    /// `deliver_uri`, under `arm`: `(status, code, still suspended, the
+    /// deliver_to the re-dispatch carried)`.
+    async fn b466_resume(
+        arm: B466Arm,
+        deliver_uri: &str,
+    ) -> (u32, String, bool, Option<(String, String)>) {
+        let pid = test_peer_id();
+        let mine = format!("/{pid}/system/inbox/mine");
+        let h = make_handler();
+        let susp_path = format!("/{pid}/system/continuation/b466-resume");
+        let susp = Entity::new(
+            "system/continuation/suspended",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (entity_ecf::text("operation"), entity_ecf::text("process")),
+                (entity_ecf::text("target"), entity_ecf::text("app/sink")),
+                (
+                    entity_ecf::text("reason"),
+                    entity_ecf::text(CODE_BOUNDS_EXCEEDED),
+                ),
+            ])),
+        )
+        .unwrap();
+        let hash = h.content_store.put(susp).unwrap();
+        h.location_index.set(&susp_path, hash);
+        let carried = Arc::new(std::sync::Mutex::new(None));
+        let sink = carried.clone();
+        let execute_fn: ExecuteFn = Arc::new(move |_uri, _op, _params, opts: ExecuteOptions| {
+            *sink.lock().unwrap() = Some(opts.deliver_to.map(|d| (d.uri, d.operation)));
+            Box::pin(async {
+                Ok(HandlerResult {
+                    status: 200,
+                    result: Entity::new("primitive/null", vec![0xf6]).unwrap(),
+                    included: HashMap::new(),
+                })
+            })
+        });
+        let mut ctx = make_install_ctx(
+            Hash::compute("test", b"resumer"),
+            &susp_path,
+            make_params(entity_ecf::Value::Map(vec![(
+                entity_ecf::text("deliver_to"),
+                entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                    (entity_ecf::text("uri"), entity_ecf::text(deliver_uri)),
+                ]),
+            )])),
+            HashMap::new(),
+        );
+        ctx.operation = "resume".to_string();
+        ctx.execute_fn = Some(execute_fn);
+        b466_arm(&mut ctx, arm, &mine);
+        let r = h.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result)
+            .and_then(|(c, _)| c)
+            .unwrap_or_default();
+        let dispatched = carried.lock().unwrap().clone().flatten();
+        (
+            r.status,
+            code,
+            h.location_index.get(&susp_path).is_some(),
+            dispatched,
+        )
+    }
+
+    /// ⛔ **B-466 at `resume`: its `deliver_to` is honoured (§2.6, §3.7:
+    /// `execute.deliver_to = params.deliver_to`) and bounded as `install`'s
+    /// is, before the suspended entity is consumed.** The field was dropped:
+    /// a resume delivered nothing and bounded nothing. Before the fix row (a)
+    /// answered `(200, "", false, None)` — consumed, dispatched, the
+    /// `deliver_to` gone — and row (b) carried `None`.
+    #[tokio::test]
+    async fn b466_resume_honours_deliver_to_and_bounds_it_by_the_acts_authority() {
+        let pid = test_peer_id();
+        let mine = format!("/{pid}/system/inbox/mine/a");
+        let theirs = format!("/{pid}/system/inbox/theirs/a");
+        assert_eq!(
+            b466_resume(B466Arm::OwnBehalf, &theirs).await,
+            (403, "scope_exceeds_authority".to_string(), true, None),
+            "(a) beyond the dispatching handler's grant: refused, still resumable"
+        );
+        let (status, _, suspended, carried) = b466_resume(B466Arm::OwnBehalf, &mine).await;
+        assert_eq!(
+            (status, suspended, carried),
+            (200, false, Some((mine.clone(), "receive".to_string()))),
+            "(b) control: within its grant, resumed, the deliver_to carried"
+        );
+        assert_eq!(
+            b466_resume(B466Arm::Nothing, &mine).await,
+            (403, "capability_denied".to_string(), true, None),
+            "(c) no authority at all: refused, still resumable"
         );
     }
 

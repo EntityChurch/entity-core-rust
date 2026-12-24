@@ -26,8 +26,8 @@ use entity_capability::{
 use entity_crypto::IdentityKeypair;
 use entity_entity::{Entity, TYPE_SIGNATURE};
 use entity_handler::{
-    error_entity, Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST,
-    STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
+    error_entity, ActAuthority, Handler, HandlerContext, HandlerError, HandlerResult,
+    STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::{revocation_marker_path, Hash};
 use entity_store::{ContentStore, LocationIndex, StoreError};
@@ -182,7 +182,30 @@ impl CapabilityHandler {
     }
 
     async fn handle_request(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
-        let caller_cap = match ctx.caller_capability.as_ref() {
+        // ⛔ **B-466: the floor this mint attenuates from is the authority the
+        // request RUNS UNDER (`act_authority`), never `caller_capability`.**
+        // That field is attribution: the dispatcher propagates the chain
+        // initiator's capability unchanged down every sub-dispatch (§6.8
+        // *Context propagation*), so a handler that sub-dispatched `request`
+        // had the peer mint a token bounded by whoever started the chain —
+        // *"Propagated caller capability is not a dispatch gate"* (§6.8). It
+        // is the same value as the principal on a wire dispatch and on no
+        // other. A handler asking on its own behalf is bounded by its own
+        // grant (§6.2); the peer's own act by the capability its root
+        // dispatch declared, and one that declared none is refused as it
+        // always was (`attenuation_floor`); no authority is `403`.
+        if ctx.act_authority().is_absent() {
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity(
+                    "capability_denied",
+                    "request mints at a caller's request, and this dispatch carries no \
+                     principal, names no dispatching handler's grant and is not the \
+                     peer's own act — an absent authority has no grants (§6.3; B-466)",
+                ),
+            ));
+        }
+        let caller_cap = match ctx.attenuation_floor() {
             Some(c) => c,
             None => {
                 return Ok(HandlerResult::error(
@@ -1041,8 +1064,44 @@ impl CapabilityHandler {
         // ⚠ **The peer DROPS whatever `expires_at` or `parent` a caller puts on
         // the entry**, which is go's wording and is the point of *"the peer sets
         // it, the caller does not"*: an entry is no longer stored verbatim.
-        let (entry_expires_at, entry_minted_under) = match ctx.principal_capability.as_ref() {
-            Some(presented) => {
+        //
+        // ⛔ **B-466: the authority is the dispatch's explicit state**
+        // (`act_authority`), and a caller's capability that cannot be NAMED
+        // mints nothing. This stored `minted_under: ctx.capability_hash`
+        // unconditionally, and the in-process road carried no hash: a
+        // `configure` at a sub-dispatched principal's request wrote an entry
+        // bounded in scope and time and minted under NOTHING, so revoking the
+        // configurer's token left it granting at every later handshake — rule
+        // 3's half of the escalation, which is the half that outlives the
+        // request. Refused as `register` refuses it.
+        let bounding = match ctx.act_authority() {
+            ActAuthority::PeerOwnAct => None,
+            ActAuthority::Absent => {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        "S-15: a `configure` at a caller's request writes an entry bounded \
+                         by the caller's presented capability, and this dispatch carries no \
+                         principal and is not the peer's own act (§6.3, 0.8.3.17)",
+                    ),
+                ));
+            }
+            ActAuthority::Caller { hash: None, .. } => {
+                return Ok(HandlerResult::error(
+                    STATUS_FORBIDDEN,
+                    error_entity(
+                        "capability_denied",
+                        "S-15 rule 3: a `configure` at a caller's request records the \
+                         presented capability as the entry's `minted_under`, and this \
+                         dispatch does not name it (B-466)",
+                    ),
+                ));
+            }
+            authority => authority.bounding(),
+        };
+        let (entry_expires_at, entry_minted_under) = match bounding {
+            Some((presented, presented_hash)) => {
                 // Rule 1 — scope. The entry's grants ⊆ the presented
                 // capability's. The probe carries the expiry the entry will get,
                 // for the same reason `register`'s and `request`'s do: a probe
@@ -1082,23 +1141,11 @@ impl CapabilityHandler {
                         ));
                     }
                 }
-                (presented.expires_at, ctx.capability_hash)
+                (presented.expires_at, presented_hash)
             }
             // ⛔ **The peer's own local configuration is not at a caller's
             // request** — S-15's last paragraph — so it carries neither field.
-            // `ctx.peer_root` is the discriminator, as at `register`.
-            None if ctx.peer_root => (None, None),
-            None => {
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    error_entity(
-                        "capability_denied",
-                        "S-15: a `configure` at a caller's request writes an entry bounded \
-                         by the caller's presented capability, and this dispatch carries no \
-                         principal and is not the peer's own act (§6.3, 0.8.3.17)",
-                    ),
-                ));
-            }
+            None => (None, None),
         };
 
         // Re-author the entry with the peer's own `expires_at` and
@@ -2051,10 +2098,28 @@ fn issuable_grants_refusal(grants: &[GrantEntry]) -> Option<HandlerResult> {
         ));
     }
 
-    // Rung 3 — §1.5 / §3.6: a non-canonical `peers` value as the only defect
-    // carries the KEY-TYPE code, not `invalid_request`. It is below rung 2
-    // because P-2 orders it there: an unreadable grant is a shape defect and
-    // answers first, so a grant that is both gets `invalid_request`.
+    // Rung 3a — §3.6 rule 1: a `peers` value that does not DECODE as a
+    // peer-id is a defect other than a form, so `invalid_request` (arch
+    // `-08-r` §3). This answered `unsupported_key_type` for every value that
+    // was not canonical, decodable or not.
+    if let Some(bad) = entity_capability::undecodable_peers_value(grants) {
+        return Some(HandlerResult::error(
+            STATUS_BAD_REQUEST,
+            error_entity(
+                "invalid_request",
+                &format!(
+                    "`peers` value {bad:?} is neither `*` nor a peer-id: it does not decode \
+                     as one (§3.6 grant readability rule 1, §1.5)"
+                ),
+            ),
+        ));
+    }
+
+    // Rung 3b — §1.5 / §3.6: a `peers` value that decodes as a peer-id in a
+    // form §1.5 does not admit, as the only defect, carries the KEY-TYPE code,
+    // not `invalid_request`. It is below rung 2 because P-2 orders it there:
+    // an unreadable grant is a shape defect and answers first, so a grant that
+    // is both gets `invalid_request` — and below 3a for the same reason.
     if let Some(bad) = entity_capability::non_canonical_peers_value(grants) {
         return Some(HandlerResult::error(
             STATUS_BAD_REQUEST,

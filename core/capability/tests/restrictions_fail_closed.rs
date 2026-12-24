@@ -20,7 +20,7 @@
 //!
 //! | container | an unknown key there |
 //! |---|---|
-//! | `delegation_caveats` | denies **the whole link** — `403 capability_denied` |
+//! | `delegation_caveats` | denies **every link delegated FROM its carrier**, never the carrier itself — `403 capability_denied` (core `-K` K1) |
 //! | `constraints` | makes **that grant entry** unreadable for that handler; `check_permission` skips it and tries the next |
 //! | anywhere **outside** both | stays MUST-ignore |
 //!
@@ -276,13 +276,16 @@ fn the_declaration_is_read_from_the_stored_handler_and_absent_means_none() {
 }
 
 // ---------------------------------------------------------------------------
-// `delegation_caveats` — the whole link is denied
+// `delegation_caveats` — every link delegated from the carrier is denied
 // ---------------------------------------------------------------------------
 
 /// ⛔ **An unknown `delegation_caveats` key must survive the DECODE**, which is
 /// where the fail-open was: a typed decoder's `_ => {}` arm dropped the key
 /// before any check could run, so the verifier could not have denied it if it
 /// wanted to. go hit the same thing: *"S-13 needs the raw map"* (`-06-g` §2.7).
+/// It must also survive a RE-ENCODE, or the re-encoded link permits what the
+/// original refused: `DelegationCaveats::to_value` refuses (core `-K` K1; row
+/// `k1_a_token_holding_an_unread_caveat_refuses_to_re_encode`).
 #[test]
 fn an_unknown_caveat_key_survives_the_decode() {
     let cap_data = to_ecf(&Value::Map(vec![

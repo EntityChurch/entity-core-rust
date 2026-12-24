@@ -174,6 +174,12 @@ const RETIRED: &[(&str, &str)] = &[
     // `connection_sequence_error` GONE and `invalid_nonce` present, which is
     // what found it. A refusal path nobody re-read is invisible to every
     // instrument except a code sweep.
+    // Defined in no specification, and the condition it named has a home:
+    // core §6.1 *No runnable body* — an entity-native handler whose
+    // `expression_path` names no entity this peer holds is `501
+    // unsupported_operation`, after the permission and handler-grant checks
+    // (`-J`; go answered `404 not_found` until arch -08-o §4 item 3).
+    ("handler_expression_missing", "core §6.1 No runnable body: an unbound or unheld expression_path is 501 unsupported_operation (-J; arch -08-o §4 item 3)"),
     ("invalid_nonce", "§4.7 retires it (0.8.3.26): `h` replaces the issued nonce. §4.2 makes a second `authenticate` `connection_already_established`"),
     ("connection_sequence_error", "§4.7 retires it (0.8.3.26): before establishment §4.2 admits only `authenticate` and answers nothing else — the refusal is silence, not a code"),
 ];
@@ -229,6 +235,10 @@ const FROZEN: &[&str] = &[
     "chain_unreachable",
     "checkout_denied_under_auto_version",
     "connection_already_established",
+    // §6.12's two per-request transport codes, on the wire since a failed
+    // send over an established session answers them, marked or not (G-08j-2,
+    // `entity_handler::send_failed_result`); `recv_timeout` below.
+    "connection_broken",
     "connection_failed",
     "content_store_requires_type_scope",
     "delegate_excluded",
@@ -253,7 +263,6 @@ const FROZEN: &[&str] = &[
     "entry_decode",
     "expired_on_arrival",
     "forbidden_pattern",
-    "handler_expression_missing",
     "handler_not_found",
     "hash_mismatch",
     "https_required",
@@ -341,6 +350,7 @@ const FROZEN: &[&str] = &[
     "quorum_not_found",
     "quorum_resolver_unavailable",
     "rate_limited",
+    "recv_timeout",
     "reentry_dispatch_failed",
     "remote_fetch_failed",
     "replay_detected",

@@ -22,7 +22,7 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{ContentStore, LocationEntry, LocationIndex};
 
-use crate::resolve::{resolve, resolve_or_error};
+use crate::resolve::resolve;
 use crate::types::*;
 
 mod apply;
@@ -188,6 +188,42 @@ pub struct EvalContext<'a> {
     /// Every path binding each hash, listed once per pass through
     /// [`Self::listing`] when a held hash first needs one.
     bound_paths: std::cell::OnceCell<HashMap<Hash, Vec<String>>>,
+    /// ⛔ **§4.8: whether the frame now running has the evaluation's
+    /// authority** (compute proposal *code that arrives as data runs with no
+    /// authority*, K2/K3). The root runs with it. An expression
+    /// `compute/lookup/tree` reads, and a closure this evaluation did not
+    /// build from supplied code, run without it: no capability, no dispatch,
+    /// no allowance, no sealed set, nothing supplied, not the peer's own act,
+    /// and Tier 1 admits only what this evaluation created. The trampoline
+    /// sets it for a tail call that drops it and restores it on return
+    /// ([`evaluate`]), so a frame without authority never regains it and
+    /// never leaks the loss to the frame that called it.
+    pub(crate) authority: bool,
+    /// ⛔ **§4.8 rule 3: the evaluation's authorized set** — the content hash
+    /// of every closure built by a `compute/lambda` in a frame with authority
+    /// and of every `compute/closure` such a frame reached by hash (§2.3
+    /// SA-1). Keyed by hash, never a mark on a value: an environment is
+    /// stored by hash, and a closure captured in one comes back without a
+    /// mark. One set for the whole evaluation.
+    authorized_closures: std::cell::RefCell<HashSet<Hash>>,
+    /// §4.2 Tier 0: the grant entry that authorized this evaluation carries
+    /// `allowances.content_store_access: true`
+    /// ([`carries_content_store_access`]). Read only in a frame with
+    /// authority.
+    pub(crate) content_store_access: bool,
+}
+
+/// ⛔ **§4.2 Tier 0's allowance, C1: carried only by the value `true`** (compute
+/// proposal *the content-store allowance is `true`*). Any other value, an
+/// absent key, absent `allowances` or no entry carries nothing: an allowance
+/// expands access, so what is not plainly it grants none. One statement of
+/// the rule, read by `install`'s Phase 2b (C2) and by every road that
+/// evaluates.
+pub(crate) fn carries_content_store_access(entry: Option<&entity_capability::GrantEntry>) -> bool {
+    entry
+        .and_then(|e| e.allowances.as_ref())
+        .and_then(|a| a.get("content_store_access"))
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
 }
 
 impl<'a> EvalContext<'a> {
@@ -217,6 +253,9 @@ impl<'a> EvalContext<'a> {
             listing: None,
             peer_own_act: false,
             bound_paths: std::cell::OnceCell::new(),
+            authority: true,
+            authorized_closures: std::cell::RefCell::new(HashSet::new()),
+            content_store_access: false,
         }
     }
 
@@ -278,6 +317,61 @@ impl<'a> EvalContext<'a> {
         self
     }
 
+    /// §4.2 Tier 0 from the grant entry that authorized this evaluation (see
+    /// [`Self::content_store_access`]).
+    pub(crate) fn with_content_store_access(
+        mut self,
+        authorizing_entry: Option<&entity_capability::GrantEntry>,
+    ) -> Self {
+        self.content_store_access = carries_content_store_access(authorizing_entry);
+        self
+    }
+
+    /// ⛔ **The frame's capability (§4.8)**: the evaluation's in a frame with
+    /// authority, none in a frame without — so every impure operation there
+    /// is `permission_denied`. Every capability check in the evaluator reads
+    /// this, never [`Self::capability`] directly.
+    pub(crate) fn frame_capability(&self) -> Option<&'a entity_capability::CapabilityToken> {
+        if self.authority {
+            self.capability
+        } else {
+            None
+        }
+    }
+
+    /// Run `f` in a frame whose authority is `authority` — never wider than
+    /// the current frame's (a frame without authority confers none, §4.8
+    /// rule 4) — and restore the current frame's after.
+    pub(crate) fn in_frame<R>(&mut self, authority: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.authority;
+        self.authority = saved && authority;
+        let out = f(self);
+        self.authority = saved;
+        out
+    }
+
+    /// §4.8 rule 3: add `closure` (a content hash) to the authorized set when
+    /// this frame has authority.
+    pub(crate) fn authorize_closure(&self, closure: &Hash) {
+        if self.authority {
+            self.authorized_closures.borrow_mut().insert(*closure);
+        }
+    }
+
+    /// ⛔ **§4.8 rule 3 at an application**: a closure's body runs with
+    /// authority only when the applying frame has it AND the closure's
+    /// content hash is in the authorized set.
+    pub(crate) fn closure_runs_with_authority(&self, closure: &Hash) -> bool {
+        self.authority && self.authorized_closures.borrow().contains(closure)
+    }
+
+    /// Whether THIS evaluation created `hash`: a scope it captured, an entity
+    /// it constructed. In a frame without authority Tier 1 admits only these
+    /// (§4.8).
+    fn created_by_evaluation(&self, hash: &Hash) -> bool {
+        self.created_scopes.contains(hash) || self.constructed_in_flight.contains_key(hash)
+    }
+
     /// ⛔ **Whether the evaluation may make an effect now** (a dispatch, a
     /// `store` bind). Under a read-ahead a pass that has missed a body runs
     /// again, and what it computed past the miss — a dispatch's params, a
@@ -314,7 +408,7 @@ impl<'a> EvalContext<'a> {
     /// Tier 1's *bound at a path the principal may `get`* (A-67 §15.4). No
     /// capability may get nothing.
     pub fn may_get(&self, path: &str) -> bool {
-        let Some(cap) = self.capability else {
+        let Some(cap) = self.frame_capability() else {
             return false;
         };
         let resource = entity_capability::ResourceTarget {
@@ -341,11 +435,16 @@ impl<'a> EvalContext<'a> {
     /// request supplied and what this evaluation created or read are admitted
     /// before the store is reached ([`crate::resolve::resolve`]).
     pub(crate) fn held_admitted(&self, hash: &Hash) -> bool {
+        if !self.authority {
+            // §4.8: a frame without authority is not the peer's own act and
+            // reads nothing; it admits what this evaluation created.
+            return self.created_by_evaluation(hash);
+        }
         self.peer_own_act || self.created_scopes.contains(hash) || self.bound_readable(hash)
     }
 
     fn bound_readable(&self, hash: &Hash) -> bool {
-        if self.capability.is_none() {
+        if self.frame_capability().is_none() {
             return false;
         }
         let Some(listing) = self.listing else {
@@ -363,27 +462,57 @@ impl<'a> EvalContext<'a> {
             .is_some_and(|paths| paths.iter().any(|p| self.may_get(p)))
     }
 
+    /// §4.2's resolution, by the frame (§4.8):
+    ///
+    /// - **without authority**: Tier 1 admits only a compute-typed entity
+    ///   this evaluation created — nothing supplied, nothing readable, no
+    ///   sealed set, no allowance;
+    /// - **with authority, under Tier 0** (`content_store_access`): the
+    ///   request's `included`, then what this evaluation holds, then the
+    ///   content store, with no type check;
+    /// - **with authority otherwise**: [`crate::resolve::resolve`].
+    ///
+    /// ⛔ A `compute/closure` reached by hash from a frame with authority
+    /// joins the authorized set (§2.3 SA-1, §4.8 rule 3).
     pub fn resolve(&self, hash: &Hash) -> Option<Entity> {
-        resolve(
-            hash,
-            self.included,
-            &self.encountered,
-            &|h| self.read_body(h),
-            &self.authorized_data_hashes,
-            &|h| self.held_admitted(h),
-        )
+        let entity = if !self.authority {
+            if self.created_by_evaluation(hash) {
+                self.encountered
+                    .get(hash)
+                    .cloned()
+                    .or_else(|| self.read_body(hash))
+                    .filter(is_compute_type)
+            } else {
+                None
+            }
+        } else if self.content_store_access {
+            self.included
+                .get(hash)
+                .filter(|e| e.content_hash == *hash && e.validate().is_ok())
+                .cloned()
+                .or_else(|| self.encountered.get(hash).cloned())
+                .or_else(|| self.read_body(hash))
+        } else {
+            resolve(
+                hash,
+                self.included,
+                &self.encountered,
+                &|h| self.read_body(h),
+                &self.authorized_data_hashes,
+                &|h| self.held_admitted(h),
+            )
+        };
+        if let Some(e) = entity.as_ref().filter(|e| e.entity_type == TYPE_CLOSURE) {
+            self.authorize_closure(&e.content_hash);
+        }
+        entity
     }
 
     pub fn resolve_or_error(&self, hash: &Hash, label: &str) -> Result<Entity, ComputeValue> {
-        resolve_or_error(
-            hash,
-            self.included,
-            &self.encountered,
-            &|h| self.read_body(h),
-            &self.authorized_data_hashes,
-            &|h| self.held_admitted(h),
-            label,
-        )
+        self.resolve(hash).ok_or_else(|| {
+            ComputeError::NotFound(format!("Cannot resolve hash for {}: {}", label, hash))
+                .to_value()
+        })
     }
 }
 
@@ -409,6 +538,11 @@ pub(crate) enum EvalResult {
         entity: Entity,
         scope: Scope,
         strip_result: bool,
+        /// ⛔ §4.8: the continuation runs in a frame WITHOUT authority — an
+        /// expression `compute/lookup/tree` read, or the body of a closure
+        /// not in the authorized set. It only ever drops authority: nothing
+        /// in a frame regains it.
+        drop_authority: bool,
     },
 }
 
@@ -441,7 +575,24 @@ pub fn evaluate(
     }
 }
 
+/// ⛔ **One entry, one frame's authority (§4.8)**: a tail call that drops
+/// authority drops it for the rest of this entry's chain, and the authority
+/// the entry began with is restored on every return — so a frame without
+/// authority reached as an operand of an authorized frame (a nested
+/// `evaluate`) never takes the authorized frame's authority with it.
 fn evaluate_trampoline(
+    entity: &Entity,
+    scope: &Scope,
+    budget: &mut Budget,
+    ctx: &mut EvalContext<'_>,
+) -> ComputeValue {
+    let entry_authority = ctx.authority;
+    let value = evaluate_frames(entity, scope, budget, ctx);
+    ctx.authority = entry_authority;
+    value
+}
+
+fn evaluate_frames(
     entity: &Entity,
     scope: &Scope,
     budget: &mut Budget,
@@ -476,9 +627,13 @@ fn evaluate_trampoline(
                 entity: next,
                 scope: next_scope,
                 strip_result,
+                drop_authority,
             } => {
                 if strip_result {
                     strip_pending = true;
+                }
+                if drop_authority {
+                    ctx.authority = false;
                 }
                 if !is_compute_expression(&next) {
                     budget.depth += 1;

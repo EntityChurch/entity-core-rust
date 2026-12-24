@@ -122,8 +122,6 @@ async fn a_revoked_subscriber_is_delivered_nothing_more_and_the_subscription_end
     entity_handler::write_revocation_marker_async(
         &f.pid,
         &live.cap.content_hash,
-        f.local_identity.content_hash,
-        None,
         1,
         f.store.as_ref(),
         f.writer().as_ref(),

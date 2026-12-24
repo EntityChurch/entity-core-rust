@@ -974,8 +974,8 @@ where
 /// bundle MUST carry a `system/peer` for *every* granter and *every* grantee
 /// in the transported chain, and a bundler that cannot resolve one MUST fail
 /// **at bundle time** with `chain_unreachable` rather than dispatch an
-/// incomplete bundle. This is what makes V7 §5.5 step 2a's per-link grantee
-/// resolution (→ `401 UnresolvableGrantee`) satisfiable: a MUST on the
+/// incomplete bundle. This is what makes V7 §5.5's per-link granter and
+/// grantee resolution satisfiable: a MUST on the
 /// verifier over entities the bundler omitted best-effort is an interop bug
 /// by construction, and it is why a chain with a third-party installer
 /// (§4.2 case 3) authorized or failed depending on what the dispatcher's
@@ -1025,8 +1025,8 @@ where
         for signer in signers {
             // §4.3 [MUST]: an identity this bundle needs and cannot resolve
             // fails the bundle here, rather than travelling incomplete and
-            // failing the far side's step 2a with a 401 the dispatcher could
-            // have prevented.
+            // failing the far side's chain step with a refusal the dispatcher
+            // could have prevented.
             let id_entity = match resolve(&signer) {
                 Some(e) if e.entity_type == TYPE_PEER => e,
                 _ => return Err(ChainWalkError::Unreachable),
@@ -1347,8 +1347,20 @@ pub async fn persisted_chain_async(
         return Ok(PersistedChain::Revoked);
     }
     let clocks = entity_capability::Clocks::now();
+    // ⛔ **§5.5's FOUR validity tests, the `created_at` test first** (R-08g-3):
+    // *"A link whose `created_at` is later than `now + S` is
+    // `capability_not_yet_valid`, whatever its `not_before`"*. This read the
+    // interval alone, whose `start` is `not_before` when present — so a stored
+    // link future-dated with an earlier `not_before` kept what it minted live.
+    // Same predicate as the request path's [`chain_validity`].
     if links.iter().any(|f| {
-        !entity_capability::capability_validity(f.created_at, f.not_before, f.expires_at, &clocks)
+        entity_capability::link_is_future_dated(f.created_at, &clocks)
+            || !entity_capability::capability_validity(
+                f.created_at,
+                f.not_before,
+                f.expires_at,
+                &clocks,
+            )
             .is_valid()
     }) {
         return Ok(PersistedChain::OutsideInterval);
@@ -1700,9 +1712,6 @@ fn chain_structure(
     clock_reads: ClockReads,
 ) -> Result<IssuanceStep, ProtocolError> {
     let local_peer_id = local.peer_id;
-    // -K DRAFT 3: the root's record step, owed once root trust has named a
-    // root this peer signed. Nothing is owed until it does.
-    let mut record = IssuanceStep { root: None };
     // 0. ⛔ The map this function is handed must be **content-addressed**, and
     //    that is a precondition of every line below rather than a nicety: the
     //    chain walk resolves `granter`, `grantee` and `parent` by KEY, so an
@@ -1785,29 +1794,51 @@ fn chain_structure(
         }
     }
 
-    // ⛔ **2-H1. EVERY LINK IS A `system/capability/token`, OR IT IS REFUSED
-    //    `403 capability_denied` `[MUST]`** (core `-H` DRAFT 1, keystone F336):
-    //    *"Every entity a chain collects is a `system/capability/token`. One
-    //    that is not is refused at the chain step, `403 capability_denied`,
-    //    with M3's structural checks and before any signature, at every caller
-    //    of this function."*
+    // ⛔ **-K K2: THE CHAIN STEP RUNS §5.5's PASSES, IN §5.5's ORDER `[MUST]`**
+    //    (core post-0.8.4 `-K` DRAFT 1 K2; §5.2 *The order*). After the
+    //    collection and `minted_under`:
     //
-    //    §7.3 separates what one key signs **by type**, and the type is inside
-    //    the hashed bytes — which separates nothing unless the verifier reads
-    //    it. The collector decodes `granter`/`grantee`/`parent` from any
-    //    entity, so a document a holder signed for another purpose, of an open
-    //    type carrying a token's fields, verified here as that holder's
-    //    delegation. ⚠ **Every link, not the leaf:** a parent fetched by hash
-    //    is as attacker-chosen as the leaf (`-H` §2 item 4). This tree tested
-    //    the leaf at `verify_request` only, as a `400`, and reached a parent's
-    //    type only through attenuation's `CapabilityToken::from_entity`; the
-    //    `NEVER_MATCH` pass below SKIPS a link that does not decode, and a
-    //    caller verifying a one-link chain directly reached neither.
+    //    1. over every link, the STRUCTURAL tests — the type, M3, a scope
+    //       pattern that canonicalizes to `NEVER_MATCH` (`403 capability_denied`);
+    //    2. over every link, the FORMAT of every address it carries (`400
+    //       unsupported_content_hash_format`);
+    //    3. the ROOT's trust;
+    //    4. link by link from the leaf: signature, grantee, (validity — the
+    //       caller's step, after scope) and delegation.
     //
-    //    Here: after collection and `minted_under` (both `403` too), before
-    //    the `400` address-format test, as `-H` §4 puts it — the first test of
-    //    the per-link structural loop — and before every signature.
-    for (entity, _fields) in chain.iter() {
+    //    The first failing test decides.
+    //
+    //    ⚠ **What this replaced ran them in another order, and two inputs see
+    //    it** (go `-08-m` §2 found the same two shapes at go): the format pass ran
+    //    ahead of M3 and `NEVER_MATCH`, so CHAIN-PASS-1 (a threshold-1
+    //    multi-granter root over a leaf whose granter is under `0x02`) answered
+    //    `400` where §5.5 gives `403`; and the root's trust ran as the root's own
+    //    per-link step, after a pass resolving EVERY link's grantee — so a chain
+    //    from a stranger root answered `401 unresolvable_grantee` for an
+    //    interior grantee, and an interior link whose granter does not resolve
+    //    answered `401` where §5.5 (granter before grantee) gives `403` (arch
+    //    `-08-r` §3). **`401 unresolvable_grantee` is the leaf's**: the per-link
+    //    grantee test below reaches no interior link, whose grantee its child's
+    //    linkage has already shown to be a granter that resolved.
+    let last = chain.len() - 1;
+
+    // ── Pass 1: STRUCTURAL, every link ──────────────────────────────────────
+    //
+    // ⚠ **Tolerant of a link holding an address under a format this peer does
+    // not run**: pass 2 refuses that link, and pass 1 must see its pattern and
+    // its multi-granter first. So `NEVER_MATCH` reads the link's raw `grants`
+    // (§5.5's own walk), never the token decoder, which refuses such a link;
+    // and the chain fields carry a multi-granter's SHAPE with its unrun signers
+    // standing in (`decode_capability_chain_fields`).
+    for (i, (entity, fields)) in chain.iter().enumerate() {
+        // ⛔ **2-H1. EVERY LINK IS A `system/capability/token`, OR IT IS
+        //    REFUSED `403 capability_denied` `[MUST]`** (core `-H` DRAFT 1,
+        //    keystone F336): *"with M3's structural checks and before any
+        //    signature, at every caller of this function."* §7.3 separates what
+        //    one key signs **by type**, and the type is inside the hashed bytes —
+        //    which separates nothing unless the verifier reads it. ⚠ **Every
+        //    link, not the leaf:** a parent fetched by hash is as attacker-chosen
+        //    as the leaf (`-H` §2 item 4).
         if entity.entity_type != TYPE_CAP_TOKEN {
             return Err(ProtocolError::CapabilityInvalid(format!(
                 "chain link {} is a `{}`, not a `system/capability/token`: a signature \
@@ -1815,134 +1846,20 @@ fn chain_structure(
                 entity.content_hash, entity.entity_type
             )));
         }
-    }
 
-    // ⛔ **2-G4. EVERY ADDRESS INSIDE THE CHAIN UNDER A FORMAT THIS PEER DOES
-    //    NOT RUN IS `400 unsupported_content_hash_format`, NAMED** (`-41-B` G4
-    //    DRAFT 7, arms (f)–(h)): a single-sig `granter` (the leaf's included),
-    //    an interior `grantee`, and **every listed multi-granter signer,
-    //    whatever count the threshold has reached**. Here, after collection and
-    //    `minted_under` and before every other link test (`-41-C` G11). It was
-    //    a decode failure — the walker's `Unreachable`, `403` — so an unrun
-    //    address read as a miss, which §1.2 forbids.
-    if let Some(code) = first_unrun_address(&chain) {
-        return Err(ProtocolError::UnsupportedContentHashFormat(code));
-    }
-
-    // 2a. Per-link grantee resolution (PROPOSAL-ROLE-V2.0-PRODUCTION-READINESS
-    //     PR-3 / V7 v7.39 §3.6 + §5.5). Every cap in the chain MUST have a
-    //     `grantee` that resolves to a present `system/peer` entity in
-    //     `included` — same lookup table as granter resolution per §5.5.
-    //     Self-caps (grantee == granter) satisfy naturally because granter
-    //     resolution at step 3 will already require the entity to be present.
-    //     Bearer caps (zero-hash grantee, or any other unresolvable hash) are
-    //     rejected with `UnresolvableGrantee` → 401. Runs before per-link
-    //     signature work so structurally invalid caps are surfaced cheaply.
-    for (_entity, fields) in chain.iter() {
-        let grantee_entity = included
-            .get(&fields.grantee)
-            .ok_or(ProtocolError::UnresolvableGrantee)?;
-        if grantee_entity.entity_type != TYPE_PEER {
-            return Err(ProtocolError::UnresolvableGrantee);
-        }
-    }
-
-    // 2c. ⛔ **THE FUTURE-DATING REFUSAL HAS MOVED TO [`chain_validity`]**
-    //     (`-41-C` G12: *"§5.5 Validity gains §5.7's rule at the same step"*).
-    //     It sat here as a structural test, so a future-dated link answered
-    //     `capability_not_yet_valid` ahead of a missing signature, an
-    //     unmatchable pattern and SCOPE — all of which §5.2 orders first.
-
-    // 2d. ⛔ Unmatchable scope patterns (§5.4 — 0.8.2.21). A capability ANY of
-    //     whose scope patterns canonicalizes to `NEVER_MATCH` is INVALID, at
-    //     mint, at delegation, and here. The reason it is a MUST rather than a
-    //     MAY is precisely this surface: an unmatchable pattern is fail-closed
-    //     in an `include` and fail-OPEN in an `exclude`, so a peer honouring
-    //     such a capability and a peer refusing it reach **different
-    //     authorization decisions on the same capability bytes** — which is a
-    //     cross-peer divergence, not a local policy choice.
-    //
-    //     Every link, not just the leaf: an intermediate whose exclude carves
-    //     out nothing is a grant wider than its author wrote, and `is_attenuated`
-    //     read it as a narrowing on the way down.
-    //
-    //     Runs with the other structural passes, before any signature work, so
-    //     a malformed cap is refused cheaply. Surfaces as `CapabilityInvalid` →
-    //     `403 capability_denied` per the §3.3 status-normalization rule.
-    //
-    //     A link that does not DECODE is deliberately skipped rather than
-    //     erroring here. This pass introduces the first full-token decode on
-    //     the chain walk, and turning a decode failure into a verdict would be
-    //     a strictness change wider than the ruling — an undecodable token is
-    //     already refused where it matters (the leaf at `verify_request`, an
-    //     intermediate at the attenuation pass below, both of which decode).
-    //     Skipping is not fail-open: a grant list we cannot read is a grant list
-    //     `check_permission` cannot iterate either.
-    for (entity, _fields) in chain.iter() {
-        let Ok(token) = CapabilityToken::from_entity(entity) else {
-            continue;
-        };
-        if let Some(bad) = entity_capability::unmatchable_scope_pattern(&token.grants) {
-            return Err(ProtocolError::CapabilityInvalid(format!(
-                "scope pattern matches nothing and would silently widen the grant: {:?} \
-                 (a peer-wildcard is `/*/…`, not `*/…`) — §5.4, 0.8.2.21",
-                bad
-            )));
-        }
-
-        // ⛔ **2e. S-13 — an unknown `delegation_caveats` key DENIES THE WHOLE
-        // LINK `[MUST]`** (post-`0.8.3.25`; §2.10, §5.7).
-        //
-        // §5.7 made unknown caveats MUST-ignore: *"preserved on forwarding,
-        // not enforced by peers that do not understand them."* **MUST-ignore
-        // is right for extensibility and wrong for restriction, where
-        // skipping is widening.** A delegator that writes a caveat the root
-        // verifier does not implement has issued a link *wider than it wrote*,
-        // the narrowing collapses silently at the verifier, and no test at the
-        // issuer can see it. Macaroons fail an unrecognized caveat; X.509
-        // rejects an unrecognized critical extension.
-        //
-        // ⚠ **Keyed on the CONTAINER, never on the field** (L-17): a verifier
-        // cannot tell whether a field it does not know narrows authority, so
-        // *"`delegation_caveats` and `constraints` are restriction-bearing
-        // containers. Every key inside them is a restriction. An allowance is
-        // never added inside them, only in a field of its own outside."* A
-        // field the verifier does not know **beside** the containers stays
-        // MUST-ignore (rev 5's K-29 row).
-        //
-        // Every link, not just the leaf: an intermediate carrying an
-        // unenforceable narrowing is the same silently-wider grant, and
-        // `is_attenuated` read it as a narrowing on the way down.
-        if let Some(caveats) = &token.delegation_caveats {
-            if caveats.has_unknown_restriction() {
-                return Err(ProtocolError::CapabilityInvalid(format!(
-                    "delegation_caveats carries a restriction this verifier does not \
-                     understand, so the link is denied rather than silently widened: \
-                     {:?} — S-13, §2.10/§5.7",
-                    caveats.unknown_keys
-                )));
-            }
-        }
-    }
-
-    // 2b. M3 validity pass (PROPOSAL-MULTISIG-CORE-PRIMITIVE §3.3 MUST level).
-    //    Multi-sig caps MUST have parent: None; signers/threshold must be
-    //    well-formed. Run before any per-link signature work so malformed
-    //    caps are rejected up front (within-cap precedence rule,
-    //    follow-up #4: M3 fires before signature verification on the same cap).
-    //
-    //    Errors surface as `CapabilityInvalid` → `403 capability_denied` per
-    //    the §3.3 status-normalization rule, NOT as generic `Invalid` → 400.
-    for (i, (_entity, fields)) in chain.iter().enumerate() {
+        // M3 validity (PROPOSAL-MULTISIG-CORE-PRIMITIVE §3.3 MUST level): a
+        // multi-sig cap has `parent: null`, sits at the root, and its
+        // signers/threshold are well-formed — before any signature (within-cap
+        // precedence, follow-up #4). `CapabilityInvalid` → `403
+        // capability_denied` per the §3.3 status-normalization rule.
         if let Granter::Multi(multi) = &fields.granter {
             if fields.parent.is_some() {
                 return Err(ProtocolError::CapabilityInvalid(
                     "multi-sig capability must have parent: null (M3)".into(),
                 ));
             }
-            // Multi-sig must be at chain root (== chain.len()-1) — implied by
-            // parent: None plus chain-walk shape, but assert defensively.
-            if i + 1 != chain.len() {
+            // Implied by `parent: None` plus the walk's shape; asserted.
+            if i != last {
                 return Err(ProtocolError::CapabilityInvalid(
                     "multi-sig capability appeared at non-root chain position (M3)".into(),
                 ));
@@ -1951,15 +1868,144 @@ fn chain_structure(
                 .validate()
                 .map_err(|e| ProtocolError::CapabilityInvalid(e.to_string()))?;
         }
+
+        // 2d. ⛔ Unmatchable scope patterns (§5.4 — 0.8.2.21). A capability ANY
+        //     of whose scope patterns canonicalizes to `NEVER_MATCH` is INVALID,
+        //     at mint, at delegation, and here. An unmatchable pattern is
+        //     fail-closed in an `include` and fail-OPEN in an `exclude`, so a
+        //     peer honouring such a capability and a peer refusing it reach
+        //     **different authorization decisions on the same capability
+        //     bytes**. Every link, not just the leaf: an intermediate whose
+        //     exclude carves out nothing is a grant wider than its author wrote.
+        //
+        //     ⚠ **Read from the raw `grants`, as §5.5 walks them** (a grant or a
+        //     scope that is not a map is skipped, a non-text pattern is skipped).
+        //     This used `CapabilityToken::from_entity` and skipped a link that
+        //     did not decode — which is every link holding an unrun-format
+        //     address, so its pattern went unread and pass 2's `400` answered
+        //     for a link §5.5 refuses `403` (core `-K` K2).
+        if let Some(bad) = first_unmatchable_scope_pattern(&entity.data, local_peer_id) {
+            return Err(ProtocolError::CapabilityInvalid(format!(
+                "scope pattern matches nothing and would silently widen the grant: {:?} \
+                 (a peer-wildcard is `/*/…`, not `*/…`) — §5.4, 0.8.2.21",
+                bad
+            )));
+        }
+
+        // ⛔ **2e. S-13's CARRIER refusal is GONE** (core `-K` K1). It denied a
+        //     link for an unknown key in its OWN `delegation_caveats`. §5.7:
+        //     *"an unknown key in a link's caveats denies every link delegated
+        //     from it … The carrier itself is not denied for its own caveats.
+        //     They are read when a link is delegated from it
+        //     (`check_delegation_caveats`)"* — which is pass 4's delegation
+        //     step, on the PARENT (`entity_capability::caveats_hold`). Denying
+        //     the carrier refused an access no delegation caveat restricts, and
+        //     made every new caveat break USE at every verifier that had not
+        //     learnt it. A block holding an unread key is never re-encoded
+        //     (`DelegationCaveats::to_value`), so it cannot be narrowed away.
     }
 
-    // 3. Per-level validation.
+    // ── Pass 2: the FORMAT of every address, every link ─────────────────────
+    //
+    // ⛔ **2-G4. EVERY ADDRESS INSIDE THE CHAIN UNDER A FORMAT THIS PEER DOES
+    //    NOT RUN IS `400 unsupported_content_hash_format`, NAMED** (`-41-B` G4
+    //    DRAFT 7, arms (f)–(h)): a single-sig `granter`, an interior `grantee`,
+    //    and **every listed multi-granter signer, whatever count the threshold
+    //    has reached**. After the structural pass (`-K` K2) and before anything
+    //    is resolved. It was a decode failure — the walker's `Unreachable`,
+    //    `403` — so an unrun address read as a miss, which §1.2 forbids.
+    if let Some(code) = first_unrun_address(&chain) {
+        return Err(ProtocolError::UnsupportedContentHashFormat(code));
+    }
+
+    // ── Pass 3: the ROOT's trust ────────────────────────────────────────────
+    //
+    // Before any link's signature (`-K` K2; §5.5: *"Root check runs before the
+    // per-link loop"*). Every refusal here is `403 capability_denied`.
+    let (root_entity, root_fields) = &chain[last];
+    let root_hash = root_entity.content_hash;
+    match &root_fields.granter {
+        // Single-sig root: its granter's identity is in `included` and derives
+        // to the local peer (§5.5; §1.5 v7.65: derived from `(public_key,
+        // key_type)`, the entity no longer carries it). A granter whose
+        // identity is absent, is not a `system/peer` or derives no peer-id is
+        // not this peer either.
+        Granter::Single(granter_id) => {
+            let granter_peer_id = included
+                .get(granter_id)
+                .and_then(|e| PeerData::from_entity(e).ok())
+                .and_then(|p| p.canonical_peer_id());
+            if granter_peer_id.as_deref() != Some(local_peer_id) {
+                return Err(ProtocolError::NotLocalPeer);
+            }
+        }
+
+        // Multi-sig root (M6): the local peer is in `signers` AND has signed.
+        //
+        // ⛔ **M6 rev 4's `audience` IS CHECKED WHEN PRESENT AND NO LONGER
+        // REQUIRED — revision 12 withdrew the field** (*"the multi-granter
+        // `audience` (landed M6 stands)"*). ⚠ "Landed M6 stands" is about the
+        // SIGNER RULE, not the field: landed §5.5 M6 is *"the local peer MUST
+        // be in `signers` AND MUST have signed"*, which is the whole of M6 for
+        // a root that names no audience — and that restores the exposure
+        // revision 4 closed (a root assembled for one constituent is admitted
+        // at every other constituent that signed; go's
+        // `multisig.audience_other_constituent_rejected`), arch's choice. When
+        // the field IS present it still binds, as a **hash** compare against
+        // this peer's own `system/peer` (rev 6 #13), and first: a root for
+        // another constituent that this peer also signed passes the second
+        // predicate.
+        //
+        // ⚠ **This branch verifies its own signature** (§5.5: *"this branch
+        // verifies its own signature rather than relying on Site 1"*), through
+        // the same reader pass 4's M4 count uses: `included`, and the §3.5
+        // pointer ONLY for stored authority (`-41-B` G7; `local.signature_for`
+        // is `None` on the request path), any verifying one (F159). A listed
+        // local constituent that did not sign is refused — rev 5's K-23 row, a
+        // fail-open keystone's own M1 found in itself.
+        Granter::Multi(multi) => {
+            if let Some(audience) = multi.audience {
+                if audience != local.identity {
+                    return Err(ProtocolError::NotLocalPeer);
+                }
+            }
+            let local_peer_signed = multi.signers.iter().any(|candidate| {
+                let Some(identity) = included
+                    .get(candidate)
+                    .and_then(|e| PeerData::from_entity(e).ok())
+                else {
+                    return false;
+                };
+                if identity.canonical_peer_id().as_deref() != Some(local_peer_id) {
+                    return false;
+                }
+                let from_pointer = local.signature_for.and_then(|f| f(&root_hash, candidate));
+                entity_handler::signer_signed(
+                    included.values(),
+                    from_pointer.as_ref(),
+                    &root_hash,
+                    candidate,
+                    &identity,
+                )
+            });
+            if !local_peer_signed {
+                return Err(ProtocolError::NotLocalPeer);
+            }
+        }
+    }
+    // -K §5.5: a root this peer signed (single-sig, or a multi-granter it
+    // co-signed) owes this peer's issuance record — read as its own step,
+    // after revocation (DRAFT 3 §3.3). Owed only once root trust has named it.
+    let record = local.issued.owed(root_hash);
+
+    // ── Pass 4: link by link from the leaf ──────────────────────────────────
     for i in 0..chain.len() {
         let (entity, fields) = &chain[i];
         let current_hash = entity.content_hash;
 
-        match &fields.granter {
-            // ---------- Single-sig path (V7 §5.5, unchanged) ----------
+        // ── Signature ──
+        let granter_identity = match &fields.granter {
+            // ---------- Single-sig path (V7 §5.5) ----------
             Granter::Single(granter_id) => {
                 let granter_entity = included
                     .get(granter_id)
@@ -1975,41 +2021,15 @@ fn chain_structure(
                 // `included` is outside the signed root — refused an honest
                 // chain outright.
                 //
-                // ⛔ **ONE REFUSAL, `403 capability_denied` — and THREE
-                // `ProtocolError` variants are deleted with the three
-                // questions it replaces `[MUST]`** (§5.2's chain step: *"the
-                // chain: … linkage, signatures, attenuation and caveats … 403
-                // `capability_denied`"*; §5.5's verdict is `DENY`).
-                //
-                // What stood here asked three separable questions and had a
-                // variant for each — `MissingSignature` (no signature for this
-                // target), `SignerMismatch` (its signer is not the granter),
-                // `InvalidSignature` (it does not verify). Under F159 the
-                // middle one is not a refusal at all, and the other two are
-                // one question asked of a *set*: does any signature by the
-                // granter verify.
-                //
-                // ⚠ **TWO OF THOSE VARIANTS WERE EMITTING CODES WITH NO SPEC
-                // HOME, on a live wire path, for as long as they have
-                // existed.** `missing_signature` is defined in **no**
-                // specification; `invalid_signature` is named in §3.3 as *"the
-                // pre-v7.61 spelling … superseded by `authentication_failed`;
-                // impls emitting `invalid_signature` … should migrate"* and
-                // again in the `handshake_failed` / `unknown_operation`
-                // minted-synonym list. The connect path migrated (see
-                // `connect.rs`'s two mutation notes, which assert that
-                // *restoring* either variant there fails); the **chain** path
-                // never did.
-                //
-                // ⚠ **`status_code_vocabulary.rs` could not see either one**,
-                // and that is the ratified *"a gate is only as wide as the
-                // shapes in it"* lesson landing a second time on the same
-                // file: it scans four **call-site carriers**
-                // (`error_entity(`, `bad_request(`, `error_message:`, the
-                // refusal tuple), and `ProtocolError::wire_error_code`'s own
-                // map is a **fifth** — a `code` that reaches the wire without
-                // ever appearing as an argument at a call site. The scan now
-                // reads it; see that file's `enum_codes` half.
+                // ⛔ **ONE REFUSAL, `403 capability_denied`** (§5.2's chain
+                // step; §5.5's verdict is `DENY`). What stood here asked three
+                // separable questions and had a variant for each —
+                // `MissingSignature`, `SignerMismatch`, `InvalidSignature` —
+                // and two of them emitted codes with no spec home
+                // (`missing_signature`, `invalid_signature`) on a live wire
+                // path. ⚠ `status_code_vocabulary.rs` could not see either: it
+                // scanned call-site carriers, and `wire_error_code`'s own map is
+                // a fifth. The scan now reads it (its `enum_codes` half).
                 let granter_key_type = KeyType::from_label(&granter_identity.key_type)
                     .map_err(|e| ProtocolError::Invalid(e.to_string()))?;
                 // ⛔ **A link granted under a key type this peer does not
@@ -2031,148 +2051,24 @@ fn chain_structure(
                             .into(),
                     ));
                 }
-
-                if i + 1 < chain.len() {
-                    let (parent_entity, parent_fields) = &chain[i + 1];
-                    if parent_fields.grantee != *granter_id {
-                        return Err(ProtocolError::GranteeMismatch);
-                    }
-                    let child_token = CapabilityToken::from_entity(entity)
-                        .map_err(|e| ProtocolError::Invalid(format!("child cap decode: {e}")))?;
-                    let parent_token = CapabilityToken::from_entity(parent_entity)
-                        .map_err(|e| ProtocolError::Invalid(format!("parent cap decode: {e}")))?;
-
-                    // V7 §5.5a / §PR-8 (chain-walk surface): each link's
-                    // resource patterns canonicalize against ITS OWN granter's
-                    // peer_id, not the verifier's. Conflating with
-                    // `local_peer_id` lets a foreign-granted bare `*` (which
-                    // MUST canon to `/{granter}/*`) silently canon to
-                    // `/{verifier}/*` and pass attenuation — the V1'
-                    // authority-escalation the cohort triple-confirmed. The
-                    // child's granter identity is already loaded + sig-verified
-                    // above; resolve the parent's from `included`. Multi-sig
-                    // granter (root-only per M3) is locally-rooted → local frame.
-                    // ⛔ **A GRANTER WHOSE PEER-ID WILL NOT DERIVE IS A REFUSAL,
-                    // NEVER THE LOCAL FRAME `[MUST]`.**
-                    //
-                    // ⚠ **Both of these read `unwrap_or_else(|| local_peer_id)`,
-                    // and that fallback is the escalation this very comment
-                    // forbids.** `entity-core-py` found the class at its own seat
-                    // (`-08-b` §1: *"a foreign granter stopped resolving, the
-                    // frame fell back to this peer, and a bare `*` on a
-                    // foreign-granted capability authorized our whole
-                    // namespace"*) and asked both siblings to add **capability**
-                    // to `GO-1`'s noun list: *a site that resolves a presented
-                    // capability's granter to decide a FRAME rather than a
-                    // signature is the same class, and it is the only member
-                    // that fails open.*
-                    //
-                    // ⚠ **It was unreachable here, and only by a coincidence of
-                    // two functions.** `canonical_peer_id` answers `None` for any
-                    // `key_type` label outside {`ed25519`, `ed448`} and for a
-                    // wrong-length key; `verify_peer_data_sig` refuses the same
-                    // set (`experimental-test`/`0xFE` has `supports_signing() ==
-                    // false`), so a link that reached the frame had always
-                    // derived. **The parent's signature is verified at the NEXT
-                    // iteration, not this one**, so the coincidence is the only
-                    // thing holding this closed — and S-14's `ed25519-next` is a
-                    // third key type, specified and unbuilt here, whose arrival
-                    // in `KeyType` and in the verifier but not in
-                    // `PeerData::canonical_peer_id` (a different crate, a
-                    // different function) would open it silently.
-                    let frame_of = |id: &PeerData| -> Result<String, ProtocolError> {
-                        id.canonical_peer_id().ok_or(ProtocolError::Invalid(
-                            "a chain link's granter `system/peer` does not derive a canonical \
-                             peer_id, so its resource patterns have no frame — refusing rather \
-                             than framing a foreign grant at the verifier (§5.5a / §PR-8)"
-                                .into(),
-                        ))
-                    };
-                    let child_granter_peer_id = frame_of(&granter_identity)?;
-                    let parent_granter_peer_id = match &parent_fields.granter {
-                        Granter::Single(parent_granter_id) => {
-                            let pe = included
-                                .get(parent_granter_id)
-                                .ok_or(ProtocolError::MissingEntity("parent granter identity"))?;
-                            frame_of(
-                                &PeerData::from_entity(pe)
-                                    .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
-                            )?
-                        }
-                        // A multi-granter is root-only (M3) and valid only at its
-                        // `audience`, which M6 has already compared with this
-                        // peer's own identity hash — so the local frame here is
-                        // the verified fact, not a fallback.
-                        Granter::Multi(_) => local_peer_id.to_string(),
-                    };
-
-                    if !entity_capability::is_attenuated_framed(
-                        &child_token,
-                        &parent_token,
-                        &child_granter_peer_id,
-                        &parent_granter_peer_id,
-                        local_peer_id,
-                    ) {
-                        return Err(ProtocolError::AttenuationViolation);
-                    }
-                    // Delegation caveats (V7 §5.7, pseudocode line 2290):
-                    // enforce the parent's no_delegation / max_delegation_depth
-                    // / max_delegation_ttl against this direct child. `depth`
-                    // is the child's leaf-distance index `i`, matching the
-                    // spec's `check_delegation_caveats(parent, current, i)`.
-                    // ⚠ At a sender, `max_delegation_ttl` is measured from the
-                    // link's own `created_at`, unclamped (`-A` A1/A2).
-                    let caveats_hold = match clock_reads {
-                        ClockReads::Verifier => entity_capability::check_delegation_caveats(
-                            &parent_token,
-                            &child_token,
-                            i as u64,
-                        ),
-                        ClockReads::Sender => {
-                            entity_capability::check_delegation_caveats_as_sender(
-                                &parent_token,
-                                &child_token,
-                                i as u64,
-                            )
-                        }
-                    };
-                    if !caveats_hold {
-                        return Err(ProtocolError::CapabilityInvalid(
-                            "delegation caveat violated".into(),
-                        ));
-                    }
-                } else {
-                    // Single-sig root: granter must be local peer (V7 §5.5).
-                    // V7 §1.5 v7.65: derive canonical peer_id from
-                    // (public_key, key_type) — entity no longer carries it.
-                    let granter_peer_id = match granter_identity.canonical_peer_id() {
-                        Some(p) => p,
-                        None => return Err(ProtocolError::NotLocalPeer),
-                    };
-                    if granter_peer_id != local_peer_id {
-                        return Err(ProtocolError::NotLocalPeer);
-                    }
-                    // -K §5.5: and the local peer's issuance record is owed —
-                    // read as its own step, after revocation (DRAFT 3 §3.3).
-                    record = local.issued.owed(current_hash);
-                }
+                Some(granter_identity)
             }
 
-            // ---------- Multi-sig path (M4 + M6) ----------
+            // ---------- Multi-sig path (M4) ----------
             //
-            // By the M3 pass above, multi-sig only appears at the root
-            // (i == chain.len() - 1, parent: None). M4 and M6 collapse here:
-            // both fire at the same chain position and share the same scan
-            // over `signers`. The loop verifies K signatures (M4) and tracks
-            // whether the local peer was among the validated signers (M6).
+            // By the M3 pass, multi-sig only appears at the root. The loop
+            // verifies K signatures (M4); M6 ran at pass 3.
             //
             // Identity-hash-based, not identity-status-based (M11): we consult
             // only included signatures and the cap's `signers` identity hashes.
             // Constituent revocation status is NOT checked at the core layer.
             Granter::Multi(multi) => {
+                // Defensive: the M3 pass above already refused a malformed set.
+                if let Err(e) = multi.validate() {
+                    return Err(ProtocolError::CapabilityInvalid(e.to_string()));
+                }
                 let mut seen: Vec<Hash> = Vec::with_capacity(multi.signers.len());
                 let mut valid: u64 = 0;
-                let mut local_peer_signed = false;
                 for candidate in &multi.signers {
                     if seen.iter().any(|h| h == candidate) {
                         continue; // defensive: dedupe (M3 already rejected dupes)
@@ -2218,107 +2114,194 @@ fn chain_structure(
                         continue;
                     }
                     valid += 1;
-                    // V7 §1.5 v7.65: derive canonical peer_id for local-
-                    // peer-signed comparison; entity no longer carries it.
-                    if candidate_identity.canonical_peer_id().as_deref() == Some(local_peer_id) {
-                        local_peer_signed = true;
+                    if valid >= multi.threshold {
+                        break;
                     }
                 }
                 // ⛔ **`403 capability_denied`, not `invalid_signature`
-                // `[MUST]`** (rev 7 G-4).
-                //
-                // > *"A root whose verified constituent signatures never
-                // > reached `threshold` fails §5.5 M4 and is `403
-                // > capability_denied`."*
-                //
-                // ⚠ **The distinction is the caller's remedy, and it is paired
-                // with G-4's other half.** A root **killed by withdrawals or a
-                // revoked key** fails `is_revoked`'s count and is `403
-                // capability_revoked` — nothing will bring it back. A root that
-                // *never reached* `threshold` is a grant still being assembled:
-                // more signatures may yet arrive. `invalid_signature` said
-                // neither, and told the caller a signature was forged when
-                // every signature it carried verified.
+                // `[MUST]`** (rev 7 G-4): *"A root whose verified constituent
+                // signatures never reached `threshold` fails §5.5 M4 and is
+                // `403 capability_denied`."* A root killed by withdrawals or a
+                // revoked key is `capability_revoked` (nothing will bring it
+                // back); one that never reached `threshold` is a grant still
+                // being assembled.
                 if valid < multi.threshold {
                     return Err(ProtocolError::CapabilityInvalid(format!(
-                        "a multi-granter root's verified constituent signatures did not                          reach `threshold` ({valid} of {}) — it fails §5.5 M4, which is                          `capability_denied` and not a forged signature (rev 7 G-4)",
+                        "a multi-granter root's verified constituent signatures did not \
+                         reach `threshold` ({valid} of {}) — it fails §5.5 M4, which is \
+                         `capability_denied` and not a forged signature (rev 7 G-4)",
                         multi.threshold
                     )));
                 }
-                // ⛔ **M6 rev 4: the root is valid only where `local_peer_id =
-                // audience`, AND the local peer has signed `[MUST]`.**
-                //
-                // Landed §5.5 was the second half alone — *"is the frame peer
-                // among the signers, and did it sign"* — which accepted a
-                // K-of-N root at **every** constituent. That is the exposure
-                // rev 4 closes, and it is live until a seat builds this:
-                // `multisig.audience_other_constituent_rejected` measured a
-                // root minted for *another* constituent admitted `200` here.
-                //
-                // ⚠ **The `audience` check must come FIRST of the two.** Both
-                // refusals are 403, so the order is not wire-observable, but a
-                // root for another constituent that this peer also signed
-                // passes `local_peer_signed` — so a seat that checks only the
-                // second predicate reads as implementing M6 and admits
-                // precisely the input the item is about.
-                // ⛔ **`audience` IS CHECKED WHEN PRESENT AND NO LONGER
-                // REQUIRED — revision 12 withdrew the field** (*"the
-                // multi-granter `audience` (landed M6 stands)"*).
-                //
-                // ⚠ **"Landed M6 stands" is about the SIGNER RULE, not the
-                // field**, and reading it the other way is what reddened three
-                // of go's multisig rows here. Landed §5.5 M6 is *"the local
-                // peer MUST be in `signers` AND MUST have signed"* — which is
-                // the `local_peer_signed` check below, and it is now the whole
-                // of M6 for a root that names no audience.
-                //
-                // ⚠ **That restores the exposure revision 4 closed, and it is
-                // arch's choice rather than ours**: landed §5.5 *"accepted a
-                // K-of-N root at **every** constituent that signed it"*, and
-                // without a required audience it does so again — a root
-                // assembled for one constituent is admitted at every other
-                // constituent that signed. go's own
-                // `multisig.audience_other_constituent_rejected` is the row
-                // that measured it, and it is not in the revision-14 set.
-                // **Named in our report.**
-                //
-                // When the field IS present it still binds: rev 6 (#13) made it
-                // a **hash** compare against this peer's own `system/peer`, not
-                // a peer-id compare, and a root naming another peer is refused
-                // here exactly as before.
-                if let Some(audience) = multi.audience {
-                    if audience != local.identity {
-                        return Err(ProtocolError::NotLocalPeer);
-                    }
+                None
+            }
+        };
+
+        // ── Grantee ── (PR-3 / V7 v7.39 §3.6 + §5.5): every link's `grantee`
+        // resolves to a present `system/peer` in `included`, AFTER its granter
+        // (§5.5's per-level order; `-K` K2). Bearer caps (zero-hash grantee, or
+        // any other unresolvable hash) are `401 UnresolvableGrantee`. ⚠ Only
+        // the leaf can fail it: an interior link's grantee is the granter its
+        // child's signature step resolved and its linkage compared. On the
+        // request path the leaf was judged before the chain (`verify_request`);
+        // this is the leaf test for a caller of this function directly.
+        match included.get(&fields.grantee) {
+            Some(g) if g.entity_type == TYPE_PEER => {}
+            _ => return Err(ProtocolError::UnresolvableGrantee),
+        }
+
+        // (Validity: the caller's step — `chain_validity`, after scope.)
+
+        // ── Delegation ── (not for the root, which has no parent)
+        if i < last {
+            let (Granter::Single(granter_id), Some(granter_identity)) =
+                (&fields.granter, granter_identity.as_ref())
+            else {
+                // Defensive: the M3 pass refused a multi-sig at a non-root.
+                return Err(ProtocolError::CapabilityInvalid(
+                    "multi-sig capability appeared at non-root chain position (M3)".into(),
+                ));
+            };
+            let (parent_entity, parent_fields) = &chain[i + 1];
+            if parent_fields.grantee != *granter_id {
+                return Err(ProtocolError::GranteeMismatch);
+            }
+            let child_token = CapabilityToken::from_entity(entity)
+                .map_err(|e| ProtocolError::Invalid(format!("child cap decode: {e}")))?;
+            let parent_token = CapabilityToken::from_entity(parent_entity)
+                .map_err(|e| ProtocolError::Invalid(format!("parent cap decode: {e}")))?;
+
+            // V7 §5.5a / §PR-8 (chain-walk surface): each link's resource
+            // patterns canonicalize against ITS OWN granter's peer_id, not the
+            // verifier's. Conflating with `local_peer_id` lets a foreign-granted
+            // bare `*` (which MUST canon to `/{granter}/*`) silently canon to
+            // `/{verifier}/*` and pass attenuation — the V1' authority-escalation
+            // the cohort triple-confirmed. The child's granter identity is
+            // already loaded + sig-verified above; resolve the parent's from
+            // `included`. Multi-sig granter (root-only per M3) is
+            // locally-rooted → local frame.
+            //
+            // ⛔ **A GRANTER WHOSE PEER-ID WILL NOT DERIVE IS A REFUSAL, NEVER
+            // THE LOCAL FRAME `[MUST]`.** Both of these read
+            // `unwrap_or_else(|| local_peer_id)`, and that fallback is the
+            // escalation this very comment forbids (`entity-core-py` `-08-b`
+            // §1: *"a foreign granter stopped resolving, the frame fell back to
+            // this peer, and a bare `*` on a foreign-granted capability
+            // authorized our whole namespace"*). ⚠ It was unreachable here only
+            // by a coincidence of two functions — `canonical_peer_id` and
+            // `verify_peer_data_sig` refuse the same key-type set — and **the
+            // parent's signature is verified at the NEXT iteration, not this
+            // one**, so S-14's `ed25519-next` arriving in `KeyType` but not in
+            // `PeerData::canonical_peer_id` would open it silently.
+            let frame_of = |id: &PeerData| -> Result<String, ProtocolError> {
+                id.canonical_peer_id().ok_or(ProtocolError::Invalid(
+                    "a chain link's granter `system/peer` does not derive a canonical \
+                     peer_id, so its resource patterns have no frame — refusing rather \
+                     than framing a foreign grant at the verifier (§5.5a / §PR-8)"
+                        .into(),
+                ))
+            };
+            let child_granter_peer_id = frame_of(granter_identity)?;
+            let parent_granter_peer_id = match &parent_fields.granter {
+                Granter::Single(parent_granter_id) => {
+                    let pe = included
+                        .get(parent_granter_id)
+                        .ok_or(ProtocolError::MissingEntity("parent granter identity"))?;
+                    frame_of(
+                        &PeerData::from_entity(pe)
+                            .map_err(|e| ProtocolError::Invalid(e.to_string()))?,
+                    )?
                 }
-                // ⭐ **`audience` ∈ `signers` moved to `MultiGranter::validate`
-                // (rev 6).** It used to live here because it compared a peer-id
-                // against hashes and so needed each signer's identity entity —
-                // and that is exactly why it was **unrunnable for a listed
-                // signer that had not signed**, which supplies no key to derive
-                // a peer-id from. As a hash on both sides it is a byte compare
-                // over the granter's own fields, so it runs for every root at
-                // the structural predicate, signed or not.
-                if let Err(e) = multi.validate() {
-                    return Err(ProtocolError::CapabilityInvalid(e.to_string()));
-                }
-                // …and the local peer has signed. Rev 5's K-23 row: *"a root
-                // listing the local peer and not signed by it → `403`"* — a
-                // fail-open keystone's own M1 found in itself.
-                if !local_peer_signed {
-                    return Err(ProtocolError::NotLocalPeer);
-                }
-                // -K §5.5: *"For a multi-sig root, the local peer holds its
-                // record of having signed it"* — owed, and read as its own
-                // step after revocation (DRAFT 3 §3.3).
-                record = local.issued.owed(current_hash);
-                // Multi-sig is root-only (M3) — no chain-linkage check at this
-                // position.
+                // A multi-granter is root-only (M3) and valid only where M6
+                // (pass 3) found the local peer among its signers, so the
+                // local frame here is the verified fact, not a fallback.
+                Granter::Multi(_) => local_peer_id.to_string(),
+            };
+
+            if !entity_capability::is_attenuated_framed(
+                &child_token,
+                &parent_token,
+                &child_granter_peer_id,
+                &parent_granter_peer_id,
+                local_peer_id,
+            ) {
+                return Err(ProtocolError::AttenuationViolation);
+            }
+            // Delegation caveats (V7 §5.7, pseudocode line 2290): enforce the
+            // PARENT's caveats — an unread one included (`-K` K1), and
+            // no_delegation / max_delegation_depth / max_delegation_ttl —
+            // against this direct child. `depth` is the child's leaf-distance
+            // index `i`, matching the spec's `check_delegation_caveats(parent,
+            // current, i)`. ⚠ At a sender, `max_delegation_ttl` is measured
+            // from the link's own `created_at`, unclamped (`-A` A1/A2).
+            let caveats_hold = match clock_reads {
+                ClockReads::Verifier => entity_capability::check_delegation_caveats(
+                    &parent_token,
+                    &child_token,
+                    i as u64,
+                ),
+                ClockReads::Sender => entity_capability::check_delegation_caveats_as_sender(
+                    &parent_token,
+                    &child_token,
+                    i as u64,
+                ),
+            };
+            if !caveats_hold {
+                return Err(ProtocolError::CapabilityInvalid(
+                    "delegation caveat violated".into(),
+                ));
             }
         }
     }
 
     Ok(record)
+}
+
+/// §5.5's `NEVER_MATCH` test over a link's RAW `grants`, as §5.5 walks them:
+/// `grants` absent or not an array holds no grants; a grant or a scope that is
+/// not a map is skipped; every text pattern in a `handlers` or `resources`
+/// scope's `include` and `exclude` is canonicalized in the local frame. The
+/// first one that canonicalizes to `NEVER_MATCH`, else `None`.
+///
+/// ⚠ **Raw, so it reads a link the token decoder refuses** — one holding an
+/// address under a format this peer does not run — which §5.5's structural
+/// pass must judge before the format pass (core `-K` K2).
+fn first_unmatchable_scope_pattern(data: &[u8], local_peer_id: &str) -> Option<String> {
+    let v: ciborium::Value = ciborium::from_reader(data).ok()?;
+    let grants = v
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("grants"))?
+        .1
+        .as_array()?;
+    for grant in grants {
+        let Some(grant) = grant.as_map() else {
+            continue;
+        };
+        for (dimension, scope) in grant {
+            if !matches!(dimension.as_text(), Some("handlers" | "resources")) {
+                continue;
+            }
+            let Some(scope) = scope.as_map() else {
+                continue;
+            };
+            for (half, patterns) in scope {
+                if !matches!(half.as_text(), Some("include" | "exclude")) {
+                    continue;
+                }
+                for p in patterns.as_array().into_iter().flatten() {
+                    if let Some(p) = p.as_text() {
+                        if entity_capability::canonicalize(p, local_peer_id)
+                            == entity_capability::NEVER_MATCH
+                        {
+                            return Some(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// ⛔ **Was this credential minted BY `target_peer` FOR `grantee`?** Core §1.4
@@ -2515,9 +2498,9 @@ pub struct CapabilityChainFields {
     pub expires_at: Option<u64>,
     /// ⛔ **S-15 rule 3's link (B C-10) — decoded HERE and not with the full
     /// token, because the refusal it drives must reach a link the token decoder
-    /// would skip.** The 2d/2e passes below skip a link that does not decode as
-    /// a `CapabilityToken`; this walk's fields decode for every link the chain
-    /// has, and C-10's refusal is about *presentation*, not about grants.
+    /// would skip.** The token decoder refuses links this walk's fields still
+    /// decode (an unrun-format address, an unread caveat's re-encode); C-10's
+    /// refusal is about *presentation*, not about grants.
     pub minted_under: Option<Hash>,
     /// ⛔ **`-41-B` G4 (DRAFT 7): an address inside the link — a single-sig
     /// `granter`, any listed multi-granter signer, the `grantee` — under a
@@ -2525,7 +2508,8 @@ pub struct CapabilityChainFields {
     /// `-41-C` G11 orders collection, then `minted_under`, then every other
     /// link test, and failing the decode would have put this `400` ahead of a
     /// deeper `ChainUnreachable`. When it is `Some`, `granter`/`grantee` are
-    /// placeholders that no reader may act on, so [`collect_authority_chain`]
+    /// placeholders that no reader may act on — save the structural pass,
+    /// which reads a multi-granter's SHAPE (core `-K` K2) — so [`collect_authority_chain`]
     /// refuses the chain once collection completes and only the request's
     /// chain step defers the test to its place in the order.
     pub(crate) unrun_address: Option<u8>,
@@ -2616,6 +2600,77 @@ fn leaf_grantee_verdict(leaf_data: &[u8], author: &Hash) -> Result<(), ProtocolE
     Ok(())
 }
 
+/// A token's millisecond field as §5.6 *Ingest* reads it: absent or `null` is
+/// `None`; a `primitive/uint` is its value; anything else is malformed.
+fn representable_ms(v: &ciborium::Value, field: &str) -> Result<Option<u64>, ProtocolError> {
+    match v {
+        ciborium::Value::Null => Ok(None),
+        ciborium::Value::Integer(i) => u64::try_from(*i).map(Some).map_err(|_| {
+            ProtocolError::Invalid(format!(
+                "`{field}` is not representable as primitive/uint: the token is malformed \
+                 (§5.6 Ingest), never read as absent"
+            ))
+        }),
+        _ => Err(ProtocolError::Invalid(format!(
+            "`{field}` is not a primitive/uint: the token is malformed (§5.6 Ingest)"
+        ))),
+    }
+}
+
+/// A multi-granter `granter` holding a signer under a format this peer does
+/// not run, decoded for its SHAPE (count, duplicates, threshold, `audience`)
+/// so the structural pass can judge M3; `None` when `v` is not a map. Each
+/// unrun signer is kept as a hash UNDER ITS OWN unrun format (`Hash::new`, its
+/// bytes after the code as the digest), which preserves equality between
+/// signers and equals nothing this peer can hold; the format pass refuses the
+/// chain before any signer is resolved. Everything else decodes exactly as
+/// [`entity_capability::decode_granter`] decodes it.
+fn multi_granter_shape(v: &ciborium::Value) -> Option<Result<Granter, ProtocolError>> {
+    let map = v.as_map()?;
+    Some(decode_multi_granter_shape(map))
+}
+
+fn decode_multi_granter_shape(
+    map: &[(ciborium::Value, ciborium::Value)],
+) -> Result<Granter, ProtocolError> {
+    let mut signers = Vec::new();
+    let mut shaped = Vec::with_capacity(map.len());
+    for (k, val) in map {
+        let (Some("signers"), Some(list)) = (k.as_text(), val.as_array()) else {
+            shaped.push((k.clone(), val.clone()));
+            continue;
+        };
+        for s in list {
+            let b = s.as_bytes().ok_or_else(|| {
+                ProtocolError::Invalid("multi-granter signer entries must be byte strings".into())
+            })?;
+            signers.push(match Hash::from_bytes(b) {
+                Ok(h) => h,
+                Err(
+                    entity_hash::HashError::UnsupportedAlgorithm(code)
+                    | entity_hash::HashError::ReservedFormat(code),
+                ) => Hash::new(code, &b[1..]),
+                Err(e) => return Err(ProtocolError::Invalid(e.to_string())),
+            });
+        }
+        // The decoder reads the rest; the signers are set from the list above.
+        let decodable = ciborium::Value::Bytes(Hash::zero().to_bytes().to_vec());
+        shaped.push((
+            k.clone(),
+            ciborium::Value::Array(vec![decodable; list.len()]),
+        ));
+    }
+    match entity_capability::decode_granter(&ciborium::Value::Map(shaped))
+        .map_err(|e| ProtocolError::Invalid(e.to_string()))?
+    {
+        Granter::Multi(mut multi) => {
+            multi.signers = signers;
+            Ok(Granter::Multi(multi))
+        }
+        single => Ok(single),
+    }
+}
+
 pub(crate) fn decode_capability_chain_fields(
     data: &[u8],
 ) -> Result<CapabilityChainFields, ProtocolError> {
@@ -2639,7 +2694,15 @@ pub(crate) fn decode_capability_chain_fields(
             Some("granter") => {
                 if let Some(code) = unrun_format_in_granter(v) {
                     unrun_address = unrun_address.or(Some(code));
-                    granter = Some(Granter::Single(Hash::zero()));
+                    // ⛔ **A multi-granter keeps its SHAPE** (core `-K` K2):
+                    // §5.5's structural pass (M3) runs before the format pass,
+                    // so it must see the set ([`multi_granter_shape`]). A
+                    // single-sig granter's placeholder is read by no pass
+                    // before the format pass refuses the chain.
+                    granter = Some(match multi_granter_shape(v) {
+                        Some(shape) => shape?,
+                        None => Granter::Single(Hash::zero()),
+                    });
                     continue;
                 }
                 granter = Some(
@@ -2705,22 +2768,27 @@ pub(crate) fn decode_capability_chain_fields(
                     ))
                 }
             },
+            // ⛔ **§5.6 *Ingest*: a temporal field not representable as
+            // `primitive/uint` — a negative integer, a value out of range, a
+            // value of another type (a bignum is a tag, refused at the frame
+            // on the wire, core `-K` K3) — makes the token MALFORMED, and
+            // "MUST NOT treat the unrepresentable field as absent"** (absent is
+            // *no expiry*: the fail-open reading). These read any such value
+            // as absent, so a stored chain (`persisted_chain_async`) took a
+            // negative `expires_at` as an immortal link. A link that does not
+            // decode is the walker's `Unreachable` — at the request path the
+            // chain step's `403 capability_denied`, as §5.6 has it — and a
+            // persisted chain that is not held. One reading with
+            // `CapabilityToken::from_entity`'s `decode_temporal_field`.
+            // Absent or `null` stays absent (`created_at`: 0, as before).
             Some("created_at") => {
-                // A `created_at` that is not a `primitive/uint` reads as 0 —
-                // the epoch — which is the fail-closed direction here: it is
-                // never future-dated and it makes `start` as early as
-                // possible, so nothing is admitted that an honest value would
-                // have refused.
-                created_at = v
-                    .as_integer()
-                    .and_then(|i| u64::try_from(i).ok())
-                    .unwrap_or(0);
+                created_at = representable_ms(v, "created_at")?.unwrap_or(0);
             }
             Some("not_before") => {
-                not_before = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                not_before = representable_ms(v, "not_before")?;
             }
             Some("expires_at") => {
-                expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
+                expires_at = representable_ms(v, "expires_at")?;
             }
             _ => {}
         }

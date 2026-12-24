@@ -2348,11 +2348,18 @@ grant is stored authority already, bound at its home. **Enforcement:**
 its grant → `403 scope_exceeds_authority`; within → installed, `minted_under` = H's grant; the peer's
 own act → no `minted_under`), red with `dispatching_grant` ignored.
 
-⚠ **Open, filed to arch through go (not this pass):** `ctx.capability_hash` is absent on every
-in-process dispatch, including one serving a principal (`ExecuteOptions::capability`), so every
-mint-at-a-caller's-request site that names its link from `capability_hash` (`request`, IDENTITY
-`configure`, compute's stored grant) cannot name a sub-dispatched principal's capability. `register`
-refuses that case; the others are go's five-site class at our tree, unaudited.
+✅ **Closed 2026-12-08 (B-466, arch `-08-u` R-08u-3).** The in-process road sets `capability_hash` from the
+principal entity it validated (never a carried label) and puts the entity in the child's `included`; every site
+reads the act's authority through **one** function, `HandlerContext::act_authority()` →
+`ActAuthority {PeerOwnAct, Caller, OwnBehalf, Absent}` (go's `ActAuthority`). The audit found the class at
+`keep` (own act read from the **author**), continuation `install`/`resume` (`deliver_to` unbounded with no
+principal), capability `configure` (`minted_under: None` in-process), `request` and ROLE's RL2 (attenuating
+from the propagated `caller_capability`), and the tree's `-L` admission (row 2 read as the peer's act).
+**Enforcement:** `core/handler/tests/own_act_is_never_read_from_the_author.rs` (lists every reader of the
+authority and every author-vs-local-identity comparison, matcher proved on fixtures);
+`core/peer/tests/b466_the_peers_own_act_is_the_dispatchs_explicit_state.rs`. ⚠ **The gate cannot see the
+*"no principal read as own act"* spelling**, because principal presence is also the legitimate row-1/row-2
+choice: route a new authority read through `act_authority()`, not through `principal_capability.is_none()`.
 
 ## ⛔ The withdrawal naming reads stored authority at its HOMES, and names what it can (-F Am. 5 F14, 2026-12-08)
 

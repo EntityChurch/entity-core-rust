@@ -1021,17 +1021,16 @@ mod tests {
     async fn an_awaited_marker_write_over_an_unreadable_index_is_an_error_not_done() {
         let cs = MemoryContentStore::new();
         let token = Hash::compute("test", b"token");
-        let by = Hash::compute("test", b"by");
         let pid = Keypair::from_seed([33u8; 32]).peer_id().to_string();
         let readable =
             entity_store::Unhooked::over(std::sync::Arc::new(MemoryLocationIndex::new()));
-        crate::write_revocation_marker_async(&pid, &token, by, None, 1, &cs, &*readable)
+        crate::write_revocation_marker_async(&pid, &token, 1, &cs, &*readable)
             .await
             .unwrap();
         let path = entity_hash::revocation_marker_path(&pid, &token);
         let first = readable.lookup(&path).await.unwrap();
         assert!(first.is_some());
-        crate::write_revocation_marker_async(&pid, &token, by, None, 2, &cs, &*readable)
+        crate::write_revocation_marker_async(&pid, &token, 2, &cs, &*readable)
             .await
             .unwrap();
         assert_eq!(readable.lookup(&path).await.unwrap(), first, "idempotent");
@@ -1040,7 +1039,7 @@ mod tests {
             entity_store::testing::UnreadableUnder::new(""),
         ));
         assert!(
-            crate::write_revocation_marker_async(&pid, &token, by, None, 1, &cs, &*unreadable)
+            crate::write_revocation_marker_async(&pid, &token, 1, &cs, &*unreadable)
                 .await
                 .is_err()
         );

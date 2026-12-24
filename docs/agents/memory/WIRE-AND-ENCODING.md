@@ -1179,3 +1179,34 @@ and label vs bytes. Rows: `included_key_binding.rs`
 `the_wire_decoder_refuses_an_included_body_that_does_not_hash_to_its_key`; `closure_integration.rs`
 `ensure_closure_keeps_a_body_only_if_it_rehashes_to_its_key`. **Grep before trusting a binding:** `!= carried`,
 `== entity.content_hash`, or `content_hash ==` with no `compute_format` on the same value.
+
+## ⛔ A record written by two writers drifts at the one nobody re-read (2026-12-08)
+
+**Symptom.** go's exact-floor check (`type_system_capability_revocation_match`, oracle `227ca862`) FAILed our
+published `system/capability/revocation` with `revoked_by` and `expires_at` *"not in the block"*. The descriptor was
+the visible half: the **shared** writer `entity_handler::write_revocation_marker_async` (ROLE's sweeps, IDENTITY's
+cascade, the peer, the SDK) still wrote both, four revisions after revisions 12–13 withdrew them, while capability
+`revoke`'s own `build_revocation_entity` had dropped them with a long comment saying so. One revocation, two encodings,
+and neither was go's `{token, reason?, revoked_at}`.
+
+**Mechanism.** The fix at revisions 12–13 was made at the writer someone was reading (the capability handler) and
+not at its twin, and no test compared the two. *ONE RULE, EVERY STATEMENT* (AGENTS.md) applied to an encoder.
+
+**Enforcement.** `core/types/tests/connect_types_match_3_8.rs` `four_floor_types_are_exactly_their_core_blocks`
+(closed member sets plus `extends`; red on the parent descriptors), and the re-taken unit row
+`the_marker_is_exactly_the_cores_block`. ⚠ The two marker writers are still two functions; a test comparing their bytes
+for one token would close the class, and a merge into one is the better fix.
+
+## ⛔ The transport's end has two spellings, and only one of them was a truncation (tls13 a2-end, 2026-12-08)
+
+**Symptom.** go's `session_frame_cut_by_transport_end_invalid_request` (a2-end) PASS over `ecs` and `plain`, FAIL over
+`tls13` (*"the session ended (EOF) before any answer"*), before and after the round that built a2-close.
+
+**Mechanism.** A TCP stream ends as `read() == Ok(0)`; a TLS stream whose TCP stream ends with no `close_notify` ends as
+an **`UnexpectedEof` error** (rustls). `read_frame` turned only the first into `TruncatedFrame` (owed `400`) and passed
+the second up as `WireError::Io(UnexpectedEof)`, which the responder reads as the clean boundary. Every unit row drove
+an in-memory reader that ends with `Ok(0)`.
+
+**Fix and enforcement.** `read_or_ended` (`core/wire/src/lib.rs`): inside a started frame, an `UnexpectedEof` error is
+the end. `core/wire/tests/a_frame_cut_by_an_eof_error_is_truncated.rs` drives a reader that ends with the error (red
+before, two controls). ⚠ **A new binding owes a row per end-of-stream spelling**, not only per frame shape.

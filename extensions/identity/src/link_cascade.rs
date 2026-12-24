@@ -115,15 +115,13 @@ impl IdentityHandler {
     }
 
     /// Mark `cap` (S-7: a marker, never an unbind alone), idempotently.
-    /// **This peer is the revoker** (rev 8 R-h): the cascade is its own.
+    /// `{token, revoked_at}`: no revoker is named (revision 12).
     /// `Err` is a marker that did not land: the cap is NOT revoked.
     pub(crate) async fn mark_controller_cap_on(&self, cap: &Hash) -> Result<(), StoreError> {
         let pipeline = self.pipeline.clone();
         entity_handler::write_revocation_marker_async(
             &self.local_peer_id,
             cap,
-            self.identity_hash,
-            self.marker_expiry_on(cap).await,
             web_time::SystemTime::now()
                 .duration_since(web_time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -132,16 +130,6 @@ impl IdentityHandler {
             pipeline.as_ref(),
         )
         .await
-    }
-
-    /// The marker's `expires_at`: the earliest on `cap`'s chain. ⚠ **A link
-    /// that cannot be read gives `None` — a PERMANENT marker**, the direction
-    /// `write_revocation_marker_async` documents as safe (a marker that expires
-    /// too early resurrects the cap); refusing to mark would leave it live.
-    async fn marker_expiry_on(&self, cap: &Hash) -> Option<u64> {
-        entity_handler::load_earliest_chain_expiry(cap, self.content_store.as_ref())
-            .await
-            .unwrap_or(None)
     }
 
     /// Mark an indexed cap; a marked entry leaves the index — ⛔ **only after

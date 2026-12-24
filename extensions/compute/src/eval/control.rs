@@ -57,6 +57,7 @@ pub(super) fn eval_if(
             entity: then_target,
             scope: scope.clone(),
             strip_result: true,
+            drop_authority: false,
         }
     } else if let Some(else_hash) = data_hash(data, "else") {
         let else_target = match ctx.resolve_or_error(&else_hash, "if else") {
@@ -67,6 +68,7 @@ pub(super) fn eval_if(
             entity: else_target,
             scope: scope.clone(),
             strip_result: true,
+            drop_authority: false,
         }
     } else {
         EvalResult::Value(ComputeValue::Primitive(Value::Null))
@@ -158,6 +160,7 @@ pub(super) fn eval_let(
         entity: body_target,
         scope: new_scope,
         strip_result: false,
+        drop_authority: false,
     }
 }
 
@@ -185,5 +188,9 @@ pub(super) fn eval_lambda(
 
     let env = capture_scope(scope, ctx);
 
-    ComputeValue::Closure(ClosureValue { params, body, env })
+    let closure = ClosureValue { params, body, env };
+    // ⛔ §4.8 rule 3: a closure built in a frame with authority is supplied
+    // code, and joins the evaluation's authorized set by its content hash.
+    ctx.authorize_closure(&closure.to_entity().content_hash);
+    ComputeValue::Closure(closure)
 }

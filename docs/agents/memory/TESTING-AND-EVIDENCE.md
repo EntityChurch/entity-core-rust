@@ -1681,6 +1681,13 @@ the tree is final; if an edit lands mid-run, stop the run (and its container: `p
 `podman stop` the one you started) and start again. **Enforcement:** none but order; the packet
 cites the log of the run that started after the last edit.
 
+⛔ **The same, one layer out: go's `validate-complete.sh` rebuilds OUR image at every peer start once HEAD
+moves or the tree is dirty** (`peer-manager` `ensureImage`: `src-<HEAD>` tag, else `--no-cache`). *(2026-12-08.)* A
+test-only commit made mid-run, then an uncommitted production fix, would have put two trees into one
+four-run gate; it was stopped and re-run from one clean HEAD. **Do:** commit nothing and edit nothing under
+`ENTITY_RUST_DIR` until the last run ends; draft packets in `~/.cache/scratch`. **To A/B against a parent with the
+full harness**, point `ENTITY_RUST_DIR` at a `git worktree` of the parent; the main tree is then free.
+
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 
 - ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one

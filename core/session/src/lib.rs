@@ -1329,7 +1329,9 @@ impl Handshake {
 /// 2026-10-12). **Three independent implementations agree on every field**:
 /// keystone's C (libsodium 1.0.22) and Rust (RustCrypto `ml-kem` 0.3.2) codecs,
 /// written independently of each other, and `entity-core-go`'s own
-/// `nnhfs-vectors-go.json` on the handshake, `retry_k1` and transport fields.
+/// `nnhfs-vectors-go.json` on the handshake, `retry_k1` and transport fields
+/// (that set is now the protocol corpus's `ecs-session-vectors.json`, replayed
+/// from both ends in `corpus_ecs_set` below).
 /// The seven transport rows additionally equal a raw ChaCha20-Poly1305
 /// recomputation from `k1`/`k2`.
 ///
@@ -1875,25 +1877,30 @@ mod keystone_known_answer_vectors {
         }
     }
 
-    /// ⭐ **`entity-core-go`'s independent set, replayed from BOTH ends** (core
-    /// post-0.8.4 -E E8; arch `-07-a` §2, go `-07-b` R-07b-4). The file is go's
-    /// `core/session/testdata/nnhfs-vectors-go.json`, vendored byte for byte and
-    /// pinned by digest — it enters the protocol repo at the fold under the same
-    /// one. py replays it; keystone's C and Rust builds matched it.
+    /// ⭐ **The protocol corpus's `ecs` set, replayed from BOTH ends** (core
+    /// post-0.8.4 -E E8; go `-08-g` R-08g-2). The file is the protocol repo's
+    /// `specs/test-vectors/channel-bindings/ecs-session-vectors.json`, vendored
+    /// byte for byte as `test-vectors/v1/ecs-session-vectors.json` beside the
+    /// corpus's `plain` and `tls13` sets, and pinned by the digest the corpus
+    /// README names. Its source is the corpus, never a sibling's tree: the
+    /// bytes entered the corpus at the fold from go's independent build (its
+    /// `_note` says how they were produced), and the corpus is what every kernel
+    /// replays.
     ///
-    /// ⚠ **Both ends against go's bytes, not ours against ours.** The rows above
-    /// run our initiator into our responder; here our INITIATOR reads go's M2
-    /// and our RESPONDER reads go's M1, so a field both of our ends got wrong
-    /// the same way cannot pass.
-    mod go_nnhfs_set {
+    /// ⚠ **Both ends against the corpus's bytes, not ours against ours.** The
+    /// rows above run our initiator into our responder; here our INITIATOR reads
+    /// the set's M2 and our RESPONDER reads its M1, so a field both of our ends
+    /// got wrong the same way cannot pass.
+    mod corpus_ecs_set {
         use super::*;
 
-        const GO_SET: &str = include_str!("../../../test-vectors/v1/session-vectors-go-nnhfs.json");
-        const GO_SET_SHA256: &str =
+        const ECS_SET: &str = include_str!("../../../test-vectors/v1/ecs-session-vectors.json");
+        /// The digest `specs/test-vectors/channel-bindings/README.md` names.
+        const ECS_SET_SHA256: &str =
             "9039a18e24a9e549966259c2d77cefcb524b0782b0427bb8c3f8a20d028bf3a6";
 
-        fn go() -> serde_json::Value {
-            serde_json::from_str(GO_SET).expect("go's set parses")
+        fn corpus() -> serde_json::Value {
+            serde_json::from_str(ECS_SET).expect("the corpus set parses")
         }
 
         fn field(v: &serde_json::Value, name: &str) -> Vec<u8> {
@@ -1905,46 +1912,46 @@ mod keystone_known_answer_vectors {
         }
 
         #[test]
-        fn the_vendored_file_is_the_one_arch_named() {
+        fn the_vendored_file_is_the_corpus_set() {
             assert_eq!(
-                hex(&sha2::Sha256::digest(GO_SET.as_bytes())),
-                GO_SET_SHA256,
-                "arch -07-a §2 names the set by this digest"
+                hex(&sha2::Sha256::digest(ECS_SET.as_bytes())),
+                ECS_SET_SHA256,
+                "the corpus README names the set by this digest"
             );
-            let g = go();
+            let g = corpus();
             assert_eq!(g["inputs"]["suite"].as_str(), Some(SUITE));
             assert_eq!(hex(&offer_bytes()), g["inputs"]["offer"].as_str().unwrap());
         }
 
-        /// One handshake per end against go's bytes under `retry`'s prologue:
-        /// our initiator writes go's M1 and reads go's M2; our responder reads
-        /// go's M1 and writes go's M2. Both end on go's `h`, `k1`, `k2`.
+        /// One handshake per end against the set's bytes under `retry`'s
+        /// prologue: our initiator writes its M1 and reads its M2; our responder
+        /// reads its M1 and writes its M2. Both end on its `h`, `k1`, `k2`.
         fn both_ends(set: &serde_json::Value, retry: Option<u8>) -> (Session, Session) {
             let p = prologue(&offer_bytes(), retry);
             assert_eq!(hex(&p), set["prologue"].as_str().unwrap(), "the prologue");
 
             let mut init = Handshake::seeded(true, &p, I_X25519, i_mlkem_seed(), [0u8; 32]);
             let m1 = init.write_message().expect("our initiator writes M1");
-            assert_eq!(m1, field(set, "m1"), "our initiator's M1 is go's");
+            assert_eq!(m1, field(set, "m1"), "our initiator's M1 is the set's");
             assert_eq!(
                 init.test_h_after_m1().to_vec(),
                 field(set, "h_after_m1"),
                 "h after M1"
             );
             init.read_message(&field(set, "m2"))
-                .expect("our initiator reads go's M2");
+                .expect("our initiator reads the set's M2");
 
             let mut resp = Handshake::seeded(false, &p, R_X25519, [0u8; 64], R_COINS);
             resp.read_message(&field(set, "m1"))
-                .expect("our responder reads go's M1");
+                .expect("our responder reads the set's M1");
             let m2 = resp.write_message().expect("our responder writes M2");
-            assert_eq!(m2, field(set, "m2"), "our responder's M2 is go's");
+            assert_eq!(m2, field(set, "m2"), "our responder's M2 is the set's");
 
             for (end, hs) in [("initiator", &init), ("responder", &resp)] {
                 assert_eq!(
                     hs.running_hash().expect("established").to_vec(),
                     field(set, "h"),
-                    "{end}: the binding h is go's"
+                    "{end}: the binding h is the set's"
                 );
                 let (k1, k2) = hs.test_split().expect("Split() ran");
                 assert_eq!(k1.to_vec(), field(set, "k1"), "{end}: k1");
@@ -1957,21 +1964,21 @@ mod keystone_known_answer_vectors {
         }
 
         #[test]
-        fn the_handshake_matches_gos_set_from_both_ends() {
-            both_ends(&go()["handshake"], None);
+        fn the_handshake_matches_the_corpus_set_from_both_ends() {
+            both_ends(&corpus()["handshake"], None);
         }
 
         #[test]
-        fn the_retry_derivation_matches_gos_set_from_both_ends() {
-            both_ends(&go()["retry_k1"], Some(0x01));
+        fn the_retry_derivation_matches_the_corpus_set_from_both_ends() {
+            both_ends(&corpus()["retry_k1"], Some(0x01));
         }
 
         /// The seven rows, in order: each end SEALS its own direction's rows to
-        /// go's bytes and OPENS go's bytes for the other's — so a sealer and an
+        /// the set's bytes and OPENS the set's bytes for the other's — so a sealer and an
         /// opener that agreed only with each other cannot pass.
         #[test]
-        fn the_transport_rows_match_gos_set_from_both_ends() {
-            let g = go();
+        fn the_transport_rows_match_the_corpus_set_from_both_ends() {
+            let g = corpus();
             let (mut i, mut r) = both_ends(&g["handshake"], None);
             for (row, want) in g["transport"].as_array().unwrap().iter().enumerate() {
                 let dir = want["dir"].as_str().unwrap();
@@ -1988,12 +1995,12 @@ mod keystone_known_answer_vectors {
                 assert_eq!(
                     hex(&sealed),
                     hex(&t),
-                    "row {row} ({dir}): sealed to go's bytes"
+                    "row {row} ({dir}): sealed to the set's bytes"
                 );
                 assert_eq!(
-                    receiver.open(&t[2..]).expect("go's row opens"),
+                    receiver.open(&t[2..]).expect("the set's row opens"),
                     (ty, body),
-                    "row {row} ({dir}): go's bytes open here"
+                    "row {row} ({dir}): the set's bytes open here"
                 );
             }
             assert!(i.closed_both_ways() && r.closed_both_ways());

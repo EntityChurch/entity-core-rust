@@ -38,7 +38,7 @@ pub(super) fn eval_lookup_scope(data: &Value, scope: &Scope) -> ComputeValue {
 
 pub(super) fn eval_lookup_tree(
     data: &Value,
-    scope: &Scope,
+    _reader_scope: &Scope,
     _budget: &mut Budget,
     ctx: &mut EvalContext<'_>,
 ) -> EvalResult {
@@ -81,7 +81,9 @@ pub(super) fn eval_lookup_tree(
     // for explicit eval and entity-native dispatch which have no upfront audit.
     // One statement of the rule (`EvalContext::may_get`), shared with Tier
     // 1's *bound at a path the principal may `get`* (A-67 §15.4).
-    if ctx.capability.is_none() {
+    // ⛔ The FRAME's capability (§4.8): none in a frame without authority, so
+    // a bare `compute/lookup/tree` there is `permission_denied` (CX-4).
+    if ctx.frame_capability().is_none() {
         return EvalResult::Value(
             ComputeError::PermissionDenied(format!(
                 "No capability available for tree read: {}",
@@ -127,10 +129,18 @@ pub(super) fn eval_lookup_tree(
     ctx.encountered
         .insert(tree_entity.content_hash, tree_entity.clone());
 
+    // ⛔ **K2 (§4.8 rule 2): code read from the tree is data from whoever bound
+    // it, so it is evaluated with NO authority and in an EMPTY scope.** It was
+    // tail-called in this frame and this scope, so a writer of any path an
+    // evaluation reads ran its code under the reader's capability — an
+    // installation's grant on every trigger, the caller's on an explicit
+    // `eval` — and could return the reader's own bindings. A value that is
+    // not an expression is returned as itself, with no frame to run.
     EvalResult::TailCall {
         entity: tree_entity,
-        scope: scope.clone(),
+        scope: Scope::new(),
         strip_result: false,
+        drop_authority: true,
     }
 }
 
@@ -156,9 +166,12 @@ pub(super) fn eval_lookup_hash(
         Err(err) => return EvalResult::Value(err),
     };
 
+    // §4.8 rule 1: an entity reached by content hash runs in this frame's
+    // authority.
     EvalResult::TailCall {
         entity: target,
         scope: scope.clone(),
         strip_result: false,
+        drop_authority: false,
     }
 }

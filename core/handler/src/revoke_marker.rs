@@ -70,8 +70,6 @@ pub const TYPE_REVOCATION: &str = "system/capability/revocation";
 pub async fn write_revocation_marker_async(
     local_peer_id: &str,
     token: &Hash,
-    revoked_by: Hash,
-    expires_at: Option<u64>,
     revoked_at_ms: u64,
     content_store: &dyn ContentStore,
     pipeline: &dyn WritePipeline,
@@ -80,10 +78,9 @@ pub async fn write_revocation_marker_async(
     if pipeline.lookup(&path).await?.is_some() {
         return Ok(());
     }
-    let entity =
-        revocation_marker(token, revoked_by, expires_at, revoked_at_ms).ok_or_else(|| {
-            StoreError::Internal(format!("revocation marker for {token}: not encodable"))
-        })?;
+    let entity = revocation_marker(token, revoked_at_ms).ok_or_else(|| {
+        StoreError::Internal(format!("revocation marker for {token}: not encodable"))
+    })?;
     let hash = content_store.put(entity)?;
     let cascade = pipeline
         .set_async(&path, hash, EmitContext::default())
@@ -91,24 +88,21 @@ pub async fn write_revocation_marker_async(
     crate::refused_as_store_error(&cascade, &path)
 }
 
-/// The marker entity: one statement of its fields for both writes.
-fn revocation_marker(
-    token: &Hash,
-    revoked_by: Hash,
-    expires_at: Option<u64>,
-    revoked_at_ms: u64,
-) -> Option<Entity> {
-    let mut fields = vec![
+/// The marker entity: `{token, revoked_at}`, exactly the core's
+/// `system/capability/revocation` block (§3.6) with no `reason`.
+///
+/// ⛔ **Rev 8's `revoked_by` (withdrawn at revision 12, R-14a-3) and rev 5's
+/// `expires_at` (deleted at revision 13: *"Expiry is a reading of a clock, and
+/// no marker is dropped on it"*) are gone.** capability `revoke`'s own
+/// `build_revocation_entity` dropped them at revisions 12–13; this writer, the
+/// one ROLE, IDENTITY's cascade, the peer and the SDK revoke through, kept
+/// writing both, so one revocation had two encodings here and neither
+/// sibling's bytes. go's oracle FAILed the published type at `227ca862`.
+fn revocation_marker(token: &Hash, revoked_at_ms: u64) -> Option<Entity> {
+    let fields = vec![
         (text("token"), Value::Bytes(token.to_bytes().to_vec())),
         (text("revoked_at"), uinteger(revoked_at_ms)),
     ];
-    fields.push((
-        text("revoked_by"),
-        Value::Bytes(revoked_by.to_bytes().to_vec()),
-    ));
-    if let Some(exp) = expires_at {
-        fields.push((text("expires_at"), uinteger(exp)));
-    }
     Entity::new(TYPE_REVOCATION, to_ecf(&Value::Map(fields))).ok()
 }
 
@@ -180,17 +174,13 @@ mod tests {
 
     /// Stands in for the local peer's own `system/peer` hash — what a sweep
     /// with no caller names in `revoked_by` (rev 8 R-h).
-    fn this_peer() -> Hash {
-        Hash::compute("system/peer", b"local")
-    }
-
     #[tokio::test]
     async fn a_marker_is_written_and_a_second_call_is_a_no_op() {
         let cs = MemoryContentStore::new();
         let li = pipeline();
         let token = Hash::compute("t", b"tok");
 
-        write_revocation_marker_async(PEER, &token, this_peer(), None, 1_000, &cs, &li)
+        write_revocation_marker_async(PEER, &token, 1_000, &cs, &li)
             .await
             .expect("the marker is written");
         let bound = li
@@ -199,7 +189,7 @@ mod tests {
 
         // A second sweep — an exclude after an unassign — must not try to
         // overwrite it, because the grow-only reservation would refuse that.
-        write_revocation_marker_async(PEER, &token, this_peer(), None, 2_000, &cs, &li)
+        write_revocation_marker_async(PEER, &token, 2_000, &cs, &li)
             .await
             .expect("the marker is written");
         assert_eq!(
@@ -209,54 +199,33 @@ mod tests {
         );
     }
 
+    /// Re-taken at 0.8.4.12 from *"the marker records who revoked and the
+    /// chain's earliest expiry"* and *"an absent expiry leaves the marker
+    /// permanent"*: both asserted members revisions 12 and 13 withdrew. The
+    /// marker is the core's block, member for member, and its bytes are what
+    /// capability `revoke` writes for the same token and time.
     #[tokio::test]
-    async fn the_marker_records_who_revoked_and_the_chains_earliest_expiry() {
+    async fn the_marker_is_exactly_the_cores_block() {
         let cs = MemoryContentStore::new();
         let li = pipeline();
         let token = Hash::compute("t", b"tok");
-        let by = Hash::compute("system/peer", b"operator");
-
-        write_revocation_marker_async(PEER, &token, by, Some(42), 1_000, &cs, &li)
+        write_revocation_marker_async(PEER, &token, 1_000, &cs, &li)
             .await
             .expect("the marker is written");
         let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
         let entity = cs.load(&hash).await.unwrap().unwrap();
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
-        let map = value.as_map().unwrap();
-        let field = |k: &str| map.iter().find(|(key, _)| key.as_text() == Some(k));
+        let mut keys: Vec<&str> = value
+            .as_map()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, _)| k.as_text())
+            .collect();
+        keys.sort_unstable();
         assert_eq!(
-            field("revoked_by")
-                .and_then(|(_, v)| v.as_bytes())
-                .map(|b| b.as_slice()),
-            Some(by.to_bytes().as_slice()),
-            "rev 8 R-h: `revoked_by` is REQUIRED and names the revoker — for a sweep \
-             with no caller, this peer"
-        );
-        assert!(field("expires_at").is_some(), "§3.6: `expires_at`");
-        assert!(field("revoked_at").is_some());
-    }
-
-    /// A marker for a capability with no `expires_at` is **permanent** — the
-    /// absent field is the signal, not a zero.
-    #[tokio::test]
-    async fn an_absent_expiry_leaves_the_marker_permanent() {
-        let cs = MemoryContentStore::new();
-        let li = pipeline();
-        let token = Hash::compute("t", b"tok");
-        write_revocation_marker_async(PEER, &token, this_peer(), None, 1_000, &cs, &li)
-            .await
-            .expect("the marker is written");
-        let hash = li.get(&revocation_marker_path(PEER, &token)).unwrap();
-        let entity = cs.load(&hash).await.unwrap().unwrap();
-        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
-        assert!(
-            !value
-                .as_map()
-                .unwrap()
-                .iter()
-                .any(|(k, _)| k.as_text() == Some("expires_at")),
-            "absent, not zero: *a marker for a capability without `expires_at` is \
-             permanent*"
+            keys,
+            ["revoked_at", "token"],
+            "§3.6: {{token, reason?, revoked_at}}"
         );
     }
 }

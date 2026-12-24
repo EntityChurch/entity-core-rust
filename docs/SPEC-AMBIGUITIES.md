@@ -8025,15 +8025,16 @@ unmarked dispatch. Rows: `core/peer/tests/a_dispatch_that_may_not_dial_dials_not
 
 ## `A-I-2` — the transport-error seam's redispatch under the mark
 
-**Spec:** NETWORK proposal §10.4: *"The seam's redispatch is the same dispatch and carries the mark: it reaches step 1a
-and fails `no_open_connection`."* **Status:** a difference of this tree, recorded 2026-12-08.
+**Spec:** NETWORK proposal §10.4 DRAFT 1: *"The seam's redispatch is the same dispatch and carries the mark."*
+**Status:** **resolved by the fold**, 0.8.4.12 / NETWORK 1.25 (arch `-08-n` §2): no redispatch is owed, and none is
+allowed (core §6.11(c): a resend is a new request). A send that fails over an established session answers the
+transport's code, `503 connection_broken` or `503 recv_timeout`, marked or not; the `suspect` demotion is unchanged.
+Built 2026-12-08 (`entity_handler::send_failed_result`); rows
+`net_open_only_2_a_failed_marked_send_answers_the_transports_code` and its unmarked control. Our interim answer, `503
+no_open_connection`, is withdrawn.
 
-**Ambiguity.** None in the text. This tree's seam (`demote_peer_on_transport_error`) demotes and does not redispatch, on
-either road. **Interim choice:** a marked send that fails demotes exactly as an unmarked one and then answers `503
-no_open_connection`, which is what the redispatch would have answered unless another session (an accepted one) were
-open. That one case, a dead dialed session beside a live accepted one, answers `503` here where the redispatch would
-have carried the request. NET-OPEN-ONLY-2's unmarked control (*"B counts a dial from A (the seam's redispatch)"*) does
-not hold here for the same reason, independent of `-I`.
+**Residue.** §6.12 has no code for *not admitted*, learned from a secure `CLOSE` under a failed send; it answers
+`connection_broken` here, and the message keeps the fact.
 
 ## `A-I-3` — whether a marked dispatch's own `deliver_to` delivery is its sub-request
 
@@ -8069,3 +8070,71 @@ A dialer that serves nothing sends no `grant`, and its acceptor holds nothing. R
 `test_s65_a_dial_by_address_gives_the_acceptor_the_dialers_grant_and_nothing_more`,
 `net_4b_a_session_the_target_opened_carries_a_marked_dispatch`. **Recommended to arch:** strike SIGNALING's sentence
 and retire the 08-05 vector in favour of core §4.4's.
+
+## `A-K-1` — where §5.6's unrepresentable time is refused in the chain step
+
+**Spec:** core §5.6 *Ingest*: a temporal field that is *"a bignum, a negative integer, or any value outside the
+range — is **malformed**"*, refused *"as the `capability_denied` disposition of §5.2"*; `-K` DRAFT 1 K2/K3.
+**Status:** interim, 2026-12-08.
+
+**Ambiguity.** The rule names a disposition, not a step of §5.2's order, so an input with a malformed time on one link
+and a `400` collection fault on a deeper link (too deep, a `parent` under an unrun format) has two readings.
+
+**Interim choice.** The link is refused at **collection**, where any link that *"does not decode"* already fails, so
+the first failing link from the leaf decides (`403 capability_denied` for that input). A stored chain holding such a
+link reads as not held (fails closed; it was read as *no bound* before). go appears to refuse after collection, which
+answers `400` for that one input. Rows: `ingest_1_a_negative_temporal_field_is_403_on_every_link`,
+`ingest_1_a_negative_expires_at_is_refused_at_the_chain_step`.
+
+## `A-K-2` — a multi-signer root's trust, placed before the per-link pass
+
+**Spec:** `-K` DRAFT 1 K2 (§5.2's clause: *"3. the root's trust; 4. link by link from the leaf …"*); §5.5 M6, *"the
+local peer MUST be in the cap's `signers` set AND MUST have signed"*. **Status:** interim, 2026-12-08.
+
+**Ambiguity.** For a multi-signer root, *root trust* includes a signature (this peer's own), while K2 lists signatures
+under pass 4.
+
+**Interim choice.** Pass 3 verifies **this peer's own** constituent signature, as §5.5's pseudocode places it (*"this
+branch verifies its own signature"*); the threshold count over the other signers stays in pass 4. Row:
+`chain_pass_1_the_structural_pass_precedes_the_format_pass` (neither link signed; both arms answer before any
+signature, so the placement is not observable there).
+
+## `A-CX-1` — what a frame without authority admits as *created by this evaluation*
+
+**Spec:** `EXTENSION-COMPUTE` DRAFT (B-474) §4.8: *"Tier 1 admits only entities this evaluation created."*
+**Status:** interim, 2026-12-08.
+
+**Interim choice.** The scopes this evaluation captured and the entities it constructed. go counts every content-store
+`put` the evaluation made. Ours is narrower and fails closed; no CX row separates them.
+
+## `A-CX-2` — Tier 0 at entity-native dispatch
+
+**Spec:** `EXTENSION-COMPUTE` §4.2 and the C1/C2 DRAFT: the allowance is read from *"install's authorizing entry"* (a
+re-evaluation) and the matched entry (explicit `eval`). **Status:** interim, 2026-12-08.
+
+**Ambiguity.** Neither names an entity-native dispatch, whose authority is the handler's grant.
+
+**Interim choice.** No content-store tier at entity-native dispatch, as at go. Explicit `eval` and re-evaluation read the
+allowance, and only the CBOR value `true` carries it (C1).
+
+
+## `A-466-1` — the peer's own act at `request` and ROLE's RL2, which attenuate
+
+**Spec:** core §5.2 (authority *"supplied explicitly, never inferred"*), §6.2 *Mints at a caller's request* and its
+*"bounded by what they declare"*. **Status:** interim, 2026-12-08 (B-466).
+
+**Ambiguity.** `request` and ROLE's assign/define/re-derive attenuate from an authority. Under the peer's own act there
+is no caller's capability to attenuate from.
+
+**Interim choice.** The peer's own act is bounded by the capability its root dispatch declared
+(`HandlerContext::attenuation_floor`); with none declared it is refused, as before. A sub-dispatch with no principal
+attenuates from the executing handler's own grant; a principal's from the principal's, never from the propagated
+attribution field (`caller_capability`), which is what both sites read before.
+
+## `A-466-2` — whose grant is *the executing handler's own* for the tree's `-L` admission, row 2
+
+**Spec:** core §6.8 row 2. **Status:** interim, 2026-12-08 (B-466).
+
+**Interim choice.** `core/tree`'s admission under row 2 judges `system/tree`'s own grant (`authorize_path`), where it
+used to read a no-principal dispatch as the peer's own act and admit what the store held. The dispatching handler's
+grant (`dispatching_grant`) is the other reading; recommended to arch for a ruling.

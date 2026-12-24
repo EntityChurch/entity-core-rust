@@ -5702,8 +5702,6 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
     entity_handler::write_revocation_marker_async(
         &h.local_peer_id,
         &link,
-        h.local_identity_hash,
-        None,
         1,
         h.content_store.as_ref(),
         &entity_store::Unhooked::new(h.location_index.clone()),
@@ -5828,8 +5826,6 @@ async fn s76_revoke_and_fire(
     entity_handler::write_revocation_marker_async(
         &h.local_peer_id,
         &target,
-        h.local_identity_hash,
-        None,
         1,
         h.content_store.as_ref(),
         &entity_store::Unhooked::new(h.location_index.clone()),
@@ -5938,8 +5934,6 @@ async fn s76_a_cascade_over_an_unreadable_link_marks_nothing_and_reports_it() {
     entity_handler::write_revocation_marker_async(
         &h.local_peer_id,
         &other,
-        h.local_identity_hash,
-        None,
         1,
         h.content_store.as_ref(),
         &entity_store::Unhooked::new(h.location_index.clone()),
@@ -6099,6 +6093,102 @@ async fn s76_the_peers_own_configure_records_no_link_and_an_unattributed_one_is_
     assert_eq!(status_code(&r), (STATUS_OK, String::new()));
     let pc = read_pc(&h).await;
     assert_eq!((pc.expires_at, pc.minted_under), (None, None));
+}
+
+/// ⛔ **B-466 at IDENTITY `configure`: a handler configuring on its own behalf
+/// is bounded by and minted under its own grant** (core §6.2 *Mints at a
+/// caller's request*: *"A handler that mints on its own behalf is not the
+/// peer's own act: its mint is bounded by and minted under its own grant"*).
+/// The context is the one the dispatcher builds for a handler's in-process
+/// sub-dispatch: no principal, not peer-root, the dispatching handler's grant
+/// as `dispatching_grant`. Within the grant → `200`, `peer_config` minted
+/// under the grant; `controller_grants` beyond it → `403
+/// scope_exceeds_authority`, nothing written. Before the fix both answered
+/// `403 capability_denied`: an own-behalf act was refused as having no
+/// authority, as `register`'s was before -F F17.
+#[tokio::test]
+async fn b466_a_handlers_own_behalf_configure_is_minted_under_its_grant() {
+    let (h, q, _, _) = d15_fixture();
+    let handler = h.handler();
+    let pc_path = h.qualify(crate::paths::PATH_PEER_CONFIG);
+    let grant = entity_capability::CapabilityToken {
+        minted_under: None,
+        grants: vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/identity".into()]),
+            resources: entity_capability::PathScope::new(vec![pc_path.clone()]),
+            operations: entity_capability::IdScope::new(vec!["configure".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+        granter: entity_capability::Granter::Single(h.local_identity_hash),
+        grantee: h.local_identity_hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+        nonce: None,
+    };
+    let grant_entity = grant.to_entity().unwrap();
+    let grant_hash = grant_entity.content_hash;
+    h.content_store.put(grant_entity).unwrap();
+    let own_behalf = |controller_grants: Vec<Value>| {
+        let mut ctx = build_ctx(
+            &handler,
+            "configure",
+            Some(&pc_path),
+            to_ecf(&Value::Map(vec![
+                (text("controller_grants"), Value::Array(controller_grants)),
+                (text("trusts_quorum"), Value::Bytes(q.to_bytes().to_vec())),
+            ])),
+        );
+        let granter = h.local_keypair.peer_entity().unwrap();
+        ctx.included.insert(granter.content_hash, granter);
+        ctx.dispatching_grant = Some((grant.clone(), grant_hash));
+        ctx
+    };
+    let wildcard = Value::Map(vec![
+        (
+            text("handlers"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("*")]))]),
+        ),
+        (
+            text("operations"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("*")]))]),
+        ),
+        (
+            text("resources"),
+            Value::Map(vec![(text("include"), Value::Array(vec![text("/*/*")]))]),
+        ),
+    ]);
+    let r = handler.handle(&own_behalf(vec![wildcard])).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (
+            entity_handler::STATUS_FORBIDDEN,
+            "scope_exceeds_authority".to_string()
+        ),
+        "beyond the handler's own grant"
+    );
+    assert!(
+        h.location_index.get(&pc_path).is_none(),
+        "refused: nothing written"
+    );
+
+    let r = handler.handle(&own_behalf(vec![])).await.unwrap();
+    assert_eq!(
+        status_code(&r),
+        (STATUS_OK, String::new()),
+        "within its grant"
+    );
+    let pc = read_pc(&h).await;
+    assert_eq!(
+        (pc.expires_at, pc.minted_under),
+        (None, Some(grant_hash)),
+        "rule 3: minted under the handler's own grant"
+    );
 }
 
 /// ⛔ **Item 49 at the keeper: a synced recovery keeps K of the CACHED

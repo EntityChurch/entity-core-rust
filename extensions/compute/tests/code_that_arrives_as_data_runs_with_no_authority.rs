@@ -1,0 +1,891 @@
+//! ⛔ **Code that arrives as data runs with no authority, and an installation
+//! runs the expression it audited** (`EXTENSION-COMPUTE` proposal DRAFT 1,
+//! K1–K3, rows CX-1…CX-9), and **the content-store allowance is `true` and
+//! `install` admits what it allows** (C1, C2, rows CR-4, CR-5).
+//!
+//! In process at the evaluating peer, the satisfaction mode both proposals
+//! allow: `install` and `eval` through [`Handler::handle`], and a dependency
+//! change through the engine's [`SyncTreeHook`] — the pipeline calls the same
+//! function on a tree write. Every program node is bound at a path the
+//! installer's grant may `get` (A-67 §15.4), and so is every node of the
+//! code that arrives as data: before K2 that is exactly what let it run.
+//!
+//! Each row names its control; each failed before the fix it is about.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use ciborium::Value;
+use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope, ResourceTarget};
+use entity_compute::types::*;
+use entity_compute::{engine::ComputeEngine, ComputeHandler};
+use entity_ecf::ValueExt;
+use entity_entity::Entity;
+use entity_handler::{Bounds, Handler, HandlerContext, HandlerResult};
+use entity_hash::Hash;
+use entity_store::{
+    ChangeType, ContentStore, ExecutionContext, LocationIndex, MemoryContentStore,
+    MemoryLocationIndex, SyncTreeHook, TreeChangeEvent,
+};
+
+/// One peer: its keypair, stores, compute engine and handler.
+struct Peer {
+    kp: entity_crypto::Keypair,
+    pid: String,
+    identity: Entity,
+    installer: Entity,
+    cs: Arc<dyn ContentStore>,
+    li: Arc<dyn LocationIndex>,
+    engine: Arc<ComputeEngine>,
+    handler: ComputeHandler,
+}
+
+fn entry(handlers: &[&str], ops: &[&str], resources: &[&str]) -> GrantEntry {
+    GrantEntry {
+        readable: true,
+        handlers: PathScope::new(handlers.iter().map(|s| s.to_string()).collect()),
+        resources: PathScope::new(resources.iter().map(|s| s.to_string()).collect()),
+        operations: IdScope::new(ops.iter().map(|s| s.to_string()).collect()),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }
+}
+
+/// `entry` carrying `allowances.content_store_access: value`.
+fn allowing(mut e: GrantEntry, value: Value) -> GrantEntry {
+    let mut a = BTreeMap::new();
+    a.insert("content_store_access".to_string(), value);
+    e.allowances = Some(a);
+    e
+}
+
+/// ECF canonical order for a map's text keys (length, then bytes).
+fn canonical(mut pairs: Vec<(&str, Value)>) -> Value {
+    pairs.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.as_bytes().cmp(b.as_bytes())));
+    Value::Map(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (Value::Text(k.to_string()), v))
+            .collect(),
+    )
+}
+
+fn h(hash: Hash) -> Value {
+    Value::Bytes(hash.to_bytes().to_vec())
+}
+
+fn code_of(e: &Entity) -> Option<String> {
+    decode_data(e).and_then(|d| data_str(&d, "code"))
+}
+
+fn value_of(e: &Entity) -> Option<Value> {
+    decode_data(e).and_then(|d| d.get("value").cloned())
+}
+
+impl Peer {
+    fn new() -> Self {
+        let kp = entity_crypto::Keypair::from_seed([0x11; 32]);
+        let pid = kp.peer_id().as_str().to_string();
+        let identity = kp.peer_entity().unwrap();
+        let installer = entity_crypto::Keypair::from_seed([0x12; 32])
+            .peer_entity()
+            .unwrap();
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        cs.put(identity.clone()).unwrap();
+        cs.put(installer.clone()).unwrap();
+        let engine = Arc::new(ComputeEngine::new(
+            cs.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            pid.clone(),
+            identity.content_hash,
+        ));
+        let handler =
+            ComputeHandler::new(cs.clone(), li.clone(), pid.clone()).with_engine(engine.clone());
+        Self {
+            kp,
+            pid,
+            identity,
+            installer,
+            cs,
+            li,
+            engine,
+            handler,
+        }
+    }
+
+    fn q(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{}/{}", self.pid, path)
+        }
+    }
+
+    /// Bind `entity` at `path` (no trigger).
+    fn bind(&self, path: &str, entity: Entity) -> Hash {
+        let hash = self.cs.put(entity).unwrap();
+        self.li.set(&self.q(path), hash);
+        hash
+    }
+
+    /// A program node: held, and bound where a grant reading `/*/*` may
+    /// `get` it.
+    fn node(&self, ty: &str, data: Value) -> Hash {
+        let e = Entity::new(ty, entity_ecf::to_ecf(&data)).unwrap();
+        let hash = e.content_hash;
+        self.bind(&format!("app/program/{}", hash.to_hex()), e);
+        hash
+    }
+
+    fn expr(ty: &str, data: Value) -> Entity {
+        Entity::new(ty, entity_ecf::to_ecf(&data)).unwrap()
+    }
+
+    fn literal(&self, v: Value) -> Hash {
+        self.node(TYPE_LITERAL, canonical(vec![("value", v)]))
+    }
+
+    fn tree(path: &str) -> Entity {
+        Self::expr(
+            TYPE_LOOKUP_TREE,
+            canonical(vec![("path", entity_ecf::text(path))]),
+        )
+    }
+
+    fn lit(v: Value) -> Entity {
+        Self::expr(TYPE_LITERAL, canonical(vec![("value", v)]))
+    }
+
+    /// `store(path, literal(1))` — the builtin, as an apply.
+    fn store_one(&self, path: &str) -> Entity {
+        let path = self.literal(entity_ecf::text(path));
+        let one = self.literal(entity_ecf::integer(1));
+        Self::expr(
+            TYPE_APPLY,
+            canonical(vec![
+                (
+                    "args",
+                    canonical(vec![("path", h(path)), ("value", h(one))]),
+                ),
+                ("operation", entity_ecf::text("eval")),
+                (
+                    "path",
+                    entity_ecf::text(entity_compute::builtins::BUILTIN_STORE),
+                ),
+            ]),
+        )
+    }
+
+    fn lambda(params: &[&str], body: Hash) -> Entity {
+        Self::expr(
+            TYPE_LAMBDA,
+            canonical(vec![
+                ("body", h(body)),
+                (
+                    "params",
+                    Value::Array(params.iter().map(|p| entity_ecf::text(*p)).collect()),
+                ),
+            ]),
+        )
+    }
+
+    fn apply_closure(f: Hash, args: Vec<(&str, Value)>) -> Entity {
+        Self::expr(
+            TYPE_APPLY,
+            canonical(vec![("args", canonical(args)), ("fn", h(f))]),
+        )
+    }
+
+    /// An installation grant this peer issued (its root, signed, its -K
+    /// issuance record bound), so a re-evaluation verifies it here: `grants`
+    /// in order.
+    fn token(&self, grants: Vec<GrantEntry>) -> (CapabilityToken, Entity, Entity) {
+        let token = CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: Granter::Single(self.identity.content_hash),
+            grantee: self.installer.content_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let link = token.to_entity().unwrap();
+        let sig = entity_types::SignatureData {
+            target: link.content_hash,
+            signer: self.identity.content_hash,
+            signature: self.kp.sign(&link.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let sig_h = self.cs.put(sig.clone()).unwrap();
+        self.cs.put(link.clone()).unwrap();
+        self.li.set(
+            &entity_hash::invariant_signature_path(&self.pid, &link.content_hash),
+            sig_h,
+        );
+        self.li.set(
+            &entity_hash::issuance_record_path(&self.pid, &link.content_hash),
+            link.content_hash,
+        );
+        (token, link, sig)
+    }
+
+    /// The installer's usual authority: install at `root`, read and write
+    /// the whole tree, and dispatch compute's builtins (a `store` is one).
+    fn installer_grants(root: &str) -> Vec<GrantEntry> {
+        vec![
+            entry(&["system/compute"], &["install"], &[root]),
+            entry(&["system/tree"], &["get", "put"], &["/*/*"]),
+            entry(&["system/compute/builtins/*"], &["eval"], &["/*/*"]),
+        ]
+    }
+
+    fn ctx(&self, operation: &str, target: &str) -> HandlerContext {
+        let execute = Entity::new(
+            "system/protocol/execute",
+            entity_ecf::to_ecf(&canonical(vec![
+                ("operation", entity_ecf::text(operation)),
+                ("uri", entity_ecf::text("entity://test/system/compute")),
+            ])),
+        )
+        .unwrap();
+        let wildcard = CapabilityToken {
+            minted_under: None,
+            grants: entity_capability::wildcard_handler_grant(),
+            granter: Granter::Single(self.identity.content_hash),
+            grantee: self.identity.content_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        HandlerContext {
+            open_connection_only: false,
+            handler_grant: Some(wildcard.clone()),
+            caller_capability: None,
+            principal_capability: None,
+            serve_bound: Some(entity_capability::ServeBound::for_handler(
+                Some(vec![entry(&["system/tree"], &["get", "put"], &["/*/*"])]),
+                &wildcard,
+            )),
+            peer_root: false,
+            execute,
+            params: Entity::new("primitive/map", entity_ecf::to_ecf(&Value::Map(vec![]))).unwrap(),
+            pattern: format!("/{}/system/compute", self.pid),
+            suffix: String::new(),
+            resource_target: Some(ResourceTarget {
+                targets: vec![target.to_string()],
+                exclude: vec![],
+            }),
+            author: Some(self.installer.content_hash),
+            session_peer_id: None,
+            request_id: format!("req-{operation}-{target}"),
+            operation: operation.to_string(),
+            execute_fn: None,
+            included: HashMap::new(),
+            matching_grant: None,
+            capability_hash: None,
+            handler_grant_hash: None,
+            dispatching_grant: None,
+            bounds: None,
+            is_external: false,
+            reactive_trigger: false,
+            admit_carried: None,
+        }
+    }
+
+    /// `install` the expression at `root` under a token of `grants`, whose
+    /// FIRST entry is the one dispatch matched (as the dispatcher hands it).
+    async fn install_under(&self, root: &str, grants: Vec<GrantEntry>) -> HandlerResult {
+        let matched = grants[0].clone();
+        let (token, link, sig) = self.token(grants);
+        let mut ctx = self.ctx("install", root);
+        ctx.caller_capability = Some(token);
+        ctx.capability_hash = Some(link.content_hash);
+        ctx.matching_grant = Some(matched);
+        for e in [&link, &self.identity, &sig] {
+            ctx.included.insert(e.content_hash, e.clone());
+        }
+        self.handler.handle(&ctx).await.expect("install answers")
+    }
+
+    async fn install(&self, root: &str) {
+        let r = self.install_under(root, Self::installer_grants(root)).await;
+        assert_eq!(r.status, 200, "control: install admits: {:?}", r.result);
+    }
+
+    /// `eval` of the expression at `path` under a capability that reads and
+    /// writes the whole tree (and a budget of `budget` operations).
+    async fn eval_with_budget(&self, path: &str, budget: Option<u64>) -> Entity {
+        // The entry dispatch matched (`system/compute` `eval`, carrying the
+        // budget), and the tree the expression reads and writes.
+        let mut matched = entry(&["system/compute"], &["eval"], &["/*/*"]);
+        if let Some(n) = budget {
+            let mut compute = BTreeMap::new();
+            compute.insert(
+                "system/compute".to_string(),
+                canonical(vec![(
+                    "max_compute_operations",
+                    entity_ecf::integer(n as i64),
+                )]),
+            );
+            matched.constraints = Some(compute);
+        }
+        let token = CapabilityToken {
+            minted_under: None,
+            grants: vec![
+                matched.clone(),
+                entry(&["system/tree"], &["get", "put"], &["/*/*"]),
+            ],
+            granter: Granter::Single(self.identity.content_hash),
+            grantee: self.installer.content_hash,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let mut ctx = self.ctx("eval", path);
+        ctx.caller_capability = Some(token);
+        ctx.matching_grant = Some(matched);
+        ctx.bounds = budget.map(|n| Bounds {
+            budget: Some(n),
+            ..Default::default()
+        });
+        let r = self.handler.handle(&ctx).await.expect("eval answers");
+        assert_eq!(r.status, 200, "eval answers 200: {:?}", r.result);
+        r.result
+    }
+
+    async fn eval(&self, path: &str) -> Entity {
+        self.eval_with_budget(path, None).await
+    }
+
+    /// A tree write at `path` reaching the reactive engine, as the
+    /// pipeline delivers it.
+    async fn fire(&self, path: &str) {
+        let q = self.q(path);
+        let hash = self.li.get(&q).expect("fire: bound");
+        let event = TreeChangeEvent {
+            path: q,
+            hash,
+            previous_hash: None,
+            new_hash: Some(hash),
+            change_type: ChangeType::Modified,
+            context: None,
+        };
+        self.engine
+            .on_tree_change_async(&event, &mut ExecutionContext::default())
+            .await
+            .expect("the cascade completes");
+    }
+
+    /// Rebind `path` to `entity` and fire the change.
+    async fn write(&self, path: &str, entity: Entity) {
+        self.bind(path, entity);
+        self.fire(path).await;
+    }
+
+    async fn at(&self, path: &str) -> Option<Entity> {
+        let hash = self.li.get(&self.q(path))?;
+        self.cs.load(&hash).await.unwrap()
+    }
+
+    async fn status_of(&self, root: &str) -> String {
+        let path = format!(
+            "system/compute/processes/{}",
+            entity_compute::walker::deterministic_id(root)
+        );
+        let e = self.at(&path).await.expect("the subgraph is bound");
+        data_str(&decode_data(&e).unwrap(), "status").unwrap()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K1 — an installation runs the expression install audited
+// ---------------------------------------------------------------------------
+
+/// **CX-1 rebound root.** Install `R = lookup/tree(D)`; bind `R` to
+/// `literal(7)`: the result path holds `compute/error{root_expression_changed}`
+/// and the subgraph is `frozen`, with no write to `D` needed. Control: change
+/// `D` without rebinding `R` and the result follows `D`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_1_a_rebound_root_freezes_root_expression_changed() {
+    let p = Peer::new();
+    p.bind("app/cx1/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind("app/cx1/r", Peer::tree("app/cx1/d"));
+    p.install("app/cx1/r").await;
+
+    // Control: the dependency drives the result.
+    p.write("app/cx1/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    let result = p.at("app/cx1/r/result").await.expect("control: a result");
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(2)),
+        "control: {result:?}"
+    );
+
+    // The rebinding alone: no write to D.
+    p.write("app/cx1/r", Peer::lit(entity_ecf::integer(7)))
+        .await;
+    let result = p.at("app/cx1/r/result").await.expect("a result");
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("root_expression_changed")),
+        "{result:?}"
+    );
+    assert_eq!(p.status_of("app/cx1/r").await, "frozen");
+}
+
+/// **CX-2 rebound root that writes.** As CX-1, `R` rebound to
+/// `store(W, literal(1))`, `W` covered by the grant's `put`: `W` is unwritten,
+/// CX-1's outcome — and stays unwritten when the old trigger, `D`, fires.
+/// Control: re-install `R` and `W` is written (the installer chose it).
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_2_a_rebound_root_that_writes_writes_nothing() {
+    let p = Peer::new();
+    p.bind("app/cx2/d", Peer::lit(entity_ecf::integer(1)));
+    p.bind("app/cx2/r", Peer::tree("app/cx2/d"));
+    p.install("app/cx2/r").await;
+
+    let store = p.store_one("app/cx2/w");
+    p.write("app/cx2/r", store).await;
+    p.write("app/cx2/d", Peer::lit(entity_ecf::integer(2)))
+        .await;
+    assert!(
+        p.at("app/cx2/w").await.is_none(),
+        "a rebound root's store ran under the installation grant"
+    );
+    let result = p.at("app/cx2/r/result").await.expect("a result");
+    assert_eq!(
+        code_of(&result).as_deref(),
+        Some("root_expression_changed"),
+        "{result:?}"
+    );
+
+    // Control: re-installation audits the new root, and then it runs.
+    p.install("app/cx2/r").await;
+    assert_eq!(p.status_of("app/cx2/r").await, "active");
+    p.fire("app/cx2/r").await;
+    assert!(
+        p.at("app/cx2/w").await.is_some(),
+        "control: the re-installed store writes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// K2 — an expression read through the tree runs with no authority
+// ---------------------------------------------------------------------------
+
+/// **CX-3 tree-reached write.** Install `R = lookup/tree(P)`; `P` holds
+/// `store(W, literal(1))`, `W` covered: `W` is unwritten and the result path
+/// holds `compute/error{not_found}` (the store's arguments are referenced by
+/// hash, and a frame without authority resolves none it did not create).
+/// Control: `P` holds `literal(5)` and the result is `5`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_3_a_tree_reached_write_writes_nothing() {
+    let p = Peer::new();
+    p.bind("app/cx3/p", Peer::lit(entity_ecf::integer(5)));
+    p.bind("app/cx3/r", Peer::tree("app/cx3/p"));
+    p.install("app/cx3/r").await;
+
+    p.fire("app/cx3/p").await;
+    let result = p.at("app/cx3/r/result").await.expect("control: a result");
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(5)),
+        "control: {result:?}"
+    );
+
+    let store = p.store_one("app/cx3/w");
+    p.write("app/cx3/p", store).await;
+    assert!(
+        p.at("app/cx3/w").await.is_none(),
+        "code behind a tree read wrote under the installation grant"
+    );
+    let result = p.at("app/cx3/r/result").await.expect("a result");
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+}
+
+/// **CX-4 / CX-5 shared body**: install `R = lookup/tree(P)`; `P` holds
+/// `lookup/tree(S)`, `S` covered by the grant and holding a non-compute
+/// entity. The result is `compute/error{permission_denied}` and `S`'s value
+/// appears nowhere. Control: `R2 = lookup/tree(S)` is `S`'s value.
+async fn tree_reached_read(p: &Peer, at: &str, reader: &str) {
+    let secret = Entity::new(
+        "app/secret",
+        entity_ecf::to_ecf(&canonical(vec![("pin", entity_ecf::text("4711"))])),
+    )
+    .unwrap();
+    let secret_h = p.bind(&format!("{at}/s"), secret);
+
+    // Control: the installer's own read of S.
+    p.bind(&format!("{at}/r2"), Peer::tree(&format!("{at}/s")));
+    p.install(&format!("{at}/r2")).await;
+    p.fire(&format!("{at}/s")).await;
+    assert_eq!(
+        p.li.get(&p.q(&format!("{at}/r2/result"))),
+        Some(secret_h),
+        "control: the installer reads S"
+    );
+
+    p.bind(reader, Peer::lit(entity_ecf::integer(0)));
+    p.bind(&format!("{at}/r"), Peer::tree(reader));
+    p.install(&format!("{at}/r")).await;
+    p.write(reader, Peer::tree(&format!("{at}/s"))).await;
+    let result = p.at(&format!("{at}/r/result")).await.expect("a result");
+    assert_ne!(
+        result.content_hash, secret_h,
+        "S's value reached R's result"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("permission_denied")),
+        "{result:?}"
+    );
+}
+
+/// **CX-4 tree-reached read.**
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_4_a_tree_reached_read_is_permission_denied() {
+    let p = Peer::new();
+    tree_reached_read(&p, "app/cx4", "app/cx4/p").await;
+}
+
+/// **CX-5 another peer's expression**: as CX-4, with `P = /{other-peer}/x`
+/// in the local tree (a path kept current from another peer, §7.5).
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_5_another_peers_expression_is_permission_denied() {
+    let p = Peer::new();
+    let other = entity_crypto::Keypair::from_seed([0x33; 32])
+        .peer_id()
+        .as_str()
+        .to_string();
+    tree_reached_read(&p, "app/cx5", &format!("/{other}/x")).await;
+}
+
+/// **CX-6 explicit `eval`.** The caller evaluates `E = lookup/tree(P)`; `P`
+/// holds `store(W, literal(1))`; the caller's capability covers `W`: `200`,
+/// `compute/error{not_found}`, `W` unwritten. Control: the caller evaluates
+/// `P` itself and `W` is written (the caller named it).
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_6_explicit_eval_of_a_tree_reached_write_writes_nothing() {
+    let p = Peer::new();
+    let store = p.store_one("app/cx6/w");
+    p.bind("app/cx6/p", store);
+    p.bind("app/cx6/e", Peer::tree("app/cx6/p"));
+
+    let result = p.eval("app/cx6/e").await;
+    assert!(
+        p.at("app/cx6/w").await.is_none(),
+        "code behind a tree read wrote under the caller's capability"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+
+    p.eval("app/cx6/p").await;
+    assert!(
+        p.at("app/cx6/w").await.is_some(),
+        "control: the caller's own store writes"
+    );
+}
+
+/// **CX-7 the reader's scope.** The caller evaluates `let s = literal(42) in
+/// lookup/tree(P)`; `P` holds `lookup/scope("s")`: `compute/error{not_found}`
+/// (no binding `s`). Control: `P` holds `literal(1)` and the result is `1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_7_tree_reached_code_does_not_see_the_readers_scope() {
+    let p = Peer::new();
+    let forty_two = p.literal(entity_ecf::integer(42));
+    let read = p.node(
+        TYPE_LOOKUP_TREE,
+        canonical(vec![("path", entity_ecf::text("app/cx7/p"))]),
+    );
+    let binding = canonical(vec![
+        ("name", entity_ecf::text("s")),
+        ("value", h(forty_two)),
+    ]);
+    p.bind(
+        "app/cx7/e",
+        Peer::expr(
+            TYPE_LET,
+            canonical(vec![
+                ("bindings", Value::Array(vec![binding])),
+                ("body", h(read)),
+            ]),
+        ),
+    );
+
+    p.bind("app/cx7/p", Peer::lit(entity_ecf::integer(1)));
+    let result = p.eval("app/cx7/e").await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(1)),
+        "control: {result:?}"
+    );
+
+    p.bind(
+        "app/cx7/p",
+        Peer::expr(
+            TYPE_LOOKUP_SCOPE,
+            canonical(vec![("name", entity_ecf::text("s"))]),
+        ),
+    );
+    let result = p.eval("app/cx7/e").await;
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "tree-read code returned the reader's binding: {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// K3 — a closure runs with authority only if this evaluation built it
+// ---------------------------------------------------------------------------
+
+/// **CX-8 a closure from the tree.** The caller evaluates `apply(fn:
+/// lookup/tree(P), args: {})`; `P` holds a `compute/lambda` with no params
+/// whose body is `store(W, literal(1))`: `W` unwritten, an error value
+/// (`not_found`: the body does not resolve without authority). Control: the
+/// same lambda reached by hash from `E` writes `W`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_8_a_closure_from_the_tree_runs_with_no_authority() {
+    let p = Peer::new();
+    let store = p.store_one("app/cx8/w");
+    let store_h = p.node(&store.entity_type.clone(), decode_data(&store).unwrap());
+    let lambda = Peer::lambda(&[], store_h);
+    p.bind("app/cx8/p", lambda.clone());
+    let read = p.node(
+        TYPE_LOOKUP_TREE,
+        canonical(vec![("path", entity_ecf::text("app/cx8/p"))]),
+    );
+    p.bind("app/cx8/e", Peer::apply_closure(read, vec![]));
+
+    let result = p.eval("app/cx8/e").await;
+    assert!(
+        p.at("app/cx8/w").await.is_none(),
+        "a closure read from the tree ran under the caller's capability"
+    );
+    assert_eq!(
+        (result.entity_type.as_str(), code_of(&result).as_deref()),
+        (TYPE_ERROR, Some("not_found")),
+        "{result:?}"
+    );
+
+    // Control: the lambda reached by hash is supplied code.
+    let by_hash = p.node(TYPE_LAMBDA, decode_data(&lambda).unwrap());
+    p.bind("app/cx8/e2", Peer::apply_closure(by_hash, vec![]));
+    p.eval("app/cx8/e2").await;
+    assert!(
+        p.at("app/cx8/w").await.is_some(),
+        "control: the lambda reached by hash writes"
+    );
+}
+
+/// **CX-9 self-application.** `GUIDE-COMPUTE` §3.4's `fib` at `n = 20`, by
+/// self-application — every reference by hash or scope, so the whole program
+/// is supplied code: `6765`, no depth error. The road §4 G teaches works at
+/// depth (it needs K3's authorized set: a lambda built with authority keeps
+/// it when applied through `self`).
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_9_self_application_runs_at_depth() {
+    let p = Peer::new();
+    let scope = |name: &str| {
+        p.node(
+            TYPE_LOOKUP_SCOPE,
+            canonical(vec![("name", entity_ecf::text(name))]),
+        )
+    };
+    let op = |ty: &str, op: &str, l: Hash, r: Hash| {
+        p.node(
+            ty,
+            canonical(vec![
+                ("left", h(l)),
+                ("op", entity_ecf::text(op)),
+                ("right", h(r)),
+            ]),
+        )
+    };
+    let n = scope("n");
+    let me = scope("self");
+    let one = p.literal(entity_ecf::integer(1));
+    let two = p.literal(entity_ecf::integer(2));
+    let cond = op(TYPE_COMPARE, "lte", n, one);
+    let n1 = op(TYPE_ARITHMETIC, "sub", n, one);
+    let n2 = op(TYPE_ARITHMETIC, "sub", n, two);
+    let call = |arg: Hash| {
+        let e = Peer::apply_closure(me, vec![("n", h(arg)), ("self", h(me))]);
+        p.node(TYPE_APPLY, decode_data(&e).unwrap())
+    };
+    let sum = op(TYPE_ARITHMETIC, "add", call(n1), call(n2));
+    let body = p.node(
+        TYPE_IF,
+        canonical(vec![
+            ("condition", h(cond)),
+            ("else", h(sum)),
+            ("then", h(n)),
+        ]),
+    );
+    let fib = p.node(
+        TYPE_LAMBDA,
+        decode_data(&Peer::lambda(&["self", "n"], body)).unwrap(),
+    );
+    let f = scope("f");
+    let twenty = p.literal(entity_ecf::integer(20));
+    let run = Peer::apply_closure(f, vec![("n", h(twenty)), ("self", h(f))]);
+    let run = p.node(TYPE_APPLY, decode_data(&run).unwrap());
+    p.bind(
+        "app/cx9/e",
+        Peer::expr(
+            TYPE_LET,
+            canonical(vec![
+                (
+                    "bindings",
+                    Value::Array(vec![canonical(vec![
+                        ("name", entity_ecf::text("f")),
+                        ("value", h(fib)),
+                    ])]),
+                ),
+                ("body", h(run)),
+            ]),
+        ),
+    );
+
+    let result = p.eval_with_budget("app/cx9/e", Some(5_000_000)).await;
+    assert_eq!(
+        value_of(&result),
+        Some(entity_ecf::integer(6765)),
+        "{result:?} ({:?})",
+        code_of(&result)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C1 / C2 — the content-store allowance is `true`, and install admits it
+// ---------------------------------------------------------------------------
+
+/// `if(lookup/tree(D), lookup/hash(H), literal(0))` at `root`, `H` a held
+/// non-compute entity bound nowhere, with no path hint; returns `H`.
+fn hint_less_hash_lookup(p: &Peer, root: &str) -> Hash {
+    let doc = Entity::new(
+        "app/doc",
+        entity_ecf::to_ecf(&canonical(vec![("title", entity_ecf::text("held"))])),
+    )
+    .unwrap();
+    let doc_h = p.cs.put(doc).unwrap();
+    p.bind(&format!("{root}/d"), Peer::lit(Value::Bool(true)));
+    let cond = p.node(
+        TYPE_LOOKUP_TREE,
+        canonical(vec![("path", entity_ecf::text(format!("{root}/d")))]),
+    );
+    let by_hash = p.node(TYPE_LOOKUP_HASH, canonical(vec![("hash", h(doc_h))]));
+    let zero = p.literal(entity_ecf::integer(0));
+    p.bind(
+        root,
+        Peer::expr(
+            TYPE_IF,
+            canonical(vec![
+                ("condition", h(cond)),
+                ("else", h(zero)),
+                ("then", h(by_hash)),
+            ]),
+        ),
+    );
+    doc_h
+}
+
+fn refusal(r: &HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+/// **CR-4.** A token whose FIRST entry authorizes `system/compute` `install`
+/// with no allowance and whose SECOND, for another resource, carries
+/// `content_store_access: true`; the installed expression resolves a
+/// non-compute hash with no path hint: `install` answers `400
+/// no_authorization_path` (the authorizing entry carries no allowance).
+/// Control: the allowance on the first entry → install admits, and on a
+/// dependency change the entity resolves (Tier 0, read from the same entry).
+#[tokio::test(flavor = "multi_thread")]
+async fn cr_4_the_allowance_is_the_authorizing_entrys() {
+    let p = Peer::new();
+    let root = "app/cr4/r";
+    let doc_h = hint_less_hash_lookup(&p, root);
+
+    let mut grants = Peer::installer_grants(root);
+    grants.push(allowing(
+        entry(&["system/query"], &["find"], &["/*/*"]),
+        Value::Bool(true),
+    ));
+    let r = p.install_under(root, grants).await;
+    assert_eq!(
+        refusal(&r),
+        (400, Some("no_authorization_path".to_string())),
+        "an allowance on an entry that did not authorize install carried it"
+    );
+
+    let mut grants = Peer::installer_grants(root);
+    grants[0] = allowing(grants[0].clone(), Value::Bool(true));
+    let r = p.install_under(root, grants).await;
+    assert_eq!(
+        r.status, 200,
+        "control: the authorizing entry's allowance: {:?}",
+        r.result
+    );
+    p.write(&format!("{root}/d"), Peer::lit(Value::Bool(true)))
+        .await;
+    assert_eq!(
+        p.li.get(&p.q(&format!("{root}/result"))),
+        Some(doc_h),
+        "control: the hash resolves at Tier 0 on the re-evaluation: {:?}",
+        p.at(&format!("{root}/result")).await
+    );
+}
+
+/// **CR-5 the value.** As CR-4's control, with the allowance's value `1`,
+/// then `"yes"`, then `false`: each `400 no_authorization_path`. Control: the
+/// value `true` is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn cr_5_only_true_carries_the_allowance() {
+    let p = Peer::new();
+    let root = "app/cr5/r";
+    hint_less_hash_lookup(&p, root);
+    for value in [
+        entity_ecf::integer(1),
+        entity_ecf::text("yes"),
+        Value::Bool(false),
+    ] {
+        let mut grants = Peer::installer_grants(root);
+        grants[0] = allowing(grants[0].clone(), value.clone());
+        let r = p.install_under(root, grants).await;
+        assert_eq!(
+            refusal(&r),
+            (400, Some("no_authorization_path".to_string())),
+            "content_store_access: {value:?} carried the allowance"
+        );
+    }
+    let mut grants = Peer::installer_grants(root);
+    grants[0] = allowing(grants[0].clone(), Value::Bool(true));
+    let r = p.install_under(root, grants).await;
+    assert_eq!(r.status, 200, "control: `true` carries it: {:?}", r.result);
+}

@@ -1006,3 +1006,14 @@ unbuilt: the flood crosses 200 handshakes per second from one source. Do not cit
 whenever the flood runs slower than (h)'s rate** (2026-12-08, go oracle `9751a006` at SHA-384: passes 1 and 8 warned
 at 3.5 s, 1b and 6 passed at 2.5 s, one binary). A WARN on r3 is (c) missing, not a regression; build (c).
 
+
+## The compute corpus over the wire: go's tool speaks pre-session framing (2026-12-08)
+
+`compute-corpus emit --peer` builds a `validate.PeerClient` without `validate.EnableSessionDefaults()`, so it opens with
+a pre-0.8.3.26 frame (`00 00 01 …`) and every current peer closes it with no byte (§4.0a) — reported as
+`hello_response_recv … connection reset by peer`. **Recipe** (scratch only, never go's tree): clone go at the oracle
+commit into a separate scratch dir (not the clone a gate run is fingerprinting), add the one call at the top of
+`newPeerDriver` (`cmd/internal/compute-corpus/peeremit.go`), build, then `generate --profile wire`, `emit --peer` at our
+peer and at a go peer, `cross-bless`. ⚠ Cross-bless rust's wire emission against **go's wire emission**, not go's
+in-process one: `cv9a` differs against in-process by construction (its depth is never transmitted; the entry above).
+2026-12-08: 362/362 LOCKED, wire corpus `5a75c2a0…`, from the in-process corpus `39194adb…`. Reported to go.

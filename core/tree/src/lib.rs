@@ -836,12 +836,20 @@ fn incomplete_walk_result(
 }
 
 /// ⛔ **Does core -L judge this dispatch?** (`PROPOSAL-POST-0.8.3.33-L` §3,
-/// *"A hash the request names is authority to nothing"*.) Exactly when a
-/// principal's authority is exercised — §6.8 row 1. A peer-root dispatch (row
-/// 3) and a deputy's own-behalf access (row 2) are the peer's own act, which
-/// the rule does not judge; they read what the peer holds.
+/// *"A hash the request names is authority to nothing"*; core §6.8.) Every
+/// dispatch but the peer's own act: *"A peer-root dispatch (row 3 above) is not
+/// judged by it. For an access a handler makes on its own behalf (row 2), every
+/// readable in this rule is judged under the executing handler's own grant:
+/// admitting any blob the store holds is wider than that grant."*
+///
+/// ⛔ **B-466: no principal is not the peer's own act.** This read a deputy's
+/// own-behalf access (row 2) as the peer's, which the rule does not judge, so
+/// a handler's sub-dispatched `diff`/`merge` admitted any snapshot and node the
+/// store held. On the admitted road row 2's *readable* is `path_allowed`, which
+/// is the executing handler's own grant for a dispatch serving no principal
+/// (`authorize_path`).
 fn admission_applies(ctx: &HandlerContext) -> bool {
-    !ctx.peer_root && ctx.principal_capability.is_some()
+    !ctx.act_authority().is_peer_own_act()
 }
 
 /// An entity the operation **supplied** (-L §3 arm 1): carried in `map`, under

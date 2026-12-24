@@ -99,9 +99,17 @@ fn eval_apply_closure(
         }
     };
 
+    // ⛔ **K3 (§4.8 rule 3): the body runs with this frame's authority only if
+    // this evaluation built the closure from supplied code** — its content
+    // hash is in the authorized set. A closure read from the tree, returned
+    // by a dispatch, received as a value or built in a frame without
+    // authority runs with none: its environment and body are reached in that
+    // frame. Its arguments are evaluated in this one.
+    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+
     // v3.19b eager LoadScope: a scope_unreachable from any binding aborts the
     // apply with the error as a value (status 200 at the dispatch boundary).
-    let mut new_scope = match load_scope(&closure.env, ctx) {
+    let mut new_scope = match ctx.in_frame(body_authority, |ctx| load_scope(&closure.env, ctx)) {
         Ok(s) => s,
         Err(err) => return EvalResult::Value(err.to_value()),
     };
@@ -133,7 +141,9 @@ fn eval_apply_closure(
         new_scope.set(param.clone(), strip_cast_tag(arg));
     }
 
-    let body_target = match ctx.resolve_or_error(&closure.body, "closure body") {
+    let body_target = match ctx.in_frame(body_authority, |ctx| {
+        ctx.resolve_or_error(&closure.body, "closure body")
+    }) {
         Ok(e) => e,
         Err(err) => return EvalResult::Value(err),
     };
@@ -145,6 +155,7 @@ fn eval_apply_closure(
         entity: body_target,
         scope: new_scope,
         strip_result: false,
+        drop_authority: !body_authority,
     }
 }
 
@@ -340,6 +351,20 @@ fn eval_apply_handler(
         }
     };
 
+    // ⛔ §4.8: a frame without authority dispatches nothing. `dispatch_execute`
+    // presents the evaluation's authority (the caller's capability, the
+    // handler grant), never the frame's, so it is refused here, before it is
+    // reached.
+    if !ctx.authority {
+        return EvalResult::Value(
+            ComputeError::PermissionDenied(format!(
+                "code that arrived as data runs with no authority (EXTENSION-COMPUTE §4.8): \
+                 {}:{}",
+                path, operation
+            ))
+            .to_value(),
+        );
+    }
     let dispatch = match &ctx.dispatch_execute {
         Some(f) => f,
         None => {
@@ -507,7 +532,7 @@ fn resolve_apply_capability(
     // before we honor the override. Resource is mandatory here per F5; without
     // it the resource scope check would silently pass and the handler grant
     // ceiling would not bind at the resource level — exactly the bug v3.10 closes.
-    let ctx_cap = match ctx.capability {
+    let ctx_cap = match ctx.frame_capability() {
         Some(c) => c,
         None => {
             return Err(ComputeError::PermissionDenied(format!(

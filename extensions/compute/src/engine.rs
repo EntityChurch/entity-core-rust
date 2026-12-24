@@ -113,14 +113,18 @@ impl ComputeEngine {
         .await
     }
 
-    /// Register `dep_paths` (from [`Self::dependency_paths`]) for a subgraph.
+    /// Register `dep_paths` (from [`Self::dependency_paths`]) for a subgraph,
+    /// and ⛔ **the root path itself (K1, §7.1)**: a rebinding of the root is
+    /// a trigger, so the freeze (`root_expression_changed`) follows the
+    /// rebinding rather than waiting for some other dependency to change.
+    /// Both roads register through here (install and the rebuild).
     pub fn register_dependency_paths(
         &self,
         subgraph_path: &str,
         root_path: &str,
         dep_paths: Vec<String>,
     ) {
-        for path in dep_paths {
+        for path in std::iter::once(root_path.to_string()).chain(dep_paths) {
             let qualified = qualify_path(&path, &self.local_peer_id);
             self.dependency_index.add(
                 &qualified,
@@ -149,14 +153,13 @@ impl ComputeEngine {
             let Some(subgraph_entity) = self.content_store.load(&entry.hash).await? else {
                 continue;
             };
-            let Some(root_path) = active_root(&subgraph_entity) else {
+            let Some((root_path, root_expression)) = active_root(&subgraph_entity) else {
                 continue;
             };
-            let qualified_root = qualify_path(&root_path, &self.local_peer_id);
-            let Some(expr_hash) = self.location_index.lookup(&qualified_root).await? else {
-                continue;
-            };
-            let Some(expression) = self.content_store.load(&expr_hash).await? else {
+            // ⛔ K1 (§7.1): the installation's expression is the one install
+            // audited, `root_expression`, never the current binding at the
+            // root path — whose dependencies would be a rebinder's choice.
+            let Some(expression) = self.content_store.load(&root_expression).await? else {
                 continue;
             };
             if !is_compute_expression(&expression) {
@@ -276,6 +279,30 @@ impl ComputeEngine {
                 }
             }
         }
+        // ⛔ **K1 (§7.2, compute proposal *an installation runs the expression
+        // it audited*): the installation runs `root_expression`, never what
+        // the root path holds now.** This loaded the root BY PATH, so whoever
+        // could write the root path had their code run under the installation
+        // grant on the next trigger, an expression install never audited. A
+        // binding with another hash freezes `root_expression_changed`, after
+        // the token's verification (so a token that fails is
+        // `installation_grant_invalid` first); re-installation audits it. An
+        // unbound root drops the registrations and runs nothing, as before.
+        let qualified_root = qualify_path(&installed.root_path, &self.local_peer_id);
+        let Some(bound) = self.read_index(&qualified_root).await? else {
+            self.dependency_index.remove_subgraph(&entry.subgraph_path);
+            return Ok(());
+        };
+        if installed.root_expression != Some(bound) {
+            return self
+                .freeze_subgraph_async(
+                    &entry.subgraph_path,
+                    &installed.result_path,
+                    ROOT_EXPRESSION_CHANGED,
+                    ctx,
+                )
+                .await;
+        }
         // ⛔ -G Am. 1 G4: the entry whose constraints bound this evaluation's
         // budget is the one dispatch matched at install, asked of
         // `check_permission_with_grant`, never chosen by matching grant fields.
@@ -301,12 +328,8 @@ impl ComputeEngine {
                 })
             }
         };
-        let qualified_root = qualify_path(&installed.root_path, &self.local_peer_id);
-        let Some(expr_hash) = self.read_index(&qualified_root).await? else {
-            self.dependency_index.remove_subgraph(&entry.subgraph_path);
-            return Ok(());
-        };
-        let Some(expression) = self.read_body(&expr_hash).await? else {
+        // The audited expression, `root_expression` (equal to the binding).
+        let Some(expression) = self.read_body(&bound).await? else {
             return Ok(());
         };
         let qualified_result = qualify_path(&installed.result_path, &self.local_peer_id);
@@ -389,6 +412,9 @@ impl ComputeEngine {
             &self.local_peer_id,
         )
         .with_capability(grant_token)
+        // §4.2 Tier 0 / §7.2: the allowance is read from install's
+        // authorizing entry, the one the budget is (C1: `true` only).
+        .with_content_store_access(budget_entry)
         .with_authorized_hashes(authorized_hashes)
         .with_subgraph_root(Some(installed.root_path.clone()))
         .with_bodies(Some(read_ahead.0))
@@ -491,6 +517,10 @@ impl ComputeEngine {
 /// The reactive consumer's name (§4.4), on every halt it reports.
 const REACTIVE: &str = "compute/reactive";
 
+/// §9.1 (compute proposal K1): an installed subgraph's root path holds an
+/// expression whose hash is not `root_expression`; the subgraph freezes.
+pub(crate) const ROOT_EXPRESSION_CHANGED: &str = "root_expression_changed";
+
 /// A store failure inside re-evaluation: an ERRORED halt, so the write that
 /// fired it answers `207` naming this consumer, never `Ok`.
 fn storage_halt(e: &entity_store::StoreError, what: &str) -> CascadeHalt {
@@ -516,6 +546,10 @@ enum Evaluated {
 struct Installed {
     data: ciborium::Value,
     root_path: String,
+    /// The expression install audited (§2.5), the one every re-evaluation
+    /// runs (K1). `None` when the metadata records none: no binding then
+    /// matches, and the subgraph freezes rather than run an unaudited root.
+    root_expression: Option<Hash>,
     result_path: String,
     grant_hash: Option<Hash>,
 }
@@ -527,11 +561,13 @@ impl Installed {
         }
         let data = decode_data(subgraph)?;
         let root_path = data_str(&data, "root_expression_path")?;
+        let root_expression = data_hash(&data, "root_expression");
         let result_path = data_str(&data, "result_path")?;
         let grant_hash = data_hash(&data, "installation_grant");
         Some(Self {
             data,
             root_path,
+            root_expression,
             result_path,
             grant_hash,
         })
@@ -588,8 +624,9 @@ fn frozen_metadata(sg_entity: &Entity) -> Option<Entity> {
 }
 
 /// ⛔ **ONE rebuild rule, both roads**: the root expression path of an
-/// ACTIVE installed subgraph, or `None` for anything else.
-fn active_root(subgraph: &Entity) -> Option<String> {
+/// ACTIVE installed subgraph and the expression install audited there
+/// (`root_expression`, K1), or `None` for anything else.
+fn active_root(subgraph: &Entity) -> Option<(String, Hash)> {
     if subgraph.entity_type != TYPE_SUBGRAPH {
         return None;
     }
@@ -597,7 +634,10 @@ fn active_root(subgraph: &Entity) -> Option<String> {
     if data_str(&data, "status").unwrap_or_default() != "active" {
         return None;
     }
-    data_str(&data, "root_expression_path")
+    Some((
+        data_str(&data, "root_expression_path")?,
+        data_hash(&data, "root_expression")?,
+    ))
 }
 
 /// Load authorized_data_hashes from subgraph metadata (v3.7 D5).
@@ -847,10 +887,12 @@ mod tests {
         Entity::new(TYPE_LOOKUP_TREE, entity_ecf::to_ecf(&data)).unwrap()
     }
 
-    fn make_subgraph_metadata(root_path: &str, result_path: &str) -> Entity {
+    /// ⛔ `root_hash` is the expression bound at `root_path`, as install
+    /// records it (K1): the re-evaluation runs it and the rebuild walks it, so
+    /// a made-up hash here measures a subgraph whose root never resolves.
+    fn make_subgraph_metadata(root_path: &str, root_hash: Hash, result_path: &str) -> Entity {
         let author = Hash::compute("test", b"author");
         let grant = Hash::compute("test", b"grant");
-        let root_hash = Hash::compute("test", b"root");
         let data = entity_ecf::cbor_map! {
             "installation_grant" => Value::Bytes(grant.to_bytes().to_vec()),
             "installed_by" => Value::Bytes(author.to_bytes().to_vec()),
@@ -973,7 +1015,7 @@ mod tests {
         li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
 
         // Create subgraph metadata
-        let metadata = make_subgraph_metadata("app/expr/1", "app/results/1");
+        let metadata = make_subgraph_metadata("app/expr/1", lookup_h, "app/results/1");
         let meta_h = cs.put(metadata).unwrap();
         li.set(
             &format!("/{}/system/compute/processes/test1", TEST_PID),
@@ -1163,7 +1205,7 @@ mod tests {
         let lookup_h = cs.put(lookup.clone()).unwrap();
         li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
 
-        let metadata = make_subgraph_metadata("app/expr/1", "app/results/1");
+        let metadata = make_subgraph_metadata("app/expr/1", lookup_h, "app/results/1");
         let meta_h = cs.put(metadata).unwrap();
         li.set(
             &format!("/{}/system/compute/processes/test1", TEST_PID),
@@ -1230,7 +1272,7 @@ mod tests {
         li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
 
         // Subgraph
-        let metadata = make_subgraph_metadata("app/expr/1", "app/results/1");
+        let metadata = make_subgraph_metadata("app/expr/1", lookup_h, "app/results/1");
         let meta_h = cs.put(metadata).unwrap();
         li.set(
             &format!("/{}/system/compute/processes/test1", TEST_PID),
@@ -1287,7 +1329,7 @@ mod tests {
         li.set(&format!("/{}/app/expr/1", TEST_PID), lookup_h);
 
         // Store subgraph metadata
-        let metadata = make_subgraph_metadata("app/expr/1", "app/results/1");
+        let metadata = make_subgraph_metadata("app/expr/1", lookup_h, "app/results/1");
         let meta_h = cs.put(metadata).unwrap();
         li.set(
             &format!("/{}/system/compute/processes/test1", TEST_PID),
@@ -2213,7 +2255,9 @@ mod tests {
             local_identity().content_hash,
         );
         assert_eq!(engine.rebuild_index_async().await.unwrap(), 1, "control");
-        assert_eq!(engine.dependency_index.len(), 1, "control");
+        // Two entries for the one subgraph: `app/data/x`, and the root path
+        // itself (K1).
+        assert_eq!(engine.dependency_index.len(), 2, "control");
 
         cold.make_unreadable(li.get(&sg).unwrap());
         let rebuilt = engine.rebuild_index_async().await;
@@ -2223,7 +2267,7 @@ mod tests {
         );
         assert_eq!(
             engine.dependency_index.len(),
-            1,
+            2,
             "a refused rebuild touched the index"
         );
     }

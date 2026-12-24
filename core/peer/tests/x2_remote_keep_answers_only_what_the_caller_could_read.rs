@@ -527,10 +527,15 @@ async fn a_local_keep_whose_held_check_cannot_read_is_a_storage_error() {
             )])),
         )
         .unwrap();
+        // ⛔ B-466: the peer's own keep is the dispatch's EXPLICIT state
+        // (`peer_root`, as `Peer::execute` sets it). This context said so by
+        // carrying no author, which the old `is_remote` read as "not a remote
+        // caller's" — the inference B-466 removes.
         HandlerContext::builder(execute, params)
             .pattern(format!("/{}/system/signature", w.pid()))
             .operation("keep")
             .included(HashMap::new())
+            .peer_root(true)
             .build()
     };
     let w = World::new();

@@ -214,8 +214,6 @@ async fn a_revoked_token_whose_record_cannot_be_read_answers_revoked() {
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &cap.content_hash,
-        server.shared.identity_hash,
-        None,
         entity_capability::wall_clock_ms(),
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),

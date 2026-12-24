@@ -379,8 +379,10 @@ async fn an_oversize_frame_before_establishment_ends_the_session_with_no_frame()
 /// This row was `a_truncated_frame_is_answered_400_invalid_request`. G1: bytes
 /// that do not decode, before establishment, are not an `authenticate` by
 /// their `uri` and `operation` (neither can be read), so the session ends with
-/// no byte. The `400` is unchanged on an ESTABLISHED session
-/// (`a_truncated_frame_on_an_established_connection_is_answered_400`).
+/// no byte. On an ESTABLISHED session the `400` is a frame the TRANSPORT cut
+/// (`a_frame_cut_by_the_transport_on_an_established_session_is_answered_400`);
+/// one a `CLOSE` cut ends with no byte there too
+/// (`a_frame_cut_by_a_close_on_an_established_session_ends_it_with_no_byte`).
 ///
 /// ⚠ **The fixture's second half is still load-bearing: the write half must
 /// be CLOSED.** Without it the server's payload read pends and nothing is
@@ -557,28 +559,83 @@ async fn an_oversize_frame_on_an_established_connection_is_answered_413() {
     );
 }
 
-/// Arm (a') **on an established session** — a truncated frame is
-/// `400 invalid_request`, coded, and the peer then closes because the stream is
-/// desynchronized.
+/// ⛔ **a2-close, RE-TAKEN (arch `-08-r` §3; go's
+/// `session_frame_cut_by_close_no_byte`): a frame cut by the counterparty's
+/// `CLOSE` on an established session ends it with NO BYTE — no frame and no
+/// `CLOSE` in reply.** §4.0: a `CLOSE` *"not on a frame boundary … ends the
+/// session with no byte sent"*; §4.11's framing row: *"a frame cut by a
+/// `CLOSE` is §4.0's malformed message and ends the session with no byte"*.
+///
+/// This row was `a_truncated_frame_on_an_established_connection_is_answered_400`
+/// and asserted the signed `400` — but its input sends a `CLOSE` after the
+/// partial frame, so it was a2-close all along and asserted the answer §4.0
+/// forbids. `read_frame` reports a `CLOSE` and a transport end both as
+/// `TruncatedFrame`; the responder now reads the session's
+/// `close_received`. a2-end, the transport ending with no `CLOSE`, keeps the
+/// coded `400` (the next row) — each is the other's control.
+///
+/// ⚠ **"No byte" is measured as no transport MESSAGE**, which is what §4.0
+/// defines it as: `message_count` is unchanged when the read ends, so neither a
+/// frame nor a `CLOSE` arrived (`answer_within` alone reads a `CLOSE` as *no
+/// frame* and could not see the reply `CLOSE`).
 #[tokio::test]
-async fn a_truncated_frame_on_an_established_connection_is_answered_400() {
+async fn a_frame_cut_by_a_close_on_an_established_session_ends_it_with_no_byte() {
     use tokio::io::AsyncWriteExt as _;
     let (mut dialed, handshake) = established_session().await;
+    let received_before = dialed.reader.message_count();
 
-    // A prefix promising 4096 bytes, followed by ten — and then this direction
-    // closes. The acceptor is left mid-frame.
+    // A prefix promising 4096 bytes, followed by ten — then this direction's
+    // `CLOSE`, mid-frame.
     let mut bytes = 4096u32.to_be_bytes().to_vec();
     bytes.extend_from_slice(b"only ten b");
     dialed.writer.write_all(&bytes).await.expect("inject");
     dialed.writer.flush().await.expect("flush");
-    // §4.0 step 3 is what turns "a slow sender" into "EOF part-way through a
-    // frame" — the input this arm is about. §4.10's own §6.11(c) deadline
-    // answers the first and MUST NOT answer this.
     dialed
         .writer
         .send_close()
         .await
         .expect("close this direction");
+
+    let got = answer_within(&mut dialed, 5).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), handshake).await;
+    assert!(
+        got.is_none(),
+        "a2-close: a frame cut by a CLOSE is §4.0's malformed message, never \
+         answered; got {got:?}"
+    );
+    assert_eq!(
+        dialed.reader.message_count(),
+        received_before,
+        "⛔ a2-close: NO BYTE — neither a frame nor a `CLOSE` in reply (§4.0)"
+    );
+    assert!(
+        ended.is_ok(),
+        "and the responder ENDED the session — a read still pending would also have \
+         answered nothing, for the wrong reason"
+    );
+}
+
+/// ⛔ **a2-end (go's `session_frame_cut_by_transport_end_invalid_request`): a
+/// frame the TRANSPORT ended mid-frame, with no `CLOSE`, is §4.11's truncated
+/// frame — coded `400 invalid_request`, then the close.** The control for the
+/// row above: the same partial frame, the direction ended by shutting the
+/// transport rather than sending `CLOSE`.
+#[tokio::test]
+async fn a_frame_cut_by_the_transport_on_an_established_session_is_answered_400() {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut dialed, handshake) = established_session().await;
+
+    let mut bytes = 4096u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(b"only ten b");
+    dialed.writer.write_all(&bytes).await.expect("inject");
+    dialed.writer.flush().await.expect("flush");
+    // The transport's own end, beneath the session: no `CLOSE` message.
+    dialed
+        .writer
+        .raw_transport()
+        .shutdown()
+        .await
+        .expect("end the transport's write direction");
 
     let got = answer_within(&mut dialed, 5)
         .await
@@ -1372,4 +1429,95 @@ async fn a_reserved_content_hash_format_is_its_own_code_not_invalid_request() {
          is the thing this peer cannot read"
     );
     assert!(survived, "arm (f)");
+}
+
+/// ⛔ **Core `-K` INGEST-1, the bignum arm** (K3; go
+/// `capability.ingest_rejects_unrepresentable_expiry`): an authored EXECUTE
+/// presenting a capability whose `expires_at` is a bignum — CBOR tag 2 — never
+/// reaches a token. The frame is refused at the receive boundary, `400
+/// non_canonical_ecf` (`ENTITY-CBOR-ENCODING` §6, §4.11), ahead of every step
+/// that reads a capability: K3's note to §5.6 *Ingest*. The `-1` arm, which
+/// does reach the chain step, is `403 capability_denied`
+/// (`k_ingest_and_caveat_carrier_on_the_wire.rs`). Here because a frame that
+/// did not admit is answered with no envelope name, which ends nothing at a
+/// caller's pending request: only this file's raw reader sees it.
+#[tokio::test]
+async fn ingest_1_a_bignum_expires_at_never_reaches_a_token() {
+    let client =
+        entity_crypto::IdentityKeypair::Ed25519(entity_crypto::Keypair::from_seed([0xA2u8; 32]));
+    let me = client.peer_entity().unwrap().content_hash;
+    // A token whose `expires_at` is `expires_at`, keys in canonical order and
+    // serialized as given — ECF's own encoder would drop a tag.
+    let execute_presenting = |expires_at: ciborium::Value| {
+        let mut data = Vec::new();
+        ciborium::ser::into_writer(
+            &ciborium::Value::Map(vec![
+                (
+                    ciborium::Value::Text("grantee".into()),
+                    ciborium::Value::Bytes(me.to_bytes().to_vec()),
+                ),
+                (
+                    ciborium::Value::Text("granter".into()),
+                    ciborium::Value::Bytes(me.to_bytes().to_vec()),
+                ),
+                (
+                    ciborium::Value::Text("created_at".into()),
+                    ciborium::Value::Integer(1.into()),
+                ),
+                (ciborium::Value::Text("expires_at".into()), expires_at),
+            ]),
+            &mut data,
+        )
+        .unwrap();
+        let cap = entity_entity::Entity::new(entity_types::TYPE_CAP_TOKEN, data).unwrap();
+        let params = entity_entity::Entity::new(
+            "system/params",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        remote::build_authenticated_execute(
+            &client,
+            &cap,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            "ingest-1-bignum",
+            "/x/system/tree",
+            "x",
+            "get",
+            &params,
+            None,
+            None,
+            None,
+            entity_hash::default_hash_format(),
+        )
+        .expect("build the EXECUTE")
+    };
+
+    // 2(h'0101…'): a bignum.
+    let (refusal, survived) = established_refusal(encode_envelope(&execute_presenting(
+        ciborium::Value::Tag(2, Box::new(ciborium::Value::Bytes(vec![0x01; 9]))),
+    )))
+    .await;
+    assert_eq!(
+        refusal,
+        Some(Coded {
+            status: 400,
+            code: "non_canonical_ecf".to_string()
+        }),
+        "-K K3: a bignum is a CBOR tag, refused at the frame — never a token's \
+         `capability_denied`"
+    );
+    assert!(survived, "arm (f)");
+
+    // CONTROL: the same bytes with an untagged `expires_at` pass the frame —
+    // so the refusal above is the TAG's, not something else in this frame.
+    let (control, _) = established_refusal(encode_envelope(&execute_presenting(
+        ciborium::Value::Integer(1.into()),
+    )))
+    .await;
+    let control = control.expect("the untagged twin is answered");
+    assert_ne!(
+        control.code, "non_canonical_ecf",
+        "control: without the tag the frame is canonical, answered by a later step ({control:?})"
+    );
 }

@@ -847,8 +847,11 @@ pub struct DelegationCaveats {
     /// ⛔ **Keys inside `delegation_caveats` that this verifier does not
     /// understand — a key it does not know, a defined caveat whose value is
     /// not of its declared type, or a container that is not a map (F1,
-    /// `-41-C`) — and a link carrying ANY of them is DENIED `[MUST]`**
-    /// (S-13, post-`0.8.3.25`; §2.10, §5.7).
+    /// `-41-C`) — and ANY of them denies every link DELEGATED FROM the link
+    /// carrying it, never the carrier itself `[MUST]`** (S-13, post-`0.8.3.25`;
+    /// §2.10, §5.7 as core `-K` K1 corrects it: *"delegation is all a caveat
+    /// restricts"*). Read on the PARENT in [`check_delegation_caveats`]; a
+    /// block holding one is never re-encoded (`to_value`).
     ///
     /// §5.7 said *"Unknown fields in the `delegation_caveats` block follow
     /// standard open type rules (§2.10): preserved on forwarding, not enforced
@@ -1312,6 +1315,26 @@ pub fn non_canonical_peers_value(grants: &[GrantEntry]) -> Option<String> {
         }
     }
     None
+}
+
+/// The first `peers` value in `grants` that is neither `*` nor DECODES as a
+/// peer-id at all, or `None` — the half of [`non_canonical_peers_value`] that
+/// is not a form defect.
+///
+/// ⛔ **At mint the two take two codes** (§3.6's grant-readability rule 1;
+/// arch `-08-r` §3): *"A grant unreadable **only** because a `peers` value
+/// decodes as a peer-id in a form §1.5 does not admit is `400
+/// unsupported_key_type`; with any other defect present, `400
+/// invalid_request`."* A value that does not decode is that other defect: it
+/// names no identity, so there is no form to correct. The same split
+/// `configure`'s `peer_pattern` makes (P-8).
+pub fn undecodable_peers_value(grants: &[GrantEntry]) -> Option<String> {
+    grants
+        .iter()
+        .filter_map(|g| g.peers.as_ref())
+        .flat_map(|p| p.include.iter().chain(p.exclude.iter()))
+        .find(|v| v.as_str() != "*" && entity_crypto::PeerId::from(v.as_str()).decode().is_err())
+        .cloned()
 }
 
 /// Check if a path/pattern is covered by a set of patterns.
@@ -3097,12 +3120,16 @@ fn caveats_hold(
         Some(c) => c,
     };
 
-    // ⛔ **S-13: a restriction this verifier does not understand DENIES.** A
-    // parent whose caveats carry a key we cannot read may be narrowing
-    // delegation in a way we cannot honour, so we cannot authorize the
-    // delegation at all. The chain walk refuses such a link outright
-    // (`verify_capability_chain`); this arm is the mint/delegate-time half,
-    // where the granter is still present to be told.
+    // ⛔ **S-13: a restriction this verifier does not understand DENIES — the
+    // DELEGATION it restricts, here, on the parent** (core `-K` K1). A parent
+    // whose caveats carry a key we cannot read may be narrowing delegation in
+    // a way we cannot honour, so we cannot authorize the delegation at all.
+    // ⚠ **This is the ONLY place it is read**: the chain walk refused the
+    // carrier itself until `-K` K1 (*"the carrier itself is not denied for its
+    // own caveats"*), so a link usable at a verifier that knows the caveat was
+    // unusable at every one that did not. The chain walk reaches this arm once
+    // per delegation step, and mint/delegate reach it while the granter is
+    // still present to be told.
     if caveats.has_unknown_restriction() {
         return false;
     }
@@ -3199,9 +3226,10 @@ impl CapabilityToken {
         // created_at
         entries.push((text("created_at"), uinteger(self.created_at)));
 
-        // delegation_caveats
+        // delegation_caveats — refused, never narrowed, when it holds anything
+        // this peer did not read (`DelegationCaveats::to_value`).
         if let Some(ref dc) = self.delegation_caveats {
-            entries.push((text("delegation_caveats"), dc.to_value()));
+            entries.push((text("delegation_caveats"), dc.to_value()?));
         }
 
         // expires_at
@@ -4086,7 +4114,8 @@ fn decode_delegation_caveats(value: &ciborium::Value) -> DelegationCaveats {
             }
             // ⛔ **S-13: recorded, not dropped.** `delegation_caveats` is a
             // restriction-bearing container, so *every* key inside it is a
-            // restriction and an unknown one denies the whole link. A
+            // restriction, and an unknown one denies every link delegated
+            // from this one (core `-K` K1), never this link itself. A
             // non-text key is unknown too — it is a restriction whose name
             // this verifier cannot even read.
             other => {
@@ -4115,8 +4144,25 @@ fn decode_delegation_caveats(value: &ciborium::Value) -> DelegationCaveats {
 }
 
 impl DelegationCaveats {
-    fn to_value(&self) -> entity_ecf::Value {
+    /// ⛔ **A caveats block holding anything this peer did not read is NEVER
+    /// re-encoded** (core `-K` K1; go `-08-m` §3 found the same leak at go).
+    ///
+    /// The decoder keeps the three caveats it knows and records the rest in
+    /// [`Self::unknown_keys`]; writing the known three back would emit a block
+    /// **without** the restriction the granter signed, so the re-encoded link
+    /// permits delegation its original refused: a wider token under a new hash.
+    /// Same rule, same seam as [`encode_grant_entry`]'s unreadable grant: the
+    /// encoder is fallible, so every caller is told.
+    fn to_value(&self) -> Result<entity_ecf::Value, CapabilityError> {
         use entity_ecf::{text, Value};
+        if self.has_unknown_restriction() {
+            return Err(CapabilityError::Invalid(format!(
+                "refusing to re-encode `delegation_caveats` holding what this peer did not \
+                 read ({:?}): the output would drop a restriction the granter signed, a link \
+                 wider than the original (core -K K1, §5.7)",
+                self.unknown_keys
+            )));
+        }
         let mut entries = Vec::new();
         if let Some(max_depth) = self.max_delegation_depth {
             entries.push((
@@ -4133,7 +4179,7 @@ impl DelegationCaveats {
         if let Some(nd) = self.no_delegation {
             entries.push((text("no_delegation"), entity_ecf::bool_val(nd)));
         }
-        Value::Map(entries)
+        Ok(Value::Map(entries))
     }
 }
 

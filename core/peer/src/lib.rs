@@ -4272,6 +4272,20 @@ pub enum PeerError {
     /// deliberately: §4.0 gives them the same answer in the same sentence.
     #[error("connection broken, outcome unknown: {0}")]
     ConnectionBroken(String),
+
+    /// ⛔ **§6.12 `recv_timeout`: the per-request deadline (§6.11(c)) fired
+    /// before any valid response.** The outcome is unknown, as after
+    /// `connection_broken`, and the caller resends only as a new request.
+    ///
+    /// ⭐ **A distinct variant because it is a distinct CODE** (G-08j-2): a
+    /// failed send answers the transport's code
+    /// (`entity_handler::send_failed_result`), and this one was a
+    /// `ConnectionError` string a consumer could only tell apart by matching
+    /// *"timed out"*. Every other way the transport ended under a request — a
+    /// `CLOSE` (a secure one's *not admitted* has no §6.12 code; the message
+    /// keeps it), a failed write, a reader gone — answers `connection_broken`.
+    #[error("recv_timeout: {0}")]
+    RecvTimeout(String),
 }
 
 #[cfg(test)]
@@ -7064,6 +7078,178 @@ mod tests {
                 )]),
             ),
         ])])
+    }
+
+    // -----------------------------------------------------------------------
+    // Core `-J` J1 — an entity-native handler runs the expression `register`
+    // recorded (rows EN-PIN-1…3): `register`, a `tree:put` at
+    // `expression_path`, then a dispatch, all through the peer.
+    // -----------------------------------------------------------------------
+
+    /// Bind `compute/literal(n)` at `{pattern}/expr`.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    async fn bind_literal_body(peer: &Peer, pattern: &str, n: i64) {
+        let pid = peer.shared().keypair.peer_id().to_string();
+        let lit = entity_entity::Entity::new(
+            "compute/literal",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(n) }),
+        )
+        .unwrap();
+        peer.tree()
+            .put_async(&format!("/{}/{}/expr", pid, pattern), lit)
+            .await
+            .unwrap();
+    }
+
+    /// `system/handler:register` an entity-native handler at `pattern` whose
+    /// `expression_path` is `{pattern}/expr` — binding nothing there.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    async fn register_over_expr(peer: &Peer, pattern: &str) -> u32 {
+        let mut manifest_fields = vec![
+            (
+                entity_ecf::text("expression_path"),
+                entity_ecf::text(format!("{}/expr", pattern)),
+            ),
+            (
+                entity_ecf::text("internal_scope"),
+                full_internal_scope(pattern),
+            ),
+            (entity_ecf::text("name"), entity_ecf::text("pinned")),
+            (
+                entity_ecf::text("operations"),
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("compute"),
+                    entity_ecf::Value::Map(vec![]),
+                )]),
+            ),
+            (entity_ecf::text("pattern"), entity_ecf::text(pattern)),
+        ];
+        manifest_fields.sort_by(|(a, _), (b, _)| {
+            let ab = entity_ecf::to_ecf(a);
+            let bb = entity_ecf::to_ecf(b);
+            ab.len().cmp(&bb.len()).then(ab.cmp(&bb))
+        });
+        let req = entity_entity::Entity::new(
+            "system/handler/register-request",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "manifest" => entity_ecf::Value::Map(manifest_fields)
+            }),
+        )
+        .unwrap();
+        peer.execute_with_options(
+            "system/handler",
+            "register",
+            req,
+            handler_resource_options(pattern),
+        )
+        .await
+        .unwrap()
+        .status
+    }
+
+    /// Dispatch `compute` at `pattern`: `(status, error code, integer result)`.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    async fn dispatch_pinned(peer: &Peer, pattern: &str) -> (u32, Option<String>, Option<i64>) {
+        let empty = entity_entity::Entity::new(
+            "primitive/null",
+            entity_ecf::to_ecf(&entity_ecf::Value::Null),
+        )
+        .unwrap();
+        let r = peer.execute(pattern, "compute", empty).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        let value = ciborium::from_reader::<ciborium::Value, _>(r.result.data.as_slice())
+            .ok()
+            .and_then(|v| v.as_integer())
+            .map(|i| i128::from(i) as i64);
+        (r.status, code, value.filter(|_| r.status == 200))
+    }
+
+    /// **EN-PIN-1 rebound body.** Register a handler whose `expression_path`
+    /// holds `literal(1)`; rebind the path to `literal(99)`; dispatch: `403
+    /// permission_denied`, nothing evaluated. Control: without the rebinding,
+    /// `1`.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    #[tokio::test]
+    async fn en_pin_1_a_rebound_body_is_permission_denied() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        bind_literal_body(&peer, "app/pin1", 1).await;
+        assert_eq!(register_over_expr(&peer, "app/pin1").await, 200);
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin1").await,
+            (200, None, Some(1)),
+            "control: the registered body runs"
+        );
+
+        bind_literal_body(&peer, "app/pin1", 99).await;
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin1").await,
+            (403, Some("permission_denied".to_string()), None),
+            "a body written at expression_path after register ran under the handler's grant"
+        );
+    }
+
+    /// **EN-PIN-2 re-register.** As EN-PIN-1, then `register` again (a
+    /// registration is replaced by `unregister` + `register` here: `register`
+    /// over a bound handler is `409 path_exists`): `99`. Changing a body is a
+    /// `register`.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    #[tokio::test]
+    async fn en_pin_2_re_registering_runs_the_new_body() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        bind_literal_body(&peer, "app/pin2", 1).await;
+        assert_eq!(register_over_expr(&peer, "app/pin2").await, 200);
+        bind_literal_body(&peer, "app/pin2", 99).await;
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin2").await.0,
+            403,
+            "as EN-PIN-1: the rebound body does not run"
+        );
+
+        let unregistered = peer
+            .execute_with_options(
+                "system/handler",
+                "unregister",
+                entity_entity::Entity::new("primitive/any", vec![0xa0]).unwrap(),
+                handler_resource_options("app/pin2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unregistered.status, 200, "{:?}", unregistered.result);
+        assert_eq!(register_over_expr(&peer, "app/pin2").await, 200);
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin2").await,
+            (200, None, Some(99)),
+            "re-registration records the body now bound"
+        );
+    }
+
+    /// **EN-PIN-3 bound after `register`.** Register with `expression_path`
+    /// unbound; bind it; dispatch: `403 permission_denied` (`register`
+    /// recorded no body). Control: dispatch before binding is §6.1's *No
+    /// runnable body*, `501 unsupported_operation`.
+    #[cfg(feature = "handlers")]
+    #[cfg(feature = "compute")]
+    #[tokio::test]
+    async fn en_pin_3_a_body_bound_after_register_is_permission_denied() {
+        let peer = PeerBuilder::new().keypair(test_keypair()).build().unwrap();
+        assert_eq!(register_over_expr(&peer, "app/pin3").await, 200);
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin3").await,
+            (501, Some("unsupported_operation".to_string()), None),
+            "control: nothing bound is No runnable body"
+        );
+
+        bind_literal_body(&peer, "app/pin3", 1).await;
+        assert_eq!(
+            dispatch_pinned(&peer, "app/pin3").await,
+            (403, Some("permission_denied".to_string()), None),
+            "a body bound after register ran under the handler's grant"
+        );
     }
 
     /// spec-gap §S2(b): a grant whose signature does not verify against the
@@ -11636,15 +11822,26 @@ mod tests {
         // ⚠ **go may have a row asserting the old spelling** — the
         // `(status, code)` pair is cross-impl surface. Routed to go with this
         // build rather than changed quietly.
+        //
+        // ⛔ **RE-TAKEN AGAIN, one step earlier still: core `-K` K2.** The cap
+        // is a ROOT, and §5.5 runs the root's trust as its own pass BEFORE the
+        // per-link loop: with an empty supporting set the root's granter does
+        // not resolve, so root trust refuses (`403 capability_denied`) before
+        // the per-link granter lookup this needle named (`granter identity`).
+        // Same pair; the instrument moves to root trust's own sentence, which
+        // is still a thing only the chain walk says.
         assert_eq!(
-            (status_of(&refused), carries(&refused, "granter identity")),
+            (
+                status_of(&refused),
+                carries(&refused, "root capability granter is not local peer")
+            ),
             (403, true),
             "a partial reference frame MUST be refused when nothing says we \
              minted this cap for this peer — and it MUST fail AT THE CHAIN WALK, \
              not as a missing cap, because the sender still inlined the cap \
-             itself. `granter identity` is a thing only the chain walk resolves, \
-             which is what makes it the instrument; see the note above before \
-             changing the needle"
+             itself. Root trust is a thing only the chain walk judges, which is \
+             what makes it the instrument; see the notes above before changing \
+             the needle"
         );
 
         // 3. A DIFFERENT cap in the ledger — the wielded one still refused.
@@ -14679,8 +14876,10 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
         // Next dispatch fails at the transport → §A1 demotion fires.
-        // (Any EXECUTE_RESPONSE — even 4xx — would be Ok here; only a
-        // transport failure errors.)
+        // ⛔ RE-TAKEN (G-08j-2): a failed send answers the TRANSPORT'S code,
+        // `503 connection_broken` (§6.12), where it was an `Err` whose code
+        // the handler boundary lost. The pair is asserted, so a refusal from
+        // the far side (any other status/code) cannot pass for it.
         let params = entity_entity::Entity::new(
             "system/params",
             entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
@@ -14691,10 +14890,15 @@ mod tests {
         .unwrap();
         let res = client
             .execute(&format!("/{}/system/tree", server_pid), "get", params)
-            .await;
-        assert!(
-            res.is_err(),
-            "expected transport error dispatching over dropped server"
+            .await
+            .expect("a failed send answers, it does not error (G-08j-2)");
+        assert_eq!(
+            (
+                res.status,
+                entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c)
+            ),
+            (503, Some("connection_broken".to_string())),
+            "expected the transport's code dispatching over the dropped server"
         );
 
         // The surviving side flipped to suspect with the transport-error
@@ -15597,12 +15801,18 @@ mod tests {
             )])),
         )
         .unwrap();
-        assert!(
-            client
-                .execute(&format!("/{}/system/tree", server_pid), "get", params)
-                .await
-                .is_err(),
-            "expected a transport error dispatching over the dropped server"
+        // ⛔ RE-TAKEN (G-08j-2): the transport's code, never an `Err`.
+        let res = client
+            .execute(&format!("/{}/system/tree", server_pid), "get", params)
+            .await
+            .expect("a failed send answers, it does not error (G-08j-2)");
+        assert_eq!(
+            (
+                res.status,
+                entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c)
+            ),
+            (503, Some("connection_broken".to_string())),
+            "expected the transport's code dispatching over the dropped server"
         );
 
         let opened = liveness_status_of(&client_shared, &server_hash)

@@ -409,25 +409,15 @@ fn system_protocol_execute_response() -> TypeDefinition {
 }
 
 fn system_protocol_error() -> TypeDefinition {
+    // ⛔ **Exactly the core's block (§3.3, §9.5 "each floor type has one
+    // definition", 0.8.4.11).** The members an extension adds to an error's
+    // `data` (CONTINUATION's `rejected_marker`, S-5's `now`/`bound`, TREE's
+    // `missing_hash`/`declared_by`) are that extension's, carried under
+    // MUST-ignore; publishing them here made the floor type differ from its
+    // block, which go's oracle FAILs at `227ca862`.
     TypeDefBuilder::new("system/protocol/error")
         .field("code", t("primitive/string"))
         .field("message", opt("primitive/string"))
-        // EXTENSION-CONTINUATION §3.10.4 — optional mirror pointer to the
-        // receiver-side `rejected` chain-error marker on a 403 cap-rejection.
-        // Additive; envelopes without it stay valid.
-        .field("rejected_marker", opt("system/hash"))
-        // ⛔ **S-5 rev 6 (#1) — the two values a `stale_request` carries, in
-        // MILLISECONDS since the Unix epoch.** `now` is the receiver's `F` when
-        // it refused and is on **every** `401 stale_request`; `bound` is the
-        // lifetime bound that applied and is present **only** on a refusal for
-        // lifetime. So a sender tells the two refusals apart by `bound`'s
-        // presence — which is the whole reason they are two fields and not one.
-        .field("now", opt("primitive/uint"))
-        .field("bound", opt("primitive/uint"))
-        // EXTENSION-TREE §3.8 R3 / Appendix A — `502 incomplete_walk`'s cut
-        // point: the child that did not resolve and the node that declared it.
-        .field("missing_hash", opt("system/hash"))
-        .field("declared_by", opt("system/hash"))
         .build()
 }
 
@@ -522,49 +512,13 @@ fn system_capability_token() -> TypeDefinition {
 /// PROPOSAL-MULTISIG-CORE-PRIMITIVE §3.2 (M2). Inline value in the cap's
 /// `granter` field when granter is multi-sig (parent must be null per M3).
 fn system_capability_multi_granter() -> TypeDefinition {
+    // ⛔ **`{signers, threshold}`, exactly the core's block.** Rev 4's
+    // `audience` was withdrawn by revision 12 (`MultiGranter::validate` no
+    // longer requires it); the decoder still reads one so an old root decodes,
+    // and the published type no longer names it.
     TypeDefBuilder::new("system/capability/multi-granter")
         .field("signers", arr(t("system/hash")))
         .field("threshold", t("primitive/uint"))
-        // ⛔ **S-7 rev 4: `audience` — REQUIRED, and the one peer at which
-        // this root is valid** (§3.6, §5.5 M6). It MUST be a member of
-        // `signers`.
-        //
-        // Landed §5.5 accepted a K-of-N root at **every** constituent that
-        // signed it, which contradicts the premise the whole of S-7 rests on —
-        // *one peer verifies a chain, so the root peer is the only place a
-        // revocation of it needs to reach* — and contradicts §5.5's own
-        // statement that each participant holds its own capability rooted at
-        // its own peer. A group wanting authority at several peers issues one
-        // root for each.
-        //
-        // ⚠ **Required on the TYPE even though the Rust field is `Option`:**
-        // the decoder must be able to represent an arriving root with no
-        // `audience` in order to **refuse** it (`MultiGranter::validate`), and
-        // that refusal is the live exposure
-        // (`multisig.audience_absent_rejected` measured `200`). Nothing may
-        // read the absent case as *valid anywhere*, which is exactly what
-        // landed §5.5 did.
-        //
-        // ⛔ **`system/hash`, not `system/peer-id` (rev 6, our own A-4).** It is
-        // the `system/peer` **entity hash** of the one peer at which the root is
-        // valid. Revision 4 typed it `system/peer-id`, which made the *"MUST be
-        // a member of `signers`"* check impossible to run where it belongs:
-        // `signers` are hashes, so comparing them against a peer-id needs each
-        // signer's public key, and **a listed signer that has not signed
-        // supplies none**. As a hash it is a byte compare, so it moves into
-        // `MultiGranter::validate` and M6 becomes *"`audience` is the content
-        // hash of the local peer's `system/peer`"*.
-        //
-        // ✅ **The held-group contradiction is CLOSED by rev 8 R-e** — the one
-        // this repo routed as `ARCH-A1` and go routed in its `-08-a` §0. A held
-        // group was *"the existing type with `audience` absent"*, which
-        // contradicted this `required` declaration, so all three seats kept the
-        // declaration and added a separate audience-absent predicate: two types
-        // under one name. A group is now
-        // [`crate::TYPE_CAP_MULTI_GRANTER_GROUP`], `{signers, threshold}`, and
-        // this type stays exactly as it was — a **root's** granter, `audience`
-        // required.
-        .field("audience", t("system/hash"))
         .build()
 }
 
@@ -610,31 +564,17 @@ fn system_capability_revocation() -> TypeDefinition {
     // handler-set wall-clock millis since Unix epoch; caller-supplied
     // values MUST be ignored (V7 §6.2 cross-cutting timestamp convention).
     //
-    // ⛔ **Two fields the declaration was missing while the handler wrote
-    // them** (S-7 rev 5: `expires_at`, `revoked_by`).
-    // `build_revocation_entity` has emitted `revoked_by` and `expires_at` since
-    // the rev-5 build, so the served type definition under-described the entity
-    // this peer binds — a `type:get` consumer validating a marker we wrote
-    // against the type we publish would have called our own marker malformed.
-    // The gap was invisible here because nothing validates an entity against a
-    // served definition at this seat.
-    //
-    // ⛔ **`charged_to` is GONE with the quota it served** (rev 9 §15; §5's
-    // removal rule). It carried *whose count a case-(b) marker spent* so the
-    // count could be rebuilt from the subtree after a restart. There is no
-    // count: *"every record lives only as long as what it records"*, and this
-    // marker's `expires_at` is that lifetime.
-    //
-    // **`revoked_by` is REQUIRED** (rev 8 R-h). py's premise — that a peer's own
-    // markers have no caller to name — is answered by naming the peer: *"this
-    // peer is the revoker of what it revokes on its own decision"*
-    // (`EXTENSION-ROLE`'s unassign, `EXTENSION-IDENTITY`'s cascade).
+    // ⛔ **`{token, reason?, revoked_at}`, exactly the core's block.** Rev 5's
+    // `expires_at` and `revoked_by` are gone: revision 12 withdrew `revoked_by`
+    // (R-14a-3) and revision 13 the marker's `expires_at` (*"Expiry is a
+    // reading of a clock, and no marker is dropped on it"*, §5.1). The marker
+    // writer (`entity_handler::write_revocation_marker_async`) writes these
+    // three and nothing else, so the type we publish describes the marker we
+    // bind and its bytes are go's for the same revocation.
     TypeDefBuilder::new("system/capability/revocation")
         .field("token", t("system/hash"))
         .field("reason", opt("primitive/string"))
         .field("revoked_at", t("primitive/uint"))
-        .field("expires_at", opt("primitive/uint"))
-        .field("revoked_by", t("system/hash"))
         .build()
 }
 
@@ -1063,13 +1003,21 @@ fn system_handler() -> TypeDefinition {
             opt_arr(t("system/capability/grant-entry")),
         )
         .field("expression_path", opt("system/tree/path"))
+        // ⚠ **`expression` is NOT declared here, deliberately, until core `-J`
+        // folds.** `register` stores it (J1: the hash bound at
+        // `expression_path`, `extensions/handler-ops`), and dispatch reads it;
+        // the published descriptor stays the landed `0.8.4` shape until the
+        // fold adds `expression: {type_ref: "system/hash", optional: true}`
+        // (go: *"Store system/handler.expression, and do not publish it in
+        // system/type/system/handler until -J folds"*).
         .build()
 }
 
 fn system_handler_manifest() -> TypeDefinition {
+    // Exactly the core's block (§3.12): no `extends`, and `pattern` is
+    // descriptive and optional (the install path is the resource's).
     TypeDefBuilder::new("system/handler/manifest")
-        .extends("system/handler/interface")
-        .field("pattern", t("system/tree/path"))
+        .field("pattern", opt("system/tree/path"))
         .field("name", t("primitive/string"))
         .field("operations", map(t("system/handler/operation-spec")))
         // S-13: `constraint_keys`, the same field as on `system/handler`.
@@ -4699,10 +4647,14 @@ mod tests {
         assert_eq!(h.extends, None);
     }
 
+    /// Re-taken at 0.8.4.11: the manifest is exactly its §3.12 block, which
+    /// names no `extends` and makes `pattern` optional (go's oracle FAILs any
+    /// difference from a §9.5 block at `227ca862`).
     #[test]
-    fn test_handler_manifest_extends_interface() {
+    fn test_handler_manifest_is_its_block() {
         let m = system_handler_manifest();
-        assert_eq!(m.extends, Some("system/handler/interface".to_string()));
+        assert_eq!(m.extends, None);
+        assert!(m.fields.get("pattern").expect("pattern").optional);
     }
 
     #[test]

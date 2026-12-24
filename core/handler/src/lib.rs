@@ -106,6 +106,28 @@ pub fn no_open_connection_result(target: &str) -> HandlerResult {
     )
 }
 
+/// §6.12's `connection_broken`: *"Transport closed before response."*
+pub const CODE_CONNECTION_BROKEN: &str = "connection_broken";
+
+/// §6.12's `recv_timeout`: the per-request deadline (§6.11(c)) fired before
+/// any valid response.
+pub const CODE_RECV_TIMEOUT: &str = "recv_timeout";
+
+/// ⛔ **A send that failed over an established session answers the
+/// TRANSPORT'S code, marked `open_connection_only` or not** (G-08j-2; core
+/// §6.8: *"A send over such a session that fails answers as any send does
+/// (§6.12: `connection_broken` or `recv_timeout`, its outcome unknown), and the
+/// mark adds no resend (§6.11(c))"*). `503` either way; never
+/// [`no_open_connection_result`], which says no frame was sent.
+pub fn send_failed_result(timed_out: bool, detail: &str) -> HandlerResult {
+    let entity = if timed_out {
+        error_entity(CODE_RECV_TIMEOUT, detail)
+    } else {
+        error_entity(CODE_CONNECTION_BROKEN, detail)
+    };
+    HandlerResult::error(STATUS_UNAVAILABLE, entity)
+}
+
 // ---------------------------------------------------------------------------
 // ExecuteFn — handler-to-handler dispatch (§6.8)
 // ---------------------------------------------------------------------------
@@ -894,7 +916,111 @@ impl Row1Refusal {
     }
 }
 
+/// ⛔ **The authority an act taken at this dispatch runs under — the
+/// dispatch's EXPLICIT state, never inferred** (core §5.2: *"supplied
+/// explicitly, never inferred"*; §6.2 *Mints at a caller's request*; arch
+/// `-08-u` §3, B-466). Read it through [`HandlerContext::act_authority`], the
+/// one statement of the rule.
+///
+/// ⚠ **The author never decides.** It says who signed or sent a request, not
+/// under what authority it runs: an in-process sub-dispatch carries the
+/// chain's author (the local peer's, for anything the peer started), so a site
+/// that reads *"authored by this peer"* as *"the peer's own act"* lets every
+/// sub-dispatch skip the bound a caller would meet. No principal is not the
+/// peer's own act either: it is a handler acting on its own behalf, or nothing.
+#[derive(Debug, Clone, Copy)]
+pub enum ActAuthority<'a> {
+    /// The peer's own act (§6.2: *"startup, local configuration, the handlers
+    /// it registers itself"*) — a peer-root dispatch (§6.8 row 3) serving no
+    /// principal. Bounded by what it declares; mints carry no `minted_under`.
+    PeerOwnAct,
+    /// A caller's request: §6.8 row 1's principal, and the content hash that
+    /// names it for rule 3 (`None` only on a context no dispatcher built — a
+    /// mint that must name it refuses).
+    Caller {
+        capability: &'a CapabilityToken,
+        hash: Option<Hash>,
+    },
+    /// A handler acting on its own behalf (§6.2: *"bounded by and minted
+    /// under its own grant"*; §6.8 row 2) — the DISPATCHING handler's grant,
+    /// which the sub-dispatch's handler-level check ran against.
+    OwnBehalf {
+        grant: &'a CapabilityToken,
+        hash: Hash,
+    },
+    /// None of the above: no principal, not the peer's own act, and no
+    /// dispatching grant. An absent authority has no grants (§6.3, 0.8.3.17):
+    /// refuse `403 capability_denied`.
+    Absent,
+}
+
+impl<'a> ActAuthority<'a> {
+    /// The capability that bounds the act by §6.2 rules 1–3, and the hash
+    /// rule 3 records — `None` for the peer's own act (unbounded) and for
+    /// [`Self::Absent`] (refused; ask [`Self::is_absent`] first).
+    pub fn bounding(&self) -> Option<(&'a CapabilityToken, Option<Hash>)> {
+        match *self {
+            Self::Caller { capability, hash } => Some((capability, hash)),
+            Self::OwnBehalf { grant, hash } => Some((grant, Some(hash))),
+            Self::PeerOwnAct | Self::Absent => None,
+        }
+    }
+
+    /// The peer's own act.
+    pub fn is_peer_own_act(&self) -> bool {
+        matches!(self, Self::PeerOwnAct)
+    }
+
+    /// An act at no authority, which every site refuses.
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
 impl HandlerContext {
+    /// ⛔ **The one reading of [`ActAuthority`]** — every site that decides
+    /// whether an act is the peer's own, or under what authority it is bounded,
+    /// asks here (gate `core/handler/tests/own_act_is_never_read_from_the_author.rs`).
+    ///
+    /// A presented principal is always a caller's request, whatever else the
+    /// dispatch is; then the peer-root dispatch is the peer's own act; then a
+    /// sub-dispatch's dispatching grant is the handler's own behalf; otherwise
+    /// there is no authority.
+    pub fn act_authority(&self) -> ActAuthority<'_> {
+        if let Some(capability) = self.principal_capability.as_ref() {
+            return ActAuthority::Caller {
+                capability,
+                hash: self.capability_hash,
+            };
+        }
+        if self.peer_root {
+            return ActAuthority::PeerOwnAct;
+        }
+        match self.dispatching_grant.as_ref() {
+            Some((grant, hash)) => ActAuthority::OwnBehalf { grant, hash: *hash },
+            None => ActAuthority::Absent,
+        }
+    }
+
+    /// The capability an operation that ATTENUATES (`request`'s floor, ROLE's
+    /// RL2) bounds this act by: the act's authority for a caller's request or
+    /// a handler's own behalf ([`ActAuthority::bounding`]); for the peer's own
+    /// act, the capability its own root dispatch declared, if it declared one
+    /// — §6.2: the peer's own acts *"are bounded by what they declare"*.
+    ///
+    /// ⚠ **On the peer's own act `caller_capability` is that declaration and
+    /// nothing else**: `peer_root` is set only on a root dispatch
+    /// (`DispatchCeiling::PeerRoot`), whose `caller_capability` is the one its
+    /// starter passed (the SDK's owner self-cap) and never one propagated from
+    /// another caller's chain. It only narrows: `None` is refused by every
+    /// reader, as no authority is.
+    pub fn attenuation_floor(&self) -> Option<&CapabilityToken> {
+        match self.act_authority() {
+            ActAuthority::PeerOwnAct => self.caller_capability.as_ref(),
+            authority => authority.bounding().map(|(capability, _)| capability),
+        }
+    }
+
     /// §6.8 **row 1** for ONE access — *"both MUST pass"* `[MUST]` (§6.3
     /// `check_caller_path`; 0.8.3.1, ceiling 0.8.3.2).
     ///

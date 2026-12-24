@@ -49,20 +49,19 @@ pub struct RoleExclusionSweepHook {
     /// `location_index` (on a peer the dispatcher's synchronous write).
     pipeline: Arc<dyn WritePipeline>,
     local_peer_id: String,
-    /// This peer's identity hash — the `revoked_by` of every marker the sweep
-    /// writes (rev 8 R-h: *"a marker this peer writes on its own decision …
-    /// names this peer"*). A parameter, so a hook cannot be built that sweeps
-    /// without being able to mark.
-    identity_hash: Hash,
     qualified_pattern: String,
 }
 
 impl RoleExclusionSweepHook {
+    /// `_identity_hash` named the `revoked_by` of every marker the sweep wrote
+    /// (rev 8 R-h). Revision 12 withdrew `revoked_by`, so a marker names no
+    /// revoker and the hook reads nothing from it; the parameter stays so the
+    /// public constructor does not move.
     pub fn new(
         content_store: Arc<dyn ContentStore>,
         location_index: Arc<dyn LocationIndex>,
         local_peer_id: String,
-        identity_hash: Hash,
+        _identity_hash: Hash,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/role", local_peer_id);
         Self {
@@ -70,7 +69,6 @@ impl RoleExclusionSweepHook {
             pipeline: Arc::new(entity_store::Unhooked::new(location_index.clone())),
             location_index,
             local_peer_id,
-            identity_hash,
             qualified_pattern,
         }
     }
@@ -125,7 +123,6 @@ impl RoleExclusionSweepHook {
             &self.location_index,
             &self.pipeline,
             &self.local_peer_id,
-            self.identity_hash,
             &parsed.context,
             &parsed.peer_id,
         )

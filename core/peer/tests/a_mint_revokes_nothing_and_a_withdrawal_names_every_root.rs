@@ -438,13 +438,10 @@ async fn f5_a_withdrawal_names_every_root_and_each_revoke_lands() {
         sorted(vec![t1.content_hash, t2.content_hash, t3.content_hash]),
         "-F F3: the records name every root issued to R"
     );
-    let granter = server.shared.identity_hash;
     for root in &named {
         entity_handler::write_revocation_marker_async(
             &server.pid,
             root,
-            granter,
-            None,
             entity_capability::wall_clock_ms(),
             server.shared.content_store.as_ref(),
             server.shared.pipeline.as_ref(),
@@ -520,8 +517,6 @@ async fn f3_naming_reads_the_records_by_grantee_and_reports_what_it_cannot_judge
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &revoked.content_hash,
-        granter,
-        None,
         now,
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),
@@ -632,8 +627,6 @@ async fn f11_the_naming_counts_an_expired_root() {
     entity_handler::write_revocation_marker_async(
         &server.pid,
         &t2.content_hash,
-        granter,
-        None,
         now,
         server.shared.content_store.as_ref(),
         server.shared.pipeline.as_ref(),

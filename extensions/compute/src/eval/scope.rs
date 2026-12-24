@@ -234,6 +234,12 @@ fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
 /// peer's own act, or bound at a path the evaluation may `get`). Never
 /// because the content store holds it.
 fn admit_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
+    // ⛔ §4.8: a frame without authority admits nothing supplied or readable,
+    // so an environment this evaluation did not capture is unreachable there
+    // (`scope_unreachable`, N8).
+    if !ctx.authority {
+        return None;
+    }
     if let Some(e) = ctx
         .included
         .get(hash)

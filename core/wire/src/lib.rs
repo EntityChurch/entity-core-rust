@@ -93,7 +93,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     while got < 4 {
         // `read` rather than `read_exact`: a 0 return is EOF, and at got == 0
         // that is the clean frame boundary the caller must NOT answer.
-        let n = reader.read(&mut len_buf[got..]).await?;
+        let n = read_or_ended(reader, &mut len_buf[got..], got > 0).await?;
         if n == 0 {
             if got == 0 {
                 return Err(WireError::Io(std::io::Error::new(
@@ -119,7 +119,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let mut payload = vec![0u8; len as usize];
     let mut filled = 0usize;
     while filled < payload.len() {
-        let n = reader.read(&mut payload[filled..]).await?;
+        let n = read_or_ended(reader, &mut payload[filled..], true).await?;
         if n == 0 {
             return Err(WireError::TruncatedFrame {
                 phase: "payload",
@@ -131,6 +131,26 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
     tracing::Span::current().record("bytes", len);
     Ok(payload)
+}
+
+/// One read, with the transport's end reported as **zero bytes** however the
+/// reader spells it — inside a started frame.
+///
+/// A TCP stream ends as `Ok(0)`; a TLS stream whose TCP stream ends without
+/// `close_notify` ends as an `UnexpectedEof` **error** (`tls13`'s C-5: truncation
+/// is decided by `CLOSE`, and `close_notify` is TLS housekeeping nothing in the
+/// session reads). Inside a frame both are the same event, a frame the transport
+/// cut, owed `400 invalid_request` (§4.11, a2-end). At the boundary the error is
+/// left as it is: the clean end, owing nothing.
+async fn read_or_ended<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    in_frame: bool,
+) -> std::io::Result<usize> {
+    match reader.read(buf).await {
+        Err(e) if in_frame && e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------

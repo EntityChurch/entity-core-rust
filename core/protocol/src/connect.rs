@@ -2140,6 +2140,9 @@ mod connect_error_contract_tests {
         /// Members written verbatim over whatever the axes above wrote — a
         /// value of the wrong type, which the typed axes cannot spell.
         raw: Vec<(&'static str, entity_ecf::Value)>,
+        /// The same for the PROOF's members — a `role` spelled outside §3.8's
+        /// two, which [`SessionRole`] cannot spell. Signed as written.
+        proof_raw: Vec<(&'static str, entity_ecf::Value)>,
     }
 
     impl<'a> Authenticate<'a> {
@@ -2161,6 +2164,7 @@ mod connect_error_contract_tests {
                 format: FMT,
                 grant: None,
                 raw: vec![],
+                proof_raw: vec![],
             }
         }
 
@@ -2236,6 +2240,23 @@ mod connect_error_contract_tests {
             }
             .to_entity()
             .unwrap();
+            let proof_entity = if self.proof_raw.is_empty() {
+                proof_entity
+            } else {
+                let v: ciborium::Value =
+                    ciborium::from_reader(proof_entity.data.as_slice()).unwrap();
+                let mut entries = v.as_map().unwrap().clone();
+                for (k, val) in &self.proof_raw {
+                    entries.retain(|(key, _)| key.as_text() != Some(k));
+                    entries.push((entity_ecf::text(*k), val.clone()));
+                }
+                Entity::new_with_format(
+                    crate::session_proof::TYPE_SESSION_PROOF,
+                    entity_ecf::to_ecf(&entity_ecf::Value::Map(entries)),
+                    entity_hash::HASH_ALGORITHM_SHA256,
+                )
+                .unwrap()
+            };
 
             // ⛔ **The signature targets the PROOF** (§4.6 step 2). Pre-`.26`
             // it targeted the declaration; a probe that kept the old target
@@ -2319,6 +2340,37 @@ mod connect_error_contract_tests {
              would let the signature rest on two bindings' 32-byte values never colliding \
              — the assumption K-1 exists to remove"
         );
+    }
+
+    /// ⛔ **A proof whose `role` is not spelled exactly is §4.6 step 1, `401
+    /// authentication_failed`** (arch `-08-r` §3: *"a `session-proof` `role`
+    /// not spelled exactly → §4.6 step 1: `401 authentication_failed`"*; go
+    /// `-08-j` §3). Driven through `process_authenticate`, the proof otherwise
+    /// correct and signed as written. It answered `400 invalid_request`: the
+    /// parser filed every proof member under §4.7 step 4, which is the
+    /// `authenticate` PARAMS' structure, not a proof in `included`. CONTROL: an
+    /// absent `role` and a `binding` of the wrong type are the same step, and
+    /// the correctly spelled proof authenticates.
+    #[test]
+    fn a_proof_whose_role_is_not_spelled_exactly_is_401() {
+        let remote = kp(2);
+        let mut a = Authenticate::good(&remote);
+        a.proof_raw = vec![("role", entity_ecf::text("Initiator"))];
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "\"Initiator\" is not \"initiator\" (§4.6 step 1)"
+        );
+        let mut a = Authenticate::good(&remote);
+        a.proof_raw = vec![("binding", entity_ecf::text("not bytes"))];
+        assert_eq!(
+            pair_for(&a.envelope()),
+            (401, "authentication_failed".to_string()),
+            "a proof member of the wrong type is a proof that does not hold"
+        );
+        let mut conn = responder();
+        conn.process_authenticate(&Authenticate::good(&remote).envelope())
+            .expect("control: the correctly spelled proof authenticates");
     }
 
     /// ⛔ **K-2 — a proof covering ANOTHER declaration is refused**, which is

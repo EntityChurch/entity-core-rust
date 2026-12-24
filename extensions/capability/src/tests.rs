@@ -2913,6 +2913,54 @@ async fn p2_readability_outranks_the_peers_value_code() {
     );
 }
 
+/// ⛔ **Rung 3 splits on whether the `peers` value DECODES as a peer-id**
+/// (§3.6's grant-readability rule 1; arch `-08-r` §3): *"A grant unreadable
+/// **only** because a `peers` value decodes as a peer-id in a form §1.5 does
+/// not admit is `400 unsupported_key_type`; with any other defect present,
+/// `400 invalid_request`."* A readable grant whose `peers` value is
+/// `not-a-peer-id` (decodes as nothing) is `invalid_request`; one whose value
+/// is an Ed25519 key in SHA-256 form (decodes, form not admitted) is
+/// `unsupported_key_type`. **Failed at `02f4a724`**: the first answered `400
+/// unsupported_key_type` — every non-canonical value took the key-type code.
+#[tokio::test]
+async fn rung3_a_peers_value_that_does_not_decode_is_invalid_request_not_a_key_type() {
+    let (handler, _kp, identity_hash, pid, _store) = make_handler();
+    let author = caller_author_hash();
+    // An Ed25519 identity in the SHA-256 form §1.5 no longer admits
+    // (`core/capability`'s `A_SHA`): it decodes as a peer-id.
+    const SHA_FORM: &str = "2KMCSpFu3JwJeo1rPZ5gvGjLZjGtquTFT962uonUEUinA7";
+    for (value, want) in [
+        ("not-a-peer-id", "invalid_request"),
+        (SHA_FORM, "unsupported_key_type"),
+    ] {
+        let mut grant = readable_grant_value().into_map().unwrap();
+        grant.push((
+            entity_ecf::text("peers"),
+            ciborium::Value::Map(vec![(
+                entity_ecf::text("include"),
+                ciborium::Value::Array(vec![entity_ecf::text(value)]),
+            )]),
+        ));
+        let ctx = make_ctx(
+            "request",
+            raw_grants_params(
+                "system/capability/request",
+                Some(ciborium::Value::Array(vec![ciborium::Value::Map(grant)])),
+                vec![],
+            ),
+            Some(caller_cap_tree_get_all(&pid, identity_hash)),
+            author,
+            None,
+        );
+        let res = handler.handle(&ctx).await.unwrap();
+        assert_eq!(
+            (res.status, result_code(&res).as_str()),
+            (STATUS_BAD_REQUEST, want),
+            "`peers: [{value:?}]` at mint"
+        );
+    }
+}
+
 /// ⛔ **F2 (`-41-C`, row F2-b): `configure` IS AUTHORIZED ON THE PATH IT
 /// WRITES.** A caller whose `configure` grant covers only `policy/{X}` wrote
 /// any entry, `default` and the owner's included, because the target rides in

@@ -111,7 +111,6 @@ pub(crate) async fn sweep_role_derived_tokens_on(
     location_index: &Arc<dyn LocationIndex>,
     pipeline: &Arc<dyn WritePipeline>,
     local_peer_id: &str,
-    identity_hash: Hash,
     context: &str,
     peer_id: &str,
 ) -> Result<Vec<Hash>, SweepFailure> {
@@ -137,15 +136,9 @@ pub(crate) async fn sweep_role_derived_tokens_on(
             error,
         };
         if is_cap {
-            write_marker_on(
-                content_store,
-                pipeline.as_ref(),
-                local_peer_id,
-                identity_hash,
-                entry.hash,
-            )
-            .await
-            .map_err(failed)?;
+            write_marker_on(content_store, pipeline.as_ref(), local_peer_id, entry.hash)
+                .await
+                .map_err(failed)?;
         }
         let (removed, cascade) = pipeline
             .remove_async(&entry.path, entity_store::EmitContext::default())
@@ -158,27 +151,19 @@ pub(crate) async fn sweep_role_derived_tokens_on(
     Ok(revoked)
 }
 
-/// Write `token`'s revocation marker, `revoked_by` this peer (or the caller),
-/// expiring with the token's chain. Idempotent
-/// (`entity_handler::write_revocation_marker_async`). ⛔ **`Err`: the store
-/// refused it, and nothing is revoked.** ⚠ A chain link that cannot be read
-/// gives no `expires_at` — a PERMANENT marker, the direction
-/// `write_revocation_marker_async` documents as safe.
+/// Write `token`'s revocation marker, `{token, revoked_at}` (§3.6; rev 8's
+/// `revoked_by` and rev 5's `expires_at` were withdrawn at revisions 12–13).
+/// Idempotent (`entity_handler::write_revocation_marker_async`). ⛔ **`Err`:
+/// the store refused it, and nothing is revoked.**
 pub(crate) async fn write_marker_on(
     content_store: &dyn ContentStore,
     pipeline: &dyn WritePipeline,
     local_peer_id: &str,
-    revoked_by: Hash,
     token: Hash,
 ) -> Result<(), StoreError> {
-    let expires_at = entity_handler::load_earliest_chain_expiry(&token, content_store)
-        .await
-        .unwrap_or(None);
     entity_handler::write_revocation_marker_async(
         local_peer_id,
         &token,
-        revoked_by,
-        expires_at,
         web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()

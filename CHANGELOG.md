@@ -13,18 +13,26 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
-The round below implements core `-F`, `-G` and `-H` and the `EXTENSION-COMPUTE` proposal *a reactive re-evaluation
-verifies the authority it runs under*, which have since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.10 and `EXTENSION-COMPUTE`
-3.40, and proposals that have not yet folded: core `-E` DRAFT 2 (its E1 withdrawn by Amendment 2), `-A` R4 and R8,
-`-38-D` D1–D3, core `-I` DRAFT 1 (*a dispatch that may not dial*) and the `EXTENSION-NETWORK` proposal that applies it to
-§10's ladder, DRAFT 1.
+The round below implements core `-F`, `-G`, `-H` and `-I` and the `EXTENSION-COMPUTE` proposal *a reactive
+re-evaluation verifies the authority it runs under*, which have since folded as `ENTITY-CORE-PROTOCOL` 0.8.4.12,
+`EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.40, and proposals that have not yet folded: core `-E` DRAFT 2 (its E1
+withdrawn by Amendment 2), `-A` R4 and R8, `-38-D` D1–D3, core `-J` DRAFT 1 (*an entity-native handler runs the
+expression `register` recorded*), core `-K` DRAFT 1 (*a caveat binds delegation from its carrier, the chain step runs its
+passes in one order*), and the `EXTENSION-COMPUTE` drafts *code that arrives as data runs with no authority* and *the
+content-store allowance is `true`, and `install` admits what it allows*.
 
 ### Changed in ways that can break an existing caller
 
 **Breaking: yes.** The wire changed (`validate`'s request), a handshake no longer revokes, and several
 requests now answer with a refusal where they were served. Three public structs gained a field
 (`ExecuteOptions`, `HandlerContext`, `entity_relay::ForwardCtx`), which breaks a caller that builds one
-with a struct literal and no `..Default::default()`.
+with a struct literal and no `..Default::default()`. `PeerError` gained a variant (`RecvTimeout`), which breaks
+an exhaustive `match`. Two public functions changed their parameters: `entity_compute::dispatch_entity_native_async`
+takes the handler's recorded expression hash, and `entity_handler::write_revocation_marker_async` no longer takes a
+revoker or an expiry. `CapabilityToken::to_ecf` and `to_entity` now fail on a decoded token whose
+`delegation_caveats` hold anything they did not read, where they dropped it. A published type changed shape:
+`system/capability/revocation`, `system/capability/multi-granter`, `system/handler/manifest` and
+`system/protocol/error` are now exactly their core blocks.
 
 - **A dispatch can be marked `open_connection_only`, and then it opens no connection.** Set
   `ExecuteOptions::open_connection_only` where a dispatch starts (`Peer::execute_with_options`, the SDK's
@@ -32,8 +40,8 @@ with a struct literal and no `..Default::default()`.
   causes on this peer are carried by a session already open with the target, in either direction,
   including a session the target opened to this peer. With no session open they fail `503
   no_open_connection`: nothing is dialed, no traversal or relay fallback is tried, and no peer status is
-  written. A send that fails over a session believed open still marks the peer `suspect`, as without the
-  mark, and then answers `no_open_connection`. A sub-request inherits the mark whatever options it is
+  written. A send that fails over a session believed open marks the peer `suspect` and answers the
+  transport's code, as without the mark (see below); nothing is resent. A sub-request inherits the mark whatever options it is
   given, and the mark is never sent: a peer serving a marked request opens its own connections as usual.
   It is honoured on each road that could connect: a handler's remote sub-dispatch, the delivery of a
   marked dispatch's own `deliver_to` result, a relay's forward to its next hop (refused `503`, never
@@ -42,6 +50,56 @@ with a struct literal and no `..Default::default()`.
   `entity_handler::no_open_connection_result`, `RemoteState::open_session`, a provided
   `PeerLink::open_session`, `ForwardCtx::open_connection_only`. The conformance scaffold's
   `system/validate/dispatch-outbound` accepts `open_connection_only: true` to mark its own sub-dispatch.
+- **Behaviour: code that arrives as data runs with no authority.** An expression `compute/lookup/tree` reads is
+  evaluated with no capability, no dispatch, no content-store allowance and no sealed set, in an empty scope, and admits
+  only what the evaluation itself created; a cell holding a literal still reads as its value. A closure runs with the
+  applying frame's authority only if this evaluation built it from code that has authority (keyed by its content
+  hash), in `compute/apply` and in `map`, `filter`, `fold` and `group-by`; any other closure runs with none. A `store`
+  or a closure body reached that way answers `not_found`, a bare tree read `permission_denied`. Recursion by
+  self-application is unaffected. A `store` whose `path` does not resolve answers `not_found` (it was
+  `invalid_expression`).
+- **Behaviour: an installation runs the expression it audited.** A re-evaluation runs `root_expression`; a root path
+  rebound to another hash writes `compute/error{root_expression_changed}` at the result path and freezes the
+  subgraph. The root path is a dependency of its own subgraph, so the rebinding triggers the freeze. Re-installing runs
+  the new expression.
+- **Behaviour: an entity-native handler runs the expression `register` recorded.** `register` stores the hash bound at
+  `expression_path` as the handler's `expression`; a dispatch whose binding has another hash, or where none was
+  recorded, is `403 permission_denied` and nothing is evaluated. An unbound `expression_path` is `501
+  unsupported_operation` (it was `404 handler_expression_missing`). Changing a handler's body is a `register`. The
+  field is stored and not yet published in the `system/handler` type.
+- **Behaviour: a delegation caveat binds delegation from its carrier, and never the carrier.** A link whose own
+  `delegation_caveats` hold an unknown key, a mistyped value or a non-map is admitted for its grants; every link
+  delegated from it is `403 capability_denied`.
+- **Behaviour: the chain step runs its passes in one order.** After the leaf's grantee tests and the collection: the
+  structural pass over every link (type, the multi-granter rules, a scope pattern that can match nothing: `403
+  capability_denied`), then the address format of every link (`400 unsupported_content_hash_format`), then the root's
+  trust, then link by link from the leaf. A link whose granter does not resolve is `403 capability_denied`; `401
+  unresolvable_grantee` is the leaf's only. Some inputs with faults in two passes change code.
+- **Behaviour: a negative or out-of-range `created_at`, `not_before` or `expires_at` on a presented token is `403
+  capability_denied`** (it was `400`). A bignum is refused at the frame, `400 non_canonical_ecf`, as before.
+- **Behaviour: a mint whose `peers` value does not decode as a peer-id is `400 invalid_request`** (it was `400
+  unsupported_key_type`, which stays for a value that decodes in a form the protocol does not admit).
+- **Behaviour: a send that fails over an established session answers `503 connection_broken`, or `503
+  recv_timeout` when its deadline fired**, whether or not the dispatch was marked `open_connection_only`. An unmarked
+  one surfaced an internal error; a marked one answered `no_open_connection`. New:
+  `entity_handler::send_failed_result`, `CODE_CONNECTION_BROKEN`, `CODE_RECV_TIMEOUT`.
+- **Behaviour: whose authority an act runs under is read from the dispatch, never from its author.** A request authored
+  by this peer's own identity that presents a capability is bounded by that capability; a handler's in-process
+  sub-dispatch with no principal is bounded by the handler's own grant. This moves `system/signature:keep` (an
+  in-process `keep` was unbounded), `system/continuation:install` and `resume` (`deliver_to` is bounded, and `resume`
+  now honours it), `system/capability:configure` and `system/handler:register` at an in-process principal's request
+  (minted under that principal's capability; `register` refused it, `configure` recorded nothing), `request` and
+  `system/role`'s assign, define and re-derive (attenuated from the act's authority, not from the capability an
+  earlier hop presented), `system/identity:configure` on a handler's own behalf (minted under its grant; it was
+  refused), and the tree's admission of a handler's own-behalf read. New: `entity_handler::ActAuthority`,
+  `HandlerContext::act_authority`, `HandlerContext::attenuation_floor`.
+- **Behaviour: a session proof whose `role` is absent, mistyped or not spelled exactly is `401
+  authentication_failed`** (it was `400 invalid_request`).
+- **Behaviour: a frame cut by the counterpart's `CLOSE` on an established session ends it with no byte sent**; a frame
+  cut by the transport is still answered `400 invalid_request`.
+- **Behaviour: a revocation marker is `{token, reason?, revoked_at}`.** Markers written by `system/role`, by
+  `system/identity`'s cascade, by the peer and by the SDK carried `revoked_by` and could carry `expires_at`, so one
+  revocation had two encodings; they now match what `system/capability:revoke` writes.
 - **Behaviour: a withdrawal's naming is incomplete over an entity at an authority home whose `data` is not
   a map, whatever its type.** Such an entity was read as resting on no root when its type declares no
   `minted_under`; it is now listed as unjudged in `IssuedRoots::Incomplete`, and every root the naming
@@ -178,6 +236,10 @@ with a struct literal and no `..Default::default()`.
   whose transport cannot tell whether a link is open, such as an HTTP fetch, is not asked. A declared intent on any other trigger may dial, and the host's own limit is
   lifted for it (`Reach::arm`). A truncated answer carries the point the next pass resumes from.
   `OpenOnly` is honoured by each source until the kernel has a dispatch mode that refuses to dial.
+- **Compute's content-store tier.** An evaluation whose authorizing grant entry carries
+  `allowances.content_store_access: true` (that value only) resolves a hash from the content store; `install` admits a
+  `compute/lookup/hash` with no path hint under such an entry, and still answers `400 no_authorization_path` without
+  it.
 - **SDK: `PeerContext::network()`** (feature `network`), typed `maintain_peer` and `release_peer` for
   `system/network`'s kept links.
 
@@ -191,6 +253,14 @@ with a struct literal and no `..Default::default()`.
   stored. Such a frame is now refused `400 hash_mismatch` at the receive boundary (`WireError::IncludedKeyMismatch`),
   and `ensure_closure` keeps a fetched body only if it re-hashes to its key, failing `EnsureClosureError::Decode`
   otherwise and storing nothing from that response.
+- **Security:** a stored capability chain holding a link with a negative or out-of-range time was read as having no
+  bound on that side; it is now refused. A stored link, or a handler's grant, whose `created_at` is later than the
+  verifier's clock plus its skew is not yet valid, as on the request path.
+- Over `tls13`, a frame cut by the end of the transport (no `CLOSE`, no `close_notify`) is answered `400
+  invalid_request`, as over `ecs` and `plain`; the session ended with no answer. A TLS stream reports that end as an
+  error rather than as zero bytes, and it was read as the clean end between frames.
+- Re-encoding a decoded capability token no longer drops `delegation_caveats` members it did not read, which widened
+  the link; it fails instead.
 - A blob whose declared `total_size` disagrees with its chunks, or one carrying an empty chunk, is no
   longer reassembled or written to disk: `reassemble_async` and `reassemble_stream_async` now reach the
   same completeness verdict `verify_content_async` does (`SizeMismatch`, `EmptyChunk`), so this peer and a

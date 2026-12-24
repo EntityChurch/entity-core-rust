@@ -255,3 +255,39 @@ fn subscription_record_declares_exactly_its_members() {
         ],
     );
 }
+
+/// ⛔ **Four floor types are exactly their core blocks** (0.8.4.11, §9.5 *each
+/// floor type has one definition*). go's oracle at `227ca862` FAILed all four
+/// against us — `audience` (withdrawn by revision 12), `revoked_by` and
+/// `expires_at` (revisions 12–13), the extension members of an error's `data`,
+/// and a manifest that `extends` the interface with `pattern` required — while
+/// every test here was green. `extends` is pinned too, since a closed member
+/// set says nothing about it.
+#[test]
+fn four_floor_types_are_exactly_their_core_blocks() {
+    expect(
+        "system/protocol/error",
+        &[("code", false), ("message", true)],
+    );
+    expect(
+        "system/capability/multi-granter",
+        &[("signers", false), ("threshold", false)],
+    );
+    expect(
+        "system/capability/revocation",
+        &[("token", false), ("reason", true), ("revoked_at", false)],
+    );
+    expect(
+        "system/handler/manifest",
+        &[
+            ("pattern", true),
+            ("name", false),
+            ("operations", false),
+            ("max_scope", true),
+            ("internal_scope", true),
+            ("constraint_keys", true),
+            ("expression_path", true),
+        ],
+    );
+    assert_eq!(find("system/handler/manifest").unwrap().extends, None);
+}

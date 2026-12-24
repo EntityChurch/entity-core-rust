@@ -436,6 +436,11 @@ pub async fn handle_connection(
     )
     .await??;
     let (mut reader, mut writer, binding) = (link.reader, link.writer, link.binding);
+    // ⛔ §4.0 step 3's observable, kept for the message loop: a frame cut by
+    // the counterparty's `CLOSE` is §4.0's malformed message (no byte), one
+    // cut by the transport is §4.11's truncated frame (a coded `400`), and
+    // `read_frame` reports both as `TruncatedFrame` (arch `-08-r` §3, a2).
+    let close_received = link.close_received;
 
     // §4.1: a responder is never in `AwaitingHello` — it speaks first.
     //
@@ -802,10 +807,19 @@ pub async fn handle_connection(
 
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
+    // ⛔ **Set when the session ended at a malformed message (§4.0: "ends the
+    // session with no byte sent … neither a `CLOSE` nor a frame")**: from then
+    // on the writer task writes nothing, its own `CLOSE` included.
+    let ended_with_no_byte = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     // Writer task: drains the response channel and writes frames serially.
     let writer_peer_id = remote_peer_id.clone();
+    let writer_no_byte = ended_with_no_byte.clone();
     crate::runtime::spawn(async move {
         while let Some(frame) = resp_rx.recv().await {
+            if writer_no_byte.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             tracing::trace!(remote_peer = %writer_peer_id, response_size = frame.len(), "sending response");
             if let Err(e) = write_frame(&mut writer, &frame).await {
                 tracing::warn!(remote_peer = %writer_peer_id, error = %e, "writer task: write failed; closing");
@@ -835,6 +849,11 @@ pub async fn handle_connection(
         // to come is a false statement — and §4.0 step 3 tells the other end
         // its outstanding requests were *not admitted*, which would then be a
         // lie about work this peer is still doing.
+        //
+        // ⛔ Not after a malformed message: that session ends with no byte.
+        if writer_no_byte.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = writer.send_close().await {
             tracing::debug!(
                 remote_peer = %writer_peer_id,
@@ -1051,6 +1070,29 @@ pub async fn handle_connection(
             Err(entity_wire::WireError::Io(e)) => {
                 return Err(PeerError::ConnectionError(format!("read frame: {}", e)));
             }
+            // ⛔ **a2-close: a frame cut by the counterparty's `CLOSE` is NOT
+            // §4.11's truncated frame — it is §4.0's malformed message (*"a
+            // `CLOSE` … not on a frame boundary … ends the session with no byte
+            // sent"*), and §4.11's framing row says so: *"a frame cut by a
+            // `CLOSE` is §4.0's malformed message and ends the session with no
+            // byte"*.** The session reader returns EOF at a `CLOSE` and at a
+            // transport end alike, so the flag it sets is what tells them
+            // apart; this arm answered both with the signed `400` (arch `-08-r`
+            // §3). No frame, and no `CLOSE` from the writer task either.
+            Err(e @ entity_wire::WireError::TruncatedFrame { .. })
+                if close_received.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                tracing::debug!(
+                    remote_peer = %remote_peer_id,
+                    error = %e,
+                    "a frame cut by the counterparty's CLOSE (§4.0 malformed message): \
+                     the session ends with no byte"
+                );
+                ended_with_no_byte.store(true, std::sync::atomic::Ordering::Release);
+                return Ok(());
+            }
+            // a2-end — the transport ended mid-frame, no `CLOSE`: §4.11's
+            // framing arm, coded `400 invalid_request`, then the close.
             Err(e) => {
                 let (status, code) = preadmission_disposition(&e);
                 tracing::warn!(
@@ -6174,8 +6216,13 @@ async fn dispatch_tree_only_handler(
 
     // ⛔ The awaited form (K-59): this caller is async, and the synchronous
     // dispatch read an unreadable expression body as absent.
+    //
+    // ⛔ Core `-J` J1: the body that runs is the one `register` recorded on
+    // this manifest (`expression`), after the handler-grant check above; the
+    // binding at `expression_path` is compared with it there.
     entity_compute::dispatch_entity_native_async(
         &expression_path,
+        entity_compute::extract_recorded_expression(manifest),
         grant,
         shared.content_store.clone(),
         shared.pipeline.clone(),
@@ -6644,13 +6691,21 @@ fn judge_local_handler_grant(
     // so a grant with no `not_before` was being validated against no start at
     // all here. Four spellings of expiry is the defect S-8 names; this was one
     // of them.
+    //
+    // ⛔ **And §5.5's `created_at` test before it** (R-08g-3): a grant whose
+    // `created_at` is later than `now + S` is not yet valid *"whatever its
+    // `not_before`"* — the interval alone starts at `not_before` when present.
     let clocks = entity_capability::Clocks::now();
-    let verdict = entity_capability::capability_validity(
-        token.created_at,
-        token.not_before,
-        token.expires_at,
-        &clocks,
-    );
+    let verdict = if entity_capability::link_is_future_dated(token.created_at, &clocks) {
+        entity_capability::Validity::NotYetValid
+    } else {
+        entity_capability::capability_validity(
+            token.created_at,
+            token.not_before,
+            token.expires_at,
+            &clocks,
+        )
+    };
     if !verdict.is_valid() {
         tracing::warn!(
             grant_path = %grant_path,
@@ -7678,22 +7733,23 @@ fn make_execute_fn_marked(
                                 &e.to_string(),
                             )
                             .await;
-                            // ⛔ §10.4: under the mark the demotion above is
-                            // still owed (the session was believed open and it
-                            // failed), and what follows it is the refusal — the
-                            // seam's redispatch carries the mark, so it would
-                            // reach step 1a, not a dial. This tree's seam does
-                            // not redispatch on either road; the marked one
-                            // answers what that redispatch would have.
-                            if open_connection_only {
-                                return Ok(entity_handler::no_open_connection_result(
-                                    &remote_peer_id,
-                                ));
-                            }
-                            return Err(HandlerError::Internal(format!(
-                                "remote execute to {}: {}",
-                                remote_peer_id, e
-                            )));
+                            // ⛔ **G-08j-2 (core 0.8.4.12 §6.8, §6.11(c),
+                            // §6.12; NETWORK §10.4): a failed send answers the
+                            // TRANSPORT'S code, marked or not, and resends
+                            // nothing.** The marked road answered `503
+                            // no_open_connection` — *"No frame was sent"*, false
+                            // once a send failed under a request the target may
+                            // have admitted — and the unmarked one an `Err` that
+                            // lost its code at the SDK boundary. *"After
+                            // `connection_broken` the outcome is unknown … a
+                            // caller resends only as a new request"* — and a
+                            // marked caller's resend is a new dispatch that
+                            // reaches step 1a and dials nothing. The demotion
+                            // above is unchanged.
+                            return Ok(entity_handler::send_failed_result(
+                                matches!(e, PeerError::RecvTimeout(_)),
+                                &format!("remote execute to {remote_peer_id}: {e}"),
+                            ));
                         }
                     };
 
@@ -8149,9 +8205,9 @@ fn make_execute_fn_marked(
                 // V7 §6.8 / proposal §6.2: caller_capability propagates from the
                 // outer dispatch context so history records the original external
                 // caller. Internal dispatch — matching_grant intentionally absent
-                // (no capability constraints); capability_hash intentionally
-                // absent (this is sub-dispatch, not a fresh caller-attributable
-                // request).
+                // (no capability constraints). `capability_hash` names the
+                // principal this dispatch was ARMED with, and only that: a
+                // child armed with none has none (B-466, below).
                 // ⛔ **A locally-armed principal arrives with NO ENVELOPE, so
                 // the dispatcher owes its granter entity to the frame
                 // resolver.** PR-8 canonicalizes a capability's `resources`
@@ -8250,7 +8306,26 @@ fn make_execute_fn_marked(
                     }
                 });
 
+                // ⛔ **The principal is carried WITH ITS NAME** (B-466; arch
+                // `-08-u` §3): §6.2 rule 3 records the presented capability's
+                // content hash as `minted_under`, and a mint at a
+                // sub-dispatched principal's request could not name it —
+                // `register` refused, `configure` stored an entry minted under
+                // nothing. The hash is the one this peer computes over the
+                // entity's `{type, data}` (`validate`), never a carried label
+                // (K-83), and the entity rides in the child's `included` under
+                // it, as a wire caller's capability rides in the envelope.
+                let principal_named = principal_token.as_ref().and_then(|_| {
+                    opts.capability
+                        .as_ref()
+                        .filter(|cap_entity| cap_entity.validate().is_ok())
+                });
                 let mut child_included = included.clone();
+                if let Some(cap_entity) = principal_named {
+                    child_included
+                        .entry(cap_entity.content_hash)
+                        .or_insert_with(|| cap_entity.clone());
+                }
                 if let Some(h) = principal_token
                     .as_ref()
                     .and_then(|t: &entity_capability::CapabilityToken| t.granter.as_single())
@@ -8307,6 +8382,9 @@ fn make_execute_fn_marked(
                 }
                 if let Some(t) = principal_token {
                     builder = builder.principal_capability(t);
+                }
+                if let Some(cap_entity) = principal_named {
+                    builder = builder.capability_hash(cap_entity.content_hash);
                 }
                 // §6.8's third row: a peer-root dispatch is the peer acting as
                 // tree owner and takes NO Level-2 check. The ceiling is the one
@@ -9406,7 +9484,8 @@ fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &
         // answer. Mapped to the 503 family for honesty if one ever does
         // arrive — never to a `400`, which would blame the caller's bytes for
         // a session that ended.
-        PeerError::NotAdmitted(s) | PeerError::ConnectionBroken(s) => (
+        // `RecvTimeout` is the same kind: a deadline on OUR request.
+        PeerError::NotAdmitted(s) | PeerError::ConnectionBroken(s) | PeerError::RecvTimeout(s) => (
             entity_handler::STATUS_UNAVAILABLE,
             "service_unavailable".to_string(),
             s.clone(),
@@ -10166,6 +10245,152 @@ mod handler_grant_persisted_chain_tests {
             }
         }
     }
+
+    /// ⛔ **R-08g-3: §5.5's `created_at` test reaches a STORED link, and a
+    /// handler grant's own interval** — *"A link whose `created_at` is later
+    /// than `now + S` is `capability_not_yet_valid`, whatever its
+    /// `not_before`"*, decided before the interval test. And §5.6 *Ingest* at
+    /// the same reader: a stored link whose `expires_at` is negative is
+    /// malformed, never an immortal link. Driven through
+    /// `load_local_handler_grant` over a peer's store, as the row above.
+    ///
+    /// **Failed at `02f4a724`, all three refusal arms admitted**: the persisted
+    /// chain and the grant read the interval alone (whose `start` is
+    /// `not_before` when present), and the chain fields read a negative
+    /// `expires_at` as absent. **Control:** the same grant and chain, dated
+    /// honestly, are admitted.
+    #[tokio::test]
+    async fn a_future_dated_or_malformed_stored_link_ends_what_rests_on_it() {
+        let kp = entity_crypto::Keypair::from_seed([0x5f; 32]);
+        let now = entity_capability::wall_clock_ms();
+        let hour = 3_600_000u64;
+        // (label, link created_at, link expires_at as raw CBOR, grant created_at, want)
+        for (label, link_created, link_expires, grant_created, want) in [
+            ("CONTROL", now - 2 * hour, None, now - 2 * hour, None),
+            (
+                "the `minted_under` link is future-dated, its `not_before` earlier",
+                now + hour,
+                None,
+                now - 2 * hour,
+                Some(GrantRefusal::ParentExpired),
+            ),
+            (
+                "the grant itself is future-dated, its `not_before` earlier",
+                now - 2 * hour,
+                None,
+                now + hour,
+                Some(GrantRefusal::Structural),
+            ),
+            (
+                "the `minted_under` link's `expires_at` is negative (§5.6 Ingest)",
+                now - 2 * hour,
+                Some(ciborium::Value::Integer((-1i64).into())),
+                now - 2 * hour,
+                Some(GrantRefusal::ParentRevoked),
+            ),
+        ] {
+            let peer = crate::PeerBuilder::new()
+                .keypair(entity_crypto::Keypair::from_seed([0x5f; 32]))
+                .build()
+                .unwrap();
+            let shared = peer.shared();
+            let pid = shared.peer_id.as_str().to_string();
+            let identity = shared.identity_hash;
+            let token = |parent: Option<entity_hash::Hash>,
+                         minted_under: Option<entity_hash::Hash>,
+                         created_at: u64| {
+                entity_capability::CapabilityToken {
+                    minted_under,
+                    grants: vec![],
+                    granter: entity_capability::Granter::Single(identity),
+                    grantee: identity,
+                    parent,
+                    created_at,
+                    expires_at: None,
+                    // Earlier than every `created_at` here: the interval alone
+                    // starts at it, so only the `created_at` test can refuse.
+                    not_before: Some(now - 3 * hour),
+                    delegation_caveats: None,
+                    nonce: None,
+                }
+            };
+            let root = token(None, None, now - 2 * hour).to_entity().unwrap();
+            let link = token(Some(root.content_hash), None, link_created);
+            let link = match link_expires {
+                None => link.to_entity().unwrap(),
+                Some(raw) => {
+                    let v: ciborium::Value =
+                        ciborium::from_reader(link.to_entity().unwrap().data.as_slice()).unwrap();
+                    let mut map = v.into_map().unwrap();
+                    map.push((ciborium::Value::Text("expires_at".into()), raw));
+                    entity_entity::Entity::new(
+                        "system/capability/token",
+                        entity_ecf::to_ecf(&ciborium::Value::Map(map)),
+                    )
+                    .unwrap()
+                }
+            };
+            let grant = token(None, Some(link.content_hash), grant_created)
+                .to_entity()
+                .unwrap();
+            let sig = entity_types::SignatureData {
+                target: grant.content_hash,
+                signer: identity,
+                signature: kp.sign(&grant.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            entity_handler::record_issuance_async(
+                &pid,
+                &root,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+            )
+            .await
+            .unwrap();
+            shared.content_store.put(link.clone()).unwrap();
+            let gh = shared.content_store.put(grant.clone()).unwrap();
+            let bound = shared
+                .pipeline
+                .set_async(
+                    &handler_grant_path(&pid, "app/r08g3"),
+                    gh,
+                    entity_store::EmitContext::default(),
+                )
+                .await;
+            entity_handler::refused_as_store_error(&bound, "the grant binds").unwrap();
+            let local_identity = shared.content_store.load(&identity).await.unwrap().unwrap();
+            entity_handler::keep_with_identity_async(
+                &sig,
+                &local_identity,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+                &shared.retentions,
+            )
+            .await
+            .expect("the grant's signature is kept");
+
+            let (admitted, _, refusal) = load_local_handler_grant(
+                "app/r08g3",
+                shared.location_index.as_ref(),
+                shared.content_store.as_ref(),
+                &pid,
+                identity,
+                entity_crypto::KeyType::Ed25519,
+                &kp.public_key_bytes(),
+            )
+            .await
+            .unwrap();
+            match want {
+                None => assert!(admitted.is_some(), "{label}: refused {refusal:?}"),
+                Some(w) => {
+                    assert!(admitted.is_none(), "{label}: admitted");
+                    assert_eq!(refusal, w, "{label}");
+                    assert_eq!(refusal.code(), "permission_denied", "{label}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10341,8 +10566,6 @@ mod withdrawal_names_what_a_dropped_record_leaves {
             entity_handler::write_revocation_marker_async(
                 &self.pid,
                 h,
-                self.shared.identity_hash,
-                None,
                 entity_capability::wall_clock_ms(),
                 self.shared.content_store.as_ref(),
                 self.shared.pipeline.as_ref(),

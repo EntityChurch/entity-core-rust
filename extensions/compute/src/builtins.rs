@@ -366,6 +366,17 @@ fn alias_store(
     //   - path  (system/tree/path / primitive-like) → resolve+evaluate to string
     //   - value (system/hash)                       → keep hash bytes; the
     //     store builtin's body evaluates it per SA-9
+    //
+    // ⛔ The path is referenced by hash, and a hash that does not resolve is
+    // §4.2's `not_found` — the answer for a hash not held — never a missing
+    // path (`invalid_expression`). It is what a `store` behind a tree read
+    // answers (§4.8: a frame without authority resolves no hash it did not
+    // create; compute proposal row CX-3), and go's `builtinStore` order.
+    if let Some(path_hash) = args_hash(args, "path") {
+        if let Err(err) = ctx.resolve_or_error(path_hash, "store path") {
+            return err;
+        }
+    }
     let path = match resolve_string_arg(args, "path", scope, budget, ctx) {
         Ok(s) => s,
         Err(e) => return e,
@@ -896,7 +907,8 @@ fn dispatch_store(
     // is install-time auth-gated; here we enforce the runtime gate).
     // ⛔ No capability covers nothing (§6.3: the handler MUST verify one), as
     // `compute/lookup/tree` refuses a read without one.
-    let Some(cap) = ctx.capability else {
+    // The FRAME's capability: none in a frame without authority (§4.8).
+    let Some(cap) = ctx.frame_capability() else {
         return ComputeError::PermissionDenied(format!(
             "No capability available for tree write: {}",
             path
@@ -1077,24 +1089,30 @@ pub(crate) fn apply_closure_to_value(
             .to_value();
     }
 
-    // v3.19b: use the shared kind-tagged eager load_scope. The prior duplicate
-    // in this module silently round-tripped every binding as Primitive(v) and
-    // is what caused the `v319_n5_closure_field` cross-impl regression.
-    let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
-        Ok(s) => s,
-        Err(err) => return err.to_value(),
-    };
-    scope.set(
-        closure.params[0].clone(),
-        ComputeValue::Primitive(item.clone()),
-    );
+    // ⛔ K3 (§4.8 rule 3): `map`/`filter`/`group-by` apply a closure as
+    // `compute/apply` does — its body runs with this frame's authority only
+    // if its hash is in the evaluation's authorized set.
+    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+    ctx.in_frame(body_authority, |ctx| {
+        // v3.19b: use the shared kind-tagged eager load_scope. The prior duplicate
+        // in this module silently round-tripped every binding as Primitive(v) and
+        // is what caused the `v319_n5_closure_field` cross-impl regression.
+        let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
+            Ok(s) => s,
+            Err(err) => return err.to_value(),
+        };
+        scope.set(
+            closure.params[0].clone(),
+            ComputeValue::Primitive(item.clone()),
+        );
 
-    let body = match ctx.resolve(&closure.body) {
-        Some(e) => e,
-        None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
-    };
+        let body = match ctx.resolve(&closure.body) {
+            Some(e) => e,
+            None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
+        };
 
-    eval::evaluate(&body, &scope, budget, ctx)
+        eval::evaluate(&body, &scope, budget, ctx)
+    })
 }
 
 fn apply_closure_to_two_values(
@@ -1110,19 +1128,23 @@ fn apply_closure_to_two_values(
             .to_value();
     }
 
-    let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
-        Ok(s) => s,
-        Err(err) => return err.to_value(),
-    };
-    scope.set(closure.params[0].clone(), first.clone());
-    scope.set(closure.params[1].clone(), second.clone());
+    // ⛔ K3 (§4.8 rule 3), as `apply_closure_to_value`: `fold`'s closure.
+    let body_authority = ctx.closure_runs_with_authority(&closure.to_entity().content_hash);
+    ctx.in_frame(body_authority, |ctx| {
+        let mut scope = match crate::eval::load_scope_kind_tagged(&closure.env, ctx) {
+            Ok(s) => s,
+            Err(err) => return err.to_value(),
+        };
+        scope.set(closure.params[0].clone(), first.clone());
+        scope.set(closure.params[1].clone(), second.clone());
 
-    let body = match ctx.resolve(&closure.body) {
-        Some(e) => e,
-        None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
-    };
+        let body = match ctx.resolve(&closure.body) {
+            Some(e) => e,
+            None => return ComputeError::NotFound("Cannot resolve closure body".into()).to_value(),
+        };
 
-    eval::evaluate(&body, &scope, budget, ctx)
+        eval::evaluate(&body, &scope, budget, ctx)
+    })
 }
 
 // ---------------------------------------------------------------------------

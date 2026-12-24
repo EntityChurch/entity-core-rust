@@ -349,15 +349,12 @@ impl RoleHandler {
 
         // Step 5: RL2 — caller's authority must cover the derived grants
         // (§4.3 step 5, IA10 fail-closed).
-        let caller_cap = match &ctx.caller_capability {
-            Some(c) => c,
-            None => {
-                return Ok(error(
-                    STATUS_FORBIDDEN,
-                    "missing_caller_capability",
-                    "RL2: caller_capability required to attenuate role-derived grants",
-                ))
-            }
+        let Some(caller_cap) = rl2_authority(ctx) else {
+            return Ok(error(
+                STATUS_FORBIDDEN,
+                "missing_caller_capability",
+                "RL2: caller_capability required to attenuate role-derived grants",
+            ));
         };
 
         // v1.7 §5.3 / §4.3 step 5: compute the issued cap's expires_at
@@ -648,25 +645,17 @@ impl RoleHandler {
     /// green (`entity-core-go` `-06-g` §2.1; it found the same four paths at
     /// its own seat and nothing noticed until it added a marker test).
     ///
-    /// `revoked_by` is `None` for a sweep with no caller — an unassign, an
-    /// exclude, a re-derive — and **this peer is then the revoker** (rev 8
-    /// R-h): *"a marker this peer writes on its own decision … names this
-    /// peer."* The parameter stays `Option` at this call site because an
-    /// operation **with** a caller records the caller.
+    /// The marker names no revoker: rev 8's `revoked_by` was withdrawn at
+    /// revision 12, so a sweep's marker and `revoke`'s are one encoding.
     /// `false`: the store refused the marker, and nothing is revoked — so a
     /// caller that unbinds only after `true` (K-46).
     /// `Err`: the store refused the marker, and nothing is revoked — so a
     /// caller unbinds only after `Ok` (K-46).
-    async fn write_revocation_marker_for(
-        &self,
-        token: Hash,
-        revoked_by: Option<Hash>,
-    ) -> Result<(), StoreError> {
+    async fn write_revocation_marker_for(&self, token: Hash) -> Result<(), StoreError> {
         crate::helpers::write_marker_on(
             self.content_store.as_ref(),
             self.pipeline.as_ref(),
             &self.local_peer_id,
-            revoked_by.unwrap_or(self.identity_hash),
             token,
         )
         .await
@@ -747,10 +736,7 @@ impl RoleHandler {
         // ⛔ **The MARKER is the revocation; the unbind is housekeeping.**
         // S-7 deletes the path-binding rule, so removing `token_path` alone
         // revokes nothing — see `write_revocation_marker_for`.
-        if let Err(e) = self
-            .write_revocation_marker_for(link.token_hash, None)
-            .await
-        {
+        if let Err(e) = self.write_revocation_marker_for(link.token_hash).await {
             return Err(Box::new(marker_not_written(&format!(
                 "the revocation marker for {} did not land: {e}",
                 link.token_hash
@@ -1099,7 +1085,7 @@ impl RoleHandler {
         // `:exclude` swept*, and by then it has been returned.
         // ⛔ Without its marker the cap stays BOUND (K-46): an unbind alone
         // revokes nothing, and a bound cap is one the next sweep still finds.
-        if let Err(e) = self.write_revocation_marker_for(cap_hash, None).await {
+        if let Err(e) = self.write_revocation_marker_for(cap_hash).await {
             tracing::warn!(cap = %cap_hash, error = %e, "rollback: the revocation marker did not land; the cap stays bound");
             return false;
         }
@@ -1181,15 +1167,12 @@ impl RoleHandler {
             .iter()
             .map(|g| resolve_grant_templates(g, &context, "{peer_id}"))
             .collect();
-        let caller_cap = match &ctx.caller_capability {
-            Some(c) => c,
-            None => {
-                return Ok(error(
-                    STATUS_FORBIDDEN,
-                    "missing_caller_capability",
-                    "RL2: caller_capability required for define",
-                ))
-            }
+        let Some(caller_cap) = rl2_authority(ctx) else {
+            return Ok(error(
+                STATUS_FORBIDDEN,
+                "missing_caller_capability",
+                "RL2: caller_capability required for define",
+            ));
         };
         // v1.7 §5.3: define-time RL2 only has the caller bound to lean
         // on (no parent cap, no role TTL — the role definition is being
@@ -1253,7 +1236,7 @@ impl RoleHandler {
             .re_derive_role_assignees(
                 &context,
                 &role_name,
-                ctx.caller_capability.as_ref(),
+                Some(caller_cap),
                 &ctx.included,
                 ctx.author,
             )
@@ -1335,19 +1318,19 @@ impl RoleHandler {
         // into `summary.skipped_grantees`. Caller-capability presence is
         // still required so the per-assignee check has something to
         // attenuate against.
-        if ctx.caller_capability.is_none() {
+        let Some(caller_cap) = rl2_authority(ctx) else {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "missing_caller_capability",
                 "RL2: caller_capability required for re-derive",
             ));
-        }
+        };
 
         let summary = match self
             .re_derive_role_assignees(
                 &context,
                 &role_name,
-                ctx.caller_capability.as_ref(),
+                Some(caller_cap),
                 &ctx.included,
                 ctx.author,
             )
@@ -1988,7 +1971,7 @@ impl RoleHandler {
             if let Some(old) = t_old.filter(|h| *h != new_token_hash) {
                 // ⛔ K-46: T_old may be WIDER, and without its marker it is live.
                 // Stop here, T_old still bound; both callers answer `500`.
-                if self.write_revocation_marker_for(old, None).await.is_err() {
+                if self.write_revocation_marker_for(old).await.is_err() {
                     summary.marker_not_written = Some(old);
                     return Ok(summary);
                 }
@@ -2022,7 +2005,6 @@ impl RoleHandler {
             &self.location_index,
             &self.pipeline,
             &self.local_peer_id,
-            self.identity_hash,
             context,
             peer_id,
         )
@@ -2344,4 +2326,21 @@ fn _phase4_uses() {
     let _ = TYPE_ROLE;
     let _ = IdScope::all();
     let _ = PathScope::all();
+}
+
+/// ⛔ **RL2's floor is the authority the act RUNS UNDER, never
+/// `ctx.caller_capability`** (B-466; core §5.2 *"supplied explicitly, never
+/// inferred"*, §6.2 *Mints at a caller's request*, §6.8 *"Propagated caller
+/// capability is not a dispatch gate"*). That field is attribution, propagated
+/// unchanged down every sub-dispatch, so a handler that sub-dispatched
+/// `assign`, `define` or `re-derive` had role-derived grants attenuated from
+/// whoever started the chain. A caller's request is bounded by its principal;
+/// a handler acting on its own behalf by its own grant; the peer's own act by
+/// the capability its root dispatch declared (the SDK's owner self-cap), and
+/// one that declared none is refused as before
+/// ([`HandlerContext::attenuation_floor`]). No authority is `None`, which
+/// every caller answers `403 missing_caller_capability`, RL2's own code (§4.3
+/// step 5).
+fn rl2_authority(ctx: &HandlerContext) -> Option<&CapabilityToken> {
+    ctx.attenuation_floor()
 }
